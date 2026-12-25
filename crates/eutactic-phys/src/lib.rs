@@ -24,7 +24,8 @@ pub use delta_mlp::{
 pub use extxyz::export_extxyz;
 pub use fire::{
     EnergyBreakdown, FireConfig, ForceEvaluation, PmfCurve, PmfSample, RelaxationResult,
-    compute_mate_pmf, evaluate_forces, relax_fire_cpu, relax_fire_cpu_recorded, shifted_force_lj,
+    compute_mate_pmf, compute_mate_pmf_with_delta, evaluate_forces, relax_fire_cpu,
+    relax_fire_cpu_recorded, relax_fire_cpu_with_delta, shifted_force_lj,
 };
 pub use forcefield::{
     AngleRole, AngleTerm, BondTerm, CsrAngleEntry, CsrBondEntry, ForceFieldTopology,

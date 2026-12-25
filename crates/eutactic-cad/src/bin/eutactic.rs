@@ -16,10 +16,11 @@ use eutactic_core::{
 use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsExportOptions,
     LammpsPotential, MlipClientConfig, MlipHttpClient, ReactiveDriveProtocol,
-    StericCalibrationConfig, calibrate_steric_cell, compute_mate_pmf, export_extxyz,
-    export_lammps_deck, export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
-    run_lammps_reactive_subbox, run_mlip_reactive_subbox, write_lammps_deck,
-    write_reactive_lammps_deck,
+    StericCalibrationConfig, TwoScaleDeltaPotential, calibrate_steric_cell, compute_mate_pmf,
+    compute_mate_pmf_with_delta, export_extxyz, export_lammps_deck,
+    export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
+    relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_mlip_reactive_subbox,
+    write_lammps_deck, write_reactive_lammps_deck,
 };
 
 fn main() -> ExitCode {
@@ -77,9 +78,11 @@ fn print_usage() {
     println!(
         "  dfm                (--preset <slug> | --recipe <file>) [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
     );
-    println!("  relax              (--preset <slug> | --recipe <file>) [--steps <n>] [--json]");
     println!(
-        "  pmf                (--preset <slug> | --recipe <file>) [--samples <n>] [--relax-steps <n>] [--json]"
+        "  relax              (--preset <slug> | --recipe <file>) [--steps <n>] [--delta-potential <weights.json>] [--json]"
+    );
+    println!(
+        "  pmf                (--preset <slug> | --recipe <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json>] [--json]"
     );
     println!(
         "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--csv <pmf.csv>]"
@@ -409,14 +412,37 @@ fn run_relax(args: &[String]) -> ExitCode {
         }
     };
     let topo = ForceFieldTopology::from_assembly(&out.assembly, &[]);
-    let res = relax_fire_cpu(
-        &topo,
-        &out.assembly.posed_positions(),
-        &FireConfig {
-            max_steps: steps,
-            ..FireConfig::default()
-        },
-    );
+    let fire_cfg = FireConfig {
+        max_steps: steps,
+        ..FireConfig::default()
+    };
+    let res = if let Some(pot_path) = flag_value(args, "--delta-potential") {
+        let delta = match TwoScaleDeltaPotential::from_json_file(pot_path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Failed to load delta potential '{pot_path}': {err}");
+                return ExitCode::from(1);
+            }
+        };
+        let elements: Vec<_> = out.assembly.atoms.iter().map(|a| a.element).collect();
+        let part_ids: Vec<_> = out.assembly.atoms.iter().map(|a| a.part_id).collect();
+        match relax_fire_cpu_with_delta(
+            &topo,
+            &out.assembly.posed_positions(),
+            &elements,
+            &part_ids,
+            &delta,
+            &fire_cfg,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Delta relaxation failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        relax_fire_cpu(&topo, &out.assembly.posed_positions(), &fire_cfg)
+    };
     if has_flag(args, "--json") {
         let payload = serde_json::json!({
             "name": out.assembly.name,
@@ -463,7 +489,25 @@ fn run_pmf(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let Some(curve) = compute_mate_pmf(&out.assembly, 0, samples, relax_steps) else {
+    let curve_opt = if let Some(pot_path) = flag_value(args, "--delta-potential") {
+        let delta = match TwoScaleDeltaPotential::from_json_file(pot_path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Failed to load delta potential '{pot_path}': {err}");
+                return ExitCode::from(1);
+            }
+        };
+        match compute_mate_pmf_with_delta(&out.assembly, 0, samples, relax_steps, &delta) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Delta PMF sweep failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        compute_mate_pmf(&out.assembly, 0, samples, relax_steps)
+    };
+    let Some(curve) = curve_opt else {
         eprintln!(
             "Preset '{}' has no movable kinematic mate.",
             out.assembly.name

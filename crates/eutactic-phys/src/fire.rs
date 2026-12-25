@@ -1,10 +1,13 @@
 //! Exact `f64` CPU reference force evaluator, FIRE minimizer (Bitzek et al. 2006),
 //! and constrained kinematic PMF sweep engine.
 
-use eutactic_core::{Assembly, SpatialHash};
+use eutactic_core::{Assembly, Element, SpatialHash};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
+use crate::delta_mlp::{
+    DeltaPotentialError, TwoScaleDeltaPotential, evaluate_forces_with_two_scale_delta,
+};
 use crate::forcefield::ForceFieldTopology;
 use crate::trajectory::Trajectory;
 
@@ -334,17 +337,55 @@ pub fn relax_fire_cpu_recorded(
     )
 }
 
+/// Relaxes `initial_positions` via FIRE (Fast Inertial Relaxation Engine) in `f64`
+/// combining `eutactic`'s UFF baseline with a conservative [`TwoScaleDeltaPotential`] residual.
+pub fn relax_fire_cpu_with_delta(
+    topo: &ForceFieldTopology,
+    initial_positions: &[DVec3],
+    elements: &[Element],
+    part_ids: &[u16],
+    delta: &TwoScaleDeltaPotential,
+    config: &FireConfig,
+) -> Result<RelaxationResult, DeltaPotentialError> {
+    let (res, _) = relax_fire_cpu_generic(topo, initial_positions, config, None, |pos| {
+        evaluate_forces_with_two_scale_delta(topo, pos, elements, part_ids, delta)
+    })?;
+    Ok(res)
+}
+
 fn relax_fire_cpu_inner(
     topo: &ForceFieldTopology,
     initial_positions: &[DVec3],
     config: &FireConfig,
     record_stride: Option<usize>,
 ) -> (RelaxationResult, Option<Trajectory>) {
+    match relax_fire_cpu_generic::<_, std::convert::Infallible>(
+        topo,
+        initial_positions,
+        config,
+        record_stride,
+        |pos| Ok(evaluate_forces(topo, pos)),
+    ) {
+        Ok(out) => out,
+        Err(never) => match never {},
+    }
+}
+
+fn relax_fire_cpu_generic<F, E>(
+    topo: &ForceFieldTopology,
+    initial_positions: &[DVec3],
+    config: &FireConfig,
+    record_stride: Option<usize>,
+    mut eval_fn: F,
+) -> Result<(RelaxationResult, Option<Trajectory>), E>
+where
+    F: FnMut(&[DVec3]) -> Result<ForceEvaluation, E>,
+{
     let n = topo.atom_count.min(initial_positions.len());
     let mut pos = initial_positions[..n].to_vec();
     let mut vel = vec![DVec3::ZERO; n];
 
-    let mut eval = evaluate_forces(topo, &pos);
+    let mut eval = eval_fn(&pos)?;
     let initial_energy = eval.energy;
 
     let mut recorded: Vec<(u64, Option<f64>, Vec<DVec3>)> = Vec::new();
@@ -355,7 +396,7 @@ fn relax_fire_cpu_inner(
     if eval.energy.max_force_ev_a <= config.force_tol_ev_a || config.max_steps == 0 {
         let traj =
             record_stride.and_then(|_| Trajectory::from_frames("FIRE Relaxation", recorded).ok());
-        return (
+        return Ok((
             RelaxationResult {
                 positions: pos,
                 initial_energy,
@@ -366,7 +407,7 @@ fn relax_fire_cpu_inner(
                 converged: eval.energy.max_force_ev_a <= config.force_tol_ev_a,
             },
             traj,
-        );
+        ));
     }
 
     let mut dt = config.dt_init;
@@ -399,7 +440,7 @@ fn relax_fire_cpu_inner(
             }
         }
 
-        eval = evaluate_forces(topo, &pos);
+        eval = eval_fn(&pos)?;
         if let Some(stride) = record_stride
             && step % stride == 0
         {
@@ -458,7 +499,7 @@ fn relax_fire_cpu_inner(
     let traj =
         record_stride.and_then(|_| Trajectory::from_frames("FIRE Relaxation", recorded).ok());
 
-    (
+    Ok((
         RelaxationResult {
             positions: pos,
             initial_energy,
@@ -469,7 +510,7 @@ fn relax_fire_cpu_inner(
             converged: eval.energy.max_force_ev_a <= config.force_tol_ev_a,
         },
         traj,
-    )
+    ))
 }
 
 /// Single sampled pose along a kinematic mate's Potential of Mean Force (PMF) sweep.
@@ -582,6 +623,128 @@ pub fn compute_mate_pmf(
         min_coordinate: min_coord,
         max_coordinate: max_coord,
     })
+}
+
+/// Computes the kinematic PMF curve along `mate_index` using UFF plus a conservative
+/// [`TwoScaleDeltaPotential`] residual.
+///
+/// For rigid sweeps (`relax_steps_per_pose == 0`), the intra-part covalent residual is
+/// evaluated once on pose 0 (since it is mathematically invariant under rigid part motion)
+/// and reused across poses while evaluating the inter-part steric/vdW residual at every pose.
+pub fn compute_mate_pmf_with_delta(
+    assembly: &Assembly,
+    mate_index: usize,
+    sample_count: usize,
+    relax_steps_per_pose: usize,
+    delta: &TwoScaleDeltaPotential,
+) -> Result<Option<PmfCurve>, DeltaPotentialError> {
+    let Some(mate) = assembly.mates.get(mate_index) else {
+        return Ok(None);
+    };
+    let Some((_, min_c, max_c, unit_lbl)) = mate.scalar_range() else {
+        return Ok(None);
+    };
+    let n_samples = sample_count.max(5);
+    let moved_part = mate.part_id();
+
+    let topo = ForceFieldTopology::from_assembly(assembly, &[moved_part]);
+    let elements: Vec<Element> = assembly.atoms.iter().map(|a| a.element).collect();
+    let part_ids: Vec<u16> = assembly.atoms.iter().map(|a| a.part_id).collect();
+    let mut work_asm = assembly.clone();
+    let mut samples = Vec::with_capacity(n_samples);
+
+    let relax_cfg = FireConfig {
+        max_steps: relax_steps_per_pose,
+        force_tol_ev_a: 0.05,
+        ..FireConfig::default()
+    };
+
+    // For rigid sweeps, `intra_energy_ev` is identically constant across rigid part motion.
+    let cached_intra_ev = if relax_steps_per_pose == 0 {
+        let posed0 = work_asm.posed_positions();
+        Some(
+            delta
+                .intra
+                .evaluate_scoped(
+                    &posed0,
+                    &elements,
+                    Some(&part_ids),
+                    crate::delta_mlp::NeighborScope::IntraPart,
+                )?
+                .total_energy_ev,
+        )
+    } else {
+        None
+    };
+
+    for idx in 0..n_samples {
+        let frac = idx as f64 / (n_samples - 1) as f64;
+        let coord = min_c + (max_c - min_c) * frac;
+        if let Some(m) = work_asm.mates.get_mut(mate_index) {
+            m.set_scalar(coord);
+        }
+        let posed = work_asm.posed_positions();
+        let (total_ev, vdw_ev) = if relax_steps_per_pose > 0 {
+            let res =
+                relax_fire_cpu_with_delta(&topo, &posed, &elements, &part_ids, delta, &relax_cfg)?;
+            (res.final_energy.total_ev, res.final_energy.vdw_ev)
+        } else {
+            let base = evaluate_forces(&topo, &posed).energy;
+            let (inter_pair_e, _) = delta.inter_pair.evaluate(&posed, &elements, &part_ids)?;
+            let inter_mb_e = match &delta.inter_manybody {
+                Some(mb) => {
+                    mb.evaluate_scoped(
+                        &posed,
+                        &elements,
+                        Some(&part_ids),
+                        crate::delta_mlp::NeighborScope::InterPartZeroAnchored,
+                    )?
+                    .total_energy_ev
+                }
+                None => 0.0,
+            };
+            let inter_e = inter_pair_e + inter_mb_e;
+            (
+                base.total_ev + cached_intra_ev.unwrap_or(0.0) + inter_e,
+                base.vdw_ev + inter_e,
+            )
+        };
+        samples.push(PmfSample {
+            coordinate: coord,
+            energy_ev: total_ev,
+            delta_ev: 0.0,
+            vdw_ev,
+        });
+    }
+
+    let mut min_e = f64::INFINITY;
+    let mut max_e = f64::NEG_INFINITY;
+    let mut min_coord = min_c;
+    let mut max_coord = min_c;
+    for s in &samples {
+        if s.energy_ev < min_e {
+            min_e = s.energy_ev;
+            min_coord = s.coordinate;
+        }
+        if s.energy_ev > max_e {
+            max_e = s.energy_ev;
+            max_coord = s.coordinate;
+        }
+    }
+    for s in &mut samples {
+        s.delta_ev = s.energy_ev - min_e;
+    }
+
+    Ok(Some(PmfCurve {
+        mate_name: mate.name().to_string(),
+        unit_label: unit_lbl.to_string(),
+        samples,
+        min_energy_ev: min_e,
+        max_energy_ev: max_e,
+        barrier_ev: (max_e - min_e).max(0.0),
+        min_coordinate: min_coord,
+        max_coordinate: max_coord,
+    }))
 }
 
 #[cfg(test)]
