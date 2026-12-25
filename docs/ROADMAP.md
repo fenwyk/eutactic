@@ -1,0 +1,120 @@
+# `eutactic` — Phased Roadmap (M1–M5)
+
+> **Vision:** Close the physical-to-circuit vertical stack for atomically precise manufacturing (APM): author and verify `10³–4×10⁶`-atom nanomechanical assemblies on a home workstation, feed calibrated physical cell parameters up into `../steric` for chip-scale reversible mechanical computing, and design a fully verified 6-DOF nanomechanical manipulator arm.
+
+---
+
+## Execution Graph
+
+```text
+M1 (Crystal Kernel + Virtual-Carbon Passivation + Atomic DRC + 1M-Atom Impostor Viewport)
+  └─► M2 (Live WGSL FIRE Minimizer + UFF/MM3 Typing + Interactive Kinematic Mates & PMF)
+        ├─► M3 (Parametric Nanomechanics Library + Closed-Loop `steric` PDK-0/PDK-1 Bridge)
+        └─► M4 (Generalized 6-DOF 20–30 nm Mechanical Arm Showcase: ~150k–300k Atoms)
+              └─► M5 (Stretch: Local MLIP Reactive Tool-Tip Coupling + Atomic DFM Accessibility)
+```
+
+---
+
+## M1 — Crystal Kernel, Passivation, Atomic DRC & Impostor Viewport
+
+See [M1_SPEC.md](M1_SPEC.md) for the complete specification.
+
+- **Core:** 64-byte cache-line-locked `Atom`, cubic diamond / lonsdaleite / general unit-cell / chiral CNT `(n, m)` generators, analytic half-space / SDF crystal clipping, `(100) 2×1` dimer reconstruction, virtual-carbon concave-clash passivation, region-scoped surface chemistry, and deterministic `DrcReport`.
+- **Execution safety:** Cancellable background worker + hard `max_atoms` circuit breaker + explicit `UnboundedVolume` rejection.
+- **Workbench & CLI:** `lumina-ui` + `wgpu 31` zero-copy analytical ray-impostor renderer (`≥ 60 fps` at `1M` atoms), CPK/Part/Clearance/DRC lenses, silent headless CLI, LAMMPS & EXTXYZ export.
+- **Gate:** ~10k-atom diamondoid/CNT sleeve bearing passes `0`-error DRC and survives a 10 ps 300 K LAMMPS run with zero bond breakage or seizure.
+
+---
+
+## M2 — Live WGSL GPU Minimizer & Interactive Kinematic Mates
+
+**Problem solved:** Geometry + static vdW clearance alone cannot catch subtle lattice strain, bond-angle buckling, or sliding energy-corrugation traps. M2 puts real physics directly inside the CAD loop on the same `wgpu 31` device as the renderer (zero CPU↔GPU copy).
+
+1. **Automated Covalent Force-Field Typing (`eutactic-phys`):**
+   - Deterministic valence/hybridization typing for the nanomechanics palette (`C, H, Si, Ge, N, O, F`) targeting UFF/MM3-class fixed-topology bonded potentials (harmonic/quartic stretch, harmonic/cosine bend, periodic torsion, out-of-plane inversion) + non-bonded Lennard-Jones 12-6 / Buckingham steric contacts.
+   - Explicit `AtomFlags::FROZEN` support so anchors, actuator collars, and boundary slabs stay pinned during relaxation.
+2. **WGSL Compute Solver (`eutactic-phys/gpu`):**
+   - Uniform spatial-grid cell list built in WGSL + zero-scatter force gather for bonded terms and non-bonded LJ pairs.
+   - **FIRE (Fast Inertial Relaxation Engine)** minimizer and damped Langevin MD running in WGSL compute shaders, writing directly into the renderer's `GpuAtom` storage buffer.
+   - Exact CPU `f64` reference oracle in CI (`f32` WGSL forces & relaxed energies verified against CPU `f64` within bounded tolerance).
+   - **Target scale:** Interactive live relaxation on `100k–500k` atoms on a desktop RTX-class GPU (`10k–50k` atoms on integrated/WebGPU).
+3. **Live Strain Heatmap & Kinematic PMF Scrubbing (`eutactic-app`):**
+   - New viewport lens: **Per-Atom Strain Energy (`eV/atom`)** and **Residual Force Magnitude (`eV/Å`)**.
+   - Scrub any `Revolute` / `Prismatic` / `Helical` mate while running live constrained FIRE relaxation at each step to plot the real **potential of mean force (PMF) / sliding corrugation barrier** directly in the workbench.
+4. **Verification Gate (M2):**
+   - Rotating the M1 sleeve bearing `0° → 360°` or sliding a nested multi-wall CNT telescoping sleeve live in `eutactic-app` reproduces a LAMMPS fixed-topology reference PMF curve within `< 5%` RMS error.
+   - Per-atom strain heatmap visibly flags intentional bond-angle defects and strained 3/4-member rings.
+
+---
+
+## M3 — Parametric Nanomechanics Library & Closed-Loop `steric` PDK Bridge
+
+**Problem solved:** Turns `eutactic` from a bearing/block workbench into a reusable nanomechanical standard-part catalog that physically grounds `../steric`'s reduced-order PDKs.
+
+1. **Parametric Standard-Part Library (`eutactic-cad`):**
+   - Concentric diamondoid/CNT sleeve bearings (auto-selecting nearest valid chiral `(n, m)` pair for a requested radial clearance `0.32–0.38 nm`).
+   - Multi-stage telescoping CNT/diamondoid linear actuators with mechanical hard stops.
+   - Compliant flexure / universal joints (diamondoid spring hinges and CNT pin joints).
+   - Involute-quantized planetary gear & rack-and-pinion templates (diamondoid + strained-ring tooth profiles validated via M2 FIRE relaxation).
+   - **Physical `steric` Standard Cells:**
+     - `PDK-0` diamondoid sliding rod + beveled steric lock knob (~10k–20k atoms).
+     - `PDK-1` Merkle 4-bar rotary linkage / flexure pivot (~15k–30k atoms).
+2. **Automated `steric-calibrate` Pipeline (`eutactic-phys`):**
+   - One-command CLI (`eutactic calibrate-steric --cell pdk0-interlock --out calibrated.json`): generates a 2D sliding/rotary sweep deck, invokes LAMMPS (`AIREBO` / `Tersoff+LJ`) or M2 GPU solver, fits compact $C^1$ steric stiffness, bevel radius, effective mass, and phonon-drag coefficients, and emits `steric-calibrate`-compatible JSON with full provenance metadata.
+   - Round-trip trajectory importer (`LAMMPS dump` / `DCD` / `EXTXYZ`) with timeline playback, RMS thermal-jitter envelopes, and RMSD structural diffing.
+3. **Verification Gate (M3):**
+   - Physical `PDK-0` rod+knob cell and `PDK-1` rotary cell pass zero-error Atomic DRC, complete LAMMPS PMF & phonon-drag calibration, and drive a verified `steric-sim` reversible Fredkin gate / `rev_alu4` simulation with zero regression.
+
+---
+
+## M4 — Generalized 6-DOF Mechanical Arm Showcase (~150k–300k Atoms)
+
+**Problem solved:** Demonstrates full-assembly nanomechanical engineering at a scale practical on a home workstation—a complete 6-DOF positional manipulator rather than isolated single-component demos.
+
+1. **Architecture — 20–30 nm Diamondoid/CNT Stewart Platform (Hexapod):**
+   - Six telescoping diamondoid/CNT linear actuator struts linking a stiff diamondoid base ring to an end-effector platform through 12 compliant universal/ball-flexure joints, plus a standardized interchangeable tool-tip mount.
+   - Why Stewart platform over a serial elbow arm: dramatically higher stiffness-to-atom-count ratio, lower tip thermal RMS jitter ($\sqrt{k_B T / k}$), and symmetric load distribution across all 6 actuators.
+2. **Multi-Stage Simulation Workflow (Home GPU Tractable):**
+   - Assemble and passivate the full ~150k–300k atom hexapod in `eutactic-cad` (`0` DRC errors).
+   - Relax the full assembly interactively with M2 WGSL FIRE (`< 10 s` on desktop GPU).
+   - Export a **fixed-topology bonded + LJ** deck (`OpenMM` / `LAMMPS GPU mixed-precision`, $\Delta t = 1\text{–}2\text{ fs}$) driving the 6 actuator collars through a **10–20 nm pick-and-place trajectory at 1–5 m/s** (`2–10 ns` simulated time — runnable in hours on a single desktop GPU).
+   - Import the full trajectory back into `eutactic-app` to animate the sweep and quantify:
+     - End-effector **3D RMS thermal positional jitter** (target `< 0.05 nm` at 300 K)
+     - 6×6 end-effector **stiffness / compliance tensor**
+     - Per-strut **bearing friction, stick-slip, and thermal rise**
+3. **Verification Gate (M4):**
+   - Full ~200k-atom 6-DOF Stewart platform completes a 10 nm 3D sweep at 300 K with zero covalent bond breakage, zero bearing seizure, quantified sub-ångström tip jitter, and interactive trajectory playback in `eutactic-app`.
+
+---
+
+## M5 *(Stretch)* — Reactive MLIP Tool-Tip Coupling & Atomic DFM
+
+**Problem solved:** Bridges non-reactive mechanical kinematics (`eutactic` + bonded MD) with actual covalent bond-making/bond-breaking chemistry (diamond mechanosynthesis) and manufacturability checks.
+
+1. **Multiscale Reactive Sub-Box Bridge:**
+   - Extract a ~500–2,000 atom active sub-box (end-effector tool tip, e.g., `DCB6Ge` C₂ dimer tip or H-abstraction radical tip + target diamond workpiece patch).
+   - Couple the sub-box boundary to harmonic springs calibrated from the M4 arm's measured 6×6 stiffness tensor.
+   - Drive the reactive sub-box via a local **ML interatomic potential** server (e.g., MACE / ORB / UMA running on local GPU) or `LAMMPS ReaxFF`, streaming live bond formation/breaking back into `eutactic-app`.
+2. **Atomic DFM (5-Axis Toolpath Accessibility Check):**
+   - Given a target passivated structure and a library of mechanosynthetic tool-tip envelopes, verify whether a collision-free layer-by-layer deposition/abstraction sequence can physically reach every surface site without colliding with already-built geometry.
+
+---
+
+## Hardware Ceilings & Explicit Non-Goals
+
+### Realistic Home-Workstation Envelope (Desktop GPU, 16–32 GB VRAM)
+
+| Tier | Physics Engine | $\Delta t$ | Practical Atom Limit | Typical Throughput |
+| :--- | :--- | :--- | :--- | :--- |
+| Interactive CAD & DRC | `eutactic-core` + `wgpu` impostors | — | `1M–5M` atoms | `60 fps` orbit; `< 1 s` DRC |
+| Live In-Editor Relaxation | `eutactic-phys` WGSL FIRE (bonded + LJ) | — | `100k–500k` atoms | Interactive seconds |
+| Full-Stroke Arm Dynamics | LAMMPS GPU (mixed) / OpenMM (bonded + LJ) | `1–2 fs` | `100k–4M` atoms | `2–50 ns/day` |
+| Reactive Tip / Fracture | LAMMPS `ReaxFF` (Kokkos) / local MLIP | `0.25 fs` | `500–50k` atoms | `0.1–1 ns/day` |
+
+### Explicit Non-Goals (Guardrails Against Scope Creep)
+
+- **No full-atom wet-cell / respirocyte simulation:** A 1 µm diamondoid respirocyte + internal gas + minimal water shell is `30B–300B` atoms and requires millisecond timescales—fundamentally outside atomistic MD even on exascale machines. Multiscale coupling (atomistic subcomponents in `eutactic` + reduced-order circuits/systems in `steric` + continuum FEM/CFD) is the right engineering boundary.
+- **No visual node-wiring programming language:** Parametric geometry stays in clean, diffable code/recipes paired with direct 3D manipulation and inspector sliders.
+- **No in-editor ReaxFF / DFT implementation:** Keep `eutactic-phys`'s WGSL engine laser-focused on fast fixed-topology bonded + LJ mechanics; delegate reactive chemistry and quantum ground truth to LAMMPS, OpenMM, and external MLIP/DFT engines via clean round-trip formats.
+- **No duplication of `steric` EDA:** Mechanical RTL compilation, reversible clocking, and chip-scale `10⁵`-rod simulation stay exclusively in `../steric`.
