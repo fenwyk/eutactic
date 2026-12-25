@@ -1,0 +1,49 @@
+# Oriented Diamond (111) Mechanosynthesis Workpiece with Central Active Radical Site
+schema_version = 1
+name = "Diamond (111) Active-Site Workpiece"
+description = "H-passivated (111) cubic diamond substrate with pinned base and central bare C radical patch"
+
+[params.disk_radius]
+value = 11.0
+min = 7.0
+max = 18.0
+step = 0.5
+unit = "Å"
+label = "Disk radius"
+
+[params.half_height]
+value = 4.2
+min = 2.8
+max = 8.0
+step = 0.4
+unit = "Å"
+label = "Half thickness"
+
+[params.active_radius]
+value = 2.1
+min = 1.0
+max = 5.0
+step = 0.2
+unit = "Å"
+label = "Active-site radius"
+
+[[parts]]
+id = "workpiece"
+name = "Diamond (111) Substrate"
+kind = "crystal"
+align_miller_to_z = [1, 1, 1]
+motif = { type = "cubic_diamond" }
+volume = { op = "cylinder", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "disk_radius", half_length = "half_height" }
+passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
+
+[[parts.freeze_regions]]
+op = "aabb"
+min = ["-disk_radius - 2.0", "-disk_radius - 2.0", "-half_height - 2.0"]
+max = ["disk_radius + 2.0", "disk_radius + 2.0", "-half_height + 2.4"]
+
+[[parts.active_site_regions]]
+op = "cylinder"
+center = [0.0, 0.0, "half_height"]
+axis = [0.0, 0.0, 1.0]
+radius = "active_radius"
+half_length = 1.6

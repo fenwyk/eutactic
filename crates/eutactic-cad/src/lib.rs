@@ -3,6 +3,8 @@
 pub mod heteroatomic;
 pub mod presets;
 pub mod reactive_subbox;
+pub mod recipe;
+pub mod recipe_expr;
 pub mod standard_parts;
 pub mod stewart_platform;
 
@@ -15,6 +17,13 @@ pub use reactive_subbox::{
     ReactiveArmScale, ReactiveScenario, ReactiveSubboxBuild, ReactiveSubboxParams,
     build_reactive_subbox, build_reactive_subbox_full,
 };
+pub use recipe::{
+    AssemblyRecipe, RECIPE_SCHEMA_VERSION, RecipeConcavePolicy, RecipeError, RecipeFormat,
+    RecipeGeometry, RecipeMate, RecipeMotif, RecipeMotifSite, RecipeParam, RecipePart,
+    RecipePassivantKind, RecipePassivation, RecipePassivationRegion, RecipeSubstitution,
+    RecipeTemplate, RecipeVolume, build_recipe,
+};
+pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_vec3};
 pub use standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
     select_concentric_cnt_pair,

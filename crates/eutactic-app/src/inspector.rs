@@ -17,6 +17,7 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
+use crate::recipe_inspector::build_recipe_inspector_sections;
 use crate::state::{WorkbenchState, WorkbenchUi, idx_to_passivant};
 
 const PASSIVANT_OPTIONS: &[&str] = &["Hydrogen (H)", "Fluorine (F)", "Bare active site"];
@@ -34,7 +35,16 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
     let body = with_control_size(ControlSize::Small, || {
         let mut sections: Vec<View> = Vec::new();
-        let (params, unit, mate_info, selected_atom_info, error_msg, energy, is_relaxed) = {
+        let (
+            params,
+            active_recipe,
+            unit,
+            mate_info,
+            selected_atom_info,
+            error_msg,
+            energy,
+            is_relaxed,
+        ) = {
             let st = state.borrow();
             let mate = st.assembly.mates.first().and_then(|m| {
                 m.scalar_range().map(|(val, min, max, unit_lbl)| {
@@ -68,6 +78,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             });
             (
                 st.params,
+                st.active_recipe.clone(),
                 st.length_unit,
                 mate,
                 sel,
@@ -85,845 +96,851 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             );
         }
 
-        // Section 1: Parametric Dimensions & Surface Chemistry
-        sections.push(section_heading("PARAMETERS"));
-        match params {
-            PresetParams::HeteroatomicBearing(_) => {
-                sections.push(param_number_row(
-                    "Outer radius (Å)",
-                    "hetero-outer-r",
-                    &ui.num_outer_r,
-                    19.0,
-                    28.0,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
-                            p.outer_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Bore radius (Å)",
-                    "hetero-bore-r",
-                    &ui.num_bore_r,
-                    12.5,
-                    17.5,
-                    0.3,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
-                            p.bore_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Housing length (Å)",
-                    "hetero-len",
-                    &ui.num_length,
-                    24.0,
-                    48.0,
-                    2.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
-                            p.housing_length_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(
-                    hstack([
-                        label("Oxygen exterior stripes")
-                            .caption()
-                            .secondary()
-                            .build()
-                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                        toggle(&ui.o_stripes_toggle, "")
-                            .on_change(clone!([state, ui], move |enabled| {
-                                let mut st = state.borrow_mut();
-                                if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
-                                    p.oxygen_stripes = enabled;
-                                    st.request_rebuild(false);
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build(),
-                    ])
-                    .gap(Space::Sm)
-                    .align(AlignItems::Center)
-                    .build()
-                    .fill_width(),
-                );
-                sections.push(
-                    hstack([
-                        label("Silicon tension bands")
-                            .caption()
-                            .secondary()
-                            .build()
-                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                        toggle(&ui.si_shell_toggle, "")
-                            .on_change(clone!([state, ui], move |enabled| {
-                                let mut st = state.borrow_mut();
-                                if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
-                                    p.silicon_shell = enabled;
-                                    st.request_rebuild(false);
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build(),
-                    ])
-                    .gap(Space::Sm)
-                    .align(AlignItems::Center)
-                    .build()
-                    .fill_width(),
-                );
-            }
-            PresetParams::SleeveBearing(_) => {
-                sections.push(param_number_row(
-                    "Outer radius (Å)",
-                    "outer-r",
-                    &ui.num_outer_r,
-                    14.0,
-                    32.0,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::SleeveBearing(ref mut p) = st.params {
-                            p.outer_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Bore radius (Å)",
-                    "bore-r",
-                    &ui.num_bore_r,
-                    9.0,
-                    22.0,
-                    0.2,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::SleeveBearing(ref mut p) = st.params {
-                            p.bore_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Housing length (Å)",
-                    "length",
-                    &ui.num_length,
-                    14.0,
-                    60.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::SleeveBearing(ref mut p) = st.params {
-                            p.housing_length_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Shaft CNT (n, n)",
-                    "cnt-n",
-                    &ui.num_cnt_n,
-                    6.0,
-                    16.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::SleeveBearing(ref mut p) = st.params {
-                            p.shaft_cnt_n = v.round().clamp(6.0, 16.0) as u32;
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(passivant_row(state, ui));
-                sections.push(dimer_toggle_row(state, ui));
-            }
-            PresetParams::TelescopingStrut(_) => {
-                sections.push(param_number_row(
-                    "Outer CNT (n, n)",
-                    "strut-outer-n",
-                    &ui.num_outer_r,
-                    8.0,
-                    18.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::TelescopingStrut(ref mut p) = st.params {
-                            p.outer_cnt_n = v.round().clamp(8.0, 18.0) as u32;
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Inner CNT (n, n)",
-                    "strut-inner-n",
-                    &ui.num_bore_r,
-                    4.0,
-                    14.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::TelescopingStrut(ref mut p) = st.params {
-                            p.inner_cnt_n = v.round().clamp(4.0, 14.0) as u32;
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Sleeve length (Å)",
-                    "strut-len",
-                    &ui.num_length,
-                    16.0,
-                    72.0,
-                    2.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::TelescopingStrut(ref mut p) = st.params {
-                            p.sleeve_length_angstrom = f64::from(v);
-                            p.piston_length_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(passivant_row(state, ui));
-            }
-            PresetParams::StewartArm(sp) => {
-                sections.push(param_number_row(
-                    "Base radius (Å)",
-                    "arm-base-r",
-                    &ui.num_outer_r,
-                    44.0,
-                    115.0,
-                    2.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.base_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Platform radius (Å)",
-                    "arm-plat-r",
-                    &ui.num_bore_r,
-                    28.0,
-                    82.0,
-                    2.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.platform_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Arm height (Å)",
-                    "arm-height",
-                    &ui.num_length,
-                    54.0,
-                    165.0,
-                    2.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.arm_height_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(passivant_row(state, ui));
-                sections.push(
-                    hstack([button("Animate Pick-and-Place")
-                        .variant(ButtonVariant::Primary)
-                        .icon(icons::PLAY)
-                        .on_click(clone!([state, ui], move || {
-                            let p = match state.borrow().params {
-                                PresetParams::StewartArm(p) => p,
-                                _ => return,
-                            };
-                            match generate_stewart_pick_and_place_trajectory(p, 4) {
-                                Ok((traj, _)) => {
-                                    {
-                                        let mut st = state.borrow_mut();
-                                        st.trajectory = Some(traj);
-                                        st.traj_frame = 0;
-                                        st.traj_playing = true;
-                                        st.last_traj_tick = web_time::Instant::now();
-                                        st.apply_trajectory_frame(0);
-                                    }
-                                    ui.drawer_tab.set(2);
-                                    ui.drawer_open.set(true);
-                                    ui.bump_scene();
-                                }
-                                Err(err) => {
-                                    let _ = ui.toasts.error(err.to_string());
-                                }
-                            }
-                        }))
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0))])
-                    .build()
-                    .fill_width(),
-                );
-                let is_20nm = sp.base_radius_angstrom >= 95.0;
-                sections.push(
-                    button(if is_20nm {
-                        "Interactive Scale (~16k atoms)"
-                    } else {
-                        "Full 20 nm Scale (~160k atoms)"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(clone!([state, ui], move || {
-                        let next = if is_20nm {
-                            StewartPlatformParams::default()
-                        } else {
-                            StewartPlatformParams::full_scale_20nm()
-                        };
-                        ui.sync_inspector_from_params(PresetParams::StewartArm(next));
-                        {
+        // Section 1: Declarative Recipe Parameters OR Built-In Preset Parameters
+        if let Some(ref recipe) = active_recipe {
+            sections.extend(build_recipe_inspector_sections(recipe, state, ui));
+        } else {
+            sections.push(section_heading("PARAMETERS"));
+            match params {
+                PresetParams::HeteroatomicBearing(_) => {
+                    sections.push(param_number_row(
+                        "Outer radius (Å)",
+                        "hetero-outer-r",
+                        &ui.num_outer_r,
+                        19.0,
+                        28.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
                             let mut st = state.borrow_mut();
-                            st.params = PresetParams::StewartArm(next);
-                            st.request_rebuild(true);
-                        }
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .fill_width(),
-                );
-
-                // 6-DOF End-Effector Pose Controls
-                sections.push(divider().build());
-                sections.push(section_heading("6-DOF END-EFFECTOR POSE"));
-                sections.push(param_number_row(
-                    "Tip X offset (Å)",
-                    "pose-tx",
-                    &ui.num_pose_tx,
-                    -16.0,
-                    16.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.pose.tx_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Tip Y offset (Å)",
-                    "pose-ty",
-                    &ui.num_pose_ty,
-                    -16.0,
-                    16.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.pose.ty_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Tip Z offset (Å)",
-                    "pose-tz",
-                    &ui.num_pose_tz,
-                    -12.0,
-                    12.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.pose.tz_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Roll X (°)",
-                    "pose-rx",
-                    &ui.num_pose_rx,
-                    -10.0,
-                    10.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.pose.rx_deg = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Pitch Y (°)",
-                    "pose-ry",
-                    &ui.num_pose_ry,
-                    -10.0,
-                    10.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.pose.ry_deg = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Yaw Z (°)",
-                    "pose-rz",
-                    &ui.num_pose_rz,
-                    -15.0,
-                    15.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::StewartArm(ref mut p) = st.params {
-                            p.pose.rz_deg = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-
-                // 300 K Arm Mechanics & Thermal Jitter Readout
-                let mech = sp.mechanics_report(300.0);
-                sections.push(divider().build());
-                sections.push(section_heading("ARM MECHANICS (300 K)"));
-                sections.push(kv_row(
-                    "Tip stiffness (X/Y/Z)",
-                    format!(
-                        "{:.0} / {:.0} / {:.0} N/m",
-                        mech.tip_stiffness_xyz_npm[0],
-                        mech.tip_stiffness_xyz_npm[1],
-                        mech.tip_stiffness_xyz_npm[2]
-                    ),
-                ));
-                sections.push(kv_row(
-                    "3D thermal jitter",
-                    format!(
-                        "{:.4} nm ({:.1} pm)",
-                        mech.tip_jitter_3d_nm,
-                        mech.tip_jitter_3d_nm * 1_000.0
-                    ),
-                ));
-                sections.push(kv_row(
-                    "Angular jitter",
-                    format!("{:.3}° RMS", mech.tip_angular_jitter_deg),
-                ));
-                sections.push(kv_row(
-                    "Stiffness ratio",
-                    format!("{:.2}×", mech.translational_condition),
-                ));
-                sections.push(
-                    button("Carve Tool-Tip Sub-Box")
+                            if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
+                                p.outer_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Bore radius (Å)",
+                        "hetero-bore-r",
+                        &ui.num_bore_r,
+                        12.5,
+                        17.5,
+                        0.3,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
+                                p.bore_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Housing length (Å)",
+                        "hetero-len",
+                        &ui.num_length,
+                        24.0,
+                        48.0,
+                        2.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
+                                p.housing_length_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(
+                        hstack([
+                            label("Oxygen exterior stripes")
+                                .caption()
+                                .secondary()
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                            toggle(&ui.o_stripes_toggle, "")
+                                .on_change(clone!([state, ui], move |enabled| {
+                                    let mut st = state.borrow_mut();
+                                    if let PresetParams::HeteroatomicBearing(ref mut p) = st.params
+                                    {
+                                        p.oxygen_stripes = enabled;
+                                        st.request_rebuild(false);
+                                    }
+                                    drop(st);
+                                    ui.bump_scene();
+                                }))
+                                .build(),
+                        ])
+                        .gap(Space::Sm)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+                    sections.push(
+                        hstack([
+                            label("Silicon tension bands")
+                                .caption()
+                                .secondary()
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                            toggle(&ui.si_shell_toggle, "")
+                                .on_change(clone!([state, ui], move |enabled| {
+                                    let mut st = state.borrow_mut();
+                                    if let PresetParams::HeteroatomicBearing(ref mut p) = st.params
+                                    {
+                                        p.silicon_shell = enabled;
+                                        st.request_rebuild(false);
+                                    }
+                                    drop(st);
+                                    ui.bump_scene();
+                                }))
+                                .build(),
+                        ])
+                        .gap(Space::Sm)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+                }
+                PresetParams::SleeveBearing(_) => {
+                    sections.push(param_number_row(
+                        "Outer radius (Å)",
+                        "outer-r",
+                        &ui.num_outer_r,
+                        14.0,
+                        32.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::SleeveBearing(ref mut p) = st.params {
+                                p.outer_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Bore radius (Å)",
+                        "bore-r",
+                        &ui.num_bore_r,
+                        9.0,
+                        22.0,
+                        0.2,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::SleeveBearing(ref mut p) = st.params {
+                                p.bore_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Housing length (Å)",
+                        "length",
+                        &ui.num_length,
+                        14.0,
+                        60.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::SleeveBearing(ref mut p) = st.params {
+                                p.housing_length_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Shaft CNT (n, n)",
+                        "cnt-n",
+                        &ui.num_cnt_n,
+                        6.0,
+                        16.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::SleeveBearing(ref mut p) = st.params {
+                                p.shaft_cnt_n = v.round().clamp(6.0, 16.0) as u32;
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                    sections.push(dimer_toggle_row(state, ui));
+                }
+                PresetParams::TelescopingStrut(_) => {
+                    sections.push(param_number_row(
+                        "Outer CNT (n, n)",
+                        "strut-outer-n",
+                        &ui.num_outer_r,
+                        8.0,
+                        18.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::TelescopingStrut(ref mut p) = st.params {
+                                p.outer_cnt_n = v.round().clamp(8.0, 18.0) as u32;
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Inner CNT (n, n)",
+                        "strut-inner-n",
+                        &ui.num_bore_r,
+                        4.0,
+                        14.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::TelescopingStrut(ref mut p) = st.params {
+                                p.inner_cnt_n = v.round().clamp(4.0, 14.0) as u32;
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Sleeve length (Å)",
+                        "strut-len",
+                        &ui.num_length,
+                        16.0,
+                        72.0,
+                        2.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::TelescopingStrut(ref mut p) = st.params {
+                                p.sleeve_length_angstrom = f64::from(v);
+                                p.piston_length_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                }
+                PresetParams::StewartArm(sp) => {
+                    sections.push(param_number_row(
+                        "Base radius (Å)",
+                        "arm-base-r",
+                        &ui.num_outer_r,
+                        44.0,
+                        115.0,
+                        2.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.base_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Platform radius (Å)",
+                        "arm-plat-r",
+                        &ui.num_bore_r,
+                        28.0,
+                        82.0,
+                        2.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.platform_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Arm height (Å)",
+                        "arm-height",
+                        &ui.num_length,
+                        54.0,
+                        165.0,
+                        2.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.arm_height_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                    sections.push(
+                        hstack([button("Animate Pick-and-Place")
+                            .variant(ButtonVariant::Primary)
+                            .icon(icons::PLAY)
+                            .on_click(clone!([state, ui], move || {
+                                let p = match state.borrow().params {
+                                    PresetParams::StewartArm(p) => p,
+                                    _ => return,
+                                };
+                                match generate_stewart_pick_and_place_trajectory(p, 4) {
+                                    Ok((traj, _)) => {
+                                        {
+                                            let mut st = state.borrow_mut();
+                                            st.trajectory = Some(traj);
+                                            st.traj_frame = 0;
+                                            st.traj_playing = true;
+                                            st.last_traj_tick = web_time::Instant::now();
+                                            st.apply_trajectory_frame(0);
+                                        }
+                                        ui.drawer_tab.set(2);
+                                        ui.drawer_open.set(true);
+                                        ui.bump_scene();
+                                    }
+                                    Err(err) => {
+                                        let _ = ui.toasts.error(err.to_string());
+                                    }
+                                }
+                            }))
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0))])
+                        .build()
+                        .fill_width(),
+                    );
+                    let is_20nm = sp.base_radius_angstrom >= 95.0;
+                    sections.push(
+                        button(if is_20nm {
+                            "Interactive Scale (~16k atoms)"
+                        } else {
+                            "Full 20 nm Scale (~160k atoms)"
+                        })
                         .variant(ButtonVariant::Ghost)
-                        .icon(icons::REACTIVE)
                         .on_click(clone!([state, ui], move || {
-                            let is_full = sp.base_radius_angstrom >= 95.0;
-                            let arm_scale = if is_full {
-                                ReactiveArmScale::Full20nm
+                            let next = if is_20nm {
+                                StewartPlatformParams::default()
                             } else {
-                                ReactiveArmScale::Interactive12nm
+                                StewartPlatformParams::full_scale_20nm()
                             };
-                            ui.reactive_scenario_select.selected_signal().set(Some(2));
-                            ui.reactive_arm_select
-                                .selected_signal()
-                                .set(Some(usize::from(is_full)));
-                            ui.drawer_tab.set(4);
-                            ui.drawer_open.set(true);
+                            ui.sync_inspector_from_params(PresetParams::StewartArm(next));
                             {
                                 let mut st = state.borrow_mut();
-                                st.reactive_scenario =
-                                    Some(eutactic_cad::ReactiveScenario::CarvedStewartTip);
-                                st.reactive_arm_scale = arm_scale;
-                                st.request_carve_subbox();
+                                st.params = PresetParams::StewartArm(next);
+                                st.request_rebuild(true);
                             }
                             ui.bump_scene();
                         }))
                         .build()
                         .fill_width(),
-                );
-            }
-            PresetParams::ReactiveSubbox(rp) => {
-                sections.push(param_number_row(
-                    "Patch radius (Å)",
-                    "subbox-patch-r",
-                    &ui.num_outer_r,
-                    6.5,
-                    12.0,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::ReactiveSubbox(ref mut p) = st.params {
-                            p.patch_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Approach gap (Å)",
-                    "subbox-gap",
-                    &ui.num_bore_r,
-                    2.0,
-                    4.5,
-                    0.1,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::ReactiveSubbox(ref mut p) = st.params {
-                            p.approach_gap_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(kv_row("Scenario", rp.scenario.display_name().to_string()));
-                sections.push(kv_row(
-                    "Arm coupling",
-                    rp.arm_scale.display_name().to_string(),
-                ));
-                sections.push(
-                    button("Open Reactive Sub-Box Drawer")
-                        .variant(ButtonVariant::Primary)
-                        .icon(icons::REACTIVE)
-                        .on_click(clone!([ui], move || {
-                            ui.drawer_tab.set(4);
-                            ui.drawer_open.set(true);
+                    );
+
+                    // 6-DOF End-Effector Pose Controls
+                    sections.push(divider().build());
+                    sections.push(section_heading("6-DOF END-EFFECTOR POSE"));
+                    sections.push(param_number_row(
+                        "Tip X offset (Å)",
+                        "pose-tx",
+                        &ui.num_pose_tx,
+                        -16.0,
+                        16.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.pose.tx_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
                             ui.bump_scene();
-                        }))
-                        .build()
-                        .fill_width(),
-                );
-            }
-            PresetParams::Pdk0Interlock(_) => {
-                sections.push(param_number_row(
-                    "Rod width (Å)",
-                    "pdk0-width",
-                    &ui.num_outer_r,
-                    7.0,
-                    14.0,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
-                            p.rod_width_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Rod length (Å)",
-                    "pdk0-length",
-                    &ui.num_length,
-                    24.0,
-                    48.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
-                            p.rod_length_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Resting gap (Å)",
-                    "pdk0-gap",
-                    &ui.num_bore_r,
-                    2.8,
-                    4.8,
-                    0.1,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
-                            p.initial_gap_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(passivant_row(state, ui));
-            }
-            PresetParams::Pdk1Rotary(_) => {
-                sections.push(param_number_row(
-                    "Balance arm (Å)",
-                    "pdk1-arm",
-                    &ui.num_outer_r,
-                    15.0,
-                    26.0,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
-                            p.arm_length_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Pivot bore (Å)",
-                    "pdk1-bore",
-                    &ui.num_bore_r,
-                    7.8,
-                    12.0,
-                    0.2,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
-                            p.bore_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Pivot CNT (n, n)",
-                    "pdk1-cnt",
-                    &ui.num_cnt_n,
-                    5.0,
-                    8.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
-                            p.pivot_cnt_n = v.round().clamp(5.0, 8.0) as u32;
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(passivant_row(state, ui));
-            }
-            PresetParams::FlexureHinge(_) => {
-                sections.push(param_number_row(
-                    "Blade length (Å)",
-                    "flex-len",
-                    &ui.num_outer_r,
-                    10.0,
-                    24.0,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::FlexureHinge(ref mut p) = st.params {
-                            p.blade_length_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Blade thickness (Å)",
-                    "flex-thick",
-                    &ui.num_bore_r,
-                    4.0,
-                    8.5,
-                    0.2,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::FlexureHinge(ref mut p) = st.params {
-                            p.blade_thickness_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Hinge depth (Å)",
-                    "flex-depth",
-                    &ui.num_length,
-                    8.0,
-                    18.0,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::FlexureHinge(ref mut p) = st.params {
-                            p.depth_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Tip bend (Å)",
-                    "flex-bend",
-                    &ui.num_cnt_n,
-                    -2.5,
-                    2.5,
-                    0.2,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::FlexureHinge(ref mut p) = st.params {
-                            p.tip_deflection_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(passivant_row(state, ui));
-            }
-            PresetParams::InvoluteGear(_) => {
-                sections.push(param_number_row(
-                    "Pitch radius (Å)",
-                    "gear-pitch",
-                    &ui.num_outer_r,
-                    11.0,
-                    20.0,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::InvoluteGear(ref mut p) = st.params {
-                            p.pitch_radius_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Tooth count",
-                    "gear-teeth",
-                    &ui.num_cnt_n,
-                    6.0,
-                    12.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::InvoluteGear(ref mut p) = st.params {
-                            p.tooth_count = v.round().clamp(6.0, 12.0) as u32;
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Face width (Å)",
-                    "gear-width",
-                    &ui.num_length,
-                    7.2,
-                    14.4,
-                    0.5,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::InvoluteGear(ref mut p) = st.params {
-                            p.face_width_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(passivant_row(state, ui));
-            }
-            PresetParams::ConcaveChannel(_) => {
-                sections.push(param_number_row(
-                    "Channel span (Å)",
-                    "chan-span",
-                    &ui.num_outer_r,
-                    10.0,
-                    32.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::ConcaveChannel(ref mut p) = st.params {
-                            p.span_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(param_number_row(
-                    "Channel depth (Å)",
-                    "chan-depth",
-                    &ui.num_length,
-                    7.0,
-                    28.0,
-                    1.0,
-                    clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let PresetParams::ConcaveChannel(ref mut p) = st.params {
-                            p.depth_angstrom = f64::from(v);
-                            st.request_rebuild(false);
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }),
-                ));
-                sections.push(passivant_row(state, ui));
-                sections.push(dimer_toggle_row(state, ui));
-            }
-            PresetParams::MillionAtomBenchmark => {
-                sections.push(
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Tip Y offset (Å)",
+                        "pose-ty",
+                        &ui.num_pose_ty,
+                        -16.0,
+                        16.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.pose.ty_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Tip Z offset (Å)",
+                        "pose-tz",
+                        &ui.num_pose_tz,
+                        -12.0,
+                        12.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.pose.tz_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Roll X (°)",
+                        "pose-rx",
+                        &ui.num_pose_rx,
+                        -10.0,
+                        10.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.pose.rx_deg = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Pitch Y (°)",
+                        "pose-ry",
+                        &ui.num_pose_ry,
+                        -10.0,
+                        10.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.pose.ry_deg = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Yaw Z (°)",
+                        "pose-rz",
+                        &ui.num_pose_rz,
+                        -15.0,
+                        15.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartArm(ref mut p) = st.params {
+                                p.pose.rz_deg = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+
+                    // 300 K Arm Mechanics & Thermal Jitter Readout
+                    let mech = sp.mechanics_report(300.0);
+                    sections.push(divider().build());
+                    sections.push(section_heading("ARM MECHANICS (300 K)"));
+                    sections.push(kv_row(
+                        "Tip stiffness (X/Y/Z)",
+                        format!(
+                            "{:.0} / {:.0} / {:.0} N/m",
+                            mech.tip_stiffness_xyz_npm[0],
+                            mech.tip_stiffness_xyz_npm[1],
+                            mech.tip_stiffness_xyz_npm[2]
+                        ),
+                    ));
+                    sections.push(kv_row(
+                        "3D thermal jitter",
+                        format!(
+                            "{:.4} nm ({:.1} pm)",
+                            mech.tip_jitter_3d_nm,
+                            mech.tip_jitter_3d_nm * 1_000.0
+                        ),
+                    ));
+                    sections.push(kv_row(
+                        "Angular jitter",
+                        format!("{:.3}° RMS", mech.tip_angular_jitter_deg),
+                    ));
+                    sections.push(kv_row(
+                        "Stiffness ratio",
+                        format!("{:.2}×", mech.translational_condition),
+                    ));
+                    sections.push(
+                        button("Carve Tool-Tip Sub-Box")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::REACTIVE)
+                            .on_click(clone!([state, ui], move || {
+                                let is_full = sp.base_radius_angstrom >= 95.0;
+                                let arm_scale = if is_full {
+                                    ReactiveArmScale::Full20nm
+                                } else {
+                                    ReactiveArmScale::Interactive12nm
+                                };
+                                ui.reactive_scenario_select.selected_signal().set(Some(2));
+                                ui.reactive_arm_select
+                                    .selected_signal()
+                                    .set(Some(usize::from(is_full)));
+                                ui.drawer_tab.set(4);
+                                ui.drawer_open.set(true);
+                                {
+                                    let mut st = state.borrow_mut();
+                                    st.reactive_scenario =
+                                        Some(eutactic_cad::ReactiveScenario::CarvedStewartTip);
+                                    st.reactive_arm_scale = arm_scale;
+                                    st.request_carve_subbox();
+                                }
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .fill_width(),
+                    );
+                }
+                PresetParams::ReactiveSubbox(rp) => {
+                    sections.push(param_number_row(
+                        "Patch radius (Å)",
+                        "subbox-patch-r",
+                        &ui.num_outer_r,
+                        6.5,
+                        12.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::ReactiveSubbox(ref mut p) = st.params {
+                                p.patch_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Approach gap (Å)",
+                        "subbox-gap",
+                        &ui.num_bore_r,
+                        2.0,
+                        4.5,
+                        0.1,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::ReactiveSubbox(ref mut p) = st.params {
+                                p.approach_gap_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(kv_row("Scenario", rp.scenario.display_name().to_string()));
+                    sections.push(kv_row(
+                        "Arm coupling",
+                        rp.arm_scale.display_name().to_string(),
+                    ));
+                    sections.push(
+                        button("Open Reactive Sub-Box Drawer")
+                            .variant(ButtonVariant::Primary)
+                            .icon(icons::REACTIVE)
+                            .on_click(clone!([ui], move || {
+                                ui.drawer_tab.set(4);
+                                ui.drawer_open.set(true);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .fill_width(),
+                    );
+                }
+                PresetParams::Pdk0Interlock(_) => {
+                    sections.push(param_number_row(
+                        "Rod width (Å)",
+                        "pdk0-width",
+                        &ui.num_outer_r,
+                        7.0,
+                        14.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
+                                p.rod_width_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Rod length (Å)",
+                        "pdk0-length",
+                        &ui.num_length,
+                        24.0,
+                        48.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
+                                p.rod_length_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Resting gap (Å)",
+                        "pdk0-gap",
+                        &ui.num_bore_r,
+                        2.8,
+                        4.8,
+                        0.1,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
+                                p.initial_gap_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                }
+                PresetParams::Pdk1Rotary(_) => {
+                    sections.push(param_number_row(
+                        "Balance arm (Å)",
+                        "pdk1-arm",
+                        &ui.num_outer_r,
+                        15.0,
+                        26.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
+                                p.arm_length_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Pivot bore (Å)",
+                        "pdk1-bore",
+                        &ui.num_bore_r,
+                        7.8,
+                        12.0,
+                        0.2,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
+                                p.bore_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Pivot CNT (n, n)",
+                        "pdk1-cnt",
+                        &ui.num_cnt_n,
+                        5.0,
+                        8.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
+                                p.pivot_cnt_n = v.round().clamp(5.0, 8.0) as u32;
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                }
+                PresetParams::FlexureHinge(_) => {
+                    sections.push(param_number_row(
+                        "Blade length (Å)",
+                        "flex-len",
+                        &ui.num_outer_r,
+                        10.0,
+                        24.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::FlexureHinge(ref mut p) = st.params {
+                                p.blade_length_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Blade thickness (Å)",
+                        "flex-thick",
+                        &ui.num_bore_r,
+                        4.0,
+                        8.5,
+                        0.2,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::FlexureHinge(ref mut p) = st.params {
+                                p.blade_thickness_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Hinge depth (Å)",
+                        "flex-depth",
+                        &ui.num_length,
+                        8.0,
+                        18.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::FlexureHinge(ref mut p) = st.params {
+                                p.depth_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Tip bend (Å)",
+                        "flex-bend",
+                        &ui.num_cnt_n,
+                        -2.5,
+                        2.5,
+                        0.2,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::FlexureHinge(ref mut p) = st.params {
+                                p.tip_deflection_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                }
+                PresetParams::InvoluteGear(_) => {
+                    sections.push(param_number_row(
+                        "Pitch radius (Å)",
+                        "gear-pitch",
+                        &ui.num_outer_r,
+                        11.0,
+                        20.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::InvoluteGear(ref mut p) = st.params {
+                                p.pitch_radius_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Tooth count",
+                        "gear-teeth",
+                        &ui.num_cnt_n,
+                        6.0,
+                        12.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::InvoluteGear(ref mut p) = st.params {
+                                p.tooth_count = v.round().clamp(6.0, 12.0) as u32;
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Face width (Å)",
+                        "gear-width",
+                        &ui.num_length,
+                        7.2,
+                        14.4,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::InvoluteGear(ref mut p) = st.params {
+                                p.face_width_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                }
+                PresetParams::ConcaveChannel(_) => {
+                    sections.push(param_number_row(
+                        "Channel span (Å)",
+                        "chan-span",
+                        &ui.num_outer_r,
+                        10.0,
+                        32.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::ConcaveChannel(ref mut p) = st.params {
+                                p.span_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Channel depth (Å)",
+                        "chan-depth",
+                        &ui.num_length,
+                        7.0,
+                        28.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::ConcaveChannel(ref mut p) = st.params {
+                                p.depth_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                    sections.push(dimer_toggle_row(state, ui));
+                }
+                PresetParams::MillionAtomBenchmark => {
+                    sections.push(
                     label("Bulk cubic-diamond stress scene (>1,000,000 atoms) for viewport frame-rate verification.")
                         .caption()
                         .secondary()
                         .build(),
                 );
+                }
             }
         }
 
@@ -1136,15 +1153,21 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
         vstack(sections)
             .gap(Space::Sm)
+            .align(AlignItems::Stretch)
             .padding(Space::Md)
             .build()
             .fill_width()
     });
 
-    let scroller = scroll_view(body).key_prefix("inspector-scroll").build();
+    let scroller = scroll_view(body)
+        .key_prefix("inspector-scroll")
+        .build()
+        .with_style(|s| s.width_percent(100.0).flex_grow(1.0));
     let scroller_wrap = View::new()
         .with_style(|s| {
             s.column()
+                .align(AlignItems::Stretch)
+                .width_percent(100.0)
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .min_height(0.0)
@@ -1154,9 +1177,11 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
     vstack([header, divider().build(), scroller_wrap])
         .gap(Space::Px(0.0))
+        .align(AlignItems::Stretch)
         .build()
         .with_style(move |s| {
             s.background(tc.surface)
+                .width_percent(100.0)
                 .height_percent(100.0)
                 .min_width(0.0)
                 .overflow(Overflow::Hidden)

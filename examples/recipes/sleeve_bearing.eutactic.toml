@@ -1,0 +1,65 @@
+# Declarative eutactic assembly recipe (schema v1)
+# Edit and save this file while open in `eutactic-app` to hot-reload the 3D assembly.
+schema_version = 1
+name = "Custom Diamondoid/CNT Bearing"
+description = "Parametric cubic-diamond housing with concentric (10,10) CNT rotor and revolute mate"
+
+[params.outer_radius]
+value = 21.0
+min = 16.0
+max = 30.0
+step = 0.5
+unit = "Å"
+label = "Outer radius"
+
+[params.bore_radius]
+value = 11.9
+min = 10.5
+max = 16.0
+step = 0.2
+unit = "Å"
+label = "Bore radius"
+
+[params.housing_length]
+value = 32.0
+min = 16.0
+max = 56.0
+step = 2.0
+unit = "Å"
+label = "Housing length"
+
+[params.shaft_overhang]
+value = 8.0
+min = 2.0
+max = 18.0
+step = 1.0
+unit = "Å"
+label = "Shaft overhang"
+
+[[parts]]
+id = "housing"
+name = "Diamond Housing"
+kind = "crystal"
+frozen = true
+motif = { type = "cubic_diamond" }
+volume = { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_radius", outer_radius = "outer_radius", half_length = "housing_length * 0.5" }
+passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
+
+[[parts]]
+id = "shaft"
+name = "Armchair (10,10) CNT Shaft"
+kind = "cnt"
+n = 10
+m = 10
+length = "housing_length + shaft_overhang * 2.0"
+passivation = { default = "hydrogen" }
+
+[[mates]]
+kind = "revolute"
+name = "Shaft rotation"
+part = "shaft"
+axis_origin = [0.0, 0.0, 0.0]
+axis_dir = [0.0, 0.0, 1.0]
+angle_deg = 0.0
+min_deg = -180.0
+max_deg = 180.0

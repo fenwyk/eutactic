@@ -24,6 +24,7 @@ use crate::drc_panel::build_drc_drawer;
 use crate::export_dialog::build_export_modal;
 use crate::icons;
 use crate::inspector::build_inspector_pane;
+use crate::platform_io;
 use crate::renderer::{RenderStyle, ViewportLens};
 use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi, format_count};
 
@@ -260,6 +261,44 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }))
             .build();
 
+        let open_recipe_btn = Tooltip::new("Open declarative assembly recipe (.toml / .json)")
+            .trigger(
+                button("Recipe…")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::FILE_CODE)
+                    .active(state.borrow().active_recipe.is_some())
+                    .on_click(clone!([state, ui], move || {
+                        match platform_io::open_recipe_file() {
+                            Ok(Some((path, text))) => {
+                                let res = state.borrow_mut().load_recipe_text(
+                                    &text,
+                                    Some(path.clone()),
+                                    true,
+                                );
+                                match res {
+                                    Ok(rec) => {
+                                        ui.sync_recipe_param_inputs(&rec);
+                                        let _ = ui.toasts.success(format!(
+                                            "Opened recipe '{}' (live reload enabled).",
+                                            rec.name
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        let _ = ui.toasts.error(err);
+                                    }
+                                }
+                                ui.bump_scene();
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                let _ = ui.toasts.error(err);
+                            }
+                        }
+                    }))
+                    .build(),
+            )
+            .build();
+
         let style_picker = select_with_state(STYLE_LABELS, &ui.style_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
@@ -364,6 +403,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ToolbarItem::custom(label("eutactic").subheading().build()),
             ToolbarItem::Separator,
             ToolbarItem::custom(preset_picker),
+            ToolbarItem::custom(open_recipe_btn),
             ToolbarItem::custom(style_picker),
             ToolbarItem::custom(lens_picker),
             ToolbarItem::Separator,
@@ -530,14 +570,24 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             let _hud = ui.hud_rev.get();
             let _scene = ui.scene_rev.get();
 
-            let (atoms, gap, unit, fps, errors) = {
+            let (atoms, gap, unit, fps, errors, recipe_status) = {
                 let st = state.borrow();
+                let r_stat = if st.active_recipe.is_some() {
+                    if st.recipe_live_watch && st.active_recipe_path.is_some() {
+                        Some("Recipe · Live Watch")
+                    } else {
+                        Some("Recipe")
+                    }
+                } else {
+                    None
+                };
                 (
                     st.assembly.atoms.len(),
                     st.drc.min_inter_part_clearance_angstrom,
                     st.length_unit,
                     st.fps,
                     st.drc.error_count,
+                    r_stat,
                 )
             };
 
@@ -568,21 +618,26 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     .build()
             });
 
+            let mut left_items = vec![
+                label(&atoms_txt)
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .build(),
+                label(&gap_txt)
+                    .caption()
+                    .secondary()
+                    .monospace()
+                    .tabular_nums()
+                    .build(),
+                label(&drc_txt).caption().secondary().build(),
+            ];
+            if let Some(rs) = recipe_status {
+                left_items.push(label(rs).caption().secondary().build());
+            }
+
             status_bar()
-                .left(vec![
-                    label(&atoms_txt)
-                        .caption()
-                        .monospace()
-                        .tabular_nums()
-                        .build(),
-                    label(&gap_txt)
-                        .caption()
-                        .secondary()
-                        .monospace()
-                        .tabular_nums()
-                        .build(),
-                    label(&drc_txt).caption().secondary().build(),
-                ])
+                .left(left_items)
                 .right(vec![
                     unit_btn,
                     label(&fps_txt)
@@ -853,6 +908,57 @@ mod headless_tests {
         assert!(
             card.width >= 400.0 && card.height >= 40.0,
             "reactive summary row collapsed: {card:?}"
+        );
+    }
+
+    #[test]
+    fn declarative_recipe_inspector_lays_out_dynamic_params_and_error_banner_cleanly() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let recipe = eutactic_cad::AssemblyRecipe::parse_str(
+            eutactic_cad::RecipeTemplate::SleeveBearing.toml_source(),
+            None,
+        )
+        .expect("parse starter recipe");
+        let built = eutactic_cad::build_recipe(&recipe, &eutactic_core::BuildBudget::default())
+            .expect("build starter recipe");
+        {
+            let mut st = state.borrow_mut();
+            st.assembly = built.assembly;
+            st.drc = built.drc;
+            st.active_recipe = Some(recipe.clone());
+            st.active_recipe_path = Some(std::path::PathBuf::from("sleeve_bearing.eutactic.toml"));
+            st.recipe_error = Some("TOML recipe parse error: expected '='".to_string());
+        }
+
+        let ui = WorkbenchUi::new();
+        ui.sync_recipe_param_inputs(&recipe);
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("recipe view tree");
+        tree.compute_layout(1360.0, 840.0).expect("recipe layout");
+
+        let param_row = tree
+            .find_view_by_key("recipe-param-outer_radius")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("dynamic recipe parameter row must have layout");
+        assert!(
+            param_row.width >= 160.0 && param_row.height >= 20.0,
+            "recipe parameter row collapsed: {param_row:?}"
+        );
+        let err_banner = tree
+            .find_view_by_key("recipe-error-banner")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("recipe error banner must have layout");
+        assert!(
+            err_banner.width >= 160.0 && err_banner.height >= 24.0,
+            "recipe error banner collapsed: {err_banner:?}"
         );
     }
 }

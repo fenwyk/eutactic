@@ -9,6 +9,7 @@ pub mod inspector;
 pub mod platform_io;
 pub mod pmf_panel;
 pub mod reactive_panel;
+pub mod recipe_inspector;
 pub mod renderer;
 pub mod state;
 pub mod traj_panel;
@@ -33,6 +34,22 @@ use crate::workspace::{build_3d_viewport, build_workbench_shell};
 pub fn run() {
     let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
     let ui = WorkbenchUi::new();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(startup_recipe) = parse_startup_recipe_arg() {
+        match state
+            .borrow_mut()
+            .load_recipe_from_path(startup_recipe, true)
+        {
+            Ok(rec) => {
+                ui.sync_recipe_param_inputs(&rec);
+            }
+            Err(err) => {
+                state.borrow_mut().recipe_error = Some(err);
+            }
+        }
+    }
+
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
 
     // Studio warm-amber accent over Lumina's Light / Dark themes.
@@ -150,11 +167,17 @@ pub fn run() {
                             }
                         }
                         if scene_changed {
-                            let style_idx = st_render.borrow().view.render_style as usize;
+                            let (style_idx, active_rec) = {
+                                let st = st_render.borrow();
+                                (st.view.render_style as usize, st.active_recipe.clone())
+                            };
                             ui_render
                                 .style_select
                                 .selected_signal()
                                 .set(Some(style_idx));
+                            if let Some(rec) = active_rec {
+                                ui_render.sync_recipe_param_inputs(&rec);
+                            }
                             ui_render.bump_scene();
                         } else if sync_hud {
                             ui_render.bump_hud();
@@ -175,4 +198,19 @@ pub fn run() {
     if let Err(err) = app_result {
         eprintln!("eutactic-app failed: {err}");
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(val) = args
+        .windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--recipe"))
+        .and_then(|w| w.get(1))
+    {
+        return Some(std::path::PathBuf::from(val));
+    }
+    args.into_iter()
+        .find(|a| !a.starts_with('-') && (a.ends_with(".toml") || a.ends_with(".json")))
+        .map(std::path::PathBuf::from)
 }

@@ -1,0 +1,66 @@
+# Silicon-doped diamondoid flexure beam with fluorinated end tab
+schema_version = 1
+name = "Silicon-Doped Diamondoid Flexure"
+description = "Monolithic cubic-diamond leaf spring with Si tension core, pinned anchor, and fluorinated tip"
+
+[params.beam_length]
+value = 28.0
+min = 18.0
+max = 44.0
+step = 2.0
+unit = "Å"
+label = "Beam length"
+
+[params.beam_height]
+value = 6.2
+min = 4.5
+max = 10.0
+step = 0.4
+unit = "Å"
+label = "Blade thickness"
+
+[params.beam_depth]
+value = 10.0
+min = 6.0
+max = 16.0
+step = 1.0
+unit = "Å"
+label = "Beam depth"
+
+[[parts]]
+id = "flexure"
+name = "Diamondoid Leaf Spring"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+
+[parts.volume]
+op = "union"
+items = [
+  # Left anchor block
+  { op = "aabb", min = ["-beam_length * 0.5 - 5.5", "-beam_depth * 0.5", "-beam_height"], max = ["-beam_length * 0.5", "beam_depth * 0.5", "beam_height"] },
+  # Thin compliant leaf blade
+  { op = "aabb", min = ["-beam_length * 0.5 - 0.5", "-beam_depth * 0.5", "-beam_height * 0.48"], max = ["beam_length * 0.5 + 0.5", "beam_depth * 0.5", "beam_height * 0.48"] },
+  # Right end-effector tab
+  { op = "aabb", min = ["beam_length * 0.5", "-beam_depth * 0.5", "-beam_height * 0.9"], max = ["beam_length * 0.5 + 5.5", "beam_depth * 0.5", "beam_height * 0.9"] },
+]
+
+# Pin the left anchor face during FIRE relaxation or LAMMPS dynamics
+[[parts.freeze_regions]]
+op = "aabb"
+min = ["-beam_length * 0.5 - 6.0", "-beam_depth", "-beam_height * 1.2"]
+max = ["-beam_length * 0.5 - 2.0", "beam_depth", "beam_height * 1.2"]
+
+# Substitute a central Silicon tension band along the compliant mid-span
+[[parts.substitutions]]
+from = "C"
+to = "Si"
+volume = { op = "aabb", min = ["-3.0", "-beam_depth * 0.6", "-beam_height"], max = ["3.0", "beam_depth * 0.6", "beam_height"] }
+
+[parts.passivation]
+default = "hydrogen"
+concave_policy = "fill_carbon"
+
+# Fluorinate the right end-effector tab for low surface adhesion
+[[parts.passivation.regions]]
+passivant = "fluorine"
+volume = { op = "aabb", min = ["beam_length * 0.5 + 1.0", "-beam_depth", "-beam_height * 1.2"], max = ["beam_length * 0.5 + 6.5", "beam_depth", "beam_height * 1.2"] }

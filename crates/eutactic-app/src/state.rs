@@ -1,10 +1,13 @@
 //! Shared application state and reactive UI signals for `eutactic-app`.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use eutactic_cad::{
-    BuildOutput, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario, build_preset,
+    AssemblyRecipe, BuildOutput, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario,
+    RecipeFormat, build_preset,
 };
 use eutactic_core::{
     Assembly, BondDiff, BuildBudget, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmConfig,
@@ -100,6 +103,18 @@ impl ExportDraft {
 pub struct WorkbenchState {
     /// Active parametric preset configuration.
     pub params: PresetParams,
+    /// Active declarative `.eutactic.toml` / `.eutactic.json` recipe (overrides built-in preset when `Some`).
+    pub active_recipe: Option<AssemblyRecipe>,
+    /// Filesystem path of the active declarative recipe for live reload polling.
+    pub active_recipe_path: Option<PathBuf>,
+    /// Whether live file watching is active for `active_recipe_path`.
+    pub recipe_live_watch: bool,
+    /// Latest recipe parse/validation error while live-reloading (keeps last valid 3D model visible).
+    pub recipe_error: Option<String>,
+    /// Last timestamp when `active_recipe_path` was polled for edits.
+    pub last_watch_poll: Instant,
+    /// Content fingerprint `(len, fnv1a_hash)` of the last loaded recipe text for atomic-save detection.
+    pub last_recipe_fingerprint: Option<(u64, u64)>,
     /// Currently materialized assembly.
     pub assembly: Assembly,
     /// Latest Atomic DRC report for `assembly` at its active mate pose.
@@ -224,6 +239,12 @@ impl WorkbenchState {
 
         Self {
             params,
+            active_recipe: None,
+            active_recipe_path: None,
+            recipe_live_watch: true,
+            recipe_error: None,
+            last_watch_poll: now,
+            last_recipe_fingerprint: None,
             assembly: initial.assembly,
             drc: initial.drc,
             dfm_config: DfmConfig::default(),
@@ -285,7 +306,7 @@ impl WorkbenchState {
         self.gpu_dirty = true;
     }
 
-    /// Submits a background rebuild for `self.params`.
+    /// Submits a background rebuild for `self.params` (or `self.active_recipe` when in recipe mode).
     pub fn request_rebuild(&mut self, refit: bool) {
         self.pending_refit = self.pending_refit || refit;
         self.build_error = None;
@@ -301,7 +322,41 @@ impl WorkbenchState {
         self.trajectory = None;
         self.traj_frame = 0;
         self.traj_playing = false;
-        self.worker.submit_build(self.params, 5_000_000);
+        if let Some(ref recipe) = self.active_recipe {
+            self.worker.submit_recipe_build(recipe.clone(), 5_000_000);
+        } else {
+            self.worker.submit_build(self.params, 5_000_000);
+        }
+    }
+
+    /// Loads a declarative recipe from `text` and optional disk `path`, triggering a background build.
+    pub fn load_recipe_text(
+        &mut self,
+        text: &str,
+        path: Option<PathBuf>,
+        refit: bool,
+    ) -> Result<AssemblyRecipe, String> {
+        let fmt = path.as_deref().map(RecipeFormat::from_path);
+        let recipe = AssemblyRecipe::parse_str(text, fmt).map_err(|e| e.to_string())?;
+        self.last_recipe_fingerprint = Some(recipe_fingerprint(text));
+        self.active_recipe = Some(recipe.clone());
+        self.active_recipe_path = path;
+        self.recipe_error = None;
+        self.request_rebuild(refit);
+        Ok(recipe)
+    }
+
+    /// Reads and loads a declarative recipe from disk, enabling live file watching.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_recipe_from_path(
+        &mut self,
+        path: PathBuf,
+        refit: bool,
+    ) -> Result<AssemblyRecipe, String> {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        self.recipe_live_watch = true;
+        self.load_recipe_text(&text, Some(path), refit)
     }
 
     /// Applies coordinate snapshot `frame_idx` from the active trajectory onto the 3D assembly
@@ -583,6 +638,36 @@ impl WorkbenchState {
         }
 
         let now = Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.recipe_live_watch
+            && let Some(ref path) = self.active_recipe_path.clone()
+            && (now - self.last_watch_poll).as_millis() >= 250
+        {
+            self.last_watch_poll = now;
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let fp = recipe_fingerprint(&text);
+                if self.last_recipe_fingerprint != Some(fp) {
+                    self.last_recipe_fingerprint = Some(fp);
+                    match AssemblyRecipe::parse_str(&text, Some(RecipeFormat::from_path(path))) {
+                        Ok(recipe) => {
+                            let name = recipe.name.clone();
+                            self.active_recipe = Some(recipe);
+                            self.recipe_error = None;
+                            self.request_rebuild(false);
+                            self.pending_toast =
+                                Some((false, format!("Reloaded recipe '{name}'.")));
+                            state_changed = true;
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.recipe_error = Some(msg.clone());
+                            self.pending_toast = Some((true, msg));
+                            state_changed = true;
+                        }
+                    }
+                }
+            }
+        }
         if self.traj_playing
             && let Some(ref traj) = self.trajectory
             && traj.frames.len() > 1
@@ -673,6 +758,10 @@ pub struct WorkbenchUi {
     pub dynamic_bonds_toggle: Signal<bool>,
     /// Localhost MLIP server URL input state.
     pub mlip_url_state: TextFieldState,
+    /// Declarative recipe live file-watch toggle signal.
+    pub recipe_watch_toggle: Signal<bool>,
+    /// Persistent `NumberInputState` map keyed by declarative recipe parameter name.
+    pub recipe_param_inputs: Rc<RefCell<BTreeMap<String, NumberInputState>>>,
     /// Export modal potential dropdown state.
     pub export_pot_select: SelectState,
     /// Export modal temperature input state.
@@ -752,6 +841,8 @@ impl WorkbenchUi {
             reactive_backend_select: SelectState::new(Some(0)),
             dynamic_bonds_toggle: Signal::new(true),
             mlip_url_state: TextFieldState::new("http://127.0.0.1:8765/evaluate"),
+            recipe_watch_toggle: Signal::new(true),
+            recipe_param_inputs: Rc::new(RefCell::new(BTreeMap::new())),
             export_pot_select: SelectState::new(Some(draft.potential_idx)),
             export_temp_input: NumberInputState::new(draft.temperature_k),
             export_steps_input: NumberInputState::new(draft.steps),
@@ -943,10 +1034,37 @@ impl WorkbenchUi {
         self.sync_inspector_from_params(new_params);
         {
             let mut st = state.borrow_mut();
+            st.active_recipe = None;
+            st.active_recipe_path = None;
+            st.recipe_error = None;
+            st.last_recipe_fingerprint = None;
             st.params = new_params;
             st.request_rebuild(true);
         }
         self.bump_scene();
+    }
+
+    /// Synchronizes persistent `NumberInputState` slots for every `[params.*]` entry in `recipe`.
+    pub fn sync_recipe_param_inputs(&self, recipe: &AssemblyRecipe) {
+        let to_sync: Vec<(NumberInputState, f32)> = {
+            let mut map = self.recipe_param_inputs.borrow_mut();
+            map.retain(|k, _| recipe.params.contains_key(k));
+            let mut pending = Vec::new();
+            for (k, p) in &recipe.params {
+                let target = p.value as f32;
+                if let Some(existing) = map.get(k) {
+                    if (existing.get_untracked() - target).abs() > 1e-5 {
+                        pending.push((existing.clone(), target));
+                    }
+                } else {
+                    map.insert(k.clone(), NumberInputState::new(target));
+                }
+            }
+            pending
+        };
+        for (input, target) in to_sync {
+            input.sync(target);
+        }
     }
 
     /// Applies the selected viewport lens index.
@@ -995,6 +1113,17 @@ pub const fn idx_to_passivant(idx: usize) -> eutactic_core::Passivant {
         2 => eutactic_core::Passivant::BareActiveSite,
         _ => eutactic_core::Passivant::Hydrogen,
     }
+}
+
+/// Deterministic FNV-1a 64-bit content fingerprint `(len, hash)` for atomic-save reload detection.
+#[must_use]
+pub fn recipe_fingerprint(text: &str) -> (u64, u64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (text.len() as u64, hash)
 }
 
 /// Plain-language helper formatting an atom count with thousands separators.

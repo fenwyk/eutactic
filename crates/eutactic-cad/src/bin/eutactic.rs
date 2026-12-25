@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use eutactic_cad::{
-    PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams,
-    StewartPlatformParams, build_preset, build_reactive_subbox_full, build_stewart_platform,
+    AssemblyRecipe, BuildOutput, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario,
+    ReactiveSubboxParams, RecipeTemplate, StewartPlatformParams, build_preset,
+    build_reactive_subbox_full, build_recipe, build_stewart_platform,
     generate_stewart_pick_and_place_trajectory,
 };
 use eutactic_core::{
@@ -36,6 +37,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "build" | "drc" => run_build_or_drc(&args[1..]),
+        "init-recipe" => run_init_recipe(&args[1..]),
+        "validate-recipe" => run_validate_recipe(&args[1..]),
         "dfm" => run_dfm_cli(&args[1..]),
         "relax" => run_relax(&args[1..]),
         "pmf" => run_pmf(&args[1..]),
@@ -61,25 +64,35 @@ fn print_usage() {
     println!();
     println!("Commands:");
     println!("  list-presets");
-    println!("  build         --preset <slug> [--json]");
-    println!("  drc           --preset <slug> [--json]");
     println!(
-        "  dfm           --preset <slug> [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
+        "  init-recipe        [--template bearing|flexure|workpiece] --out <file.eutactic.toml> [--format toml|json]"
     );
-    println!("  relax              --preset <slug> [--steps <n>] [--json]");
-    println!("  pmf                --preset <slug> [--samples <n>] [--relax-steps <n>] [--json]");
+    println!("  validate-recipe    --recipe <file.toml|json> [--set key=val ...] [--json]");
     println!(
-        "  calibrate-steric   --cell <pdk0-interlock|pdk1-rotary|...> --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--csv <pmf.csv>]"
+        "  build              (--preset <slug> | --recipe <file>) [--set key=val ...] [--json]"
+    );
+    println!(
+        "  drc                (--preset <slug> | --recipe <file>) [--set key=val ...] [--json]"
+    );
+    println!(
+        "  dfm                (--preset <slug> | --recipe <file>) [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
+    );
+    println!("  relax              (--preset <slug> | --recipe <file>) [--steps <n>] [--json]");
+    println!(
+        "  pmf                (--preset <slug> | --recipe <file>) [--samples <n>] [--relax-steps <n>] [--json]"
+    );
+    println!(
+        "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--csv <pmf.csv>]"
     );
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
     println!(
-        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
+        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
     );
     println!(
-        "  export-lammps --preset <slug> --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>]"
+        "  export-lammps      (--preset <slug> | --recipe <file>) --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>]"
     );
-    println!("  export-xyz    --preset <slug> --out <file.xyz>");
+    println!("  export-xyz         (--preset <slug> | --recipe <file>) --out <file.xyz>");
 }
 
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -99,19 +112,106 @@ fn parse_preset(args: &[String]) -> Result<PresetParams, String> {
     Ok(PresetParams::default_for(kind))
 }
 
-fn run_build_or_drc(args: &[String]) -> ExitCode {
-    let params = match parse_preset(args) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(2);
+fn parse_set_overrides(args: &[String]) -> Result<Vec<(String, f64)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--set" {
+            let Some(kv) = args.get(i + 1) else {
+                return Err("Missing KEY=VALUE after --set.".to_string());
+            };
+            let Some((k, v_str)) = kv.split_once('=') else {
+                return Err(format!("Invalid --set '{kv}'. Expected KEY=VALUE."));
+            };
+            let v: f64 = v_str
+                .parse()
+                .map_err(|_| format!("Invalid numeric value '{v_str}' for --set {k}."))?;
+            out.push((k.trim().to_string(), v));
+            i += 2;
+        } else {
+            i += 1;
         }
+    }
+    Ok(out)
+}
+
+fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
+    if let Some(recipe_path) = flag_value(args, "--recipe") {
+        let mut recipe =
+            AssemblyRecipe::from_file(&PathBuf::from(recipe_path)).map_err(|e| e.to_string())?;
+        let overrides = parse_set_overrides(args)?;
+        recipe
+            .apply_param_overrides(&overrides)
+            .map_err(|e| e.to_string())?;
+        return build_recipe(&recipe, &BuildBudget::default()).map_err(|e| e.to_string());
+    }
+    let params = parse_preset(args)?;
+    build_preset(&params, &BuildBudget::default()).map_err(|e| e.to_string())
+}
+
+fn run_init_recipe(args: &[String]) -> ExitCode {
+    let tmpl_slug = flag_value(args, "--template").unwrap_or("bearing");
+    let Some(tmpl) = RecipeTemplate::from_cli_slug(tmpl_slug) else {
+        eprintln!("Unknown template '{tmpl_slug}'. Use bearing, flexure, or workpiece.");
+        return ExitCode::from(2);
+    };
+    let fmt = flag_value(args, "--format").unwrap_or("toml");
+    let default_name = if fmt.eq_ignore_ascii_case("json") {
+        format!("./{}.eutactic.json", tmpl.cli_slug())
+    } else {
+        format!("./{}.eutactic.toml", tmpl.cli_slug())
+    };
+    let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or(&default_name));
+
+    let content = if fmt.eq_ignore_ascii_case("json")
+        || out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        match AssemblyRecipe::parse_str(tmpl.toml_source(), None).and_then(|r| r.to_json_string()) {
+            Ok(j) => j,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        tmpl.toml_source().to_string()
     };
 
-    let out = match build_preset(&params, &BuildBudget::default()) {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("Failed to create directory {}: {err}", parent.display());
+        return ExitCode::from(1);
+    }
+    if let Err(err) = std::fs::write(&out_path, content) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::from(1);
+    }
+    println!(
+        "Created {} starter recipe at {}",
+        tmpl.display_name(),
+        out_path.display()
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_validate_recipe(args: &[String]) -> ExitCode {
+    if flag_value(args, "--recipe").is_none() {
+        eprintln!("Missing --recipe <path>.");
+        return ExitCode::from(2);
+    }
+    run_build_or_drc(args)
+}
+
+fn run_build_or_drc(args: &[String]) -> ExitCode {
+    let out = match build_from_cli_source(args) {
         Ok(o) => o,
-        Err(err) => {
-            eprintln!("{err}");
+        Err(msg) => {
+            eprintln!("{msg}");
             return ExitCode::from(1);
         }
     };
@@ -157,13 +257,6 @@ fn run_build_or_drc(args: &[String]) -> ExitCode {
 }
 
 fn run_dfm_cli(args: &[String]) -> ExitCode {
-    let params = match parse_preset(args) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(2);
-        }
-    };
     let tooltip_slug = flag_value(args, "--tooltip").unwrap_or("dcb6ge");
     let Some(tooltip) = TooltipKind::from_cli_slug(tooltip_slug) else {
         eprintln!("Unknown tooltip '{tooltip_slug}'. Use dcb6ge, h-abstraction, or h-donation.");
@@ -175,7 +268,7 @@ fn run_dfm_cli(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let out = match build_preset(&params, &BuildBudget::default()) {
+    let out = match build_from_cli_source(args) {
         Ok(o) => o,
         Err(err) => {
             eprintln!("{err}");
@@ -231,13 +324,6 @@ fn run_dfm_cli(args: &[String]) -> ExitCode {
 }
 
 fn run_export_lammps(args: &[String]) -> ExitCode {
-    let params = match parse_preset(args) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(2);
-        }
-    };
     let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("./lammps_deck"));
     let potential = match flag_value(args, "--potential").unwrap_or("airebo") {
         "airebo-m" => LammpsPotential::AireboMorse,
@@ -249,7 +335,7 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(2_000);
 
-    let out = match build_preset(&params, &BuildBudget::default()) {
+    let out = match build_from_cli_source(args) {
         Ok(o) => o,
         Err(err) => {
             eprintln!("{err}");
@@ -285,15 +371,8 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
 }
 
 fn run_export_xyz(args: &[String]) -> ExitCode {
-    let params = match parse_preset(args) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(2);
-        }
-    };
     let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("./assembly.xyz"));
-    let out = match build_preset(&params, &BuildBudget::default()) {
+    let out = match build_from_cli_source(args) {
         Ok(o) => o,
         Err(err) => {
             eprintln!("{err}");
@@ -319,17 +398,10 @@ fn run_export_xyz(args: &[String]) -> ExitCode {
 }
 
 fn run_relax(args: &[String]) -> ExitCode {
-    let params = match parse_preset(args) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(2);
-        }
-    };
     let steps = flag_value(args, "--steps")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(180);
-    let out = match build_preset(&params, &BuildBudget::default()) {
+    let out = match build_from_cli_source(args) {
         Ok(o) => o,
         Err(err) => {
             eprintln!("{err}");
@@ -378,20 +450,13 @@ fn run_relax(args: &[String]) -> ExitCode {
 }
 
 fn run_pmf(args: &[String]) -> ExitCode {
-    let params = match parse_preset(args) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(2);
-        }
-    };
     let samples = flag_value(args, "--samples")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(19);
     let relax_steps = flag_value(args, "--relax-steps")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let out = match build_preset(&params, &BuildBudget::default()) {
+    let out = match build_from_cli_source(args) {
         Ok(o) => o,
         Err(err) => {
             eprintln!("{err}");
@@ -426,13 +491,6 @@ fn run_pmf(args: &[String]) -> ExitCode {
 }
 
 fn run_calibrate_steric(args: &[String]) -> ExitCode {
-    let slug = flag_value(args, "--cell")
-        .or_else(|| flag_value(args, "--preset"))
-        .unwrap_or("pdk0-interlock");
-    let Some(kind) = PresetKind::from_cli_slug(slug) else {
-        eprintln!("Unknown cell '{slug}'. Run `eutactic list-presets`.");
-        return ExitCode::from(2);
-    };
     let samples = flag_value(args, "--samples")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(25);
@@ -442,16 +500,35 @@ fn run_calibrate_steric(args: &[String]) -> ExitCode {
     let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("./calibrated.json"));
     let csv_path = flag_value(args, "--csv").map(PathBuf::from);
 
-    let out = match build_preset(&PresetParams::default_for(kind), &BuildBudget::default()) {
-        Ok(o) => o,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(1);
-        }
+    let (out, cal_slug) = if flag_value(args, "--recipe").is_some() {
+        let built = match build_from_cli_source(args) {
+            Ok(o) => o,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        };
+        (built, "recipe".to_string())
+    } else {
+        let slug = flag_value(args, "--cell")
+            .or_else(|| flag_value(args, "--preset"))
+            .unwrap_or("pdk0-interlock");
+        let Some(kind) = PresetKind::from_cli_slug(slug) else {
+            eprintln!("Unknown cell '{slug}'. Run `eutactic list-presets`.");
+            return ExitCode::from(2);
+        };
+        let built = match build_preset(&PresetParams::default_for(kind), &BuildBudget::default()) {
+            Ok(o) => o,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        };
+        (built, kind.cli_slug().to_string())
     };
 
     let cfg = StericCalibrationConfig {
-        name: format!("eutactic-{}-300k", kind.cli_slug()),
+        name: format!("eutactic-{cal_slug}-300k"),
         samples,
         relax_steps,
         ..StericCalibrationConfig::default()
@@ -631,13 +708,11 @@ fn run_reactive_subbox_cli(args: &[String]) -> ExitCode {
         .unwrap_or(1_000);
     let pot_dir = flag_value(args, "--potential-dir");
 
-    // Either carve from an arbitrary --preset assembly or build one of the calibrated M5b scenarios.
-    let (subbox, calibration) = if let Some(preset_slug) = flag_value(args, "--preset") {
-        let Some(kind) = PresetKind::from_cli_slug(preset_slug) else {
-            eprintln!("Unknown preset '{preset_slug}'. Run `eutactic list-presets`.");
-            return ExitCode::from(2);
-        };
-        let built = match build_preset(&PresetParams::default_for(kind), &BuildBudget::default()) {
+    // Either carve from an arbitrary --recipe / --preset assembly or build a calibrated M5b scenario.
+    let (subbox, calibration) = if flag_value(args, "--recipe").is_some()
+        || flag_value(args, "--preset").is_some()
+    {
+        let built = match build_from_cli_source(args) {
             Ok(b) => b,
             Err(err) => {
                 eprintln!("{err}");

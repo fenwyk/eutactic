@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eutactic_cad::{
-    BuildOutput, PresetParams, ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams,
-    build_preset, build_reactive_subbox_full,
+    AssemblyRecipe, BuildOutput, PresetParams, ReactiveArmScale, ReactiveScenario,
+    ReactiveSubboxParams, build_preset, build_reactive_subbox_full, build_recipe,
 };
 use eutactic_core::{
     Assembly, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
@@ -153,6 +153,42 @@ impl BuildWorker {
         };
         self.dispatch(job_id, move || {
             let output = build_preset(&params, &budget)?;
+            let (strain, fmag, energy) = if output.assembly.atoms.len() <= 100_000 {
+                let topo = ForceFieldTopology::from_assembly(&output.assembly, &[]);
+                let eval = evaluate_forces(&topo, &output.assembly.posed_positions());
+                (
+                    eval.per_atom_strain_ev,
+                    eval.per_atom_force_mag,
+                    eval.energy,
+                )
+            } else {
+                let n = output.assembly.atoms.len();
+                (
+                    vec![0.0; n],
+                    vec![0.0; n],
+                    eutactic_phys::EnergyBreakdown::default(),
+                )
+            };
+            Ok(WorkerPayload::Built {
+                output,
+                initial_strain_ev: strain,
+                initial_force_mag: fmag,
+                initial_energy: energy,
+            })
+        });
+        job_id
+    }
+
+    /// Submits a cancel-safe declarative recipe build + DRC + initial strain evaluation.
+    pub fn submit_recipe_build(&mut self, recipe: AssemblyRecipe, max_atoms: usize) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Building Recipe…");
+        let budget = BuildBudget {
+            max_atoms,
+            cancel: Some(cancel),
+        };
+        self.dispatch(job_id, move || {
+            let output = build_recipe(&recipe, &budget)
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
             let (strain, fmag, energy) = if output.assembly.atoms.len() <= 100_000 {
                 let topo = ForceFieldTopology::from_assembly(&output.assembly, &[]);
                 let eval = evaluate_forces(&topo, &output.assembly.posed_positions());

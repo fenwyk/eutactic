@@ -124,6 +124,59 @@ pub fn open_trajectory_file() -> Result<Option<(String, String)>, String> {
     )
 }
 
+/// Opens a declarative `.eutactic.toml` or `.eutactic.json` assembly recipe from disk.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_recipe_file() -> Result<Option<(std::path::PathBuf, String)>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Open Declarative Assembly Recipe")
+        .add_filter("Eutactic Recipe", &["toml", "json"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    Ok(Some((path, text)))
+}
+
+/// Loads the built-in starter declarative recipe on `wasm32` where local file paths are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub fn open_recipe_file() -> Result<Option<(std::path::PathBuf, String)>, String> {
+    Ok(Some((
+        std::path::PathBuf::from("starter_bearing.eutactic.toml"),
+        eutactic_cad::RecipeTemplate::SleeveBearing
+            .toml_source()
+            .to_string(),
+    )))
+}
+
+/// Saves a declarative assembly recipe to disk on desktop, or downloads it as a Blob on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_recipe_file(
+    default_name: &str,
+    content: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Save Declarative Assembly Recipe")
+        .set_file_name(default_name)
+        .add_filter("Eutactic Recipe (TOML / JSON)", &["toml", "json"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(Some(path))
+}
+
+/// Downloads a declarative assembly recipe via browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_recipe_file(
+    default_name: &str,
+    content: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    download_text(default_name, content)?;
+    Ok(Some(std::path::PathBuf::from(default_name)))
+}
+
 #[cfg(target_arch = "wasm32")]
 fn download_text(filename: &str, content: &str) -> Result<(), String> {
     use wasm_bindgen::JsCast;
