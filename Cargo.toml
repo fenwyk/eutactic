@@ -37,5 +37,11 @@ thiserror = "2.0"
 web-time = "1.1"
 wgpu = "31.0.1"
 
+[profile.dev.package.eutactic-core]
+opt-level = 2
+
+[profile.dev.package.eutactic-phys]
+opt-level = 3
+
 [profile.release]
 lto = "thin"

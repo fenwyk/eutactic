@@ -39,6 +39,8 @@ const LENS_LABELS: &[&str] = &[
     ViewportLens::Subassembly.display_name(),
     ViewportLens::ClearanceMap.display_name(),
     ViewportLens::AtomicDrc.display_name(),
+    ViewportLens::StrainEnergy.display_name(),
+    ViewportLens::ResidualForce.display_name(),
 ];
 
 /// Builds the full workbench shell. Kept pure so headless layout tests verify the exact
@@ -222,14 +224,16 @@ pub fn build_3d_viewport(
 fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let is_dark = ui.dark_mode.get_untracked();
     let is_drawer = ui.drawer_open.get_untracked();
-    let (errors, warnings, is_busy) = {
+    let (errors, warnings, busy_label, is_relaxed) = {
         let st = state.borrow();
         (
             st.drc.error_count,
             st.drc.warning_count,
-            st.worker.is_busy(),
+            st.worker.busy_label(),
+            st.is_relaxed,
         )
     };
+    let is_busy = busy_label.is_some();
 
     with_control_size(ControlSize::Small, || {
         let preset_picker = select_with_state(PRESET_LABELS, &ui.preset_select)
@@ -263,8 +267,29 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
-        let drc_label = if is_busy {
-            "Building…".to_string()
+        let relax_btn = Tooltip::new("Relax geometry with FIRE minimizer (F)")
+            .trigger(
+                button(if is_busy {
+                    busy_label.unwrap_or("Working…")
+                } else if is_relaxed {
+                    "Relaxed"
+                } else {
+                    "Relax (FIRE)"
+                })
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::RELAX)
+                .active(is_relaxed)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().request_relax();
+                    ui.bump_scene();
+                }))
+                .build(),
+            )
+            .build();
+
+        let drc_label = if busy_label == Some("Rebuilding…") {
+            "Rebuilding…".to_string()
         } else if errors > 0 {
             format!("{errors} DRC Errors")
         } else if warnings > 0 {
@@ -320,6 +345,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ToolbarItem::custom(lens_picker),
             ToolbarItem::Separator,
             ToolbarItem::custom(fit_btn),
+            ToolbarItem::custom(relax_btn),
             ToolbarItem::custom(drc_btn),
             ToolbarItem::Spacer,
             ToolbarItem::custom(theme_btn),
@@ -659,5 +685,36 @@ mod headless_tests {
         assert_layout_invariants(1360.0, 840.0, true, false);
         assert_layout_invariants(1360.0, 840.0, false, true);
         assert_layout_invariants(960.0, 600.0, true, true);
+    }
+
+    #[test]
+    fn kinematic_pmf_tab_lays_out_populated_curve_cleanly() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let curve = eutactic_phys::compute_mate_pmf(&state.borrow().assembly, 0, 11, 0);
+        state.borrow_mut().pmf_curve = curve;
+
+        let ui = WorkbenchUi::new();
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(1);
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("pmf view tree");
+        tree.compute_layout(1360.0, 840.0).expect("pmf layout");
+
+        let bar0 = tree
+            .find_view_by_key("pmf-col-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("pmf bar 0 must have layout");
+        assert!(
+            bar0.width >= 20.0 && bar0.height >= 60.0,
+            "pmf bar collapsed: {bar0:?}"
+        );
     }
 }

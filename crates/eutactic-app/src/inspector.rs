@@ -31,7 +31,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
     let body = with_control_size(ControlSize::Small, || {
         let mut sections: Vec<View> = Vec::new();
-        let (params, unit, mate_info, selected_atom_info, error_msg) = {
+        let (params, unit, mate_info, selected_atom_info, error_msg, energy, is_relaxed) = {
             let st = state.borrow();
             let mate = st.assembly.mates.first().and_then(|m| {
                 m.scalar_range().map(|(val, min, max, unit_lbl)| {
@@ -47,6 +47,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     .get(idx)
                     .copied()
                     .filter(|c| c.is_finite());
+                let strain = st.per_atom_strain_ev.get(idx).copied().unwrap_or(0.0);
+                let fmag = st.per_atom_force_mag.get(idx).copied().unwrap_or(0.0);
                 Some((
                     idx,
                     a.element,
@@ -57,9 +59,19 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     st.assembly.part_name(a.part_id).to_string(),
                     pos,
                     clearance,
+                    strain,
+                    fmag,
                 ))
             });
-            (st.params, st.length_unit, mate, sel, st.build_error.clone())
+            (
+                st.params,
+                st.length_unit,
+                mate,
+                sel,
+                st.build_error.clone(),
+                st.energy,
+                st.is_relaxed,
+            )
         };
 
         if let Some(msg) = error_msg {
@@ -330,16 +342,50 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             }),
         ));
 
-        // Section 4: Selected Atom Readout
+        // Section 4: Force-Field Energetics Summary
+        sections.push(divider().build());
+        sections.push(section_heading(if is_relaxed {
+            "ENERGETICS (RELAXED)"
+        } else {
+            "ENERGETICS (AS BUILT)"
+        }));
+        sections.push(kv_row("Total energy", format!("{:.1} eV", energy.total_ev)));
+        sections.push(kv_row(
+            "Bonds / Angles",
+            format!("{:.1} / {:.1} eV", energy.bond_ev, energy.angle_ev),
+        ));
+        sections.push(kv_row("van der Waals", format!("{:.2} eV", energy.vdw_ev)));
+        sections.push(kv_row(
+            "Max force |F|",
+            format!("{:.3} eV/Å", energy.max_force_ev_a),
+        ));
+
+        // Section 5: Selected Atom Readout
         sections.push(divider().build());
         sections.push(section_heading("SELECTED ATOM"));
-        if let Some((idx, elem, hyb, bonds, target, flags, part_name, pos, clearance)) =
-            selected_atom_info
+        if let Some((
+            idx,
+            elem,
+            hyb,
+            bonds,
+            target,
+            flags,
+            part_name,
+            pos,
+            clearance,
+            strain_ev,
+            fmag,
+        )) = selected_atom_info
         {
             sections.push(kv_row("Atom", format!("#{idx} · {}", elem.display_name())));
             sections.push(kv_row("Subassembly", part_name));
             sections.push(kv_row("Hybridization", hyb.display_name().to_string()));
             sections.push(kv_row("Valence", format!("{bonds} / {target} bonds")));
+            sections.push(kv_row(
+                "Strain energy",
+                format!("{:.1} meV", strain_ev * 1_000.0),
+            ));
+            sections.push(kv_row("Residual force", format!("{:.3} eV/Å", fmag)));
             sections.push(kv_row(
                 "Position",
                 format!(

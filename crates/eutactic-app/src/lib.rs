@@ -6,6 +6,7 @@ pub mod export_dialog;
 pub mod icons;
 pub mod inspector;
 pub mod platform_io;
+pub mod pmf_panel;
 pub mod renderer;
 pub mod state;
 pub mod worker;
@@ -62,12 +63,27 @@ pub fn run() {
         )
         .shortcut(
             Shortcut::key_only(Key::D),
-            "Toggle Atomic DRC Panel",
+            "Toggle Analysis Drawer",
             clone!([ui], move || {
                 if ui.export_open.get_untracked() {
                     return;
                 }
                 ui.drawer_open.set(!ui.drawer_open.get_untracked());
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::F),
+            "Relax Geometry with FIRE",
+            clone!([state, ui], move || {
+                if ui.export_open.get_untracked() {
+                    return;
+                }
+                let mut st = state.borrow_mut();
+                if !st.worker.is_busy() {
+                    st.request_relax();
+                    drop(st);
+                    ui.bump_scene();
+                }
             }),
         )
         .global_shortcut(
@@ -110,9 +126,10 @@ pub fn run() {
                     let st_render = Rc::clone(&st_slot);
                     let ui_render = ui_clone.clone();
                     ctx.on_pre_render(move |_device, _queue| {
-                        let (cmd, scene_changed, sync_hud) = {
+                        let (cmd, scene_changed, sync_hud, toast_msg) = {
                             let mut st = st_render.borrow_mut();
                             let (cmd, changed) = st.tick_and_render();
+                            let toast_msg = st.pending_toast.take();
                             let now = Instant::now();
                             let sync = if (now - st.last_hud_sync).as_millis() >= 200 {
                                 st.last_hud_sync = now;
@@ -120,8 +137,15 @@ pub fn run() {
                             } else {
                                 false
                             };
-                            (cmd, changed, sync)
+                            (cmd, changed, sync, toast_msg)
                         };
+                        if let Some((is_err, msg)) = toast_msg {
+                            if is_err {
+                                let _ = ui_render.toasts.error(msg);
+                            } else {
+                                let _ = ui_render.toasts.success(msg);
+                            }
+                        }
                         if scene_changed {
                             ui_render.bump_scene();
                         } else if sync_hud {

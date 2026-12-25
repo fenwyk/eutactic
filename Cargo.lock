@@ -1117,10 +1117,13 @@ dependencies = [
 name = "eutactic-phys"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "eutactic-core",
  "glam",
+ "naga",
  "serde",
  "thiserror 2.0.24",
+ "wgpu",
 ]
 
 [[package]]

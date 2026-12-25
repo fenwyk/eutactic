@@ -619,4 +619,37 @@ mod tests {
             out.assembly.atoms.len()
         );
     }
+
+    #[test]
+    fn fire_relaxation_reduces_strut_strain_and_pmf_measures_barrier() {
+        let out = build_preset(
+            &PresetParams::TelescopingStrut(TelescopingStrutParams::default()),
+            &BuildBudget::default(),
+        )
+        .unwrap();
+        let topo = eutactic_phys::ForceFieldTopology::from_assembly(&out.assembly, &[]);
+        let relaxed = eutactic_phys::relax_fire_cpu(
+            &topo,
+            &out.assembly.posed_positions(),
+            &eutactic_phys::FireConfig {
+                max_steps: 120,
+                force_tol_ev_a: 0.05,
+                ..eutactic_phys::FireConfig::default()
+            },
+        );
+        assert!(
+            relaxed.final_energy.total_ev <= relaxed.initial_energy.total_ev,
+            "energy did not decrease: {:?} -> {:?}",
+            relaxed.initial_energy,
+            relaxed.final_energy
+        );
+        assert!(
+            relaxed.final_energy.max_force_ev_a < relaxed.initial_energy.max_force_ev_a,
+            "max force did not drop"
+        );
+
+        let pmf = eutactic_phys::compute_mate_pmf(&out.assembly, 0, 13, 0).unwrap();
+        assert_eq!(pmf.samples.len(), 13);
+        assert!(pmf.barrier_ev.is_finite() && pmf.barrier_ev >= 0.0);
+    }
 }

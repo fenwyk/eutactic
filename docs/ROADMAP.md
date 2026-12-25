@@ -16,7 +16,7 @@ M1 (Crystal Kernel + Virtual-Carbon Passivation + Atomic DRC + 1M-Atom Impostor 
 
 ---
 
-## M1 — Crystal Kernel, Passivation, Atomic DRC & Impostor Viewport
+## M1 — Crystal Kernel, Passivation, Atomic DRC & Impostor Viewport *(Complete)*
 
 See [M1_SPEC.md](M1_SPEC.md) for the complete specification.
 
@@ -27,7 +27,7 @@ See [M1_SPEC.md](M1_SPEC.md) for the complete specification.
 
 ---
 
-## M2 — Live WGSL GPU Minimizer & Interactive Kinematic Mates
+## M2 — Live WGSL GPU Minimizer & Interactive Kinematic Mates *(Complete)*
 
 **Problem solved:** Geometry + static vdW clearance alone cannot catch subtle lattice strain, bond-angle buckling, or sliding energy-corrugation traps. M2 puts real physics directly inside the CAD loop on the same `wgpu 31` device as the renderer (zero CPU↔GPU copy).
 

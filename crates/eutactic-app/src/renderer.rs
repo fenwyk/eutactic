@@ -21,15 +21,21 @@ pub enum ViewportLens {
     ClearanceMap = 2,
     /// Dims healthy atoms and highlights Atomic DRC violations.
     AtomicDrc = 3,
+    /// Per-atom covalent & repulsive steric strain energy heatmap (`eV/atom`).
+    StrainEnergy = 4,
+    /// Per-atom net force magnitude heatmap (`eV/Å`).
+    ResidualForce = 5,
 }
 
 impl ViewportLens {
     /// Ordered list of all lenses for toolbar selectors.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::ElementCpk,
         Self::Subassembly,
         Self::ClearanceMap,
         Self::AtomicDrc,
+        Self::StrainEnergy,
+        Self::ResidualForce,
     ];
 
     /// Plain-language display label for UI selectors.
@@ -40,6 +46,8 @@ impl ViewportLens {
             Self::Subassembly => "Subassemblies",
             Self::ClearanceMap => "Clearance Map",
             Self::AtomicDrc => "Atomic DRC",
+            Self::StrainEnergy => "Strain Energy",
+            Self::ResidualForce => "Residual Force",
         }
     }
 
@@ -50,6 +58,8 @@ impl ViewportLens {
             1 => Self::Subassembly,
             2 => Self::ClearanceMap,
             3 => Self::AtomicDrc,
+            4 => Self::StrainEnergy,
+            5 => Self::ResidualForce,
             _ => Self::ElementCpk,
         }
     }
@@ -350,6 +360,8 @@ impl AtomicRenderer {
         &mut self,
         assembly: &Assembly,
         drc: &DrcReport,
+        per_atom_strain: &[f32],
+        per_atom_force: &[f32],
         settings: ViewportSettings,
         refit_camera: bool,
     ) {
@@ -413,6 +425,9 @@ impl AtomicRenderer {
                 .copied()
                 .unwrap_or(f32::INFINITY);
 
+            let strain_ev = per_atom_strain.get(idx).copied().unwrap_or(0.0);
+            let force_mag = per_atom_force.get(idx).copied().unwrap_or(0.0);
+
             let rgb = match settings.lens {
                 ViewportLens::ElementCpk => atom.element.cpk_rgb(),
                 ViewportLens::Subassembly => part_palette(atom.part_id),
@@ -422,6 +437,8 @@ impl AtomicRenderer {
                     1 => [0.92, 0.68, 0.16],
                     _ => [0.34, 0.35, 0.37],
                 },
+                ViewportLens::StrainEnergy => heat_ramp((strain_ev / 0.45).clamp(0.0, 1.0)),
+                ViewportLens::ResidualForce => heat_ramp((force_mag / 3.0).clamp(0.0, 1.0)),
             };
 
             let state = if settings.selected_atom == Some(idx) {
@@ -692,6 +709,23 @@ fn clearance_color(dist_angstrom: f32) -> [f32; 3] {
     } else {
         [0.34, 0.54, 0.78]
     }
+}
+
+/// Smooth perceptual thermal ramp (`0.0` = cool slate, `0.33` = teal, `0.66` = warm amber, `1.0` = crimson).
+fn heat_ramp(t: f32) -> [f32; 3] {
+    let x = t.clamp(0.0, 1.0);
+    let (c0, c1, u) = if x < 0.33 {
+        ([0.24, 0.29, 0.36], [0.22, 0.68, 0.54], x / 0.33)
+    } else if x < 0.66 {
+        ([0.22, 0.68, 0.54], [0.92, 0.70, 0.22], (x - 0.33) / 0.33)
+    } else {
+        ([0.92, 0.70, 0.22], [0.92, 0.22, 0.18], (x - 0.66) / 0.34)
+    };
+    [
+        c0[0] + (c1[0] - c0[0]) * u,
+        c0[1] + (c1[1] - c0[1]) * u,
+        c0[2] + (c1[2] - c0[2]) * u,
+    ]
 }
 
 fn create_targets(

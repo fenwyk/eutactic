@@ -5,13 +5,16 @@ use std::rc::Rc;
 
 use eutactic_cad::{BuildOutput, PresetKind, PresetParams, build_preset};
 use eutactic_core::{Assembly, BuildBudget, DrcConfig, DrcReport, PassivationStats, run_drc};
-use eutactic_phys::{LammpsExportOptions, LammpsPotential};
+use eutactic_phys::{
+    EnergyBreakdown, FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential,
+    PmfCurve, evaluate_forces,
+};
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{NumberInputState, SelectState, ToastHost};
 use web_time::Instant;
 
 use crate::renderer::{AtomicRenderer, ViewportLens, ViewportSettings};
-use crate::worker::BuildWorker;
+use crate::worker::{BuildWorker, WorkerPayload};
 
 /// Display unit for lengths in inspector and status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,8 +96,20 @@ pub struct WorkbenchState {
     pub drc: DrcReport,
     /// Passivation summary from the last build.
     pub passivation: PassivationStats,
-    /// Last build duration in milliseconds.
+    /// Per-atom strain energy (`eV/atom`) from the latest force evaluation or FIRE relaxation.
+    pub per_atom_strain_ev: Vec<f32>,
+    /// Per-atom net force magnitude (`eV/Å`) from the latest force evaluation or FIRE relaxation.
+    pub per_atom_force_mag: Vec<f32>,
+    /// Latest total/bond/angle/vdW energy and convergence breakdown.
+    pub energy: EnergyBreakdown,
+    /// Whether the active assembly has been relaxed via FIRE since its last build.
+    pub is_relaxed: bool,
+    /// Latest computed kinematic PMF sweep curve, if any.
+    pub pmf_curve: Option<PmfCurve>,
+    /// Last build or relaxation duration in milliseconds.
     pub last_build_ms: f64,
+    /// Pending toast message emitted by the background worker for the UI thread to show.
+    pub pending_toast: Option<(bool, String)>,
     /// Last build error message (e.g. circuit-breaker or invalid parameter), if any.
     pub build_error: Option<String>,
     /// Active viewport rendering settings (lens, cutaways, selection).
@@ -149,6 +164,18 @@ impl WorkbenchState {
                 passivation: PassivationStats::default(),
             });
         let build_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let (strain, fmag, energy) = if initial.assembly.atoms.len() <= 100_000 {
+            let topo = ForceFieldTopology::from_assembly(&initial.assembly, &[]);
+            let eval = evaluate_forces(&topo, &initial.assembly.posed_positions());
+            (
+                eval.per_atom_strain_ev,
+                eval.per_atom_force_mag,
+                eval.energy,
+            )
+        } else {
+            let n = initial.assembly.atoms.len();
+            (vec![0.0; n], vec![0.0; n], EnergyBreakdown::default())
+        };
         let now = Instant::now();
 
         Self {
@@ -156,7 +183,13 @@ impl WorkbenchState {
             assembly: initial.assembly,
             drc: initial.drc,
             passivation: initial.passivation,
+            per_atom_strain_ev: strain,
+            per_atom_force_mag: fmag,
+            energy,
+            is_relaxed: false,
+            pmf_curve: None,
             last_build_ms: build_ms,
+            pending_toast: None,
             build_error: None,
             view: ViewportSettings::default(),
             selected_part: Some(0),
@@ -176,10 +209,17 @@ impl WorkbenchState {
         }
     }
 
-    /// Re-runs Atomic DRC at the current kinematic mate pose and flags GPU re-upload.
+    /// Re-runs Atomic DRC and force evaluation at the current kinematic mate pose.
     pub fn refresh_pose_and_drc(&mut self) {
         if self.assembly.atoms.len() <= 200_000 {
             self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        }
+        if self.assembly.atoms.len() <= 50_000 {
+            let topo = ForceFieldTopology::from_assembly(&self.assembly, &[]);
+            let eval = evaluate_forces(&topo, &self.assembly.posed_positions());
+            self.per_atom_strain_ev = eval.per_atom_strain_ev;
+            self.per_atom_force_mag = eval.per_atom_force_mag;
+            self.energy = eval.energy;
         }
         self.gpu_dirty = true;
     }
@@ -188,7 +228,22 @@ impl WorkbenchState {
     pub fn request_rebuild(&mut self, refit: bool) {
         self.pending_refit = self.pending_refit || refit;
         self.build_error = None;
-        self.worker.submit(self.params, 5_000_000);
+        self.is_relaxed = false;
+        self.pmf_curve = None;
+        self.worker.submit_build(self.params, 5_000_000);
+    }
+
+    /// Submits a background FIRE energy minimization pass on the current assembly.
+    pub fn request_relax(&mut self) {
+        self.build_error = None;
+        self.worker
+            .submit_relax(self.assembly.clone(), FireConfig::default());
+    }
+
+    /// Submits a background kinematic PMF sweep along the primary movable mate.
+    pub fn request_pmf_sweep(&mut self, samples: usize) {
+        self.build_error = None;
+        self.worker.submit_pmf(self.assembly.clone(), 0, samples);
     }
 
     /// Polls the background worker and renders one impostor frame if the renderer is initialized.
@@ -196,10 +251,20 @@ impl WorkbenchState {
         let mut state_changed = false;
         if let Some(res) = self.worker.poll() {
             match res.outcome {
-                Ok(out) => {
-                    self.assembly = out.assembly;
-                    self.drc = out.drc;
-                    self.passivation = out.passivation;
+                Ok(WorkerPayload::Built {
+                    output,
+                    initial_strain_ev,
+                    initial_force_mag,
+                    initial_energy,
+                }) => {
+                    self.assembly = output.assembly;
+                    self.drc = output.drc;
+                    self.passivation = output.passivation;
+                    self.per_atom_strain_ev = initial_strain_ev;
+                    self.per_atom_force_mag = initial_force_mag;
+                    self.energy = initial_energy;
+                    self.is_relaxed = false;
+                    self.pmf_curve = None;
                     self.last_build_ms = res.elapsed_ms;
                     self.build_error = None;
                     self.view.selected_atom = None;
@@ -207,9 +272,53 @@ impl WorkbenchState {
                     self.gpu_dirty = true;
                     state_changed = true;
                 }
+                Ok(WorkerPayload::Relaxed { result, drc }) => {
+                    for (atom, p) in self.assembly.atoms.iter_mut().zip(result.positions.iter()) {
+                        atom.pos = [p.x, p.y, p.z];
+                    }
+                    for mate in &mut self.assembly.mates {
+                        mate.set_scalar(0.0);
+                    }
+                    let delta = result.final_energy.total_ev - result.initial_energy.total_ev;
+                    self.drc = drc;
+                    self.per_atom_strain_ev = result.per_atom_strain_ev;
+                    self.per_atom_force_mag = result.per_atom_force_mag;
+                    self.energy = result.final_energy;
+                    self.is_relaxed = true;
+                    self.pmf_curve = None;
+                    self.last_build_ms = res.elapsed_ms;
+                    self.pending_toast = Some((
+                        false,
+                        format!(
+                            "FIRE relaxed ({} steps, {:.0} ms) · ΔE = {:.1} eV · max |F| = {:.2} eV/Å",
+                            result.steps_taken,
+                            res.elapsed_ms,
+                            delta,
+                            result.final_energy.max_force_ev_a
+                        ),
+                    ));
+                    self.gpu_dirty = true;
+                    state_changed = true;
+                }
+                Ok(WorkerPayload::Pmf(curve)) => {
+                    if let Some(ref c) = curve {
+                        self.pending_toast = Some((
+                            false,
+                            format!(
+                                "PMF sweep ready ({:.0} ms) · barrier {:.2} meV",
+                                res.elapsed_ms,
+                                c.barrier_ev * 1_000.0
+                            ),
+                        ));
+                    }
+                    self.pmf_curve = curve;
+                    state_changed = true;
+                }
                 Err(err) => {
                     if !matches!(err, eutactic_core::MaterializeError::Cancelled) {
-                        self.build_error = Some(err.to_string());
+                        let msg = err.to_string();
+                        self.build_error = Some(msg.clone());
+                        self.pending_toast = Some((true, msg));
                         state_changed = true;
                     }
                 }
@@ -226,7 +335,14 @@ impl WorkbenchState {
 
         let cmd = if let Some(r) = self.renderer.as_mut() {
             if self.gpu_dirty {
-                r.upload_assembly(&self.assembly, &self.drc, self.view, self.pending_refit);
+                r.upload_assembly(
+                    &self.assembly,
+                    &self.drc,
+                    &self.per_atom_strain_ev,
+                    &self.per_atom_force_mag,
+                    self.view,
+                    self.pending_refit,
+                );
                 self.gpu_dirty = false;
                 self.pending_refit = false;
             }
@@ -244,8 +360,10 @@ impl WorkbenchState {
 pub struct WorkbenchUi {
     /// Active dark/light appearance mode.
     pub dark_mode: Signal<bool>,
-    /// Bottom Atomic DRC drawer open state.
+    /// Bottom Atomic DRC / Kinematic PMF drawer open state.
     pub drawer_open: Signal<bool>,
+    /// Active bottom drawer tab (`0` = Atomic DRC, `1` = Kinematic PMF).
+    pub drawer_tab: Signal<usize>,
     /// Export to LAMMPS modal open state.
     pub export_open: Signal<bool>,
     /// Revision bumped whenever the assembly, DRC, or selection changes.
@@ -299,6 +417,7 @@ impl WorkbenchUi {
         Self {
             dark_mode: Signal::new(true),
             drawer_open: Signal::new(false),
+            drawer_tab: Signal::new(0),
             export_open: Signal::new(false),
             scene_rev: Signal::new(0),
             hud_rev: Signal::new(0),
