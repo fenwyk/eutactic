@@ -1,6 +1,7 @@
 //! UFF/MM3 covalent typing, CPU `f64` & WGSL GPU FIRE minimizer, kinematic PMF sweeps,
 //! `steric-sim` PDK calibration bridge, trajectory/RMSD analysis, and LAMMPS / Extended XYZ bridges.
 
+pub mod delta_mlp;
 pub mod extxyz;
 pub mod fire;
 pub mod forcefield;
@@ -12,6 +13,11 @@ pub mod reactive;
 pub mod steric_bridge;
 pub mod stewart_ik;
 pub mod trajectory;
+
+pub use delta_mlp::{
+    DELTA_POTENTIAL_SCHEMA_VERSION, DeltaAceMlpPotential, DeltaEvaluation, DeltaPotentialError,
+    DeltaPotentialMetadata, SpeciesMlp, evaluate_forces_with_delta,
+};
 
 pub use extxyz::export_extxyz;
 pub use fire::{

@@ -1,5 +1,6 @@
 /target
 /web/dist
+/training/data*
 **/*.rs.bk
 *.DS_Store
 .env
