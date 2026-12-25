@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use eutactic_core::{Aabb, Assembly, DrcReport, DrcSeverity, Element, SpatialHash};
+use eutactic_core::{
+    Aabb, Assembly, DfmReport, DfmSiteStatus, DrcReport, DrcSeverity, Element, SpatialHash,
+};
 use glam::{DVec3, Vec3};
 
 use crate::camera::OrbitCamera;
@@ -25,17 +27,20 @@ pub enum ViewportLens {
     StrainEnergy = 4,
     /// Per-atom net force magnitude heatmap (`eV/Å`).
     ResidualForce = 5,
+    /// 5-axis mechanosynthetic tooltip reachability (Clear / Tight / Blocked / Interior).
+    AtomicDfm = 6,
 }
 
 impl ViewportLens {
     /// Ordered list of all lenses for toolbar selectors.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ElementCpk,
         Self::Subassembly,
         Self::ClearanceMap,
         Self::AtomicDrc,
         Self::StrainEnergy,
         Self::ResidualForce,
+        Self::AtomicDfm,
     ];
 
     /// Plain-language display label for UI selectors.
@@ -48,6 +53,7 @@ impl ViewportLens {
             Self::AtomicDrc => "Atomic DRC",
             Self::StrainEnergy => "Strain Energy",
             Self::ResidualForce => "Residual Force",
+            Self::AtomicDfm => "Atomic DFM (Reach)",
         }
     }
 
@@ -60,6 +66,7 @@ impl ViewportLens {
             3 => Self::AtomicDrc,
             4 => Self::StrainEnergy,
             5 => Self::ResidualForce,
+            6 => Self::AtomicDfm,
             _ => Self::ElementCpk,
         }
     }
@@ -103,6 +110,19 @@ impl RenderStyle {
             _ => Self::SpaceFilling,
         }
     }
+}
+
+/// Borrowed per-atom diagnostics uploaded alongside an [`Assembly`] for active lens coloring.
+#[derive(Clone, Copy)]
+pub struct SceneDiagnostics<'a> {
+    /// Atomic DRC findings & inter-part clearance map.
+    pub drc: &'a DrcReport,
+    /// Optional Atomic DFM 5-axis tooltip reachability report.
+    pub dfm: Option<&'a DfmReport>,
+    /// Per-atom strain energy (`eV/atom`).
+    pub per_atom_strain: &'a [f32],
+    /// Per-atom net force magnitude (`eV/Å`).
+    pub per_atom_force: &'a [f32],
 }
 
 /// Per-frame viewport shading and cutaway configuration.
@@ -410,12 +430,14 @@ impl AtomicRenderer {
     pub fn upload_assembly(
         &mut self,
         assembly: &Assembly,
-        drc: &DrcReport,
-        per_atom_strain: &[f32],
-        per_atom_force: &[f32],
+        diag: SceneDiagnostics<'_>,
         settings: ViewportSettings,
         refit_camera: bool,
     ) {
+        let drc = diag.drc;
+        let dfm = diag.dfm;
+        let per_atom_strain = diag.per_atom_strain;
+        let per_atom_force = diag.per_atom_force;
         let positions = assembly.posed_positions();
         let n = assembly.atoms.len();
         self.scene_bounds = assembly.posed_bounds();
@@ -498,6 +520,10 @@ impl AtomicRenderer {
             let strain_ev = per_atom_strain.get(idx).copied().unwrap_or(0.0);
             let force_mag = per_atom_force.get(idx).copied().unwrap_or(0.0);
 
+            let dfm_status = dfm
+                .and_then(|rep| rep.per_atom_status.get(idx).copied())
+                .unwrap_or(DfmSiteStatus::Interior);
+
             let rgb = match settings.lens {
                 ViewportLens::ElementCpk => atom.element.cpk_rgb(),
                 ViewportLens::Subassembly => part_palette(atom.part_id),
@@ -509,13 +535,24 @@ impl AtomicRenderer {
                 },
                 ViewportLens::StrainEnergy => heat_ramp((strain_ev / 0.45).clamp(0.0, 1.0)),
                 ViewportLens::ResidualForce => heat_ramp((force_mag / 3.0).clamp(0.0, 1.0)),
+                ViewportLens::AtomicDfm => match dfm_status {
+                    DfmSiteStatus::Clear => [0.18, 0.78, 0.46],
+                    DfmSiteStatus::Tight => [0.95, 0.68, 0.15],
+                    DfmSiteStatus::Blocked => [0.92, 0.22, 0.18],
+                    DfmSiteStatus::Interior => [0.32, 0.34, 0.37],
+                },
             };
 
             let state = if settings.selected_atom == Some(idx) {
                 1u32
-            } else if settings.lens == ViewportLens::AtomicDrc && drc_lvl == 2 {
+            } else if (settings.lens == ViewportLens::AtomicDrc && drc_lvl == 2)
+                || (settings.lens == ViewportLens::AtomicDfm
+                    && dfm_status == DfmSiteStatus::Blocked)
+            {
                 2u32
-            } else if settings.lens == ViewportLens::AtomicDrc && drc_lvl == 1 {
+            } else if (settings.lens == ViewportLens::AtomicDrc && drc_lvl == 1)
+                || (settings.lens == ViewportLens::AtomicDfm && dfm_status == DfmSiteStatus::Tight)
+            {
                 3u32
             } else {
                 0u32

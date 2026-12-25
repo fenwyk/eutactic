@@ -12,12 +12,13 @@ use lumina_ui::widgets::{
     scroll_view, with_control_size,
 };
 
+use crate::dfm_panel::build_dfm_tab_body;
 use crate::icons;
 use crate::pmf_panel::build_pmf_tab_body;
 use crate::state::{WorkbenchState, WorkbenchUi};
 use crate::traj_panel::build_trajectory_tab_body;
 
-/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `Kinematic PMF` | `Trajectory`).
+/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `Kinematic PMF` | `Trajectory` | `Atomic DFM`).
 pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -57,6 +58,21 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .on_click(clone!([ui], move || ui.drawer_tab.set(2)))
             .build();
 
+        let dfm_tab = button("Atomic DFM")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::CROSSHAIR)
+            .active(active_tab == 3)
+            .on_click(clone!([state, ui], move || {
+                ui.drawer_tab.set(3);
+                let mut st = state.borrow_mut();
+                if st.dfm.is_none() && !st.worker.is_busy() {
+                    st.request_dfm();
+                }
+                drop(st);
+                ui.bump_scene();
+            }))
+            .build();
+
         let err_badge = badge(format!("{errors} Errors"))
             .variant(if errors > 0 {
                 BadgeVariant::Error
@@ -83,6 +99,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             drc_tab,
             pmf_tab,
             traj_tab,
+            dfm_tab,
             err_badge,
             warn_badge,
             label(format!("{advisories} Advisories"))
@@ -111,6 +128,8 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         build_pmf_tab_body(state, ui)
     } else if active_tab == 2 {
         build_trajectory_tab_body(state, ui)
+    } else if active_tab == 3 {
+        build_dfm_tab_body(state, ui)
     } else {
         let rows: Vec<View> = if findings.is_empty() {
             vec![

@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eutactic_cad::{BuildOutput, PresetParams, build_preset};
-use eutactic_core::{Assembly, BuildBudget, DrcConfig, DrcReport, MaterializeError, run_drc};
+use eutactic_core::{
+    Assembly, BuildBudget, DfmConfig, DfmReport, DrcConfig, DrcReport, MaterializeError,
+    run_atomic_dfm, run_drc,
+};
 use eutactic_phys::{
     FireConfig, ForceFieldTopology, PmfCurve, RelaxationResult, Trajectory, compute_mate_pmf,
     evaluate_forces, relax_fire_cpu_recorded,
@@ -36,6 +39,8 @@ pub enum WorkerPayload {
     },
     /// Completed kinematic PMF curve along a mate.
     Pmf(Option<PmfCurve>),
+    /// Completed Atomic DFM 5-axis tooltip accessibility report.
+    Dfm(DfmReport),
 }
 
 /// Completed background job envelope.
@@ -191,6 +196,22 @@ impl BuildWorker {
             }
             let curve = compute_mate_pmf(&assembly, mate_index, samples, 0);
             Ok(WorkerPayload::Pmf(curve))
+        });
+        job_id
+    }
+
+    /// Submits a background 5-axis mechanosynthetic Atomic DFM reachability audit.
+    pub fn submit_dfm(&mut self, assembly: Assembly, config: DfmConfig) -> u64 {
+        let (job_id, _cancel) = self.alloc_job("Auditing DFM…");
+        self.dispatch(job_id, move || {
+            if assembly.atoms.len() > 150_000 {
+                return Err(MaterializeError::AtomBudgetExceeded {
+                    estimated: assembly.atoms.len(),
+                    max_atoms: 150_000,
+                });
+            }
+            let report = run_atomic_dfm(&assembly, &config);
+            Ok(WorkerPayload::Dfm(report))
         });
         job_id
     }

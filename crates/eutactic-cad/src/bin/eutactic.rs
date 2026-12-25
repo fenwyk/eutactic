@@ -7,7 +7,7 @@ use eutactic_cad::{
     PresetKind, PresetParams, StewartPlatformParams, build_preset, build_stewart_platform,
     generate_stewart_pick_and_place_trajectory,
 };
-use eutactic_core::BuildBudget;
+use eutactic_core::{BuildBudget, DfmBuildMode, DfmConfig, TooltipKind, run_atomic_dfm};
 use eutactic_phys::{
     FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential, StericCalibrationConfig,
     calibrate_steric_cell, compute_mate_pmf, export_extxyz, export_lammps_deck,
@@ -29,6 +29,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "build" | "drc" => run_build_or_drc(&args[1..]),
+        "dfm" => run_dfm_cli(&args[1..]),
         "relax" => run_relax(&args[1..]),
         "pmf" => run_pmf(&args[1..]),
         "calibrate-steric" => run_calibrate_steric(&args[1..]),
@@ -54,6 +55,9 @@ fn print_usage() {
     println!("  list-presets");
     println!("  build         --preset <slug> [--json]");
     println!("  drc           --preset <slug> [--json]");
+    println!(
+        "  dfm           --preset <slug> [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
+    );
     println!("  relax              --preset <slug> [--steps <n>] [--json]");
     println!("  pmf                --preset <slug> [--samples <n>] [--relax-steps <n>] [--json]");
     println!(
@@ -135,6 +139,80 @@ fn run_build_or_drc(args: &[String]) -> ExitCode {
     }
 
     if out.drc.is_clean() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn run_dfm_cli(args: &[String]) -> ExitCode {
+    let params = match parse_preset(args) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let tooltip_slug = flag_value(args, "--tooltip").unwrap_or("dcb6ge");
+    let Some(tooltip) = TooltipKind::from_cli_slug(tooltip_slug) else {
+        eprintln!("Unknown tooltip '{tooltip_slug}'. Use dcb6ge, h-abstraction, or h-donation.");
+        return ExitCode::from(2);
+    };
+    let mode_slug = flag_value(args, "--mode").unwrap_or("final");
+    let Some(mode) = DfmBuildMode::from_cli_slug(mode_slug) else {
+        eprintln!("Unknown mode '{mode_slug}'. Use final or layer-z.");
+        return ExitCode::from(2);
+    };
+
+    let out = match build_preset(&params, &BuildBudget::default()) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let cfg = DfmConfig {
+        tooltip,
+        mode,
+        ..DfmConfig::default()
+    };
+    let report = run_atomic_dfm(&out.assembly, &cfg);
+
+    if has_flag(args, "--json") {
+        let payload = serde_json::json!({
+            "name": out.assembly.name,
+            "atoms": out.assembly.atoms.len(),
+            "tooltip": report.tooltip.display_name(),
+            "mode": report.mode.display_name(),
+            "surface_atoms": report.surface_atom_count,
+            "clear": report.clear_count,
+            "tight": report.tight_count,
+            "blocked": report.blocked_count,
+            "manufacturability_pct": report.manufacturability_pct,
+            "clear_pct": report.clear_pct,
+            "findings": report.findings,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!("Assembly:  {}", out.assembly.name);
+        println!("Tooltip:   {}", report.tooltip.display_name());
+        println!("Mode:      {}", report.mode.display_name());
+        println!(
+            "Reachable: {:.1}% ({} clear · {} tight · {} blocked of {} surface sites)",
+            report.manufacturability_pct,
+            report.clear_count,
+            report.tight_count,
+            report.blocked_count,
+            report.surface_atom_count
+        );
+        for f in report.findings.iter().take(8) {
+            println!("  [{}] {}", f.status.display_name(), f.summary);
+        }
+    }
+
+    if report.is_manufacturable() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)

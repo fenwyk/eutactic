@@ -4,7 +4,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{BuildOutput, PresetKind, PresetParams, build_preset};
-use eutactic_core::{Assembly, BuildBudget, DrcConfig, DrcReport, PassivationStats, run_drc};
+use eutactic_core::{
+    Assembly, BuildBudget, DfmConfig, DfmReport, DrcConfig, DrcReport, PassivationStats, run_drc,
+};
 use eutactic_phys::{
     EnergyBreakdown, FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential,
     PmfCurve, Trajectory, evaluate_forces,
@@ -13,7 +15,9 @@ use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{NumberInputState, SelectState, ToastHost};
 use web_time::Instant;
 
-use crate::renderer::{AtomicRenderer, RenderStyle, ViewportLens, ViewportSettings};
+use crate::renderer::{
+    AtomicRenderer, RenderStyle, SceneDiagnostics, ViewportLens, ViewportSettings,
+};
 use crate::worker::{BuildWorker, WorkerPayload};
 
 /// Display unit for lengths in inspector and status bar.
@@ -95,6 +99,10 @@ pub struct WorkbenchState {
     pub assembly: Assembly,
     /// Latest Atomic DRC report for `assembly` at its active mate pose.
     pub drc: DrcReport,
+    /// Active Atomic DFM tooltip/build-mode configuration.
+    pub dfm_config: DfmConfig,
+    /// Latest Atomic DFM 5-axis tooltip reachability report, if run.
+    pub dfm: Option<DfmReport>,
     /// Passivation summary from the last build.
     pub passivation: PassivationStats,
     /// Per-atom strain energy (`eV/atom`) from the latest force evaluation or FIRE relaxation.
@@ -191,6 +199,8 @@ impl WorkbenchState {
             params,
             assembly: initial.assembly,
             drc: initial.drc,
+            dfm_config: DfmConfig::default(),
+            dfm: None,
             passivation: initial.passivation,
             per_atom_strain_ev: strain,
             per_atom_force_mag: fmag,
@@ -242,6 +252,7 @@ impl WorkbenchState {
         self.pending_refit = self.pending_refit || refit;
         self.build_error = None;
         self.is_relaxed = false;
+        self.dfm = None;
         self.pmf_curve = None;
         self.trajectory = None;
         self.traj_frame = 0;
@@ -285,6 +296,13 @@ impl WorkbenchState {
         self.worker.submit_pmf(self.assembly.clone(), 0, samples);
     }
 
+    /// Submits a background 5-axis Atomic DFM tooltip accessibility audit.
+    pub fn request_dfm(&mut self) {
+        self.build_error = None;
+        self.worker
+            .submit_dfm(self.assembly.clone(), self.dfm_config);
+    }
+
     /// Polls the background worker and renders one impostor frame if the renderer is initialized.
     pub fn tick_and_render(&mut self) -> (Option<wgpu::CommandBuffer>, bool) {
         let mut state_changed = false;
@@ -298,6 +316,7 @@ impl WorkbenchState {
                 }) => {
                     self.assembly = output.assembly;
                     self.drc = output.drc;
+                    self.dfm = None;
                     self.passivation = output.passivation;
                     self.per_atom_strain_ev = initial_strain_ev;
                     self.per_atom_force_mag = initial_force_mag;
@@ -363,6 +382,18 @@ impl WorkbenchState {
                     self.pmf_curve = curve;
                     state_changed = true;
                 }
+                Ok(WorkerPayload::Dfm(report)) => {
+                    self.pending_toast = Some((
+                        report.blocked_count > 0,
+                        format!(
+                            "Atomic DFM ({:.0} ms) · {:.1}% reachable ({} blocked)",
+                            res.elapsed_ms, report.manufacturability_pct, report.blocked_count
+                        ),
+                    ));
+                    self.dfm = Some(report);
+                    self.gpu_dirty = true;
+                    state_changed = true;
+                }
                 Err(err) => {
                     if !matches!(err, eutactic_core::MaterializeError::Cancelled) {
                         let msg = err.to_string();
@@ -396,9 +427,12 @@ impl WorkbenchState {
             if self.gpu_dirty {
                 r.upload_assembly(
                     &self.assembly,
-                    &self.drc,
-                    &self.per_atom_strain_ev,
-                    &self.per_atom_force_mag,
+                    SceneDiagnostics {
+                        drc: &self.drc,
+                        dfm: self.dfm.as_ref(),
+                        per_atom_strain: &self.per_atom_strain_ev,
+                        per_atom_force: &self.per_atom_force_mag,
+                    },
                     self.view,
                     self.pending_refit,
                 );
@@ -435,6 +469,10 @@ pub struct WorkbenchUi {
     pub style_select: SelectState,
     /// Toolbar visualization lens dropdown state.
     pub lens_select: SelectState,
+    /// Atomic DFM drawer tooltip dropdown state.
+    pub dfm_tooltip_select: SelectState,
+    /// Atomic DFM drawer build mode dropdown state.
+    pub dfm_mode_select: SelectState,
     /// Export modal potential dropdown state.
     pub export_pot_select: SelectState,
     /// Export modal temperature input state.
@@ -507,6 +545,8 @@ impl WorkbenchUi {
             preset_select: SelectState::new(Some(0)),
             style_select: SelectState::new(Some(0)),
             lens_select: SelectState::new(Some(0)),
+            dfm_tooltip_select: SelectState::new(Some(0)),
+            dfm_mode_select: SelectState::new(Some(0)),
             export_pot_select: SelectState::new(Some(draft.potential_idx)),
             export_temp_input: NumberInputState::new(draft.temperature_k),
             export_steps_input: NumberInputState::new(draft.steps),
@@ -704,6 +744,9 @@ impl WorkbenchUi {
     pub fn select_lens(&self, idx: usize, state: &Rc<RefCell<WorkbenchState>>) {
         let mut st = state.borrow_mut();
         st.view.lens = ViewportLens::from_index(idx);
+        if st.view.lens == ViewportLens::AtomicDfm && st.dfm.is_none() && !st.worker.is_busy() {
+            st.request_dfm();
+        }
         st.gpu_dirty = true;
         drop(st);
         self.bump_scene();

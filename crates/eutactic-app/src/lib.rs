@@ -1,6 +1,7 @@
 //! Interactive 3D atomic CAD workbench for `eutactic`, built on `lumina-ui` + `wgpu 31`.
 
 pub mod camera;
+pub mod dfm_panel;
 pub mod drc_panel;
 pub mod export_dialog;
 pub mod icons;

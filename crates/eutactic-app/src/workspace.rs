@@ -53,6 +53,7 @@ const LENS_LABELS: &[&str] = &[
     ViewportLens::AtomicDrc.display_name(),
     ViewportLens::StrainEnergy.display_name(),
     ViewportLens::ResidualForce.display_name(),
+    ViewportLens::AtomicDfm.display_name(),
 ];
 
 /// Builds the full workbench shell. Kept pure so headless layout tests verify the exact
@@ -775,6 +776,40 @@ mod headless_tests {
         assert!(
             col0.width >= 20.0 && col0.height >= 60.0,
             "traj bar collapsed: {col0:?}"
+        );
+    }
+
+    #[test]
+    fn atomic_dfm_tab_lays_out_populated_report_cleanly() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let report = eutactic_core::run_atomic_dfm(
+            &state.borrow().assembly,
+            &eutactic_core::DfmConfig::default(),
+        );
+        state.borrow_mut().dfm = Some(report);
+
+        let ui = WorkbenchUi::new();
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(3);
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("dfm view tree");
+        tree.compute_layout(1360.0, 840.0).expect("dfm layout");
+
+        let row0 = tree
+            .find_view_by_key("dfm-row-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("dfm hotspot row 0 must have layout");
+        assert!(
+            row0.width >= 300.0 && row0.height >= 16.0,
+            "dfm hotspot row collapsed: {row0:?}"
         );
     }
 }

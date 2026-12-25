@@ -2,6 +2,7 @@
 //! kinematic subassemblies, and Atomic DRC for `eutactic`.
 
 pub mod assembly;
+pub mod dfm;
 pub mod drc;
 pub mod element;
 pub mod lattice;
@@ -10,6 +11,10 @@ pub mod spatial;
 pub mod volume;
 
 pub use assembly::{Assembly, KinematicMate, PartMeta};
+pub use dfm::{
+    DfmBuildMode, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus, TooltipEnvelope, TooltipKind,
+    run_atomic_dfm,
+};
 pub use drc::{DrcConfig, DrcFinding, DrcReport, DrcRule, DrcSeverity, run_drc};
 pub use element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond, MAX_ATOM_INDEX};
 pub use lattice::{

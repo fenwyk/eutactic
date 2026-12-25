@@ -88,16 +88,14 @@ See [M1_SPEC.md](M1_SPEC.md) for the complete specification.
 
 ---
 
-## M5 *(Stretch)* — Reactive MLIP Tool-Tip Coupling & Atomic DFM
+## M5 *(Stretch)* — Atomic DFM & Multiscale Reactive Sub-Box Coupling
 
 **Problem solved:** Bridges non-reactive mechanical kinematics (`eutactic` + bonded MD) with actual covalent bond-making/bond-breaking chemistry (diamond mechanosynthesis) and manufacturability checks.
 
-1. **Multiscale Reactive Sub-Box Bridge:**
-   - Extract a ~500–2,000 atom active sub-box (end-effector tool tip, e.g., `DCB6Ge` C₂ dimer tip or H-abstraction radical tip + target diamond workpiece patch).
-   - Couple the sub-box boundary to harmonic springs calibrated from the M4 arm's measured 6×6 stiffness tensor.
-   - Drive the reactive sub-box via a local **ML interatomic potential** server (e.g., MACE / ORB / UMA running on local GPU) or `LAMMPS ReaxFF`, streaming live bond formation/breaking back into `eutactic-app`.
-2. **Atomic DFM (5-Axis Toolpath Accessibility Check):**
-   - Given a target passivated structure and a library of mechanosynthetic tool-tip envelopes, verify whether a collision-free layer-by-layer deposition/abstraction sequence can physically reach every surface site without colliding with already-built geometry.
+1. **M5a — Atomic DFM (5-Axis Toolpath Accessibility Check) *(Complete)*:**
+   - Given a target passivated structure and a library of mechanosynthetic tooltip envelopes (`DCB6Ge` dimer tip, `H-Abstraction` radical tip, `H-Donation` passivation tip), verifies whether collision-free 5-axis approach trajectories can reach every exposed surface site in **Final-State** or **Layer-by-Layer (`+Z`)** additive growth modes (`eutactic-core::dfm`, `eutactic dfm` CLI, and `Atomic DFM (Reach)` 3D lens + drawer tab).
+2. **M5b — Multiscale Reactive Sub-Box Bridge *(Next)*:**
+   - Extract a ~300–1,500 atom active sub-box (end-effector tool tip + target diamond workpiece patch), cap boundary bonds with H and harmonic springs calibrated from the M4 arm's measured `6×6` stiffness tensor, and drive reactive bond-making/breaking via local LAMMPS `AIREBO`/`ReaxFF` or a pluggable localhost MLIP HTTP/JSON server (MACE / ORB / UMA), with dynamic per-frame bond inference in the Trajectory viewer.
 
 ---
 
