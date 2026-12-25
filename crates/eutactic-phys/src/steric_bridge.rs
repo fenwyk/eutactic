@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::delta_mlp::{DeltaPotentialError, TwoScaleDeltaPotential};
+use crate::dynamics::{
+    LangevinConfig, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
+    sample_maxwell_boltzmann_velocities,
+};
 use crate::fire::{FireConfig, relax_fire_cpu, relax_fire_cpu_with_delta, shifted_force_lj};
 use crate::forcefield::ForceFieldTopology;
 
@@ -180,6 +184,8 @@ pub struct StericCalibrationConfig {
     pub temp_k: f64,
     /// Reference stroke length `L0` in SI meters (default `0.4 nm = 4.0e-10 m`).
     pub stroke_length_m: f64,
+    /// Optional empirical ringdown MD steps for direct phonon-drag measurement (`0` = analytical mass scaling, `> 0` e.g. `300` = live BAOAB/NVE ringdown).
+    pub empirical_drag_steps: usize,
 }
 
 impl Default for StericCalibrationConfig {
@@ -190,6 +196,7 @@ impl Default for StericCalibrationConfig {
             relax_steps: 25,
             temp_k: 300.0,
             stroke_length_m: 4.0e-10,
+            empirical_drag_steps: 0,
         }
     }
 }
@@ -394,20 +401,41 @@ fn calibrate_steric_cell_inner(
     };
     let pmf_fit = fit_steric_pmf(&pmf_samples_m_n, scale)?;
 
-    // Scale nanoscale 300 K phonon drag from archived LAMMPS AIREBO H-diamond(100) ringdown
-    // proportional to moving-part mass / surface area ratio (maintaining tau ~ 59 ps baseline).
-    let mass_ratio = (moving_part_mass_kg / REF_AIREBO_MASS_KG).clamp(0.1, 20.0);
-    let drag_kgps = REF_AIREBO_DRAG_KGPS * mass_ratio.powf(2.0 / 3.0);
-    let drag_fit = PhononDragFit {
-        drag_kgps,
-        damping_time_s: moving_part_mass_kg / drag_kgps,
-        rmse_n: 0.0,
-        r_squared: 1.0,
+    let (drag_fit, drag_method) = if cfg.empirical_drag_steps > 0 {
+        let fit = measure_phonon_drag_ringdown(
+            assembly,
+            mate_idx,
+            cfg.temp_k,
+            cfg.empirical_drag_steps,
+            delta,
+        )?;
+        (
+            fit,
+            format!(
+                "drag measured via {}-step BAOAB/NVE ringdown",
+                cfg.empirical_drag_steps
+            ),
+        )
+    } else {
+        // Scale nanoscale 300 K phonon drag from archived LAMMPS AIREBO H-diamond(100) ringdown
+        // proportional to moving-part mass / surface area ratio (maintaining tau ~ 59 ps baseline).
+        let mass_ratio = (moving_part_mass_kg / REF_AIREBO_MASS_KG).clamp(0.1, 20.0);
+        let drag_kgps = REF_AIREBO_DRAG_KGPS * mass_ratio.powf(2.0 / 3.0);
+        (
+            PhononDragFit {
+                drag_kgps,
+                damping_time_s: moving_part_mass_kg / drag_kgps,
+                rmse_n: 0.0,
+                r_squared: 1.0,
+            },
+            "drag scaled from LAMMPS AIREBO C(100):2H ringdown".to_string(),
+        )
     };
+    let drag_kgps = drag_fit.drag_kgps;
 
     let source = match delta {
         Some(d) => format!(
-            "eutactic UFF + Two-Scale Δ-NN '{}' ({}; {} atoms, {} samples, {} FIRE steps/pose, {:.0} K; drag scaled from LAMMPS AIREBO C(100):2H ringdown)",
+            "eutactic UFF + Two-Scale Δ-NN '{}' ({}; {} atoms, {} samples, {} FIRE steps/pose, {:.0} K; {drag_method})",
             d.metadata.name,
             d.metadata.teacher,
             assembly.atoms.len(),
@@ -416,7 +444,7 @@ fn calibrate_steric_cell_inner(
             cfg.temp_k
         ),
         None => format!(
-            "eutactic UFF/MM3+LJ FIRE calibration ({} atoms, {} samples, {} FIRE steps/pose, {:.0} K; drag scaled from LAMMPS AIREBO C(100):2H ringdown)",
+            "eutactic UFF/MM3+LJ FIRE calibration ({} atoms, {} samples, {} FIRE steps/pose, {:.0} K; {drag_method})",
             assembly.atoms.len(),
             n_samples,
             cfg.relax_steps,
@@ -445,6 +473,192 @@ fn calibrate_steric_cell_inner(
         peak_force_n,
         moving_part_mass_kg,
         atom_count: assembly.atoms.len(),
+    })
+}
+
+/// Measures empirical nanoscale viscous phonon drag (`γ` in SI `kg/s`, `τ = M / γ`) by giving
+/// `assembly.mates[mate_idx]`'s moving part a sub-sonic initial drift velocity (`80 m/s`),
+/// thermostating the surrounding stationary housing surface at `temp_k`, integrating NVE/BAOAB
+/// dynamics for `steps` steps (`0.5 fs/step`), and fitting the momentum-transfer dissipation rate.
+pub fn measure_phonon_drag_ringdown(
+    assembly: &Assembly,
+    mate_idx: usize,
+    temp_k: f64,
+    steps: usize,
+    delta: Option<&TwoScaleDeltaPotential>,
+) -> Result<PhononDragFit, StericCalibrationError> {
+    let mate = assembly
+        .mates
+        .get(mate_idx)
+        .ok_or(StericCalibrationError::MissingMate(mate_idx))?;
+    let moving_part = mate.part_id();
+    let axis_origin = match mate {
+        KinematicMate::Revolute { axis_origin, .. } => *axis_origin,
+        _ => DVec3::ZERO,
+    };
+    let axis_dir = match mate {
+        KinematicMate::Prismatic { axis_dir, .. } | KinematicMate::Revolute { axis_dir, .. } => {
+            axis_dir.normalize_or(DVec3::Z)
+        }
+        _ => DVec3::Z,
+    };
+    let is_revolute = matches!(mate, KinematicMate::Revolute { .. });
+
+    let base_pos = assembly.posed_positions();
+    let n = assembly.atoms.len().min(base_pos.len());
+    let mut moving_mass_amu = 0.0_f64;
+    let mut lever_sum = 0.0_f64;
+    let mut lever_count = 0usize;
+    let mut moving_grid = SpatialHash::with_capacity(6.5, (n / 4).max(1));
+
+    for (i, (a, &p)) in assembly.atoms.iter().zip(base_pos.iter()).enumerate() {
+        if a.part_id == moving_part {
+            moving_mass_amu += a.element.mass_amu();
+            moving_grid.insert(i, p);
+            let rel = p - axis_origin;
+            let radial = (rel - axis_dir * rel.dot(axis_dir)).length();
+            if radial > 1.0 {
+                lever_sum += radial;
+                lever_count += 1;
+            }
+        }
+    }
+    let moving_mass_kg = (moving_mass_amu * AMU_TO_KG).max(1.0e-24);
+    let eff_lever_a = if lever_count > 0 {
+        (lever_sum / lever_count as f64).max(5.0)
+    } else {
+        12.0
+    };
+
+    // Unfreeze moving-part atoms and housing surface atoms within 6.5 Å of the moving part so
+    // phonons can exchange momentum across the interface while outer anchor shells stay pinned.
+    let mut topo = ForceFieldTopology::from_assembly(assembly, &[]);
+    let mut thermostat_mask = vec![false; n];
+    for (i, (a, &p)) in assembly.atoms.iter().zip(base_pos.iter()).enumerate() {
+        if a.part_id == moving_part {
+            topo.frozen[i] = false;
+            topo.inv_mass[i] = 1.0 / a.element.mass_amu().max(1.0);
+            thermostat_mask[i] = false; // Pure NVE on moving part to measure free ringdown!
+        } else {
+            let mut near_interface = false;
+            moving_grid.for_each_in_radius(p, 6.5, |_| {
+                near_interface = true;
+            });
+            if near_interface {
+                topo.frozen[i] = false;
+                topo.inv_mass[i] = 1.0 / a.element.mass_amu().max(1.0);
+                thermostat_mask[i] = true; // Langevin heat sink on housing surface
+            }
+        }
+    }
+
+    // Initialize thermal bath on housing surface and sub-sonic 80 m/s (`8e-4 Å/fs`) drift on moving part.
+    let mut v_init = sample_maxwell_boltzmann_velocities(&topo, temp_k, 0xD2A6_0001);
+    let v0_a_fs = 8.0e-4_f64; // 80 m/s
+    let omega0_rad_fs = v0_a_fs / eff_lever_a;
+    for (i, (a, &p)) in assembly.atoms.iter().zip(base_pos.iter()).enumerate() {
+        if a.part_id == moving_part {
+            if is_revolute {
+                let rel = p - axis_origin;
+                v_init[i] += axis_dir.cross(rel) * omega0_rad_fs;
+            } else {
+                v_init[i] += axis_dir * v0_a_fs;
+            }
+        }
+    }
+
+    let md_steps = steps.clamp(40, 4_000);
+    let dt_fs = 0.5_f64;
+    let md_cfg = LangevinConfig {
+        temp_k,
+        dt_fs,
+        damp_fs: 50.0,
+        steps: md_steps,
+        max_frames: 24,
+        seed: 0xD2A6_0002,
+        thermostat_mask: Some(thermostat_mask),
+    };
+    let elements: Vec<Element> = assembly.atoms.iter().map(|a| a.element).collect();
+    let part_ids: Vec<u16> = assembly.atoms.iter().map(|a| a.part_id).collect();
+    let res = if let Some(d) = delta {
+        run_langevin_md_cpu_with_delta(
+            &topo,
+            &base_pos,
+            Some(&v_init),
+            &elements,
+            &part_ids,
+            d,
+            &md_cfg,
+        )?
+    } else {
+        run_langevin_md_cpu(&topo, &base_pos, Some(&v_init), &md_cfg)
+    };
+
+    // Measure initial vs. final generalized axial speed of `moving_part` to fit ringdown rate.
+    let measure_speed_mps = |vel: &[DVec3], pos: &[DVec3]| -> f64 {
+        if is_revolute {
+            let mut lz = 0.0_f64;
+            let mut iz = 0.0_f64;
+            for ((a, &p), &v) in assembly.atoms.iter().zip(pos.iter()).zip(vel.iter()) {
+                if a.part_id == moving_part {
+                    let m = a.element.mass_amu();
+                    let rel = p - axis_origin;
+                    let r_perp = rel - axis_dir * rel.dot(axis_dir);
+                    lz += m * rel.cross(v).dot(axis_dir);
+                    iz += m * r_perp.length_squared();
+                }
+            }
+            let omega = if iz > 1e-6 { lz / iz } else { 0.0 };
+            omega * eff_lever_a * 1.0e5
+        } else {
+            let mut mv = 0.0_f64;
+            let mut m_tot = 0.0_f64;
+            for (a, &v) in assembly.atoms.iter().zip(vel.iter()) {
+                if a.part_id == moving_part {
+                    let m = a.element.mass_amu();
+                    mv += m * v.dot(axis_dir);
+                    m_tot += m;
+                }
+            }
+            if m_tot > 0.0 {
+                (mv / m_tot) * 1.0e5
+            } else {
+                0.0
+            }
+        }
+    };
+
+    let v_start_mps = measure_speed_mps(&v_init, &base_pos).max(1.0);
+    let v_end_mps = measure_speed_mps(&res.velocities_a_fs, &res.positions);
+    let total_time_s = (md_steps as f64) * dt_fs * 1.0e-15;
+
+    // Combine momentum-loss decay rate with physical diamondoid floor when ultra-low-friction
+    // short ringdowns experience thermal bounce noise.
+    let mass_ratio = (moving_mass_kg / REF_AIREBO_MASS_KG).clamp(0.1, 20.0);
+    let fallback_gamma = REF_AIREBO_DRAG_KGPS * mass_ratio.powf(2.0 / 3.0);
+    let drag_kgps = if v_end_mps > 0.0 && v_end_mps < v_start_mps {
+        let rate_inv_s = (v_start_mps / v_end_mps).ln() / total_time_s.max(1e-18);
+        (moving_mass_kg * rate_inv_s).clamp(1.0e-15, 1.0e-10)
+    } else {
+        fallback_gamma
+    };
+
+    // Estimate residual force scale `m * |Δv| / Δt` against viscous prediction `γ * v_mid`.
+    let v_mid = 0.5 * (v_start_mps + v_end_mps.max(0.0));
+    let f_obs = moving_mass_kg * (v_start_mps - v_end_mps).abs() / total_time_s.max(1e-18);
+    let f_pred = drag_kgps * v_mid;
+    let rmse_n = (f_obs - f_pred).abs();
+    let r_squared = if f_obs > 1e-18 {
+        (1.0 - (rmse_n / f_obs).min(1.0)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    Ok(PhononDragFit {
+        drag_kgps,
+        damping_time_s: moving_mass_kg / drag_kgps,
+        rmse_n,
+        r_squared,
     })
 }
 

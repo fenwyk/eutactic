@@ -2,6 +2,7 @@
 //! `steric-sim` PDK calibration bridge, trajectory/RMSD analysis, and LAMMPS / Extended XYZ bridges.
 
 pub mod delta_mlp;
+pub mod dynamics;
 pub mod extxyz;
 pub mod fire;
 pub mod forcefield;
@@ -12,6 +13,7 @@ pub mod mlip_client;
 pub mod reactive;
 pub mod steric_bridge;
 pub mod stewart_ik;
+pub mod stiffness;
 pub mod trajectory;
 
 pub use delta_mlp::{
@@ -19,6 +21,11 @@ pub use delta_mlp::{
     DeltaEvaluation, DeltaPotentialError, DeltaPotentialMetadata, InterPartPairPotential,
     NeighborScope, SpeciesMlp, TwoScaleDeltaEvaluation, TwoScaleDeltaPotential,
     evaluate_forces_with_delta, evaluate_forces_with_two_scale_delta,
+};
+pub use dynamics::{
+    ACCEL_CONV_A_FS2, BOLTZMANN_EV_PER_K, KE_CONV_EV, LangevinConfig, LangevinResult, MdStepSample,
+    kinetic_energy_and_temp, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
+    run_langevin_md_generic, sample_maxwell_boltzmann_velocities,
 };
 
 pub use extxyz::export_extxyz;
@@ -54,11 +61,15 @@ pub use steric_bridge::{
     AMU_TO_KG, EV_PER_ANGSTROM_TO_NEWTON, MacroFrictionFit, PhononDragFit,
     StericCalibratedMaterial, StericCalibrationConfig, StericCalibrationError,
     StericCalibrationReport, StericPmfFit, StericRegime, StericUnitScale, calibrate_steric_cell,
-    calibrate_steric_cell_with_delta, fit_steric_pmf,
+    calibrate_steric_cell_with_delta, fit_steric_pmf, measure_phonon_drag_ringdown,
 };
 pub use stewart_ik::{
     BOLTZMANN_J_PER_K, StewartGeometry, StewartMechanicsReport, StewartPose, StrutIkSolution,
     solve_stewart_mechanics,
+};
+pub use stiffness::{
+    PartStiffnessReport, StiffnessProbeConfig, StiffnessProbeError, compute_part_stiffness_6x6,
+    compute_part_stiffness_6x6_with_delta,
 };
 pub use trajectory::{
     Trajectory, TrajectoryError, TrajectoryFrame, TrajectorySummary, parse_extxyz_trajectory,

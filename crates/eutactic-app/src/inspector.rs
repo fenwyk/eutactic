@@ -52,6 +52,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             energy,
             is_relaxed,
             force_model_info,
+            stiffness_info,
+            is_busy,
         ) = {
             let st = state.borrow();
             let mate = st.assembly.mates.first().and_then(|m| {
@@ -116,6 +118,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     fm_meta,
                     st.force_model_notice.clone(),
                 ),
+                st.stiffness_report.clone(),
+                st.worker.is_busy(),
             )
         };
 
@@ -1195,6 +1199,77 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             "Max force |F|",
             format!("{:.3} eV/Å", energy.max_force_ev_a),
         ));
+
+        // Section 4b: General 6×6 Stiffness & 300 K Thermal Jitter Probe
+        sections.push(divider().build());
+        {
+            let mut st_rows: Vec<View> = vec![
+                hstack([
+                    section_heading("STIFFNESS & JITTER"),
+                    spacer().build(),
+                    button(if is_busy {
+                        "Probing…"
+                    } else {
+                        "Measure 6×6"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::GAUGE)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        state.borrow_mut().request_stiffness_probe();
+                        ui.bump_scene();
+                    }))
+                    .build(),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            ];
+            if let Some(ref rep) = stiffness_info {
+                st_rows.push(kv_row(
+                    "Probed part",
+                    format!("{} ({}/6 DOFs)", rep.part_name, rep.constrained_dof_count),
+                ));
+                st_rows.push(kv_row(
+                    "K_xyz",
+                    format!(
+                        "{:.1} / {:.1} / {:.1} N/m",
+                        rep.translational_stiffness_npm[0],
+                        rep.translational_stiffness_npm[1],
+                        rep.translational_stiffness_npm[2]
+                    ),
+                ));
+                st_rows.push(kv_row(
+                    "K_rot",
+                    format!(
+                        "{:.1} / {:.1} / {:.1} nN·nm",
+                        rep.rotational_stiffness_nm_per_rad[0] * 1.0e18,
+                        rep.rotational_stiffness_nm_per_rad[1] * 1.0e18,
+                        rep.rotational_stiffness_nm_per_rad[2] * 1.0e18
+                    ),
+                ));
+                st_rows.push(kv_row(
+                    "300 K 3D jitter",
+                    format!("{:.2} pm", rep.rms_jitter_3d_nm * 1_000.0),
+                ));
+            } else {
+                st_rows.push(
+                    label("Probe any part's 6×6 tangent stiffness tensor and 300 K equipartition jitter.")
+                        .caption()
+                        .secondary()
+                        .build(),
+                );
+            }
+            sections.push(
+                vstack(st_rows)
+                    .gap(Space::Xs)
+                    .align(AlignItems::Stretch)
+                    .build()
+                    .fill_width()
+                    .key("stiffness-probe-section"),
+            );
+        }
 
         // Section 5: Selected Atom Readout
         sections.push(divider().build());

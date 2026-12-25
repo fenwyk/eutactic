@@ -16,9 +16,10 @@ use eutactic_core::{
     infer_dynamic_bonds, run_drc,
 };
 use eutactic_phys::{
-    BoundarySpringCalibration, EnergyBreakdown, FireConfig, ForceFieldTopology,
-    LammpsExportOptions, LammpsPotential, PmfCurve, ReactiveBackendKind, ReactiveRunReport,
-    Trajectory, TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
+    BoundarySpringCalibration, EnergyBreakdown, FireConfig, ForceFieldTopology, GpuFireSolver,
+    LammpsExportOptions, LammpsPotential, LangevinConfig, PartStiffnessReport, PmfCurve,
+    ReactiveBackendKind, ReactiveRunReport, StiffnessProbeConfig, Trajectory,
+    TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
 };
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{NumberInputState, SelectState, TextFieldState, ToastHost};
@@ -207,6 +208,14 @@ pub struct WorkbenchState {
     pub custom_delta_label: Option<String>,
     /// Plain-language notice when the selected Δ-potential fell back to UFF for unsupported elements.
     pub force_model_notice: Option<String>,
+    /// Latest empirically measured `6×6` part stiffness & 300 K thermal jitter report.
+    pub stiffness_report: Option<PartStiffnessReport>,
+    /// Mean kinetic temperature from the latest 300 K Langevin MD run (Kelvin).
+    pub last_md_temp_k: Option<f64>,
+    /// Flag requesting the UI thread to open the Trajectory drawer tab after 300 K MD finishes.
+    pub pending_open_traj_tab: bool,
+    /// Shared-device `wgpu 31` compute solver (`fire_compute.wgsl` + `delta_compute.wgsl`).
+    pub gpu_solver: Option<Arc<GpuFireSolver>>,
     /// Whether the active assembly has been relaxed via FIRE since its last build.
     pub is_relaxed: bool,
     /// Latest computed kinematic PMF sweep curve, if any.
@@ -326,6 +335,10 @@ impl WorkbenchState {
             custom_delta: None,
             custom_delta_label: None,
             force_model_notice: None,
+            stiffness_report: None,
+            last_md_temp_k: None,
+            pending_open_traj_tab: false,
+            gpu_solver: None,
             is_relaxed: false,
             pmf_curve: None,
             trajectory: None,
@@ -489,6 +502,8 @@ impl WorkbenchState {
         self.frame_dynamic_bonds.clear();
         self.frame_bond_diff = None;
         self.pmf_curve = None;
+        self.stiffness_report = None;
+        self.last_md_temp_k = None;
         self.trajectory = None;
         self.traj_frame = 0;
         self.traj_playing = false;
@@ -618,8 +633,43 @@ impl WorkbenchState {
     pub fn request_relax(&mut self) {
         self.build_error = None;
         let delta = self.selected_delta();
+        let gpu = self.gpu_solver.clone();
         self.worker
-            .submit_relax(self.assembly.clone(), FireConfig::default(), delta);
+            .submit_relax(self.assembly.clone(), FireConfig::default(), delta, gpu);
+    }
+
+    /// Submits a background 300 K BAOAB Langevin thermal dynamics simulation on the current assembly.
+    pub fn request_thermal_md(&mut self) {
+        self.build_error = None;
+        let delta = self.selected_delta();
+        let gpu = self.gpu_solver.clone();
+        let cfg = LangevinConfig {
+            temp_k: 300.0,
+            dt_fs: 0.5,
+            damp_fs: 80.0,
+            steps: 240,
+            max_frames: 36,
+            ..LangevinConfig::default()
+        };
+        self.worker
+            .submit_thermal_md(self.assembly.clone(), cfg, delta, gpu);
+    }
+
+    /// Submits a background numerical `6×6` Cartesian stiffness & 300 K jitter probe on the active part.
+    pub fn request_stiffness_probe(&mut self) {
+        self.build_error = None;
+        let target_part = self
+            .selected_part
+            .or_else(|| self.assembly.mates.first().map(|m| m.part_id()))
+            .or_else(|| self.assembly.parts.last().map(|p| p.id))
+            .unwrap_or(0);
+        let delta = self.selected_delta();
+        let cfg = StiffnessProbeConfig {
+            relax_steps: 20,
+            ..StiffnessProbeConfig::default()
+        };
+        self.worker
+            .submit_stiffness_probe(self.assembly.clone(), target_part, cfg, delta);
     }
 
     /// Submits a background kinematic PMF sweep along the primary movable mate.
@@ -674,6 +724,7 @@ impl WorkbenchState {
                     drc,
                     trajectory,
                     model_label,
+                    used_gpu,
                     force_model_notice,
                 }) => {
                     for (atom, p) in self.assembly.atoms.iter_mut().zip(result.positions.iter()) {
@@ -683,6 +734,7 @@ impl WorkbenchState {
                         mate.set_scalar(0.0);
                     }
                     let delta = result.final_energy.total_ev - result.initial_energy.total_ev;
+                    let accel = if used_gpu { "GPU" } else { "CPU" };
                     self.drc = drc;
                     self.per_atom_strain_ev = result.per_atom_strain_ev;
                     self.per_atom_force_mag = result.per_atom_force_mag;
@@ -697,7 +749,7 @@ impl WorkbenchState {
                     self.pending_toast = Some((
                         false,
                         format!(
-                            "FIRE [{model_label}] ({} steps, {:.0} ms) · ΔE = {:.1} eV · max |F| = {:.2} eV/Å",
+                            "FIRE [{accel} · {model_label}] ({} steps, {:.0} ms) · ΔE = {:.1} eV · max |F| = {:.2} eV/Å",
                             result.steps_taken,
                             res.elapsed_ms,
                             delta,
@@ -705,6 +757,57 @@ impl WorkbenchState {
                         ),
                     ));
                     self.gpu_dirty = true;
+                    state_changed = true;
+                }
+                Ok(WorkerPayload::ThermalMd {
+                    result,
+                    model_label,
+                    used_gpu,
+                    force_model_notice,
+                }) => {
+                    let accel = if used_gpu { "GPU" } else { "CPU" };
+                    let mean_t = result.mean_temperature_k;
+                    let max_jit_pm = result.max_atom_jitter_angstrom * 100.0;
+                    let n_steps = result.steps_taken;
+                    self.force_model_notice = force_model_notice;
+                    self.last_md_temp_k = Some(mean_t);
+                    self.trajectory = Some(result.trajectory);
+                    self.dynamic_bonds_enabled = false;
+                    self.ref_dynamic_bonds.clear();
+                    self.frame_dynamic_bonds.clear();
+                    self.frame_bond_diff = None;
+                    self.traj_frame = 0;
+                    self.traj_playing = true;
+                    self.pending_open_traj_tab = true;
+                    self.apply_trajectory_frame(0);
+                    self.last_build_ms = res.elapsed_ms;
+                    self.pending_toast = Some((
+                        false,
+                        format!(
+                            "300 K MD [{accel} · {model_label}] ({n_steps} steps, {:.0} ms) · mean {mean_t:.0} K · max jitter {max_jit_pm:.1} pm",
+                            res.elapsed_ms
+                        ),
+                    ));
+                    self.gpu_dirty = true;
+                    state_changed = true;
+                }
+                Ok(WorkerPayload::StiffnessMeasured {
+                    report,
+                    force_model_notice,
+                }) => {
+                    let part_name = report.part_name.clone();
+                    let [kx, ky, kz] = report.translational_stiffness_npm;
+                    let jit_pm = report.rms_jitter_3d_nm * 1_000.0;
+                    self.force_model_notice = force_model_notice;
+                    self.stiffness_report = Some(*report);
+                    self.last_build_ms = res.elapsed_ms;
+                    self.pending_toast = Some((
+                        false,
+                        format!(
+                            "6×6 Stiffness [{part_name}] ({:.0} ms) · K_xyz = {kx:.1} / {ky:.1} / {kz:.1} N/m · 300 K jitter {jit_pm:.1} pm",
+                            res.elapsed_ms
+                        ),
+                    ));
                     state_changed = true;
                 }
                 Ok(WorkerPayload::Pmf {

@@ -349,6 +349,21 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
+        let md_btn = Tooltip::new("Run 300 K BAOAB Langevin thermal dynamics (M)")
+            .trigger(
+                button("300 K MD")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::THERMOMETER)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        state.borrow_mut().request_thermal_md();
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("toolbar-thermal-md-btn"),
+            )
+            .build();
+
         let drc_label = if busy_label == Some("Rebuilding…") {
             "Rebuilding…".to_string()
         } else if errors > 0 {
@@ -409,6 +424,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ToolbarItem::Separator,
             ToolbarItem::custom(fit_btn),
             ToolbarItem::custom(relax_btn),
+            ToolbarItem::custom(md_btn),
             ToolbarItem::custom(drc_btn),
             ToolbarItem::Spacer,
             ToolbarItem::custom(theme_btn),
@@ -1014,6 +1030,59 @@ mod headless_tests {
             assert!(
                 alert_rect.width >= 160.0 && alert_rect.height >= 24.0,
                 "force model fallback alert collapsed at {w}x{h}: {alert_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stiffness_probe_card_and_thermal_md_toolbar_lay_out_cleanly() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        state.borrow_mut().stiffness_report = Some(eutactic_phys::PartStiffnessReport {
+            part_id: 1,
+            part_name: "Rotor Shaft".to_string(),
+            pivot_angstrom: [0.0, 0.0, 0.0],
+            temp_k: 300.0,
+            model_label: "UFF Baseline".to_string(),
+            stiffness_6x6: [[0.0; 6]; 6],
+            compliance_6x6: [[0.0; 6]; 6],
+            asymmetry_ratio: 1e-4,
+            translational_stiffness_npm: [45.2, 45.1, 138.4],
+            rotational_stiffness_nm_per_rad: [1.2e-17, 1.2e-17, 0.0],
+            free_dofs: [false, false, false, false, false, true],
+            constrained_dof_count: 5,
+            rms_jitter_xyz_nm: [0.0096, 0.0096, 0.0055],
+            rms_jitter_3d_nm: 0.0146,
+            rms_angular_jitter_mrad: [18.5, 18.5, 0.0],
+        });
+        let ui = WorkbenchUi::new();
+
+        for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("m7 view tree");
+            tree.compute_layout(w, h).expect("m7 layout");
+
+            let md_btn = tree
+                .find_view_by_key("toolbar-thermal-md-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar 300 K MD button must have layout");
+            assert!(
+                md_btn.width >= 32.0 && md_btn.height >= 24.0,
+                "300 K MD toolbar button collapsed at {w}x{h}: {md_btn:?}"
+            );
+            let st_sec = tree
+                .find_view_by_key("stiffness-probe-section")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("stiffness probe section must have layout");
+            assert!(
+                st_sec.width >= 160.0 && st_sec.height >= 32.0,
+                "stiffness probe section collapsed at {w}x{h}: {st_sec:?}"
             );
         }
     }

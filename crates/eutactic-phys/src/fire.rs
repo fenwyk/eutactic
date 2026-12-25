@@ -406,7 +406,7 @@ fn relax_fire_cpu_inner(
     }
 }
 
-fn relax_fire_cpu_generic<F, E>(
+pub(crate) fn relax_fire_cpu_generic<F, E>(
     topo: &ForceFieldTopology,
     initial_positions: &[DVec3],
     config: &FireConfig,

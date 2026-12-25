@@ -15,12 +15,14 @@ use eutactic_core::{
 };
 use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsExportOptions,
-    LammpsPotential, MlipClientConfig, MlipHttpClient, ReactiveDriveProtocol,
-    StericCalibrationConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
-    calibrate_steric_cell_with_delta, compute_mate_pmf, compute_mate_pmf_with_delta, export_extxyz,
+    LammpsPotential, LangevinConfig, MlipClientConfig, MlipHttpClient, ReactiveDriveProtocol,
+    StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
+    calibrate_steric_cell_with_delta, compute_mate_pmf, compute_mate_pmf_with_delta,
+    compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta, export_extxyz,
     export_lammps_deck, export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
-    relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_mlip_reactive_subbox,
-    write_lammps_deck, write_reactive_lammps_deck,
+    relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
+    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_lammps_deck,
+    write_reactive_lammps_deck,
 };
 
 fn main() -> ExitCode {
@@ -42,6 +44,8 @@ fn main() -> ExitCode {
         "validate-recipe" => run_validate_recipe(&args[1..]),
         "dfm" => run_dfm_cli(&args[1..]),
         "relax" => run_relax(&args[1..]),
+        "md" => run_md(&args[1..]),
+        "stiffness" => run_stiffness(&args[1..]),
         "pmf" => run_pmf(&args[1..]),
         "calibrate-steric" => run_calibrate_steric(&args[1..]),
         "inspect-trajectory" => run_inspect_trajectory(&args[1..]),
@@ -82,10 +86,16 @@ fn print_usage() {
         "  relax              (--preset <slug> | --recipe <file>) [--steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
     );
     println!(
+        "  md                 (--preset <slug> | --recipe <file>) [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--delta-potential <weights.json|bundled>] [--json]"
+    );
+    println!(
+        "  stiffness          (--preset <slug> | --recipe <file>) [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.json|bundled>] [--json]"
+    );
+    println!(
         "  pmf                (--preset <slug> | --recipe <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
     );
     println!(
-        "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json|bundled>] [--csv <pmf.csv>]"
+        "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--measure-drag] [--drag-steps <n>] [--delta-potential <weights.json|bundled>] [--csv <pmf.csv>]"
     );
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
@@ -551,6 +561,15 @@ fn run_calibrate_steric(args: &[String]) -> ExitCode {
     let relax_steps = flag_value(args, "--relax-steps")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(20);
+    let empirical_drag_steps = if has_flag(args, "--measure-drag") {
+        flag_value(args, "--drag-steps")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(300)
+    } else {
+        flag_value(args, "--drag-steps")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
     let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("./calibrated.json"));
     let csv_path = flag_value(args, "--csv").map(PathBuf::from);
 
@@ -585,6 +604,7 @@ fn run_calibrate_steric(args: &[String]) -> ExitCode {
         name: format!("eutactic-{cal_slug}-300k"),
         samples,
         relax_steps,
+        empirical_drag_steps,
         ..StericCalibrationConfig::default()
     };
 
@@ -647,6 +667,199 @@ fn run_calibrate_steric(args: &[String]) -> ExitCode {
         report.moving_part_mass_kg
     );
     println!("Written:      {}", out_path.display());
+    ExitCode::SUCCESS
+}
+
+fn run_md(args: &[String]) -> ExitCode {
+    let temp_k = flag_value(args, "--temp")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(300.0);
+    let steps = flag_value(args, "--steps")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(300);
+    let dt_fs = flag_value(args, "--dt")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.5);
+    let damp_fs = flag_value(args, "--damp")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(100.0);
+
+    let out = match build_from_cli_source(args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let topo = ForceFieldTopology::from_assembly(&out.assembly, &[]);
+    let md_cfg = LangevinConfig {
+        temp_k,
+        dt_fs,
+        damp_fs,
+        steps,
+        ..LangevinConfig::default()
+    };
+    let res = if let Some(pot_spec) = flag_value(args, "--delta-potential") {
+        let delta = match load_cli_delta_potential(pot_spec) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        };
+        let elements: Vec<_> = out.assembly.atoms.iter().map(|a| a.element).collect();
+        let part_ids: Vec<_> = out.assembly.atoms.iter().map(|a| a.part_id).collect();
+        match run_langevin_md_cpu_with_delta(
+            &topo,
+            &out.assembly.posed_positions(),
+            None,
+            &elements,
+            &part_ids,
+            &delta,
+            &md_cfg,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Delta MD failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        run_langevin_md_cpu(&topo, &out.assembly.posed_positions(), None, &md_cfg)
+    };
+
+    if has_flag(args, "--json") {
+        let payload = serde_json::json!({
+            "name": out.assembly.name,
+            "atoms": out.assembly.atoms.len(),
+            "steps": res.steps_taken,
+            "dt_fs": md_cfg.dt_fs,
+            "target_temp_k": md_cfg.temp_k,
+            "mean_temp_k": res.mean_temperature_k,
+            "mean_potential_ev": res.mean_potential_ev,
+            "mean_kinetic_ev": res.mean_kinetic_ev,
+            "energy_drift_pct": res.energy_drift_pct,
+            "max_atom_jitter_angstrom": res.max_atom_jitter_angstrom,
+            "mean_atom_jitter_angstrom": res.mean_atom_jitter_angstrom,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "Assembly:     {} ({} atoms)",
+            out.assembly.name,
+            out.assembly.atoms.len()
+        );
+        println!(
+            "Ensemble:     {} ({} steps × {:.2} fs = {:.1} fs)",
+            if damp_fs > 0.0 {
+                format!("BAOAB Langevin {:.0} K (τ={:.0} fs)", temp_k, damp_fs)
+            } else {
+                "NVE Velocity-Verlet".to_string()
+            },
+            res.steps_taken,
+            dt_fs,
+            (res.steps_taken as f64) * dt_fs
+        );
+        println!(
+            "Mean Temp:    {:.1} K · Mean PE {:.2} eV · Mean KE {:.2} eV",
+            res.mean_temperature_k, res.mean_potential_ev, res.mean_kinetic_ev
+        );
+        println!(
+            "RMS Jitter:   max {:.3} Å ({:.1} pm) · mean {:.3} Å ({:.1} pm)",
+            res.max_atom_jitter_angstrom,
+            res.max_atom_jitter_angstrom * 100.0,
+            res.mean_atom_jitter_angstrom,
+            res.mean_atom_jitter_angstrom * 100.0
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_stiffness(args: &[String]) -> ExitCode {
+    let relax_steps = flag_value(args, "--relax-steps")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(25);
+    let temp_k = flag_value(args, "--temp")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(300.0);
+
+    let out = match build_from_cli_source(args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let target_part = flag_value(args, "--part")
+        .and_then(|s| s.parse::<u16>().ok())
+        .or_else(|| out.assembly.mates.first().map(|m| m.part_id()))
+        .or_else(|| out.assembly.parts.last().map(|p| p.id))
+        .unwrap_or(0);
+
+    let cfg = StiffnessProbeConfig {
+        relax_steps,
+        temp_k,
+        ..StiffnessProbeConfig::default()
+    };
+    let rep = if let Some(pot_spec) = flag_value(args, "--delta-potential") {
+        let delta = match load_cli_delta_potential(pot_spec) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        };
+        match compute_part_stiffness_6x6_with_delta(&out.assembly, target_part, &cfg, &delta) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Delta stiffness probe failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match compute_part_stiffness_6x6(&out.assembly, target_part, &cfg) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Stiffness probe failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    if has_flag(args, "--json") {
+        if let Ok(text) = serde_json::to_string_pretty(&rep) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "Part:         #{} '{}' ({} · {} constrained DOFs)",
+            rep.part_id, rep.part_name, rep.model_label, rep.constrained_dof_count
+        );
+        println!(
+            "K_xyz:        {:.2} / {:.2} / {:.2} N/m (asym {:.2e})",
+            rep.translational_stiffness_npm[0],
+            rep.translational_stiffness_npm[1],
+            rep.translational_stiffness_npm[2],
+            rep.asymmetry_ratio
+        );
+        println!(
+            "K_rot:        {:.2} / {:.2} / {:.2} nN·nm/rad",
+            rep.rotational_stiffness_nm_per_rad[0] * 1.0e18,
+            rep.rotational_stiffness_nm_per_rad[1] * 1.0e18,
+            rep.rotational_stiffness_nm_per_rad[2] * 1.0e18
+        );
+        println!(
+            "{:.0} K Jitter: 3D {:.2} pm ({:.4} nm) · XYZ {:.1} / {:.1} / {:.1} pm",
+            rep.temp_k,
+            rep.rms_jitter_3d_nm * 1_000.0,
+            rep.rms_jitter_3d_nm,
+            rep.rms_jitter_xyz_nm[0] * 1_000.0,
+            rep.rms_jitter_xyz_nm[1] * 1_000.0,
+            rep.rms_jitter_xyz_nm[2] * 1_000.0
+        );
+    }
     ExitCode::SUCCESS
 }
 

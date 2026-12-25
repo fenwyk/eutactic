@@ -143,6 +143,21 @@ pub fn run() {
                 }
             }),
         )
+        .shortcut(
+            Shortcut::key_only(Key::M),
+            "Run 300 K Thermal Dynamics (MD)",
+            clone!([state, ui], move || {
+                if ui.export_open.get_untracked() {
+                    return;
+                }
+                let mut st = state.borrow_mut();
+                if !st.worker.is_busy() {
+                    st.request_thermal_md();
+                    drop(st);
+                    ui.bump_scene();
+                }
+            }),
+        )
         .global_shortcut(
             Shortcut::key_only(Key::Escape),
             "Dismiss Modal / Clear Selection",
@@ -171,9 +186,12 @@ pub fn run() {
                 let queue = ctx.queue_arc();
                 let view = {
                     let mut st = st_slot.borrow_mut();
+                    let gpu_solver =
+                        eutactic_phys::GpuFireSolver::new(Arc::clone(&device), Arc::clone(&queue));
                     let renderer = AtomicRenderer::new(device, queue, 800, 640);
                     let view = renderer.color_view();
                     st.renderer = Some(renderer);
+                    st.gpu_solver = Some(Arc::new(gpu_solver));
                     st.gpu_dirty = true;
                     st.pending_refit = true;
                     view
@@ -183,10 +201,11 @@ pub fn run() {
                     let st_render = Rc::clone(&st_slot);
                     let ui_render = ui_clone.clone();
                     ctx.on_pre_render(move |_device, _queue| {
-                        let (cmd, scene_changed, sync_hud, toast_msg) = {
+                        let (cmd, scene_changed, sync_hud, toast_msg, open_traj) = {
                             let mut st = st_render.borrow_mut();
                             let (cmd, changed) = st.tick_and_render();
                             let toast_msg = st.pending_toast.take();
+                            let open_traj = std::mem::take(&mut st.pending_open_traj_tab);
                             let now = Instant::now();
                             let sync = if (now - st.last_hud_sync).as_millis() >= 200 {
                                 st.last_hud_sync = now;
@@ -194,7 +213,7 @@ pub fn run() {
                             } else {
                                 false
                             };
-                            (cmd, changed, sync, toast_msg)
+                            (cmd, changed, sync, toast_msg, open_traj)
                         };
                         if let Some((is_err, msg)) = toast_msg {
                             if is_err {
@@ -202,6 +221,10 @@ pub fn run() {
                             } else {
                                 let _ = ui_render.toasts.success(msg);
                             }
+                        }
+                        if open_traj {
+                            ui_render.drawer_open.set(true);
+                            ui_render.drawer_tab.set(2);
                         }
                         if scene_changed {
                             let (style_idx, active_rec) = {

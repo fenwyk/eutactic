@@ -13,12 +13,14 @@ use eutactic_core::{
     suggested_subbox_center,
 };
 use eutactic_phys::{
-    BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsPotential, MlipClientConfig,
-    MlipHttpClient, PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport,
-    RelaxationResult, Trajectory, TwoScaleDeltaPotential, compute_mate_pmf,
-    compute_mate_pmf_with_delta, evaluate_forces, evaluate_forces_with_two_scale_delta,
-    export_reactive_subbox_lammps_deck, relax_fire_cpu_recorded,
-    relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox, run_mlip_reactive_subbox,
+    BoundarySpringCalibration, FireConfig, ForceFieldTopology, GpuFireSolver, LammpsPotential,
+    LangevinConfig, LangevinResult, MlipClientConfig, MlipHttpClient, PartStiffnessReport,
+    PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult,
+    StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential, compute_mate_pmf,
+    compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
+    evaluate_forces, evaluate_forces_with_two_scale_delta, export_reactive_subbox_lammps_deck,
+    relax_fire_cpu_recorded, relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox,
+    run_langevin_md_cpu, run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox,
 };
 use web_time::Instant;
 
@@ -48,6 +50,26 @@ pub enum WorkerPayload {
         trajectory: Trajectory,
         /// Human-readable force model label used for this relaxation.
         model_label: String,
+        /// Whether GPU compute acceleration ran this pass.
+        used_gpu: bool,
+        /// Plain-language fallback notice if the selected Δ-potential skipped unsupported elements.
+        force_model_notice: Option<String>,
+    },
+    /// Completed 300 K BAOAB Langevin thermal dynamics simulation.
+    ThermalMd {
+        /// Recorded thermal trajectory and thermodynamic telemetry.
+        result: Box<LangevinResult>,
+        /// Human-readable force model label used for this run.
+        model_label: String,
+        /// Whether GPU compute acceleration ran this pass.
+        used_gpu: bool,
+        /// Plain-language fallback notice if the selected Δ-potential skipped unsupported elements.
+        force_model_notice: Option<String>,
+    },
+    /// Completed general numerical `6×6` Cartesian stiffness/compliance and 300 K jitter probe.
+    StiffnessMeasured {
+        /// Empirical `6×6` stiffness tensor and 300 K thermal jitter report.
+        report: Box<PartStiffnessReport>,
         /// Plain-language fallback notice if the selected Δ-potential skipped unsupported elements.
         force_model_notice: Option<String>,
     },
@@ -211,13 +233,16 @@ impl BuildWorker {
         job_id
     }
 
-    /// Submits a FIRE energy minimization pass on `assembly`.
+    /// Submits a FIRE energy minimization pass on `assembly` (using GPU when available for large assemblies).
     pub fn submit_relax(
         &mut self,
         mut assembly: Assembly,
         config: FireConfig,
         delta: Option<Arc<TwoScaleDeltaPotential>>,
+        gpu_solver: Option<Arc<GpuFireSolver>>,
     ) -> u64 {
+        #[cfg(target_arch = "wasm32")]
+        let _ = gpu_solver;
         let (job_id, _cancel) = self.alloc_job("Relaxing (FIRE)…");
         self.dispatch(job_id, move || {
             if assembly.atoms.len() > 150_000 {
@@ -230,30 +255,57 @@ impl BuildWorker {
             let posed = assembly.posed_positions();
             let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
             let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
-            let (result, trajectory, model_label, notice) = match delta.as_deref() {
+            let (active_delta, model_label, notice) = match delta.as_deref() {
                 Some(d) => match d.check_elements_supported(&elements) {
-                    Ok(()) => {
-                        let (res, traj) = relax_fire_cpu_recorded_with_delta(
-                            &topo, &posed, &elements, &part_ids, d, &config, 24,
-                        )
-                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                        (res, traj, "Two-Scale Δ-NN".to_string(), None)
-                    }
-                    Err(el) => {
-                        let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
-                        (
-                            res,
-                            traj,
-                            "UFF Baseline".to_string(),
-                            Some(unsupported_element_notice(d, el)),
-                        )
-                    }
+                    Ok(()) => (Some(d), "Two-Scale Δ-NN".to_string(), None),
+                    Err(el) => (
+                        None,
+                        "UFF Baseline".to_string(),
+                        Some(unsupported_element_notice(d, el)),
+                    ),
                 },
-                None => {
-                    let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
-                    (res, traj, "UFF Baseline".to_string(), None)
-                }
+                None => (None, "UFF Baseline".to_string(), None),
             };
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let (result, trajectory, used_gpu) = if let Some(ref gpu) = gpu_solver
+                && assembly.atoms.len() >= 1_500
+            {
+                let (res, traj) = gpu
+                    .relax_fire_gpu_recorded(
+                        &topo,
+                        &posed,
+                        &elements,
+                        &part_ids,
+                        active_delta,
+                        &config,
+                        24,
+                    )
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                (res, traj, true)
+            } else if let Some(d) = active_delta {
+                let (res, traj) = relax_fire_cpu_recorded_with_delta(
+                    &topo, &posed, &elements, &part_ids, d, &config, 24,
+                )
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                (res, traj, false)
+            } else {
+                let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
+                (res, traj, false)
+            };
+
+            #[cfg(target_arch = "wasm32")]
+            let (result, trajectory, used_gpu) = if let Some(d) = active_delta {
+                let (res, traj) = relax_fire_cpu_recorded_with_delta(
+                    &topo, &posed, &elements, &part_ids, d, &config, 24,
+                )
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                (res, traj, false)
+            } else {
+                let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
+                (res, traj, false)
+            };
+
             for (atom, p) in assembly.atoms.iter_mut().zip(result.positions.iter()) {
                 atom.pos = [p.x, p.y, p.z];
             }
@@ -267,6 +319,137 @@ impl BuildWorker {
                 drc,
                 trajectory,
                 model_label,
+                used_gpu,
+                force_model_notice: notice,
+            })
+        });
+        job_id
+    }
+
+    /// Submits a 300 K BAOAB Langevin thermal dynamics run on `assembly`.
+    pub fn submit_thermal_md(
+        &mut self,
+        assembly: Assembly,
+        config: LangevinConfig,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+        gpu_solver: Option<Arc<GpuFireSolver>>,
+    ) -> u64 {
+        #[cfg(target_arch = "wasm32")]
+        let _ = gpu_solver;
+        let (job_id, _cancel) = self.alloc_job("Running 300 K MD…");
+        self.dispatch(job_id, move || {
+            if assembly.atoms.len() > 150_000 {
+                return Err(MaterializeError::AtomBudgetExceeded {
+                    estimated: assembly.atoms.len(),
+                    max_atoms: 150_000,
+                });
+            }
+            let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
+            let posed = assembly.posed_positions();
+            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+            let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
+            let (active_delta, model_label, notice) = match delta.as_deref() {
+                Some(d) => match d.check_elements_supported(&elements) {
+                    Ok(()) => (Some(d), "Two-Scale Δ-NN".to_string(), None),
+                    Err(el) => (
+                        None,
+                        "UFF Baseline".to_string(),
+                        Some(unsupported_element_notice(d, el)),
+                    ),
+                },
+                None => (None, "UFF Baseline".to_string(), None),
+            };
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let (result, used_gpu) = if let Some(ref gpu) = gpu_solver
+                && assembly.atoms.len() >= 1_500
+            {
+                let res = gpu
+                    .run_langevin_md_gpu(
+                        &topo,
+                        &posed,
+                        None,
+                        &elements,
+                        &part_ids,
+                        active_delta,
+                        &config,
+                    )
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                (res, true)
+            } else if let Some(d) = active_delta {
+                let res = run_langevin_md_cpu_with_delta(
+                    &topo, &posed, None, &elements, &part_ids, d, &config,
+                )
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                (res, false)
+            } else {
+                (run_langevin_md_cpu(&topo, &posed, None, &config), false)
+            };
+
+            #[cfg(target_arch = "wasm32")]
+            let (result, used_gpu) = if let Some(d) = active_delta {
+                let res = run_langevin_md_cpu_with_delta(
+                    &topo, &posed, None, &elements, &part_ids, d, &config,
+                )
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                (res, false)
+            } else {
+                (run_langevin_md_cpu(&topo, &posed, None, &config), false)
+            };
+
+            Ok(WorkerPayload::ThermalMd {
+                result: Box::new(result),
+                model_label,
+                used_gpu,
+                force_model_notice: notice,
+            })
+        });
+        job_id
+    }
+
+    /// Submits a general `6×6` Cartesian stiffness & 300 K thermal jitter probe on `target_part`.
+    pub fn submit_stiffness_probe(
+        &mut self,
+        assembly: Assembly,
+        target_part: u16,
+        config: StiffnessProbeConfig,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
+        let (job_id, _cancel) = self.alloc_job("Measuring 6×6 Stiffness…");
+        self.dispatch(job_id, move || {
+            if assembly.atoms.len() > 100_000 {
+                return Err(MaterializeError::AtomBudgetExceeded {
+                    estimated: assembly.atoms.len(),
+                    max_atoms: 100_000,
+                });
+            }
+            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+            let (report, notice) = match delta.as_deref() {
+                Some(d) => match d.check_elements_supported(&elements) {
+                    Ok(()) => {
+                        let rep = compute_part_stiffness_6x6_with_delta(
+                            &assembly,
+                            target_part,
+                            &config,
+                            d,
+                        )
+                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                        (rep, None)
+                    }
+                    Err(el) => {
+                        let rep = compute_part_stiffness_6x6(&assembly, target_part, &config)
+                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                        (rep, Some(unsupported_element_notice(d, el)))
+                    }
+                },
+                None => {
+                    let rep = compute_part_stiffness_6x6(&assembly, target_part, &config)
+                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    (rep, None)
+                }
+            };
+            Ok(WorkerPayload::StiffnessMeasured {
+                report: Box::new(report),
                 force_model_notice: notice,
             })
         });
