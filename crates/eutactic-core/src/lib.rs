@@ -8,6 +8,7 @@ pub mod element;
 pub mod lattice;
 pub mod passivation;
 pub mod spatial;
+pub mod subbox;
 pub mod volume;
 
 pub use assembly::{Assembly, KinematicMate, PartMeta};
@@ -26,4 +27,9 @@ pub use passivation::{
     infer_part_bonds, passivate_part, reconstruct_diamond_100_dimers,
 };
 pub use spatial::SpatialHash;
+pub use subbox::{
+    BondDiff, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DynamicBond, SubboxConfig, SubboxRole,
+    SubboxShape, apply_dynamic_bonds, carve_reactive_subbox, diff_dynamic_bonds,
+    infer_dynamic_bonds, suggested_subbox_center,
+};
 pub use volume::{Aabb, MaterializeError, VolumeExpr};

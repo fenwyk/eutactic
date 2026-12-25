@@ -8,7 +8,8 @@ use lumina::{AlignItems, JustifyContent, Overflow, Role, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::theme::{ThemeContext, tinted_surface};
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, button, interactive_surface, slider, with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, badge, button, interactive_surface, slider, toggle,
+    with_control_size,
 };
 
 use crate::icons;
@@ -20,15 +21,18 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (traj_opt, active_idx, playing, unit) = {
+    let (traj_opt, active_idx, playing, unit, bond_diff, dyn_enabled) = {
         let st = state.borrow();
         (
             st.trajectory.clone(),
             st.traj_frame,
             st.traj_playing,
             st.length_unit,
+            st.frame_bond_diff.clone(),
+            st.dynamic_bonds_enabled,
         )
     };
+    ui.dynamic_bonds_toggle.set(dyn_enabled);
 
     let load_btn = button("Load Trajectory…")
         .variant(ButtonVariant::Ghost)
@@ -50,6 +54,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                                 let mut st = state.borrow_mut();
                                 st.trajectory = Some(traj);
                                 st.traj_playing = false;
+                                st.ref_dynamic_bonds.clear();
                                 st.apply_trajectory_frame(0);
                             }
                             ui.traj_frame_sig.set(0.0);
@@ -157,10 +162,39 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             .build()
             .with_style(|s| s.width(180.0).flex_shrink(0.0));
 
-        hstack([
-            play_btn,
-            scrubber,
-            load_btn,
+        let dyn_toggle = toggle(&ui.dynamic_bonds_toggle, "Dynamic bonds")
+            .on_change(clone!([state, ui], move |enabled| {
+                let mut st = state.borrow_mut();
+                st.dynamic_bonds_enabled = enabled;
+                st.ref_dynamic_bonds.clear();
+                st.refresh_dynamic_bonds_for_active_frame();
+                st.gpu_dirty = true;
+                drop(st);
+                ui.bump_scene();
+            }))
+            .build()
+            .no_shrink();
+
+        let mut bar_items: Vec<View> = vec![play_btn, scrubber, load_btn, dyn_toggle];
+        if let Some(ref diff) = bond_diff {
+            let n_formed = diff.formed.len();
+            let n_broken = diff.broken.len();
+            let b_variant = if n_formed > 0 || n_broken > 0 {
+                BadgeVariant::Success
+            } else {
+                BadgeVariant::Default
+            };
+            bar_items.push(
+                badge(format!(
+                    "{} bonds (+{} / -{})",
+                    diff.total_bonds, n_formed, n_broken
+                ))
+                .variant(b_variant)
+                .build()
+                .no_shrink(),
+            );
+        }
+        bar_items.push(
             label(summary)
                 .caption()
                 .secondary()
@@ -168,12 +202,14 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 .tabular_nums()
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-        ])
-        .gap(Space::Md)
-        .align(AlignItems::Center)
-        .padding_edges(Space::Sm, Space::Md, Space::Xs, Space::Md)
-        .build()
-        .no_shrink()
+        );
+
+        hstack(bar_items)
+            .gap(Space::Md)
+            .align(AlignItems::Center)
+            .padding_edges(Space::Sm, Space::Md, Space::Xs, Space::Md)
+            .build()
+            .no_shrink()
     });
 
     // Clickable RMSD evolution bar chart with uniform horizontal baseline alignment.

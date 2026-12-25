@@ -10,6 +10,7 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
+use crate::reactive_subbox::{ReactiveSubboxParams, build_reactive_subbox};
 use crate::standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
     build_flexure_hinge, build_involute_gear_pair, build_pdk0_interlock, build_pdk1_rotary,
@@ -27,6 +28,8 @@ pub enum PresetKind {
     TelescopingStrut,
     /// M4 Showcase: 6-DOF Diamondoid/CNT Stewart Platform (Hexapod) mechanical arm.
     StewartArm,
+    /// M5b Multiscale Reactive Tool-Tip + Diamond Workpiece Sub-Box (~500 atoms).
+    ReactiveSubbox,
     /// M3 Physical `PDK-0` diamondoid sliding-rod + beveled steric lock knob cell (`steric` bridge).
     Pdk0Interlock,
     /// M3 Physical `PDK-1` Merkle rotary lock-and-balance pivot cell (`steric` bridge).
@@ -43,11 +46,12 @@ pub enum PresetKind {
 
 impl PresetKind {
     /// Ordered list of all built-in presets.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::HeteroatomicBearing,
         Self::SleeveBearing,
         Self::TelescopingStrut,
         Self::StewartArm,
+        Self::ReactiveSubbox,
         Self::Pdk0Interlock,
         Self::Pdk1Rotary,
         Self::FlexureHinge,
@@ -64,6 +68,7 @@ impl PresetKind {
             Self::SleeveBearing => "Diamondoid Sleeve Bearing",
             Self::TelescopingStrut => "Telescoping Nanotube Strut",
             Self::StewartArm => "6-DOF Mechanical Arm (Hexapod)",
+            Self::ReactiveSubbox => "Reactive Tool-Tip Sub-Box",
             Self::Pdk0Interlock => "PDK-0 Steric Interlock",
             Self::Pdk1Rotary => "PDK-1 Rotary Linkage",
             Self::FlexureHinge => "Diamondoid Flexure Hinge",
@@ -81,6 +86,7 @@ impl PresetKind {
             Self::SleeveBearing => "sleeve-bearing",
             Self::TelescopingStrut => "telescoping-strut",
             Self::StewartArm => "stewart-arm",
+            Self::ReactiveSubbox => "reactive-subbox",
             Self::Pdk0Interlock => "pdk0-interlock",
             Self::Pdk1Rotary => "pdk1-rotary",
             Self::FlexureHinge => "flexure-hinge",
@@ -98,6 +104,7 @@ impl PresetKind {
             "sleeve-bearing" => Some(Self::SleeveBearing),
             "telescoping-strut" => Some(Self::TelescopingStrut),
             "stewart-arm" => Some(Self::StewartArm),
+            "reactive-subbox" => Some(Self::ReactiveSubbox),
             "pdk0-interlock" => Some(Self::Pdk0Interlock),
             "pdk1-rotary" => Some(Self::Pdk1Rotary),
             "flexure-hinge" => Some(Self::FlexureHinge),
@@ -207,6 +214,8 @@ pub enum PresetParams {
     TelescopingStrut(TelescopingStrutParams),
     /// 6-DOF Diamondoid/CNT Stewart Platform mechanical arm.
     StewartArm(StewartPlatformParams),
+    /// M5b Multiscale Reactive Tool-Tip + Workpiece Sub-Box.
+    ReactiveSubbox(ReactiveSubboxParams),
     /// Physical `PDK-0` diamondoid sliding-rod steric interlock cell.
     Pdk0Interlock(Pdk0InterlockParams),
     /// Physical `PDK-1` Merkle rotary lock-and-balance cell.
@@ -234,6 +243,7 @@ impl PresetParams {
                 Self::TelescopingStrut(TelescopingStrutParams::default())
             }
             PresetKind::StewartArm => Self::StewartArm(StewartPlatformParams::default()),
+            PresetKind::ReactiveSubbox => Self::ReactiveSubbox(ReactiveSubboxParams::default()),
             PresetKind::Pdk0Interlock => Self::Pdk0Interlock(Pdk0InterlockParams::default()),
             PresetKind::Pdk1Rotary => Self::Pdk1Rotary(Pdk1RotaryParams::default()),
             PresetKind::FlexureHinge => Self::FlexureHinge(FlexureHingeParams::default()),
@@ -251,6 +261,7 @@ impl PresetParams {
             Self::SleeveBearing(_) => PresetKind::SleeveBearing,
             Self::TelescopingStrut(_) => PresetKind::TelescopingStrut,
             Self::StewartArm(_) => PresetKind::StewartArm,
+            Self::ReactiveSubbox(_) => PresetKind::ReactiveSubbox,
             Self::Pdk0Interlock(_) => PresetKind::Pdk0Interlock,
             Self::Pdk1Rotary(_) => PresetKind::Pdk1Rotary,
             Self::FlexureHinge(_) => PresetKind::FlexureHinge,
@@ -283,6 +294,7 @@ pub fn build_preset(
         PresetParams::SleeveBearing(p) => build_sleeve_bearing(p, budget),
         PresetParams::TelescopingStrut(p) => build_telescoping_strut(p, budget),
         PresetParams::StewartArm(p) => build_stewart_platform(p, budget),
+        PresetParams::ReactiveSubbox(p) => build_reactive_subbox(p, budget),
         PresetParams::Pdk0Interlock(p) => build_pdk0_interlock(p, budget),
         PresetParams::Pdk1Rotary(p) => build_pdk1_rotary(p, budget),
         PresetParams::FlexureHinge(p) => build_flexure_hinge(p, budget),

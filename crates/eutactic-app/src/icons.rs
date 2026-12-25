@@ -101,3 +101,8 @@ pub const FOLDER_OPEN: IconSource = IconSource::Svg(
 pub const CROSSHAIR: IconSource = IconSource::Svg(
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>"##,
 );
+
+/// Multiscale reactive sub-box coupling (flask / bond chemistry) icon.
+pub const REACTIVE: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6"/><path d="M10 3v6.5L4.8 18.5A2 2 0 0 0 6.5 21h11a2 2 0 0 0 1.7-2.5L14 9.5V3"/><path d="M7.5 15h9"/></svg>"##,
+);

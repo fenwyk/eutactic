@@ -88,14 +88,15 @@ See [M1_SPEC.md](M1_SPEC.md) for the complete specification.
 
 ---
 
-## M5 *(Stretch)* — Atomic DFM & Multiscale Reactive Sub-Box Coupling
+## M5 *(Stretch)* — Atomic DFM & Multiscale Reactive Sub-Box Coupling *(Complete)*
 
 **Problem solved:** Bridges non-reactive mechanical kinematics (`eutactic` + bonded MD) with actual covalent bond-making/bond-breaking chemistry (diamond mechanosynthesis) and manufacturability checks.
 
 1. **M5a — Atomic DFM (5-Axis Toolpath Accessibility Check) *(Complete)*:**
    - Given a target passivated structure and a library of mechanosynthetic tooltip envelopes (`DCB6Ge` dimer tip, `H-Abstraction` radical tip, `H-Donation` passivation tip), verifies whether collision-free 5-axis approach trajectories can reach every exposed surface site in **Final-State** or **Layer-by-Layer (`+Z`)** additive growth modes (`eutactic-core::dfm`, `eutactic dfm` CLI, and `Atomic DFM (Reach)` 3D lens + drawer tab).
-2. **M5b — Multiscale Reactive Sub-Box Bridge *(Next)*:**
-   - Extract a ~300–1,500 atom active sub-box (end-effector tool tip + target diamond workpiece patch), cap boundary bonds with H and harmonic springs calibrated from the M4 arm's measured `6×6` stiffness tensor, and drive reactive bond-making/breaking via local LAMMPS `AIREBO`/`ReaxFF` or a pluggable localhost MLIP HTTP/JSON server (MACE / ORB / UMA), with dynamic per-frame bond inference in the Trajectory viewer.
+2. **M5b — Multiscale Reactive Sub-Box Bridge *(Complete)*:**
+   - Extracts a calibrated ~300–1,500 atom active sub-box (end-effector tool tip + target diamond workpiece patch) with discrete graph-convexity boundary closure, automatic severed-bond H capping, and harmonic boundary springs calibrated to the M4 arm's `6×6` Cartesian stiffness tensor (`eutactic-core::subbox`, `eutactic-phys::{reactive, mlip_client}`, `eutactic-cad::reactive_subbox`, `eutactic reactive-subbox` CLI).
+   - Drives reactive bond-making/breaking live via local LAMMPS `AIREBO` or a pluggable localhost MLIP HTTP/JSON server (MACE / ORB / Meta UMA; see [MLIP_ADAPTER.md](MLIP_ADAPTER.md)), with $O(N)$ per-frame dynamic covalent bond inference highlighting newly formed bonds in emerald and stretched transition states in amber inside the Trajectory viewer.
 
 ---
 

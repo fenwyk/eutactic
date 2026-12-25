@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use eutactic_core::{
-    Aabb, Assembly, DfmReport, DfmSiteStatus, DrcReport, DrcSeverity, Element, SpatialHash,
+    Aabb, Assembly, AtomFlags, DfmReport, DfmSiteStatus, DrcReport, DrcSeverity, DynamicBond,
+    Element, SpatialHash, SubboxRole,
 };
 use glam::{DVec3, Vec3};
 
@@ -29,11 +30,13 @@ pub enum ViewportLens {
     ResidualForce = 5,
     /// 5-axis mechanosynthetic tooltip reachability (Clear / Tight / Blocked / Interior).
     AtomicDfm = 6,
+    /// M5b Multiscale sub-box boundary roles (Active / Arm Spring-Coupled / Fixed Base / Cap H).
+    SubboxCoupling = 7,
 }
 
 impl ViewportLens {
     /// Ordered list of all lenses for toolbar selectors.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ElementCpk,
         Self::Subassembly,
         Self::ClearanceMap,
@@ -41,6 +44,7 @@ impl ViewportLens {
         Self::StrainEnergy,
         Self::ResidualForce,
         Self::AtomicDfm,
+        Self::SubboxCoupling,
     ];
 
     /// Plain-language display label for UI selectors.
@@ -54,6 +58,7 @@ impl ViewportLens {
             Self::StrainEnergy => "Strain Energy",
             Self::ResidualForce => "Residual Force",
             Self::AtomicDfm => "Atomic DFM (Reach)",
+            Self::SubboxCoupling => "Sub-Box Coupling",
         }
     }
 
@@ -67,6 +72,7 @@ impl ViewportLens {
             4 => Self::StrainEnergy,
             5 => Self::ResidualForce,
             6 => Self::AtomicDfm,
+            7 => Self::SubboxCoupling,
             _ => Self::ElementCpk,
         }
     }
@@ -119,6 +125,12 @@ pub struct SceneDiagnostics<'a> {
     pub drc: &'a DrcReport,
     /// Optional Atomic DFM 5-axis tooltip reachability report.
     pub dfm: Option<&'a DfmReport>,
+    /// Optional per-atom M5b multiscale sub-box boundary role assignments.
+    pub subbox_roles: Option<&'a [SubboxRole]>,
+    /// Optional per-frame dynamically inferred covalent bonds (replaces static bonds when active).
+    pub dynamic_bonds: Option<&'a [DynamicBond]>,
+    /// Sorted list of newly formed `(a, b)` covalent bonds vs. trajectory frame 0 (highlighted emerald).
+    pub formed_bonds: Option<&'a [(usize, usize)]>,
     /// Per-atom strain energy (`eV/atom`).
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
@@ -523,6 +535,7 @@ impl AtomicRenderer {
             let dfm_status = dfm
                 .and_then(|rep| rep.per_atom_status.get(idx).copied())
                 .unwrap_or(DfmSiteStatus::Interior);
+            let subbox_role = diag.subbox_roles.and_then(|roles| roles.get(idx).copied());
 
             let rgb = match settings.lens {
                 ViewportLens::ElementCpk => atom.element.cpk_rgb(),
@@ -541,6 +554,18 @@ impl AtomicRenderer {
                     DfmSiteStatus::Blocked => [0.92, 0.22, 0.18],
                     DfmSiteStatus::Interior => [0.32, 0.34, 0.37],
                 },
+                ViewportLens::SubboxCoupling => {
+                    if atom.flags.contains(AtomFlags::ACTIVE_SITE) {
+                        [0.94, 0.24, 0.22]
+                    } else {
+                        match subbox_role {
+                            Some(SubboxRole::SpringCoupled) => [0.94, 0.68, 0.16],
+                            Some(SubboxRole::BoundaryFixed) => [0.36, 0.42, 0.54],
+                            Some(SubboxRole::CapHydrogen) => [0.46, 0.84, 0.72],
+                            Some(SubboxRole::Active) | None => atom.element.cpk_rgb(),
+                        }
+                    }
+                }
             };
 
             let state = if settings.selected_atom == Some(idx) {
@@ -604,47 +629,97 @@ impl AtomicRenderer {
             } else {
                 0.14
             };
-            for (i, atom) in assembly.atoms.iter().enumerate() {
-                let r_i = self.cached_radii.get(i).copied().unwrap_or(0.0);
-                if r_i <= 0.0 {
-                    continue;
-                }
-                let Some(&pa) = self.cached_positions.get(i) else {
-                    continue;
-                };
-                let part_is_housing = if any_frozen_part {
-                    frozen_parts
-                        .get(usize::from(atom.part_id))
-                        .copied()
-                        .unwrap_or(false)
-                } else {
-                    atom.part_id == 0
-                };
-                let cut_exempt = if part_is_housing { 0.0 } else { 1.0 };
-                let ao_i = ao_values.get(i).copied().unwrap_or(1.0);
-                for bond in &atom.bonds {
-                    let j = bond.target();
-                    if j <= i {
-                        continue;
-                    }
+            if let Some(dyn_bonds) = diag.dynamic_bonds {
+                let formed = diag.formed_bonds.unwrap_or(&[]);
+                for db in dyn_bonds {
+                    let i = db.a;
+                    let j = db.b;
+                    let r_i = self.cached_radii.get(i).copied().unwrap_or(0.0);
                     let r_j = self.cached_radii.get(j).copied().unwrap_or(0.0);
-                    if r_j <= 0.0 {
+                    if r_i <= 0.0 || r_j <= 0.0 {
                         continue;
                     }
-                    let Some(&pb) = self.cached_positions.get(j) else {
+                    let (Some(&pa), Some(&pb), Some(atom_i)) = (
+                        self.cached_positions.get(i),
+                        self.cached_positions.get(j),
+                        assembly.atoms.get(i),
+                    ) else {
                         continue;
                     };
-                    let ao_j = ao_values.get(j).copied().unwrap_or(1.0);
-                    let dim = if settings.lens == ViewportLens::AtomicDrc {
-                        0.45
+                    let part_is_housing = if any_frozen_part {
+                        frozen_parts
+                            .get(usize::from(atom_i.part_id))
+                            .copied()
+                            .unwrap_or(false)
                     } else {
-                        0.85 * (0.5 * (ao_i + ao_j))
+                        atom_i.part_id == 0
+                    };
+                    let cut_exempt = if part_is_housing { 0.0 } else { 1.0 };
+                    let ao_i = ao_values.get(i).copied().unwrap_or(1.0);
+                    let ao_j = ao_values.get(j).copied().unwrap_or(1.0);
+                    let is_formed = formed.binary_search(&(i, j)).is_ok();
+                    let is_stretched = db.stretch_ratio() > 1.12;
+                    let (rgb, radius_scale, dim) = if is_formed {
+                        ([0.16, 0.88, 0.48], 1.25_f32, 1.0_f32)
+                    } else if is_stretched {
+                        ([0.96, 0.68, 0.16], 1.15_f32, 0.96_f32)
+                    } else {
+                        let d = if settings.lens == ViewportLens::AtomicDrc {
+                            0.45
+                        } else {
+                            0.85 * (0.5 * (ao_i + ao_j))
+                        };
+                        ([0.58, 0.59, 0.62], 1.0_f32, d)
                     };
                     gpu_bonds.push(GpuBond {
-                        a_pos: [pa.x, pa.y, pa.z, bond_r],
+                        a_pos: [pa.x, pa.y, pa.z, bond_r * radius_scale],
                         b_pos: [pb.x, pb.y, pb.z, dim],
-                        color: [0.58, 0.59, 0.62, cut_exempt],
+                        color: [rgb[0], rgb[1], rgb[2], cut_exempt],
                     });
+                }
+            } else {
+                for (i, atom) in assembly.atoms.iter().enumerate() {
+                    let r_i = self.cached_radii.get(i).copied().unwrap_or(0.0);
+                    if r_i <= 0.0 {
+                        continue;
+                    }
+                    let Some(&pa) = self.cached_positions.get(i) else {
+                        continue;
+                    };
+                    let part_is_housing = if any_frozen_part {
+                        frozen_parts
+                            .get(usize::from(atom.part_id))
+                            .copied()
+                            .unwrap_or(false)
+                    } else {
+                        atom.part_id == 0
+                    };
+                    let cut_exempt = if part_is_housing { 0.0 } else { 1.0 };
+                    let ao_i = ao_values.get(i).copied().unwrap_or(1.0);
+                    for bond in &atom.bonds {
+                        let j = bond.target();
+                        if j <= i {
+                            continue;
+                        }
+                        let r_j = self.cached_radii.get(j).copied().unwrap_or(0.0);
+                        if r_j <= 0.0 {
+                            continue;
+                        }
+                        let Some(&pb) = self.cached_positions.get(j) else {
+                            continue;
+                        };
+                        let ao_j = ao_values.get(j).copied().unwrap_or(1.0);
+                        let dim = if settings.lens == ViewportLens::AtomicDrc {
+                            0.45
+                        } else {
+                            0.85 * (0.5 * (ao_i + ao_j))
+                        };
+                        gpu_bonds.push(GpuBond {
+                            a_pos: [pa.x, pa.y, pa.z, bond_r],
+                            b_pos: [pb.x, pb.y, pb.z, dim],
+                            color: [0.58, 0.59, 0.62, cut_exempt],
+                        });
+                    }
                 }
             }
         }

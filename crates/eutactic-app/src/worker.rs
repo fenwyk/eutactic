@@ -3,14 +3,21 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use eutactic_cad::{BuildOutput, PresetParams, build_preset};
+use eutactic_cad::{
+    BuildOutput, PresetParams, ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams,
+    build_preset, build_reactive_subbox_full,
+};
 use eutactic_core::{
-    Assembly, BuildBudget, DfmConfig, DfmReport, DrcConfig, DrcReport, MaterializeError,
-    run_atomic_dfm, run_drc,
+    Assembly, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
+    MaterializeError, SubboxConfig, SubboxShape, carve_reactive_subbox, run_atomic_dfm, run_drc,
+    suggested_subbox_center,
 };
 use eutactic_phys::{
-    FireConfig, ForceFieldTopology, PmfCurve, RelaxationResult, Trajectory, compute_mate_pmf,
-    evaluate_forces, relax_fire_cpu_recorded,
+    BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsPotential, MlipClientConfig,
+    MlipHttpClient, PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport,
+    RelaxationResult, Trajectory, compute_mate_pmf, evaluate_forces,
+    export_reactive_subbox_lammps_deck, relax_fire_cpu_recorded, run_lammps_reactive_subbox,
+    run_mlip_reactive_subbox,
 };
 use web_time::Instant;
 
@@ -41,6 +48,24 @@ pub enum WorkerPayload {
     Pmf(Option<PmfCurve>),
     /// Completed Atomic DFM 5-axis tooltip accessibility report.
     Dfm(DfmReport),
+    /// Carved and spring-calibrated M5b reactive sub-box ready to inspect or run.
+    ReactiveSubboxCarved {
+        /// Carved sub-box with boundary roles and H caps.
+        subbox: CarvedSubbox,
+        /// Calibrated M4 `6×6` boundary spring parameters.
+        calibration: Box<BoundarySpringCalibration>,
+        /// Atomic DRC report for the carved sub-box.
+        drc: DrcReport,
+    },
+    /// Completed live M5b reactive coupling trajectory (LAMMPS AIREBO or localhost MLIP HTTP).
+    ReactiveSubboxCompleted {
+        /// Sub-box geometry and boundary roles.
+        subbox: CarvedSubbox,
+        /// Atomic DRC report for the sub-box.
+        drc: DrcReport,
+        /// Reactive trajectory, dynamic bond events, and tip forces.
+        report: Box<ReactiveRunReport>,
+    },
 }
 
 /// Completed background job envelope.
@@ -212,6 +237,126 @@ impl BuildWorker {
             }
             let report = run_atomic_dfm(&assembly, &config);
             Ok(WorkerPayload::Dfm(report))
+        });
+        job_id
+    }
+
+    /// Submits a background M5b reactive sub-box carve + M4 `6×6` boundary spring calibration.
+    pub fn submit_carve_subbox(
+        &mut self,
+        scenario: Option<ReactiveScenario>,
+        source_assembly: Assembly,
+        arm_scale: ReactiveArmScale,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Carving Sub-Box…");
+        let budget = BuildBudget {
+            max_atoms: 500_000,
+            cancel: Some(cancel),
+        };
+        self.dispatch(job_id, move || {
+            let (subbox, calibration, drc) = if let Some(scen) = scenario {
+                let built = build_reactive_subbox_full(
+                    ReactiveSubboxParams {
+                        scenario: scen,
+                        arm_scale,
+                        ..ReactiveSubboxParams::default()
+                    },
+                    &budget,
+                )?;
+                (built.subbox, built.calibration, built.build.drc)
+            } else {
+                let center = suggested_subbox_center(&source_assembly);
+                let carved = carve_reactive_subbox(
+                    &source_assembly,
+                    &SubboxConfig {
+                        center,
+                        shape: SubboxShape::Sphere {
+                            radius_angstrom: 9.0,
+                        },
+                        ..SubboxConfig::default()
+                    },
+                );
+                let mech = arm_scale.mechanics_report();
+                let cal =
+                    BoundarySpringCalibration::from_stiffness_6x6(&carved, mech.stiffness_6x6);
+                let drc = run_drc(&carved.assembly, &DrcConfig::default());
+                (carved, cal, drc)
+            };
+            Ok(WorkerPayload::ReactiveSubboxCarved {
+                subbox,
+                calibration: Box::new(calibration),
+                drc,
+            })
+        });
+        job_id
+    }
+
+    /// Submits a live multiscale reactive coupling run (local LAMMPS AIREBO or localhost MLIP HTTP).
+    pub fn submit_reactive_run(
+        &mut self,
+        subbox: CarvedSubbox,
+        calibration: BoundarySpringCalibration,
+        backend: ReactiveBackendKind,
+        mlip_url: String,
+    ) -> u64 {
+        let lbl = match backend {
+            ReactiveBackendKind::LammpsAirebo => "Running LAMMPS AIREBO…",
+            ReactiveBackendKind::MlipHttp => "Querying MLIP Server…",
+            ReactiveBackendKind::ExportOnly => "Preparing Deck…",
+        };
+        let (job_id, _cancel) = self.alloc_job(lbl);
+        self.dispatch(job_id, move || {
+            let protocol = ReactiveDriveProtocol::default();
+            let drc = run_drc(&subbox.assembly, &DrcConfig::default());
+            match backend {
+                ReactiveBackendKind::LammpsAirebo => {
+                    let work_dir = std::env::temp_dir().join(format!("eutactic_m5b_{job_id}"));
+                    let report = run_lammps_reactive_subbox(
+                        &subbox,
+                        &calibration,
+                        &protocol,
+                        &work_dir,
+                        None,
+                        None,
+                    )
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    Ok(WorkerPayload::ReactiveSubboxCompleted {
+                        subbox,
+                        drc,
+                        report: Box::new(report),
+                    })
+                }
+                ReactiveBackendKind::MlipHttp => {
+                    let client = MlipHttpClient::new(MlipClientConfig {
+                        endpoint_url: mlip_url,
+                        ..MlipClientConfig::default()
+                    })
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    let report =
+                        run_mlip_reactive_subbox(&subbox, &calibration, &protocol, &client)
+                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    Ok(WorkerPayload::ReactiveSubboxCompleted {
+                        subbox,
+                        drc,
+                        report: Box::new(report),
+                    })
+                }
+                ReactiveBackendKind::ExportOnly => {
+                    let _deck = export_reactive_subbox_lammps_deck(
+                        &subbox,
+                        &calibration,
+                        &protocol,
+                        LammpsPotential::Airebo,
+                        None,
+                    )
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    Ok(WorkerPayload::ReactiveSubboxCarved {
+                        subbox,
+                        calibration: Box::new(calibration),
+                        drc,
+                    })
+                }
+            }
         });
         job_id
     }

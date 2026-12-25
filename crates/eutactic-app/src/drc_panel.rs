@@ -15,21 +15,21 @@ use lumina_ui::widgets::{
 use crate::dfm_panel::build_dfm_tab_body;
 use crate::icons;
 use crate::pmf_panel::build_pmf_tab_body;
+use crate::reactive_panel::build_reactive_tab_body;
 use crate::state::{WorkbenchState, WorkbenchUi};
 use crate::traj_panel::build_trajectory_tab_body;
 
-/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `Kinematic PMF` | `Trajectory` | `Atomic DFM`).
+/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `Kinematic PMF` | `Trajectory` | `Atomic DFM` | `Reactive Sub-Box`).
 pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
     let active_tab = ui.drawer_tab.get();
 
-    let (errors, warnings, advisories, build_ms, pass_stats, findings) = {
+    let (errors, warnings, build_ms, pass_stats, findings) = {
         let st = state.borrow();
         (
             st.drc.error_count,
             st.drc.warning_count,
-            st.drc.advisory_count,
             st.last_build_ms,
             st.passivation,
             st.drc.findings.clone(),
@@ -73,49 +73,61 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }))
             .build();
 
+        let reactive_tab = button("Reactive Sub-Box")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::REACTIVE)
+            .active(active_tab == 4)
+            .on_click(clone!([ui], move || {
+                ui.drawer_tab.set(4);
+                ui.bump_scene();
+            }))
+            .build();
+
         let err_badge = badge(format!("{errors} Errors"))
             .variant(if errors > 0 {
                 BadgeVariant::Error
             } else {
                 BadgeVariant::Success
             })
-            .build();
+            .build()
+            .no_shrink();
         let warn_badge = badge(format!("{warnings} Warnings"))
             .variant(if warnings > 0 {
                 BadgeVariant::Warning
             } else {
                 BadgeVariant::Default
             })
-            .build();
-        let meta = format!(
-            "Build {:.1} ms · {} passivants · {} dimers · {} concave bridges",
-            build_ms,
-            pass_stats.passivants_added,
-            pass_stats.dimers_formed,
-            pass_stats.concave_bridges_inserted
-        );
+            .build()
+            .no_shrink();
+        let meta = if active_tab == 0 {
+            format!(
+                "{:.0} ms · {} H · {} bridges",
+                build_ms, pass_stats.passivants_added, pass_stats.concave_bridges_inserted
+            )
+        } else {
+            format!("{:.0} ms", build_ms)
+        };
 
         hstack([
-            drc_tab,
-            pmf_tab,
-            traj_tab,
-            dfm_tab,
+            drc_tab.no_shrink(),
+            pmf_tab.no_shrink(),
+            traj_tab.no_shrink(),
+            dfm_tab.no_shrink(),
+            reactive_tab.no_shrink(),
             err_badge,
             warn_badge,
-            label(format!("{advisories} Advisories"))
-                .caption()
-                .secondary()
-                .build(),
             spacer().build(),
             label(&meta)
                 .caption()
                 .secondary()
                 .monospace()
                 .tabular_nums()
-                .build(),
+                .build()
+                .no_shrink(),
             icon_button(icons::CLOSE, "Close analysis drawer")
                 .on_click(clone!([ui], move || ui.drawer_open.set(false)))
-                .build(),
+                .build()
+                .no_shrink(),
         ])
         .gap(Space::Sm)
         .align(AlignItems::Center)
@@ -130,6 +142,8 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         build_trajectory_tab_body(state, ui)
     } else if active_tab == 3 {
         build_dfm_tab_body(state, ui)
+    } else if active_tab == 4 {
+        build_reactive_tab_body(state, ui)
     } else {
         let rows: Vec<View> = if findings.is_empty() {
             vec![

@@ -1,6 +1,7 @@
 //! Round-trip molecular trajectory importer (`LAMMPS text dump` + multi-frame `Extended XYZ`),
 //! FIRE relaxation frame storage, per-frame RMSD structural diffing, and per-atom thermal RMS jitter.
 
+use eutactic_core::{BondDiff, Element, diff_dynamic_bonds, infer_dynamic_bonds};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -172,6 +173,22 @@ impl Trajectory {
             max_atom_jitter_angstrom: self.max_atom_jitter_angstrom,
             mean_atom_jitter_angstrom: self.mean_atom_jitter_angstrom,
         }
+    }
+
+    /// Computes dynamic per-frame covalent bond diffs against frame 0 using `elements`.
+    #[must_use]
+    pub fn analyze_dynamic_bonds(&self, elements: &[Element], bond_scale: f64) -> Vec<BondDiff> {
+        let Some(first) = self.frames.first() else {
+            return Vec::new();
+        };
+        let ref_bonds = infer_dynamic_bonds(elements, &first.positions, bond_scale);
+        self.frames
+            .iter()
+            .map(|f| {
+                let cur = infer_dynamic_bonds(elements, &f.positions, bond_scale);
+                diff_dynamic_bonds(&ref_bonds, &cur)
+            })
+            .collect()
     }
 }
 

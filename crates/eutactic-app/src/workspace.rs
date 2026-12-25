@@ -32,6 +32,7 @@ const PRESET_LABELS: &[&str] = &[
     PresetKind::SleeveBearing.display_name(),
     PresetKind::TelescopingStrut.display_name(),
     PresetKind::StewartArm.display_name(),
+    PresetKind::ReactiveSubbox.display_name(),
     PresetKind::Pdk0Interlock.display_name(),
     PresetKind::Pdk1Rotary.display_name(),
     PresetKind::FlexureHinge.display_name(),
@@ -54,6 +55,7 @@ const LENS_LABELS: &[&str] = &[
     ViewportLens::StrainEnergy.display_name(),
     ViewportLens::ResidualForce.display_name(),
     ViewportLens::AtomicDfm.display_name(),
+    ViewportLens::SubboxCoupling.display_name(),
 ];
 
 /// Builds the full workbench shell. Kept pure so headless layout tests verify the exact
@@ -810,6 +812,47 @@ mod headless_tests {
         assert!(
             row0.width >= 300.0 && row0.height >= 16.0,
             "dfm hotspot row collapsed: {row0:?}"
+        );
+    }
+
+    #[test]
+    fn reactive_subbox_tab_lays_out_calibrated_coupling_summary_cleanly() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let built = eutactic_cad::build_reactive_subbox_full(
+            eutactic_cad::ReactiveSubboxParams::default(),
+            &eutactic_core::BuildBudget::default(),
+        )
+        .expect("reactive subbox build");
+        {
+            let mut st = state.borrow_mut();
+            st.assembly = built.build.assembly;
+            st.drc = built.build.drc;
+            st.active_subbox = Some(built.subbox);
+            st.subbox_calibration = Some(built.calibration);
+        }
+
+        let ui = WorkbenchUi::new();
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(4);
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("reactive view tree");
+        tree.compute_layout(1360.0, 840.0).expect("reactive layout");
+
+        let card = tree
+            .find_view_by_key("reactive-summary-row")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("reactive summary card must have layout");
+        assert!(
+            card.width >= 400.0 && card.height >= 40.0,
+            "reactive summary row collapsed: {card:?}"
         );
     }
 }

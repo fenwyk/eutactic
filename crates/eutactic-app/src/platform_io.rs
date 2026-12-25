@@ -1,6 +1,31 @@
 //! Cross-platform file export helpers (native `rfd` dialogs + `wasm32` Blob downloads).
 
-use eutactic_phys::{LammpsDeck, write_lammps_deck};
+use eutactic_phys::{
+    LammpsDeck, ReactiveLammpsDeck, write_lammps_deck, write_reactive_lammps_deck,
+};
+
+/// Saves a calibrated M5b reactive sub-box LAMMPS deck (`atoms.data`, `in.lmp`, `coupling.json`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_reactive_lammps_deck(deck: &ReactiveLammpsDeck) -> Result<Option<String>, String> {
+    let Some(dir) = rfd::FileDialog::new()
+        .set_title("Export Calibrated Reactive Sub-Box Deck")
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    write_reactive_lammps_deck(deck, &dir).map_err(|e| e.to_string())?;
+    Ok(Some(dir.display().to_string()))
+}
+
+/// Downloads a calibrated M5b reactive sub-box LAMMPS deck via browser Blobs on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_reactive_lammps_deck(deck: &ReactiveLammpsDeck) -> Result<Option<String>, String> {
+    let _ = write_reactive_lammps_deck;
+    download_text("atoms.data", &deck.data_file)?;
+    download_text("in.lmp", &deck.input_script)?;
+    download_text("coupling.json", &deck.coupling_json)?;
+    Ok(Some("atoms.data, in.lmp & coupling.json".to_string()))
+}
 
 /// Saves a LAMMPS deck (`atoms.data` + `in.lmp`) to a chosen folder on desktop, or triggers
 /// browser downloads on `wasm32`. Returns `Ok(Some(label))` on save, `Ok(None)` if cancelled.

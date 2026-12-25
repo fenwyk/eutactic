@@ -7,6 +7,8 @@ pub mod forcefield;
 #[cfg(feature = "gpu")]
 pub mod gpu_fire;
 pub mod lammps;
+pub mod mlip_client;
+pub mod reactive;
 pub mod steric_bridge;
 pub mod stewart_ik;
 pub mod trajectory;
@@ -26,6 +28,18 @@ pub use lammps::{
     LammpsDeck, LammpsExportOptions, LammpsPotential, PhysError, ThermoSample, export_lammps_deck,
     parse_thermo_log, write_lammps_deck,
 };
+pub use mlip_client::{
+    MlipClientConfig, MlipError, MlipEvaluateRequest, MlipEvaluateResponse, MlipEvaluator,
+    MlipHealthResponse, MlipHttpClient,
+};
+pub use reactive::{
+    BoundarySpringCalibration, EV_PER_A_TO_NN, NM_PER_RAD_TO_EV_PER_RAD2, NPM_TO_EV_PER_A2,
+    ReactiveBackendKind, ReactiveDriveProtocol, ReactiveError, ReactiveLammpsDeck,
+    ReactiveRunReport, analyze_trajectory_bond_evolution, export_reactive_subbox_lammps_deck,
+    run_lammps_reactive_subbox, run_mlip_reactive_subbox, write_reactive_lammps_deck,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use reactive::{discover_lammps_potential_dir, discover_local_lammps_binary};
 pub use steric_bridge::{
     AMU_TO_KG, EV_PER_ANGSTROM_TO_NEWTON, MacroFrictionFit, PhononDragFit,
     StericCalibratedMaterial, StericCalibrationConfig, StericCalibrationError,

@@ -2,6 +2,7 @@
 
 pub mod heteroatomic;
 pub mod presets;
+pub mod reactive_subbox;
 pub mod standard_parts;
 pub mod stewart_platform;
 
@@ -9,6 +10,10 @@ pub use heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
 pub use presets::{
     BuildOutput, ConcaveChannelParams, PresetKind, PresetParams, SleeveBearingParams,
     TelescopingStrutParams, build_preset,
+};
+pub use reactive_subbox::{
+    ReactiveArmScale, ReactiveScenario, ReactiveSubboxBuild, ReactiveSubboxParams,
+    build_reactive_subbox, build_reactive_subbox_full,
 };
 pub use standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,

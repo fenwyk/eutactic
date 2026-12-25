@@ -8,6 +8,7 @@ pub mod icons;
 pub mod inspector;
 pub mod platform_io;
 pub mod pmf_panel;
+pub mod reactive_panel;
 pub mod renderer;
 pub mod state;
 pub mod traj_panel;
@@ -149,6 +150,11 @@ pub fn run() {
                             }
                         }
                         if scene_changed {
+                            let style_idx = st_render.borrow().view.render_style as usize;
+                            ui_render
+                                .style_select
+                                .selected_signal()
+                                .set(Some(style_idx));
                             ui_render.bump_scene();
                         } else if sync_hud {
                             ui_render.bump_hud();

@@ -4,14 +4,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use eutactic_cad::{
-    PresetKind, PresetParams, StewartPlatformParams, build_preset, build_stewart_platform,
+    PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams,
+    StewartPlatformParams, build_preset, build_reactive_subbox_full, build_stewart_platform,
     generate_stewart_pick_and_place_trajectory,
 };
-use eutactic_core::{BuildBudget, DfmBuildMode, DfmConfig, TooltipKind, run_atomic_dfm};
+use eutactic_core::{
+    BuildBudget, DfmBuildMode, DfmConfig, SubboxConfig, SubboxShape, TooltipKind,
+    carve_reactive_subbox, run_atomic_dfm, suggested_subbox_center,
+};
 use eutactic_phys::{
-    FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential, StericCalibrationConfig,
-    calibrate_steric_cell, compute_mate_pmf, export_extxyz, export_lammps_deck,
-    parse_trajectory_auto, relax_fire_cpu, write_lammps_deck,
+    BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsExportOptions,
+    LammpsPotential, MlipClientConfig, MlipHttpClient, ReactiveDriveProtocol,
+    StericCalibrationConfig, calibrate_steric_cell, compute_mate_pmf, export_extxyz,
+    export_lammps_deck, export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
+    run_lammps_reactive_subbox, run_mlip_reactive_subbox, write_lammps_deck,
+    write_reactive_lammps_deck,
 };
 
 fn main() -> ExitCode {
@@ -35,6 +42,7 @@ fn main() -> ExitCode {
         "calibrate-steric" => run_calibrate_steric(&args[1..]),
         "inspect-trajectory" => run_inspect_trajectory(&args[1..]),
         "stewart-report" => run_stewart_report(&args[1..]),
+        "reactive-subbox" => run_reactive_subbox_cli(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
         "export-xyz" => run_export_xyz(&args[1..]),
         "-h" | "--help" | "help" => {
@@ -65,6 +73,9 @@ fn print_usage() {
     );
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
+    println!(
+        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
+    );
     println!(
         "  export-lammps --preset <slug> --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>]"
     );
@@ -606,4 +617,240 @@ fn run_stewart_report(args: &[String]) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+fn run_reactive_subbox_cli(args: &[String]) -> ExitCode {
+    let arm_scale = match flag_value(args, "--arm-scale").unwrap_or("interactive") {
+        "full-20nm" | "20nm" => ReactiveArmScale::Full20nm,
+        _ => ReactiveArmScale::Interactive12nm,
+    };
+    let backend = flag_value(args, "--backend").unwrap_or("export");
+    let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("./reactive_subbox"));
+    let steps = flag_value(args, "--steps")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1_000);
+    let pot_dir = flag_value(args, "--potential-dir");
+
+    // Either carve from an arbitrary --preset assembly or build one of the calibrated M5b scenarios.
+    let (subbox, calibration) = if let Some(preset_slug) = flag_value(args, "--preset") {
+        let Some(kind) = PresetKind::from_cli_slug(preset_slug) else {
+            eprintln!("Unknown preset '{preset_slug}'. Run `eutactic list-presets`.");
+            return ExitCode::from(2);
+        };
+        let built = match build_preset(&PresetParams::default_for(kind), &BuildBudget::default()) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        };
+        let radius = flag_value(args, "--radius")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(9.0);
+        let center = suggested_subbox_center(&built.assembly);
+        let carved = carve_reactive_subbox(
+            &built.assembly,
+            &SubboxConfig {
+                center,
+                shape: SubboxShape::Sphere {
+                    radius_angstrom: radius,
+                },
+                ..SubboxConfig::default()
+            },
+        );
+        let mech = arm_scale.mechanics_report();
+        let cal = BoundarySpringCalibration::from_stiffness_6x6(&carved, mech.stiffness_6x6);
+        (carved, cal)
+    } else {
+        let scen_slug = flag_value(args, "--scenario").unwrap_or("h-abstraction");
+        let Some(scenario) = ReactiveScenario::from_cli_slug(scen_slug) else {
+            eprintln!(
+                "Unknown scenario '{scen_slug}'. Use h-abstraction, c2-deposition, or carved-stewart."
+            );
+            return ExitCode::from(2);
+        };
+        let built = match build_reactive_subbox_full(
+            ReactiveSubboxParams {
+                scenario,
+                arm_scale,
+                ..ReactiveSubboxParams::default()
+            },
+            &BuildBudget::default(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        };
+        (built.subbox, built.calibration)
+    };
+
+    let protocol = ReactiveDriveProtocol {
+        approach_steps: steps,
+        dwell_steps: (steps / 2).max(100),
+        retract_steps: steps,
+        dump_every: (steps / 10).clamp(20, 100),
+        ..ReactiveDriveProtocol::default()
+    };
+
+    match backend {
+        "export" => {
+            let deck = match export_reactive_subbox_lammps_deck(
+                &subbox,
+                &calibration,
+                &protocol,
+                LammpsPotential::Airebo,
+                pot_dir,
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(err) = write_reactive_lammps_deck(&deck, &out_dir) {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+            let _ = std::fs::write(
+                out_dir.join("subbox.xyz"),
+                export_extxyz(&subbox.assembly, None),
+            );
+            if has_flag(args, "--json") {
+                println!("{}", deck.coupling_json);
+            } else {
+                println!(
+                    "Sub-Box:      {} ({} atoms: {} active · {} spring-coupled · {} fixed · {} H-caps)",
+                    subbox.assembly.name,
+                    subbox.assembly.atoms.len(),
+                    subbox.active_count,
+                    subbox.spring_coupled_count,
+                    subbox.boundary_fixed_count,
+                    subbox.cap_hydrogen_count
+                );
+                println!(
+                    "M4 Springs:   K_xyz = {:.1} / {:.1} / {:.1} N/m ({:.4} / {:.4} / {:.4} eV/Å² per atom)",
+                    calibration.target_k_xyz_npm[0],
+                    calibration.target_k_xyz_npm[1],
+                    calibration.target_k_xyz_npm[2],
+                    calibration.per_atom_k_xyz_ev_a2[0],
+                    calibration.per_atom_k_xyz_ev_a2[1],
+                    calibration.per_atom_k_xyz_ev_a2[2],
+                );
+                println!("Written:      {}", out_dir.display());
+            }
+            ExitCode::SUCCESS
+        }
+        "lammps" => {
+            let report = match run_lammps_reactive_subbox(
+                &subbox,
+                &calibration,
+                &protocol,
+                &out_dir,
+                None,
+                pot_dir,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(1);
+                }
+            };
+            print_reactive_run_report(&subbox, &report, has_flag(args, "--json"));
+            ExitCode::SUCCESS
+        }
+        "mlip" => {
+            let url = flag_value(args, "--mlip-url")
+                .unwrap_or("http://127.0.0.1:8765/evaluate")
+                .to_string();
+            let client = match MlipHttpClient::new(MlipClientConfig {
+                endpoint_url: url,
+                ..MlipClientConfig::default()
+            }) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let report = match run_mlip_reactive_subbox(&subbox, &calibration, &protocol, &client) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(1);
+                }
+            };
+            print_reactive_run_report(&subbox, &report, has_flag(args, "--json"));
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("Unknown backend '{other}'. Use export, lammps, or mlip.");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn print_reactive_run_report(
+    subbox: &eutactic_core::CarvedSubbox,
+    report: &eutactic_phys::ReactiveRunReport,
+    as_json: bool,
+) {
+    if as_json {
+        let payload = serde_json::json!({
+            "assembly_name": subbox.assembly.name,
+            "atoms": subbox.assembly.atoms.len(),
+            "backend": report.backend_name,
+            "model": report.model_name,
+            "frames": report.trajectory.frames.len(),
+            "initial_bonds": report.initial_bond_count,
+            "final_bonds": report.final_bond_count,
+            "bonds_formed": report.bonds_formed_final,
+            "bonds_broken": report.bonds_broken_final,
+            "peak_bond_changes": report.peak_bond_changes,
+            "peak_tip_force_nn": report.peak_tip_force_nn,
+            "initial_energy_ev": report.initial_energy_ev,
+            "final_energy_ev": report.final_energy_ev,
+            "calibration": report.calibration,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "Sub-Box:      {} ({} atoms)",
+            subbox.assembly.name,
+            subbox.assembly.atoms.len()
+        );
+        println!(
+            "Backend:      {} ({})",
+            report.backend_name, report.model_name
+        );
+        println!(
+            "Frames:       {} · Final RMSD {:.4} Å",
+            report.trajectory.frames.len(),
+            report
+                .trajectory
+                .frames
+                .last()
+                .map_or(0.0, |f| f.rmsd_angstrom)
+        );
+        println!(
+            "Bond Events:  {} -> {} bonds (+{} formed · -{} broken · peak {} changes)",
+            report.initial_bond_count,
+            report.final_bond_count,
+            report.bonds_formed_final.len(),
+            report.bonds_broken_final.len(),
+            report.peak_bond_changes
+        );
+        println!("Peak Tip F:   {:.3} nN", report.peak_tip_force_nn);
+        if let (Some(e0), Some(e1)) = (report.initial_energy_ev, report.final_energy_ev) {
+            println!(
+                "Energy:       {:.3} eV -> {:.3} eV (Δ = {:.3} eV)",
+                e0,
+                e1,
+                e1 - e0
+            );
+        }
+    }
 }

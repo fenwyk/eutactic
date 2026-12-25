@@ -1,0 +1,500 @@
+//! Pluggable localhost HTTP/JSON adapter for external Machine-Learned Interatomic Potentials
+//! (MACE, ORB, Meta UMA, SevenNet, NequIP) with zero external HTTP crate dependencies.
+//!
+//! Protocol:
+//! - `GET  /health`   -> `{"status": "ok", "model_name": "mace-off23-medium", ...}`
+//! - `POST /evaluate` -> [`MlipEvaluateRequest`] JSON -> [`MlipEvaluateResponse`] JSON
+
+use eutactic_core::Element;
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// JSON request payload sent to a pluggable localhost MLIP HTTP server (`POST /evaluate`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MlipEvaluateRequest {
+    /// IUPAC element symbols aligned with `positions_angstrom` (e.g. `["C", "H", ...]`).
+    pub elements: Vec<String>,
+    /// Atomic numbers (`Z`) aligned with `positions_angstrom`.
+    pub atomic_numbers: Vec<u8>,
+    /// Atomic Cartesian coordinates in Ångströms (`Å`).
+    pub positions_angstrom: Vec<[f64; 3]>,
+    /// Orthorhombic or triclinic cell vectors in Ångströms (`Å`).
+    pub cell_angstrom: [[f64; 3]; 3],
+    /// Periodic boundary condition flags `[px, py, pz]`.
+    pub pbc: [bool; 3],
+}
+
+impl MlipEvaluateRequest {
+    /// Builds an evaluation request for an open (non-periodic) reactive sub-box with vacuum padding.
+    #[must_use]
+    pub fn from_subbox(elements: &[Element], positions: &[DVec3], pad_angstrom: f64) -> Self {
+        let mut min_p = DVec3::splat(f64::INFINITY);
+        let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+        for &p in positions {
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+        }
+        let span = if positions.is_empty() {
+            DVec3::splat(20.0)
+        } else {
+            (max_p - min_p) + DVec3::splat(2.0 * pad_angstrom.max(6.0))
+        };
+        Self {
+            elements: elements.iter().map(|e| e.symbol().to_string()).collect(),
+            atomic_numbers: elements.iter().map(|e| e.atomic_number()).collect(),
+            positions_angstrom: positions.iter().map(|p| [p.x, p.y, p.z]).collect(),
+            cell_angstrom: [[span.x, 0.0, 0.0], [0.0, span.y, 0.0], [0.0, 0.0, span.z]],
+            pbc: [false, false, false],
+        }
+    }
+}
+
+/// JSON response payload returned by a localhost MLIP HTTP server (`POST /evaluate`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MlipEvaluateResponse {
+    /// Total potential energy in electron-volts (`eV`).
+    pub energy_ev: f64,
+    /// Per-atom Cartesian forces `F = -∇E` in `eV / Å`.
+    pub forces_ev_per_angstrom: Vec<[f64; 3]>,
+    /// Optional model identifier reported by the MLIP backend (e.g. `"mace-off23-medium"`).
+    #[serde(default)]
+    pub model_name: Option<String>,
+    /// Optional Voigt stress tensor in `eV / Å³`.
+    #[serde(default)]
+    pub stress_ev_per_a3: Option<[f64; 6]>,
+}
+
+/// JSON response payload returned by `GET /health` on a localhost MLIP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlipHealthResponse {
+    /// Service status string (typically `"ok"`).
+    pub status: String,
+    /// Optional loaded model name.
+    #[serde(default)]
+    pub model_name: Option<String>,
+}
+
+/// Configuration for connecting to a pluggable localhost MLIP HTTP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlipClientConfig {
+    /// Evaluation endpoint URL (default `http://127.0.0.1:8765/evaluate`).
+    pub endpoint_url: String,
+    /// Socket read/write timeout in milliseconds (default `15_000` ms).
+    pub timeout_ms: u64,
+    /// Whether non-loopback hosts are permitted (default `false` — localhost-only by default).
+    pub allow_remote: bool,
+}
+
+impl Default for MlipClientConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_url: "http://127.0.0.1:8765/evaluate".to_string(),
+            timeout_ms: 15_000,
+            allow_remote: false,
+        }
+    }
+}
+
+/// Plain-language errors returned by the pluggable MLIP HTTP adapter.
+#[derive(Debug, Error)]
+pub enum MlipError {
+    /// Endpoint URL could not be parsed as an `http://host:port/path` address.
+    #[error("Invalid MLIP server URL '{0}'. Expected http://127.0.0.1:<port>/evaluate.")]
+    InvalidUrl(String),
+    /// Non-localhost URL rejected while `allow_remote` is false.
+    #[error(
+        "Refusing to contact non-localhost MLIP host '{0}'. Use 127.0.0.1 or localhost (or an SSH tunnel)."
+    )]
+    RemoteHostBlocked(String),
+    /// TCP connection or socket I/O failed (e.g. MLIP server not running).
+    #[error("Could not reach MLIP server at {endpoint}: {reason}")]
+    Transport {
+        /// Target endpoint URL.
+        endpoint: String,
+        /// Underlying socket error text.
+        reason: String,
+    },
+    /// Server returned a non-2xx HTTP status code.
+    #[error("MLIP server returned HTTP {status}: {body}")]
+    HttpStatus {
+        /// HTTP status code.
+        status: u16,
+        /// Response body snippet.
+        body: String,
+    },
+    /// Response JSON did not match the expected schema.
+    #[error("MLIP server returned malformed JSON: {0}")]
+    InvalidJson(String),
+    /// Returned force count did not match input atom count.
+    #[error("MLIP server returned {got} forces for {expected} atoms.")]
+    ForceCountMismatch {
+        /// Atom count in request.
+        expected: usize,
+        /// Force vector count in response.
+        got: usize,
+    },
+    /// Attempted to invoke native TCP MLIP transport in a WebAssembly build.
+    #[error("Direct localhost MLIP sockets are only available in the native desktop app and CLI.")]
+    UnsupportedOnWasm,
+}
+
+/// Trait abstracting an interatomic potential evaluator (live HTTP MLIP server or in-process oracle).
+pub trait MlipEvaluator {
+    /// Human-readable backend/model label.
+    fn model_label(&self) -> String;
+    /// Evaluates energy (`eV`) and Cartesian forces (`eV / Å`) for `request`.
+    fn evaluate(&self, request: &MlipEvaluateRequest) -> Result<MlipEvaluateResponse, MlipError>;
+}
+
+/// Parsed HTTP endpoint components (`host`, `port`, `path`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedHttpUrl {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, MlipError> {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return Err(MlipError::InvalidUrl(trimmed.to_string()));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/evaluate"),
+    };
+    if authority.is_empty() {
+        return Err(MlipError::InvalidUrl(trimmed.to_string()));
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some(end_bracket) = stripped.find(']') else {
+            return Err(MlipError::InvalidUrl(trimmed.to_string()));
+        };
+        let host = &stripped[..end_bracket];
+        let after = &stripped[end_bracket + 1..];
+        let port = if let Some(p_str) = after.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| MlipError::InvalidUrl(trimmed.to_string()))?
+        } else {
+            80
+        };
+        (host.to_string(), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let port = p_str
+            .parse::<u16>()
+            .map_err(|_| MlipError::InvalidUrl(trimmed.to_string()))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        return Err(MlipError::InvalidUrl(trimmed.to_string()));
+    }
+    Ok(ParsedHttpUrl {
+        host,
+        port,
+        path: path.to_string(),
+    })
+}
+
+fn is_localhost(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Minimal zero-dependency HTTP/1.1 client talking to a localhost MLIP JSON server.
+#[derive(Debug, Clone)]
+pub struct MlipHttpClient {
+    config: MlipClientConfig,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    parsed: ParsedHttpUrl,
+}
+
+impl MlipHttpClient {
+    /// Validates `config` and constructs a ready [`MlipHttpClient`].
+    pub fn new(config: MlipClientConfig) -> Result<Self, MlipError> {
+        let parsed = parse_http_url(&config.endpoint_url)?;
+        if !config.allow_remote && !is_localhost(&parsed.host) {
+            return Err(MlipError::RemoteHostBlocked(parsed.host));
+        }
+        Ok(Self { config, parsed })
+    }
+
+    /// Endpoint URL string.
+    #[must_use]
+    pub fn endpoint_url(&self) -> &str {
+        &self.config.endpoint_url
+    }
+
+    /// Probes `GET /health` on the configured MLIP server.
+    pub fn health_check(&self) -> Result<MlipHealthResponse, MlipError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(MlipError::UnsupportedOnWasm)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let body = self.send_http("GET", "/health", None)?;
+            serde_json::from_str::<MlipHealthResponse>(&body)
+                .map_err(|e| MlipError::InvalidJson(e.to_string()))
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn send_http(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<&str>,
+    ) -> Result<String, MlipError> {
+        use std::io::{Read, Write};
+        use std::net::{TcpStream, ToSocketAddrs};
+        use std::time::Duration;
+
+        let addr_str = if self.parsed.host.contains(':') {
+            format!("[{}]:{}", self.parsed.host, self.parsed.port)
+        } else {
+            format!("{}:{}", self.parsed.host, self.parsed.port)
+        };
+        let timeout = Duration::from_millis(self.config.timeout_ms.max(500));
+
+        let mut addrs = addr_str
+            .to_socket_addrs()
+            .map_err(|e| MlipError::Transport {
+                endpoint: self.config.endpoint_url.clone(),
+                reason: e.to_string(),
+            })?;
+        let sock_addr = addrs.next().ok_or_else(|| MlipError::Transport {
+            endpoint: self.config.endpoint_url.clone(),
+            reason: "no resolved socket address".to_string(),
+        })?;
+
+        let mut stream =
+            TcpStream::connect_timeout(&sock_addr, timeout).map_err(|e| MlipError::Transport {
+                endpoint: self.config.endpoint_url.clone(),
+                reason: e.to_string(),
+            })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+
+        let payload = json_body.unwrap_or("");
+        let request = if json_body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                self.parsed.host,
+                self.parsed.port,
+                payload.len()
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+                self.parsed.host, self.parsed.port
+            )
+        };
+
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| MlipError::Transport {
+                endpoint: self.config.endpoint_url.clone(),
+                reason: e.to_string(),
+            })?;
+        let _ = stream.flush();
+
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| MlipError::Transport {
+                endpoint: self.config.endpoint_url.clone(),
+                reason: e.to_string(),
+            })?;
+
+        let (status, body) = parse_http_response(&raw)?;
+        if !(200..300).contains(&status) {
+            let snippet: String = body.chars().take(240).collect();
+            return Err(MlipError::HttpStatus {
+                status,
+                body: snippet,
+            });
+        }
+        Ok(body)
+    }
+}
+
+impl MlipEvaluator for MlipHttpClient {
+    fn model_label(&self) -> String {
+        format!("MLIP HTTP ({})", self.config.endpoint_url)
+    }
+
+    fn evaluate(&self, request: &MlipEvaluateRequest) -> Result<MlipEvaluateResponse, MlipError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = request;
+            Err(MlipError::UnsupportedOnWasm)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let body_json = serde_json::to_string(request)
+                .map_err(|e| MlipError::InvalidJson(e.to_string()))?;
+            let resp_text = self.send_http("POST", &self.parsed.path, Some(&body_json))?;
+            let parsed: MlipEvaluateResponse = serde_json::from_str(&resp_text)
+                .map_err(|e| MlipError::InvalidJson(e.to_string()))?;
+            if parsed.forces_ev_per_angstrom.len() != request.positions_angstrom.len() {
+                return Err(MlipError::ForceCountMismatch {
+                    expected: request.positions_angstrom.len(),
+                    got: parsed.forces_ev_per_angstrom.len(),
+                });
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_http_response(raw: &[u8]) -> Result<(u16, String), MlipError> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| MlipError::InvalidJson("missing HTTP header terminator".to_string()))?;
+    let header_str = std::str::from_utf8(&raw[..sep])
+        .map_err(|e| MlipError::InvalidJson(format!("non-UTF8 HTTP header: {e}")))?;
+    let body_bytes = &raw[sep + 4..];
+
+    let mut lines = header_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            MlipError::InvalidJson(format!("invalid HTTP status line: {status_line}"))
+        })?;
+
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
+        }
+    }
+
+    let decoded = if is_chunked {
+        decode_chunked_body(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+    let body = String::from_utf8(decoded)
+        .map_err(|e| MlipError::InvalidJson(format!("non-UTF8 HTTP body: {e}")))?;
+    Ok((status, body))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_chunked_body(mut bytes: &[u8]) -> Result<Vec<u8>, MlipError> {
+    let mut out = Vec::new();
+    while let Some(crlf) = bytes.windows(2).position(|w| w == b"\r\n") {
+        let len_str = std::str::from_utf8(&bytes[..crlf])
+            .map_err(|e| MlipError::InvalidJson(e.to_string()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(len_str, 16)
+            .map_err(|e| MlipError::InvalidJson(format!("invalid chunk size '{len_str}': {e}")))?;
+        bytes = &bytes[crlf + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if bytes.len() < chunk_len {
+            return Err(MlipError::InvalidJson("truncated chunked body".to_string()));
+        }
+        out.extend_from_slice(&bytes[..chunk_len]);
+        bytes = &bytes[chunk_len..];
+        if bytes.starts_with(b"\r\n") {
+            bytes = &bytes[2..];
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn mlip_http_client_round_trips_health_and_evaluate_over_localhost() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp_json = if req.starts_with("GET /health") {
+                    r#"{"status":"ok","model_name":"mock-mace-off23"}"#.to_string()
+                } else {
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let parsed: MlipEvaluateRequest =
+                        serde_json::from_str(body).expect("valid req json");
+                    let forces: Vec<[f64; 3]> = parsed
+                        .positions_angstrom
+                        .iter()
+                        .map(|p| [-0.1 * p[0], -0.1 * p[1], -0.1 * p[2]])
+                        .collect();
+                    serde_json::to_string(&MlipEvaluateResponse {
+                        energy_ev: -42.5,
+                        forces_ev_per_angstrom: forces,
+                        model_name: Some("mock-mace-off23".to_string()),
+                        stress_ev_per_a3: None,
+                    })
+                    .expect("resp json")
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                stream.write_all(http.as_bytes()).expect("write");
+            }
+        });
+
+        let client = MlipHttpClient::new(MlipClientConfig {
+            endpoint_url: format!("http://127.0.0.1:{port}/evaluate"),
+            timeout_ms: 5_000,
+            allow_remote: false,
+        })
+        .expect("client");
+
+        let health = client.health_check().expect("health");
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.model_name.as_deref(), Some("mock-mace-off23"));
+
+        let req = MlipEvaluateRequest::from_subbox(
+            &[Element::C, Element::H],
+            &[DVec3::new(0.0, 0.0, 0.0), DVec3::new(1.0, 0.0, 0.0)],
+            8.0,
+        );
+        let res = client.evaluate(&req).expect("evaluate");
+        assert!((res.energy_ev - (-42.5)).abs() < 1e-12);
+        assert_eq!(res.forces_ev_per_angstrom.len(), 2);
+        assert!((res.forces_ev_per_angstrom[1][0] - (-0.1)).abs() < 1e-12);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn remote_host_is_blocked_by_default() {
+        let err = MlipHttpClient::new(MlipClientConfig {
+            endpoint_url: "http://192.168.1.50:8765/evaluate".to_string(),
+            timeout_ms: 2_000,
+            allow_remote: false,
+        })
+        .expect_err("must block remote host");
+        assert!(matches!(err, MlipError::RemoteHostBlocked(_)));
+    }
+}

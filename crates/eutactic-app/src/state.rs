@@ -3,16 +3,21 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eutactic_cad::{BuildOutput, PresetKind, PresetParams, build_preset};
+use eutactic_cad::{
+    BuildOutput, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario, build_preset,
+};
 use eutactic_core::{
-    Assembly, BuildBudget, DfmConfig, DfmReport, DrcConfig, DrcReport, PassivationStats, run_drc,
+    Assembly, BondDiff, BuildBudget, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmConfig,
+    DfmReport, DrcConfig, DrcReport, DynamicBond, Element, PassivationStats, diff_dynamic_bonds,
+    infer_dynamic_bonds, run_drc,
 };
 use eutactic_phys::{
-    EnergyBreakdown, FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential,
-    PmfCurve, Trajectory, evaluate_forces,
+    BoundarySpringCalibration, EnergyBreakdown, FireConfig, ForceFieldTopology,
+    LammpsExportOptions, LammpsPotential, PmfCurve, ReactiveBackendKind, ReactiveRunReport,
+    Trajectory, evaluate_forces,
 };
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
-use lumina_ui::widgets::{NumberInputState, SelectState, ToastHost};
+use lumina_ui::widgets::{NumberInputState, SelectState, TextFieldState, ToastHost};
 use web_time::Instant;
 
 use crate::renderer::{
@@ -103,6 +108,28 @@ pub struct WorkbenchState {
     pub dfm_config: DfmConfig,
     /// Latest Atomic DFM 5-axis tooltip reachability report, if run.
     pub dfm: Option<DfmReport>,
+    /// Active M5b carved reactive sub-box (carries per-atom boundary role classification).
+    pub active_subbox: Option<CarvedSubbox>,
+    /// Active M4 `6×6` stiffness-tensor boundary spring calibration for `active_subbox`.
+    pub subbox_calibration: Option<BoundarySpringCalibration>,
+    /// Latest completed M5b reactive coupling run telemetry (LAMMPS AIREBO or MLIP HTTP).
+    pub reactive_report: Option<ReactiveRunReport>,
+    /// Selected M5b reactive scenario (`None` = carve from active assembly).
+    pub reactive_scenario: Option<ReactiveScenario>,
+    /// Selected M4 arm stiffness scale for M5b boundary spring calibration.
+    pub reactive_arm_scale: ReactiveArmScale,
+    /// Selected M5b reactive backend (`LAMMPS AIREBO`, `MLIP HTTP`, or `Export Deck`).
+    pub reactive_backend: ReactiveBackendKind,
+    /// Configured localhost MLIP HTTP server endpoint URL.
+    pub mlip_endpoint_url: String,
+    /// Whether per-frame dynamic covalent bond inference is enabled during trajectory playback.
+    pub dynamic_bonds_enabled: bool,
+    /// Frame-0 dynamically inferred covalent bonds for reactive `+formed / -broken` diffing.
+    pub ref_dynamic_bonds: Vec<DynamicBond>,
+    /// Active trajectory frame's dynamically inferred covalent bonds.
+    pub frame_dynamic_bonds: Vec<DynamicBond>,
+    /// Per-frame dynamic covalent bond diff (`+formed / -broken`) against frame 0.
+    pub frame_bond_diff: Option<BondDiff>,
     /// Passivation summary from the last build.
     pub passivation: PassivationStats,
     /// Per-atom strain energy (`eV/atom`) from the latest force evaluation or FIRE relaxation.
@@ -201,6 +228,17 @@ impl WorkbenchState {
             drc: initial.drc,
             dfm_config: DfmConfig::default(),
             dfm: None,
+            active_subbox: None,
+            subbox_calibration: None,
+            reactive_report: None,
+            reactive_scenario: Some(ReactiveScenario::C2Deposition),
+            reactive_arm_scale: ReactiveArmScale::Interactive12nm,
+            reactive_backend: ReactiveBackendKind::LammpsAirebo,
+            mlip_endpoint_url: "http://127.0.0.1:8765/evaluate".to_string(),
+            dynamic_bonds_enabled: true,
+            ref_dynamic_bonds: Vec::new(),
+            frame_dynamic_bonds: Vec::new(),
+            frame_bond_diff: None,
             passivation: initial.passivation,
             per_atom_strain_ev: strain,
             per_atom_force_mag: fmag,
@@ -253,6 +291,12 @@ impl WorkbenchState {
         self.build_error = None;
         self.is_relaxed = false;
         self.dfm = None;
+        self.active_subbox = None;
+        self.subbox_calibration = None;
+        self.reactive_report = None;
+        self.ref_dynamic_bonds.clear();
+        self.frame_dynamic_bonds.clear();
+        self.frame_bond_diff = None;
         self.pmf_curve = None;
         self.trajectory = None;
         self.traj_frame = 0;
@@ -260,7 +304,8 @@ impl WorkbenchState {
         self.worker.submit_build(self.params, 5_000_000);
     }
 
-    /// Applies coordinate snapshot `frame_idx` from the active trajectory onto the 3D assembly.
+    /// Applies coordinate snapshot `frame_idx` from the active trajectory onto the 3D assembly
+    /// and updates per-frame dynamic covalent bond inference when enabled.
     pub fn apply_trajectory_frame(&mut self, frame_idx: usize) {
         let Some(ref traj) = self.trajectory else {
             return;
@@ -279,8 +324,67 @@ impl WorkbenchState {
             for mate in &mut self.assembly.mates {
                 mate.set_scalar(0.0);
             }
+            self.refresh_dynamic_bonds_for_active_frame();
             self.gpu_dirty = true;
         }
+    }
+
+    /// Recomputes dynamic covalent bonds and frame-0 bond diff for the active trajectory frame.
+    pub fn refresh_dynamic_bonds_for_active_frame(&mut self) {
+        if !self.dynamic_bonds_enabled || self.assembly.atoms.len() > 20_000 {
+            self.frame_dynamic_bonds.clear();
+            self.frame_bond_diff = None;
+            return;
+        }
+        let Some(ref traj) = self.trajectory else {
+            self.frame_dynamic_bonds.clear();
+            self.frame_bond_diff = None;
+            return;
+        };
+        let elements: Vec<Element> = self.assembly.atoms.iter().map(|a| a.element).collect();
+        if self.ref_dynamic_bonds.is_empty()
+            && let Some(f0) = traj.frames.first()
+            && f0.positions.len() == elements.len()
+        {
+            self.ref_dynamic_bonds =
+                infer_dynamic_bonds(&elements, &f0.positions, DEFAULT_DYNAMIC_BOND_SCALE);
+        }
+        if let Some(frame) = traj.frames.get(self.traj_frame)
+            && frame.positions.len() == elements.len()
+        {
+            let cur = infer_dynamic_bonds(&elements, &frame.positions, DEFAULT_DYNAMIC_BOND_SCALE);
+            self.frame_bond_diff = Some(diff_dynamic_bonds(&self.ref_dynamic_bonds, &cur));
+            self.frame_dynamic_bonds = cur;
+        }
+    }
+
+    /// Submits a background M5b reactive sub-box carve + M4 `6×6` spring calibration.
+    pub fn request_carve_subbox(&mut self) {
+        self.build_error = None;
+        self.worker.submit_carve_subbox(
+            self.reactive_scenario,
+            self.assembly.clone(),
+            self.reactive_arm_scale,
+        );
+    }
+
+    /// Submits a background M5b live reactive coupling run (LAMMPS AIREBO or localhost MLIP HTTP).
+    pub fn request_reactive_run(&mut self) {
+        let Some(subbox) = self.active_subbox.clone() else {
+            self.request_carve_subbox();
+            return;
+        };
+        let cal = self.subbox_calibration.clone().unwrap_or_else(|| {
+            let mech = self.reactive_arm_scale.mechanics_report();
+            BoundarySpringCalibration::from_stiffness_6x6(&subbox, mech.stiffness_6x6)
+        });
+        self.build_error = None;
+        self.worker.submit_reactive_run(
+            subbox,
+            cal,
+            self.reactive_backend,
+            self.mlip_endpoint_url.clone(),
+        );
     }
 
     /// Submits a background FIRE energy minimization pass on the current assembly.
@@ -394,6 +498,79 @@ impl WorkbenchState {
                     self.gpu_dirty = true;
                     state_changed = true;
                 }
+                Ok(WorkerPayload::ReactiveSubboxCarved {
+                    subbox,
+                    calibration,
+                    drc,
+                }) => {
+                    let n_atoms = subbox.assembly.atoms.len();
+                    let n_caps = subbox.severed_bonds_capped;
+                    let n_spr = subbox.spring_coupled_count;
+                    self.assembly = subbox.assembly.clone();
+                    self.drc = drc;
+                    self.dfm = None;
+                    self.per_atom_strain_ev = vec![0.0; n_atoms];
+                    self.per_atom_force_mag = vec![0.0; n_atoms];
+                    self.energy = EnergyBreakdown::default();
+                    self.trajectory = None;
+                    self.traj_frame = 0;
+                    self.traj_playing = false;
+                    self.ref_dynamic_bonds.clear();
+                    self.frame_dynamic_bonds.clear();
+                    self.frame_bond_diff = None;
+                    self.active_subbox = Some(subbox);
+                    self.subbox_calibration = Some(*calibration);
+                    self.reactive_report = None;
+                    self.view.selected_atom = None;
+                    self.selected_part = self.assembly.parts.first().map(|p| p.id);
+                    self.last_build_ms = res.elapsed_ms;
+                    self.pending_toast = Some((
+                        false,
+                        format!(
+                            "Carved reactive sub-box ({n_atoms} atoms · {n_spr} spring-coupled · {n_caps} H-caps)"
+                        ),
+                    ));
+                    self.gpu_dirty = true;
+                    self.pending_refit = true;
+                    state_changed = true;
+                }
+                Ok(WorkerPayload::ReactiveSubboxCompleted {
+                    subbox,
+                    drc,
+                    report,
+                }) => {
+                    let n_frames = report.trajectory.frames.len();
+                    let n_formed = report.bonds_formed_final.len();
+                    let n_broken = report.bonds_broken_final.len();
+                    let peak_f = report.peak_tip_force_nn;
+                    let backend_lbl = report.backend_name.clone();
+                    self.assembly = subbox.assembly.clone();
+                    self.drc = drc;
+                    self.dfm = None;
+                    self.per_atom_strain_ev = vec![0.0; self.assembly.atoms.len()];
+                    self.per_atom_force_mag = vec![0.0; self.assembly.atoms.len()];
+                    self.active_subbox = Some(subbox);
+                    self.subbox_calibration = Some(report.calibration.clone());
+                    self.trajectory = Some(report.trajectory.clone());
+                    self.reactive_report = Some(*report);
+                    self.dynamic_bonds_enabled = true;
+                    self.ref_dynamic_bonds.clear();
+                    self.traj_frame = n_frames.saturating_sub(1);
+                    self.traj_playing = false;
+                    self.apply_trajectory_frame(self.traj_frame);
+                    self.view.render_style = RenderStyle::BallAndStick;
+                    self.last_build_ms = res.elapsed_ms;
+                    self.pending_toast = Some((
+                        false,
+                        format!(
+                            "{backend_lbl} done ({:.1} s · {n_frames} frames) · +{n_formed} formed / -{n_broken} broken · peak {peak_f:.1} nN",
+                            res.elapsed_ms * 1e-3
+                        ),
+                    ));
+                    self.gpu_dirty = true;
+                    self.pending_refit = true;
+                    state_changed = true;
+                }
                 Err(err) => {
                     if !matches!(err, eutactic_core::MaterializeError::Cancelled) {
                         let msg = err.to_string();
@@ -425,11 +602,24 @@ impl WorkbenchState {
 
         let cmd = if let Some(r) = self.renderer.as_mut() {
             if self.gpu_dirty {
+                let dyn_bonds_slice =
+                    if self.dynamic_bonds_enabled && !self.frame_dynamic_bonds.is_empty() {
+                        Some(self.frame_dynamic_bonds.as_slice())
+                    } else {
+                        None
+                    };
+                let formed_slice = self.frame_bond_diff.as_ref().map(|d| d.formed.as_slice());
+                let roles_slice = self.active_subbox.as_ref().and_then(|sb| {
+                    (sb.roles.len() == self.assembly.atoms.len()).then_some(sb.roles.as_slice())
+                });
                 r.upload_assembly(
                     &self.assembly,
                     SceneDiagnostics {
                         drc: &self.drc,
                         dfm: self.dfm.as_ref(),
+                        subbox_roles: roles_slice,
+                        dynamic_bonds: dyn_bonds_slice,
+                        formed_bonds: formed_slice,
                         per_atom_strain: &self.per_atom_strain_ev,
                         per_atom_force: &self.per_atom_force_mag,
                     },
@@ -473,6 +663,16 @@ pub struct WorkbenchUi {
     pub dfm_tooltip_select: SelectState,
     /// Atomic DFM drawer build mode dropdown state.
     pub dfm_mode_select: SelectState,
+    /// Reactive Sub-Box drawer scenario selector (`0` = C2 Deposition, `1` = H-Abstraction, `2` = Carved M4 Tip, `3` = Carve Active Assembly).
+    pub reactive_scenario_select: SelectState,
+    /// Reactive Sub-Box drawer M4 arm stiffness selector (`0` = Interactive 12 nm, `1` = Full 20 nm).
+    pub reactive_arm_select: SelectState,
+    /// Reactive Sub-Box drawer backend selector (`0` = LAMMPS AIREBO, `1` = MLIP HTTP, `2` = Export Deck).
+    pub reactive_backend_select: SelectState,
+    /// Trajectory drawer toggle for dynamic per-frame covalent bond inference.
+    pub dynamic_bonds_toggle: Signal<bool>,
+    /// Localhost MLIP server URL input state.
+    pub mlip_url_state: TextFieldState,
     /// Export modal potential dropdown state.
     pub export_pot_select: SelectState,
     /// Export modal temperature input state.
@@ -547,6 +747,11 @@ impl WorkbenchUi {
             lens_select: SelectState::new(Some(0)),
             dfm_tooltip_select: SelectState::new(Some(0)),
             dfm_mode_select: SelectState::new(Some(0)),
+            reactive_scenario_select: SelectState::new(Some(0)),
+            reactive_arm_select: SelectState::new(Some(0)),
+            reactive_backend_select: SelectState::new(Some(0)),
+            dynamic_bonds_toggle: Signal::new(true),
+            mlip_url_state: TextFieldState::new("http://127.0.0.1:8765/evaluate"),
             export_pot_select: SelectState::new(Some(draft.potential_idx)),
             export_temp_input: NumberInputState::new(draft.temperature_k),
             export_steps_input: NumberInputState::new(draft.steps),
@@ -644,6 +849,10 @@ impl WorkbenchUi {
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::ReactiveSubbox(p) => {
+                self.num_outer_r.sync(p.patch_radius_angstrom as f32);
+                self.num_bore_r.sync(p.approach_gap_angstrom as f32);
             }
             PresetParams::Pdk0Interlock(p) => {
                 self.num_outer_r.sync(p.rod_width_angstrom as f32);

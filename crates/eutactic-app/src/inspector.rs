@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{
-    PresetParams, StewartPlatformParams, generate_stewart_pick_and_place_trajectory,
+    PresetParams, ReactiveArmScale, StewartPlatformParams,
+    generate_stewart_pick_and_place_trajectory,
 };
 use eutactic_core::AtomFlags;
 use lumina::{AlignItems, Overflow, Space, View, clone};
@@ -562,6 +563,88 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     "Stiffness ratio",
                     format!("{:.2}×", mech.translational_condition),
                 ));
+                sections.push(
+                    button("Carve Tool-Tip Sub-Box")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::REACTIVE)
+                        .on_click(clone!([state, ui], move || {
+                            let is_full = sp.base_radius_angstrom >= 95.0;
+                            let arm_scale = if is_full {
+                                ReactiveArmScale::Full20nm
+                            } else {
+                                ReactiveArmScale::Interactive12nm
+                            };
+                            ui.reactive_scenario_select.selected_signal().set(Some(2));
+                            ui.reactive_arm_select
+                                .selected_signal()
+                                .set(Some(usize::from(is_full)));
+                            ui.drawer_tab.set(4);
+                            ui.drawer_open.set(true);
+                            {
+                                let mut st = state.borrow_mut();
+                                st.reactive_scenario =
+                                    Some(eutactic_cad::ReactiveScenario::CarvedStewartTip);
+                                st.reactive_arm_scale = arm_scale;
+                                st.request_carve_subbox();
+                            }
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .fill_width(),
+                );
+            }
+            PresetParams::ReactiveSubbox(rp) => {
+                sections.push(param_number_row(
+                    "Patch radius (Å)",
+                    "subbox-patch-r",
+                    &ui.num_outer_r,
+                    6.5,
+                    12.0,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::ReactiveSubbox(ref mut p) = st.params {
+                            p.patch_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Approach gap (Å)",
+                    "subbox-gap",
+                    &ui.num_bore_r,
+                    2.0,
+                    4.5,
+                    0.1,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::ReactiveSubbox(ref mut p) = st.params {
+                            p.approach_gap_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(kv_row("Scenario", rp.scenario.display_name().to_string()));
+                sections.push(kv_row(
+                    "Arm coupling",
+                    rp.arm_scale.display_name().to_string(),
+                ));
+                sections.push(
+                    button("Open Reactive Sub-Box Drawer")
+                        .variant(ButtonVariant::Primary)
+                        .icon(icons::REACTIVE)
+                        .on_click(clone!([ui], move || {
+                            ui.drawer_tab.set(4);
+                            ui.drawer_open.set(true);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .fill_width(),
+                );
             }
             PresetParams::Pdk0Interlock(_) => {
                 sections.push(param_number_row(
@@ -1129,7 +1212,9 @@ fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View 
                     PresetParams::FlexureHinge(ref mut p) => p.passivant = species,
                     PresetParams::InvoluteGear(ref mut p) => p.passivant = species,
                     PresetParams::ConcaveChannel(ref mut p) => p.passivant = species,
-                    PresetParams::HeteroatomicBearing(_) | PresetParams::MillionAtomBenchmark => {}
+                    PresetParams::HeteroatomicBearing(_)
+                    | PresetParams::ReactiveSubbox(_)
+                    | PresetParams::MillionAtomBenchmark => {}
                 }
                 st.request_rebuild(false);
                 drop(st);
