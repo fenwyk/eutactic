@@ -68,7 +68,7 @@ See [M1_SPEC.md](M1_SPEC.md) for the complete specification.
 
 ---
 
-## M4 — Generalized 6-DOF Mechanical Arm Showcase (~150k–300k Atoms)
+## M4 — Generalized 6-DOF Mechanical Arm Showcase (~150k–300k Atoms) *(Complete)*
 
 **Problem solved:** Demonstrates full-assembly nanomechanical engineering at a scale practical on a home workstation—a complete 6-DOF positional manipulator rather than isolated single-component demos.
 

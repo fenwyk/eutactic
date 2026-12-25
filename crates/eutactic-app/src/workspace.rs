@@ -30,6 +30,7 @@ use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi, format_count};
 const PRESET_LABELS: &[&str] = &[
     PresetKind::SleeveBearing.display_name(),
     PresetKind::TelescopingStrut.display_name(),
+    PresetKind::StewartArm.display_name(),
     PresetKind::Pdk0Interlock.display_name(),
     PresetKind::Pdk1Rotary.display_name(),
     PresetKind::FlexureHinge.display_name(),

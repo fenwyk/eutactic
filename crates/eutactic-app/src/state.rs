@@ -460,6 +460,18 @@ pub struct WorkbenchUi {
     pub num_length: NumberInputState,
     /// Inspector CNT chiral index `n`.
     pub num_cnt_n: NumberInputState,
+    /// Stewart Platform 6-DOF end-effector X offset (`Å`).
+    pub num_pose_tx: NumberInputState,
+    /// Stewart Platform 6-DOF end-effector Y offset (`Å`).
+    pub num_pose_ty: NumberInputState,
+    /// Stewart Platform 6-DOF end-effector Z offset (`Å`).
+    pub num_pose_tz: NumberInputState,
+    /// Stewart Platform 6-DOF end-effector Roll (`°`).
+    pub num_pose_rx: NumberInputState,
+    /// Stewart Platform 6-DOF end-effector Pitch (`°`).
+    pub num_pose_ry: NumberInputState,
+    /// Stewart Platform 6-DOF end-effector Yaw (`°`).
+    pub num_pose_rz: NumberInputState,
     /// Surface reconstruction toggle signal.
     pub recon_toggle: Signal<bool>,
     /// Passivation species selector (`0` = Hydrogen, `1` = Fluorine, `2` = Bare active site).
@@ -497,6 +509,12 @@ impl WorkbenchUi {
             num_bore_r: NumberInputState::new(bearing.bore_radius_angstrom as f32),
             num_length: NumberInputState::new(bearing.housing_length_angstrom as f32),
             num_cnt_n: NumberInputState::new(bearing.shaft_cnt_n as f32),
+            num_pose_tx: NumberInputState::new(0.0),
+            num_pose_ty: NumberInputState::new(0.0),
+            num_pose_tz: NumberInputState::new(0.0),
+            num_pose_rx: NumberInputState::new(0.0),
+            num_pose_ry: NumberInputState::new(0.0),
+            num_pose_rz: NumberInputState::new(0.0),
             recon_toggle: Signal::new(bearing.reconstruct_100_dimers),
             passivant_select: SelectState::new(Some(0)),
             toasts: ToastHost::new(),
@@ -546,6 +564,20 @@ impl WorkbenchUi {
                 self.num_outer_r.sync(p.outer_cnt_n as f32);
                 self.num_bore_r.sync(p.inner_cnt_n as f32);
                 self.num_length.sync(p.sleeve_length_angstrom as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::StewartArm(p) => {
+                self.num_outer_r.sync(p.base_radius_angstrom as f32);
+                self.num_bore_r.sync(p.platform_radius_angstrom as f32);
+                self.num_length.sync(p.arm_height_angstrom as f32);
+                self.num_pose_tx.sync(p.pose.tx_angstrom as f32);
+                self.num_pose_ty.sync(p.pose.ty_angstrom as f32);
+                self.num_pose_tz.sync(p.pose.tz_angstrom as f32);
+                self.num_pose_rx.sync(p.pose.rx_deg as f32);
+                self.num_pose_ry.sync(p.pose.ry_deg as f32);
+                self.num_pose_rz.sync(p.pose.rz_deg as f32);
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));

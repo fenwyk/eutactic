@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eutactic_cad::PresetParams;
+use eutactic_cad::{
+    PresetParams, StewartPlatformParams, generate_stewart_pick_and_place_trajectory,
+};
 use eutactic_core::AtomFlags;
 use lumina::{AlignItems, Overflow, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
@@ -211,6 +213,254 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     }),
                 ));
                 sections.push(passivant_row(state, ui));
+            }
+            PresetParams::StewartArm(sp) => {
+                sections.push(param_number_row(
+                    "Base radius (Å)",
+                    "arm-base-r",
+                    &ui.num_outer_r,
+                    44.0,
+                    115.0,
+                    2.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.base_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Platform radius (Å)",
+                    "arm-plat-r",
+                    &ui.num_bore_r,
+                    28.0,
+                    82.0,
+                    2.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.platform_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Arm height (Å)",
+                    "arm-height",
+                    &ui.num_length,
+                    54.0,
+                    165.0,
+                    2.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.arm_height_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(passivant_row(state, ui));
+                sections.push(
+                    hstack([button("Animate Pick-and-Place")
+                        .variant(ButtonVariant::Primary)
+                        .icon(icons::PLAY)
+                        .on_click(clone!([state, ui], move || {
+                            let p = match state.borrow().params {
+                                PresetParams::StewartArm(p) => p,
+                                _ => return,
+                            };
+                            match generate_stewart_pick_and_place_trajectory(p, 4) {
+                                Ok((traj, _)) => {
+                                    {
+                                        let mut st = state.borrow_mut();
+                                        st.trajectory = Some(traj);
+                                        st.traj_frame = 0;
+                                        st.traj_playing = true;
+                                        st.last_traj_tick = web_time::Instant::now();
+                                        st.apply_trajectory_frame(0);
+                                    }
+                                    ui.drawer_tab.set(2);
+                                    ui.drawer_open.set(true);
+                                    ui.bump_scene();
+                                }
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err.to_string());
+                                }
+                            }
+                        }))
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0))])
+                    .build()
+                    .fill_width(),
+                );
+                let is_20nm = sp.base_radius_angstrom >= 95.0;
+                sections.push(
+                    button(if is_20nm {
+                        "Interactive Scale (~16k atoms)"
+                    } else {
+                        "Full 20 nm Scale (~160k atoms)"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(clone!([state, ui], move || {
+                        let next = if is_20nm {
+                            StewartPlatformParams::default()
+                        } else {
+                            StewartPlatformParams::full_scale_20nm()
+                        };
+                        ui.sync_inspector_from_params(PresetParams::StewartArm(next));
+                        {
+                            let mut st = state.borrow_mut();
+                            st.params = PresetParams::StewartArm(next);
+                            st.request_rebuild(true);
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .fill_width(),
+                );
+
+                // 6-DOF End-Effector Pose Controls
+                sections.push(divider().build());
+                sections.push(section_heading("6-DOF END-EFFECTOR POSE"));
+                sections.push(param_number_row(
+                    "Tip X offset (Å)",
+                    "pose-tx",
+                    &ui.num_pose_tx,
+                    -16.0,
+                    16.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.pose.tx_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Tip Y offset (Å)",
+                    "pose-ty",
+                    &ui.num_pose_ty,
+                    -16.0,
+                    16.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.pose.ty_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Tip Z offset (Å)",
+                    "pose-tz",
+                    &ui.num_pose_tz,
+                    -12.0,
+                    12.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.pose.tz_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Roll X (°)",
+                    "pose-rx",
+                    &ui.num_pose_rx,
+                    -10.0,
+                    10.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.pose.rx_deg = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Pitch Y (°)",
+                    "pose-ry",
+                    &ui.num_pose_ry,
+                    -10.0,
+                    10.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.pose.ry_deg = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Yaw Z (°)",
+                    "pose-rz",
+                    &ui.num_pose_rz,
+                    -15.0,
+                    15.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::StewartArm(ref mut p) = st.params {
+                            p.pose.rz_deg = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+
+                // 300 K Arm Mechanics & Thermal Jitter Readout
+                let mech = sp.mechanics_report(300.0);
+                sections.push(divider().build());
+                sections.push(section_heading("ARM MECHANICS (300 K)"));
+                sections.push(kv_row(
+                    "Tip stiffness (X/Y/Z)",
+                    format!(
+                        "{:.0} / {:.0} / {:.0} N/m",
+                        mech.tip_stiffness_xyz_npm[0],
+                        mech.tip_stiffness_xyz_npm[1],
+                        mech.tip_stiffness_xyz_npm[2]
+                    ),
+                ));
+                sections.push(kv_row(
+                    "3D thermal jitter",
+                    format!(
+                        "{:.4} nm ({:.1} pm)",
+                        mech.tip_jitter_3d_nm,
+                        mech.tip_jitter_3d_nm * 1_000.0
+                    ),
+                ));
+                sections.push(kv_row(
+                    "Angular jitter",
+                    format!("{:.3}° RMS", mech.tip_angular_jitter_deg),
+                ));
+                sections.push(kv_row(
+                    "Stiffness ratio",
+                    format!("{:.2}×", mech.translational_condition),
+                ));
             }
             PresetParams::Pdk0Interlock(_) => {
                 sections.push(param_number_row(
@@ -731,6 +981,7 @@ fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View 
                 match st.params {
                     PresetParams::SleeveBearing(ref mut p) => p.passivant = species,
                     PresetParams::TelescopingStrut(ref mut p) => p.passivant = species,
+                    PresetParams::StewartArm(ref mut p) => p.passivant = species,
                     PresetParams::Pdk0Interlock(ref mut p) => p.passivant = species,
                     PresetParams::Pdk1Rotary(ref mut p) => p.passivant = species,
                     PresetParams::FlexureHinge(ref mut p) => p.passivant = species,

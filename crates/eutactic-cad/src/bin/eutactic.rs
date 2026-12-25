@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use eutactic_cad::{PresetKind, PresetParams, build_preset};
+use eutactic_cad::{
+    PresetKind, PresetParams, StewartPlatformParams, build_preset, build_stewart_platform,
+    generate_stewart_pick_and_place_trajectory,
+};
 use eutactic_core::BuildBudget;
 use eutactic_phys::{
     FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential, StericCalibrationConfig,
@@ -30,6 +33,7 @@ fn main() -> ExitCode {
         "pmf" => run_pmf(&args[1..]),
         "calibrate-steric" => run_calibrate_steric(&args[1..]),
         "inspect-trajectory" => run_inspect_trajectory(&args[1..]),
+        "stewart-report" => run_stewart_report(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
         "export-xyz" => run_export_xyz(&args[1..]),
         "-h" | "--help" | "help" => {
@@ -56,6 +60,7 @@ fn print_usage() {
         "  calibrate-steric   --cell <pdk0-interlock|pdk1-rotary|...> --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--csv <pmf.csv>]"
     );
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
+    println!("  stewart-report     [--full-20nm] [--json]");
     println!(
         "  export-lammps --preset <slug> --out <dir> [--potential airebo|airebo-m|tersoff] [--potential-dir <dir>] [--steps <n>]"
     );
@@ -447,6 +452,78 @@ fn run_inspect_trajectory(args: &[String]) -> ExitCode {
             summary.max_atom_jitter_angstrom,
             summary.max_atom_jitter_angstrom * 0.1,
             summary.mean_atom_jitter_angstrom
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_stewart_report(args: &[String]) -> ExitCode {
+    let params = if has_flag(args, "--full-20nm") {
+        StewartPlatformParams::full_scale_20nm()
+    } else {
+        StewartPlatformParams::default()
+    };
+    let out = match build_stewart_platform(params, &BuildBudget::default()) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let mech = params.mechanics_report(300.0);
+    let sweep_max_jitter = if has_flag(args, "--full-20nm") {
+        mech.tip_jitter_3d_nm
+    } else {
+        generate_stewart_pick_and_place_trajectory(params, 4)
+            .map(|(_, reps)| {
+                reps.iter()
+                    .map(|r| r.tip_jitter_3d_nm)
+                    .fold(0.0_f64, f64::max)
+            })
+            .unwrap_or(mech.tip_jitter_3d_nm)
+    };
+
+    if has_flag(args, "--json") {
+        let payload = serde_json::json!({
+            "name": out.assembly.name,
+            "atoms": out.assembly.atoms.len(),
+            "drc_errors": out.drc.error_count,
+            "min_clearance_nm": out.drc.min_inter_part_clearance_angstrom.map(|g| g * 0.1),
+            "mechanics_300k": mech,
+            "sweep_max_jitter_3d_nm": sweep_max_jitter,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "Assembly:     {} ({} atoms)",
+            out.assembly.name,
+            out.assembly.atoms.len()
+        );
+        println!(
+            "Envelope:     Ø {:.1} nm × {:.1} nm tall",
+            params.base_radius_angstrom * 0.22,
+            (params.arm_height_angstrom + 20.0) * 0.1
+        );
+        println!(
+            "DRC:          {} errors · min clearance {:.3} nm",
+            out.drc.error_count,
+            out.drc.min_inter_part_clearance_angstrom.unwrap_or(0.0) * 0.1
+        );
+        println!(
+            "Tip K (XYZ):  {:.1} / {:.1} / {:.1} N/m (cond {:.2})",
+            mech.tip_stiffness_xyz_npm[0],
+            mech.tip_stiffness_xyz_npm[1],
+            mech.tip_stiffness_xyz_npm[2],
+            mech.translational_condition
+        );
+        println!(
+            "300 K Jitter: {:.4} nm ({:.2} pm) 3D RMS · {:.3}° angular · sweep peak {:.4} nm",
+            mech.tip_jitter_3d_nm,
+            mech.tip_jitter_3d_nm * 1_000.0,
+            mech.tip_angular_jitter_deg,
+            sweep_max_jitter
         );
     }
     ExitCode::SUCCESS

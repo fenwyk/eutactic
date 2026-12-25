@@ -8,6 +8,7 @@ pub mod forcefield;
 pub mod gpu_fire;
 pub mod lammps;
 pub mod steric_bridge;
+pub mod stewart_ik;
 pub mod trajectory;
 
 pub use extxyz::export_extxyz;
@@ -30,6 +31,10 @@ pub use steric_bridge::{
     StericCalibratedMaterial, StericCalibrationConfig, StericCalibrationError,
     StericCalibrationReport, StericPmfFit, StericRegime, StericUnitScale, calibrate_steric_cell,
     fit_steric_pmf,
+};
+pub use stewart_ik::{
+    BOLTZMANN_J_PER_K, StewartGeometry, StewartMechanicsReport, StewartPose, StrutIkSolution,
+    solve_stewart_mechanics,
 };
 pub use trajectory::{
     Trajectory, TrajectoryError, TrajectoryFrame, TrajectorySummary, parse_extxyz_trajectory,

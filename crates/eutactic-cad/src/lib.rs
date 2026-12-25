@@ -2,6 +2,7 @@
 
 pub mod presets;
 pub mod standard_parts;
+pub mod stewart_platform;
 
 pub use presets::{
     BuildOutput, ConcaveChannelParams, PresetKind, PresetParams, SleeveBearingParams,
@@ -10,4 +11,7 @@ pub use presets::{
 pub use standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
     select_concentric_cnt_pair,
+};
+pub use stewart_platform::{
+    StewartPlatformParams, build_stewart_platform, generate_stewart_pick_and_place_trajectory,
 };
