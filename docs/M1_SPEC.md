@@ -145,11 +145,15 @@ Even before M2 adds live GPU relaxation, M1 models assemblies as a tree of named
   3. `Clearance Map` (inter-part nearest-neighbor distance color ramp: red `< 0.25 nm`, amber `0.25–0.32 nm`, emerald `0.32–0.40 nm`, slate `> 0.45 nm`)
   4. `DRC Highlights` (dims healthy atoms, glows violations)
 
-### 4.2 Workbench Layout (`lumina-ui`)
+### 4.2 Workbench Layout & Design System (`lumina-ui`)
 
-- Top Studio toolbar: Built-in preset picker, Lens selector, X/Y/Z cutaway toggle, `Export LAMMPS` button, DRC status pill (`0 Errors · 0 Warnings`), light/dark theme toggle.
-- Left inspector: Assembly part tree, live parametric controls (e.g. bearing inner/outer radius, CNT `(n, m)`, length, `(100) 2×1` reconstruction toggle, passivation species), and kinematic mate scrubber sliders.
-- Right/bottom drawer: Clickable **Atomic DRC** table (click row → smoothly frame violating atoms), atom property inspector, and build/materialization timing stats.
+All UI chrome, layout contracts, input ergonomics, plain-language copy, and headless + MCP verification rules follow [UI_DESIGN_SYSTEM.md](UI_DESIGN_SYSTEM.md) (Studio Light / Studio Dark warm-stone theme with warm amber accent, zero hardcoded hex/font-size literals, Lucide-style vector SVGs, `.monospace().tabular_nums()` on all numeric readouts, `columns([...])` for multi-column splits, `StateStore` scoped by selection, `dialog_shell` for Export/Preferences modals, `web_time::Instant` for `wasm32`, and zero non-functional M2–M5 placeholder controls):
+
+- **Menu Bar & Studio Toolbar:** Native macOS / drawn Linux & Windows menu bar + compact toolbar with built-in preset selector (`Select::in_toolbar()`), Lens selector, X/Y/Z cutaway toggle, Reset Camera button, DRC status pill (`0 Errors · 0 Warnings`), and primary `Export to LAMMPS…` button.
+- **Left Sidebar (`columns` + `split_view`):** Resizable assembly & part tree with visibility toggles and Up/Down keyboard navigation.
+- **Right Inspector (`with_control_size(ControlSize::Small)`):** Live parametric `NumberInput` fields (bearing radii, CNT `(n, m)`, length, `(100) 2×1` dimer reconstruction toggle, passivation species), kinematic mate scrubber sliders, and selected-atom properties.
+- **Collapsible Bottom Drawer & 24px Status Bar:** Clickable **Atomic DRC** table (plain-language findings; clicking a row frames the offending atoms in 3D), build timing stats, atom count, unit toggle (`nm` / `Å`), theme toggle (`Follow OS` / `Light` / `Dark`), and FPS readout.
+- **Modular layout (`< 1,000` lines/file):** Split across `theme.rs`, `icons.rs`, `workspace.rs`, `inspector.rs`, `drc_panel.rs`, `export_dialog.rs`, `renderer.rs`, `camera.rs`, `platform_io.rs`, `worker.rs`, with `devtools = ["lumina-ui/devtools"]` and `headless = ["lumina-ui/headless"]` wired from day one.
 
 ---
 

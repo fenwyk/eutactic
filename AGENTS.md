@@ -25,6 +25,10 @@
    - Render atoms and bonds as **analytical ray-impostor quads** in WGSL (ray-sphere / ray-cylinder intersection + `frag_depth`), never tessellated sphere meshes.
 7. **Code-first parametric authoring (no visual node-graph language):**
    - Designs are authored as clean, deterministic, git-diffable parametric Rust/DSL builders with direct 3D viewport gizmos, live parameter sliders, and clickable DRC markers. Do not invent a visual node-wiring programming language.
-8. **Plain-language UI & docs parity:**
-   - Every user-visible label, tooltip, badge, and DRC finding uses plain engineering language (no raw Rust identifiers or leaked internal enum names) and vector icons.
+8. **UI design system, plain-language copy & docs parity:**
+   - Follow [`docs/UI_DESIGN_SYSTEM.md`](docs/UI_DESIGN_SYSTEM.md) (which codifies `../lumina-ui` and `../lumina-builder` layout, reactivity, theme, accessibility, and `wasm32` invariants) before building or modifying any UI surface.
+   - Zero hardcoded hex colors or `.font_size(...)` literals; use `Space::*`, `TextTier`, `.monospace().tabular_nums()` on numeric readouts, `columns([...])` for multi-column panes, `dialog_shell` for modals, `StateStore` / `component_state()` for persistent widget state, and Lucide-style vector SVGs in `src/icons.rs` (no emoji or Unicode fallback glyphs).
+   - Never render non-functional placeholder controls or disabled stubs for future milestones.
+   - Every user-visible label, tooltip, badge, and DRC finding uses plain engineering language (no raw Rust identifiers, enum names, `{e:?}` debug errors, or literal Markdown backticks).
+   - Keep `eutactic-app` modules `< 1,000` lines each; include headless `ViewTree::compute_layout` tests covering populated/stressed states, and verify live surfaces via `lumina` MCP (`--features devtools`).
    - Any user-visible feature, CLI flag, DRC rule, or file-format change updates rustdoc, `CHANGELOG.md`, `README.md`, and `docs/` in the same change.

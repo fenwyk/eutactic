@@ -19,6 +19,7 @@ Pure Rust (`edition = "2024"`, `unsafe_code = "forbid"`), compiling cleanly to n
 ## Documentation
 
 - [M1 Specification](docs/M1_SPEC.md) — Outside-in workflows, `Atom` memory layout, analytic crystal clipping, virtual-carbon passivation, Atomic DRC, impostor viewport, and M1 stopping-rule verification gates.
+- [UI Design System & UX Guide](docs/UI_DESIGN_SYSTEM.md) — Studio Light/Dark visual language, `lumina-ui` / `lumina-builder` layout and reactivity invariants, plain-language copy gate, `wasm32` rules, and headless + MCP verification gates.
 - [Roadmap (M1–M5)](docs/ROADMAP.md) — Phased execution plan from M1 through live WGSL minimization, `steric` PDK calibration bridge, a full 20–30 nm 6-DOF mechanical arm, and reactive MLIP tool-tip verification.
 - [Prior-Art Audit & Pitfalls to Avoid](docs/PRIOR_ART_AUDIT.md) — Technical audit of `atomCAD`, `NanoEngineer-1`, `SAMSON`, and DNA-origami CAD, including concrete architectural landmines extracted from real issue trackers.
 - [Repository Conventions (`AGENTS.md`)](AGENTS.md) — Engineering invariants, lint policy, and workflow rules.
