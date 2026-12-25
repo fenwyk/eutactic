@@ -7,7 +7,7 @@ use eutactic_cad::{BuildOutput, PresetKind, PresetParams, build_preset};
 use eutactic_core::{Assembly, BuildBudget, DrcConfig, DrcReport, PassivationStats, run_drc};
 use eutactic_phys::{
     EnergyBreakdown, FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential,
-    PmfCurve, evaluate_forces,
+    PmfCurve, Trajectory, evaluate_forces,
 };
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{NumberInputState, SelectState, ToastHost};
@@ -106,6 +106,14 @@ pub struct WorkbenchState {
     pub is_relaxed: bool,
     /// Latest computed kinematic PMF sweep curve, if any.
     pub pmf_curve: Option<PmfCurve>,
+    /// Loaded or recorded molecular trajectory for playback and thermal-jitter / RMSD analysis.
+    pub trajectory: Option<Trajectory>,
+    /// Active frame index within `trajectory`.
+    pub traj_frame: usize,
+    /// Whether trajectory playback is currently advancing frames.
+    pub traj_playing: bool,
+    /// Last trajectory playback frame advance timestamp.
+    pub last_traj_tick: Instant,
     /// Last build or relaxation duration in milliseconds.
     pub last_build_ms: f64,
     /// Pending toast message emitted by the background worker for the UI thread to show.
@@ -188,6 +196,10 @@ impl WorkbenchState {
             energy,
             is_relaxed: false,
             pmf_curve: None,
+            trajectory: None,
+            traj_frame: 0,
+            traj_playing: false,
+            last_traj_tick: now,
             last_build_ms: build_ms,
             pending_toast: None,
             build_error: None,
@@ -230,7 +242,33 @@ impl WorkbenchState {
         self.build_error = None;
         self.is_relaxed = false;
         self.pmf_curve = None;
+        self.trajectory = None;
+        self.traj_frame = 0;
+        self.traj_playing = false;
         self.worker.submit_build(self.params, 5_000_000);
+    }
+
+    /// Applies coordinate snapshot `frame_idx` from the active trajectory onto the 3D assembly.
+    pub fn apply_trajectory_frame(&mut self, frame_idx: usize) {
+        let Some(ref traj) = self.trajectory else {
+            return;
+        };
+        if traj.frames.is_empty() {
+            return;
+        }
+        let clamped = frame_idx.min(traj.frames.len() - 1);
+        self.traj_frame = clamped;
+        if let Some(frame) = traj.frames.get(clamped)
+            && frame.positions.len() == self.assembly.atoms.len()
+        {
+            for (atom, p) in self.assembly.atoms.iter_mut().zip(frame.positions.iter()) {
+                atom.pos = [p.x, p.y, p.z];
+            }
+            for mate in &mut self.assembly.mates {
+                mate.set_scalar(0.0);
+            }
+            self.gpu_dirty = true;
+        }
     }
 
     /// Submits a background FIRE energy minimization pass on the current assembly.
@@ -265,6 +303,9 @@ impl WorkbenchState {
                     self.energy = initial_energy;
                     self.is_relaxed = false;
                     self.pmf_curve = None;
+                    self.trajectory = None;
+                    self.traj_frame = 0;
+                    self.traj_playing = false;
                     self.last_build_ms = res.elapsed_ms;
                     self.build_error = None;
                     self.view.selected_atom = None;
@@ -272,7 +313,11 @@ impl WorkbenchState {
                     self.gpu_dirty = true;
                     state_changed = true;
                 }
-                Ok(WorkerPayload::Relaxed { result, drc }) => {
+                Ok(WorkerPayload::Relaxed {
+                    result,
+                    drc,
+                    trajectory,
+                }) => {
                     for (atom, p) in self.assembly.atoms.iter_mut().zip(result.positions.iter()) {
                         atom.pos = [p.x, p.y, p.z];
                     }
@@ -286,6 +331,9 @@ impl WorkbenchState {
                     self.energy = result.final_energy;
                     self.is_relaxed = true;
                     self.pmf_curve = None;
+                    self.traj_frame = trajectory.frames.len().saturating_sub(1);
+                    self.traj_playing = false;
+                    self.trajectory = Some(trajectory);
                     self.last_build_ms = res.elapsed_ms;
                     self.pending_toast = Some((
                         false,
@@ -326,6 +374,16 @@ impl WorkbenchState {
         }
 
         let now = Instant::now();
+        if self.traj_playing
+            && let Some(ref traj) = self.trajectory
+            && traj.frames.len() > 1
+            && (now - self.last_traj_tick).as_millis() >= 110
+        {
+            self.last_traj_tick = now;
+            let next_frame = (self.traj_frame + 1) % traj.frames.len();
+            self.apply_trajectory_frame(next_frame);
+            state_changed = true;
+        }
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         if dt > 1e-4 && dt < 1.0 {
@@ -392,6 +450,8 @@ pub struct WorkbenchUi {
     pub slice_z: Signal<f32>,
     /// Active kinematic mate scalar slider value.
     pub mate_val: Signal<f32>,
+    /// Active trajectory playback frame slider value.
+    pub traj_frame_sig: Signal<f32>,
     /// Inspector numeric inputs (synced from `state.params` without rebuilding during edits).
     pub num_outer_r: NumberInputState,
     /// Inspector bore radius / inner CNT index.
@@ -432,6 +492,7 @@ impl WorkbenchUi {
             slice_y: Signal::new(1.0),
             slice_z: Signal::new(1.0),
             mate_val: Signal::new(0.0),
+            traj_frame_sig: Signal::new(0.0),
             num_outer_r: NumberInputState::new(bearing.outer_radius_angstrom as f32),
             num_bore_r: NumberInputState::new(bearing.bore_radius_angstrom as f32),
             num_length: NumberInputState::new(bearing.housing_length_angstrom as f32),
@@ -485,6 +546,39 @@ impl WorkbenchUi {
                 self.num_outer_r.sync(p.outer_cnt_n as f32);
                 self.num_bore_r.sync(p.inner_cnt_n as f32);
                 self.num_length.sync(p.sleeve_length_angstrom as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::Pdk0Interlock(p) => {
+                self.num_outer_r.sync(p.rod_width_angstrom as f32);
+                self.num_length.sync(p.rod_length_angstrom as f32);
+                self.num_bore_r.sync(p.initial_gap_angstrom as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::Pdk1Rotary(p) => {
+                self.num_outer_r.sync(p.arm_length_angstrom as f32);
+                self.num_bore_r.sync(p.bore_radius_angstrom as f32);
+                self.num_cnt_n.sync(p.pivot_cnt_n as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::FlexureHinge(p) => {
+                self.num_outer_r.sync(p.blade_length_angstrom as f32);
+                self.num_bore_r.sync(p.blade_thickness_angstrom as f32);
+                self.num_length.sync(p.depth_angstrom as f32);
+                self.num_cnt_n.sync(p.tip_deflection_angstrom as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::InvoluteGear(p) => {
+                self.num_outer_r.sync(p.pitch_radius_angstrom as f32);
+                self.num_cnt_n.sync(p.tooth_count as f32);
+                self.num_length.sync(p.face_width_angstrom as f32);
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));

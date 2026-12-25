@@ -15,8 +15,9 @@ use lumina_ui::widgets::{
 use crate::icons;
 use crate::pmf_panel::build_pmf_tab_body;
 use crate::state::{WorkbenchState, WorkbenchUi};
+use crate::traj_panel::build_trajectory_tab_body;
 
-/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `Kinematic PMF`).
+/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `Kinematic PMF` | `Trajectory`).
 pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -49,6 +50,13 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .on_click(clone!([ui], move || ui.drawer_tab.set(1)))
             .build();
 
+        let traj_tab = button("Trajectory")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::FILM)
+            .active(active_tab == 2)
+            .on_click(clone!([ui], move || ui.drawer_tab.set(2)))
+            .build();
+
         let err_badge = badge(format!("{errors} Errors"))
             .variant(if errors > 0 {
                 BadgeVariant::Error
@@ -74,6 +82,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         hstack([
             drc_tab,
             pmf_tab,
+            traj_tab,
             err_badge,
             warn_badge,
             label(format!("{advisories} Advisories"))
@@ -100,6 +109,8 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
 
     let body_view = if active_tab == 1 {
         build_pmf_tab_body(state, ui)
+    } else if active_tab == 2 {
+        build_trajectory_tab_body(state, ui)
     } else {
         let rows: Vec<View> = if findings.is_empty() {
             vec![

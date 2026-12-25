@@ -30,6 +30,10 @@ use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi, format_count};
 const PRESET_LABELS: &[&str] = &[
     PresetKind::SleeveBearing.display_name(),
     PresetKind::TelescopingStrut.display_name(),
+    PresetKind::Pdk0Interlock.display_name(),
+    PresetKind::Pdk1Rotary.display_name(),
+    PresetKind::FlexureHinge.display_name(),
+    PresetKind::InvoluteGear.display_name(),
     PresetKind::ConcaveChannel.display_name(),
     PresetKind::MillionAtomBenchmark.display_name(),
 ];
@@ -330,7 +334,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
-        let export_btn = button("Export to LAMMPS…")
+        let export_btn = button("Export…")
             .variant(ButtonVariant::Primary)
             .icon(icons::EXPORT)
             .on_click(clone!([state, ui], move || {
@@ -652,7 +656,7 @@ mod headless_tests {
 
         let shell = crate::export_dialog::build_export_shell(&state, &ui);
         let mut tree = ViewTree::new(shell).expect("dialog tree");
-        tree.compute_layout(520.0, 380.0).expect("dialog layout");
+        tree.compute_layout(560.0, 390.0).expect("dialog layout");
 
         let modal_body = tree
             .find_view_by_key("dialog-shell-body")
@@ -715,6 +719,46 @@ mod headless_tests {
         assert!(
             bar0.width >= 20.0 && bar0.height >= 60.0,
             "pmf bar collapsed: {bar0:?}"
+        );
+    }
+
+    #[test]
+    fn trajectory_tab_lays_out_recorded_frames_cleanly() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let pts = state.borrow().assembly.posed_positions();
+        let traj = eutactic_phys::Trajectory::from_frames(
+            "FIRE Relaxation",
+            vec![
+                (0, Some(100.0), pts.clone()),
+                (10, Some(80.0), pts.clone()),
+                (20, Some(60.0), pts),
+            ],
+        )
+        .expect("synthetic trajectory");
+        state.borrow_mut().trajectory = Some(traj);
+
+        let ui = WorkbenchUi::new();
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(2);
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("traj view tree");
+        tree.compute_layout(1360.0, 840.0).expect("traj layout");
+
+        let col0 = tree
+            .find_view_by_key("traj-col-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("traj bar 0 must have layout");
+        assert!(
+            col0.width >= 20.0 && col0.height >= 60.0,
+            "traj bar collapsed: {col0:?}"
         );
     }
 }

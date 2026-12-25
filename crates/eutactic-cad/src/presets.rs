@@ -9,13 +9,26 @@ use eutactic_core::{
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
-/// Built-in M1 assembly preset selector.
+use crate::standard_parts::{
+    FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
+    build_flexure_hinge, build_involute_gear_pair, build_pdk0_interlock, build_pdk1_rotary,
+};
+
+/// Built-in parametric assembly preset selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PresetKind {
-    /// M1 Hero assembly: H-passivated cubic-diamond housing + concentric CNT shaft (~8–10k atoms).
+    /// M1 Hero assembly: H-passivated cubic-diamond housing + concentric CNT shaft (~10k atoms).
     SleeveBearing,
     /// Concentric double-walled CNT linear actuator with prismatic stroke mate.
     TelescopingStrut,
+    /// M3 Physical `PDK-0` diamondoid sliding-rod + beveled steric lock knob cell (`steric` bridge).
+    Pdk0Interlock,
+    /// M3 Physical `PDK-1` Merkle rotary lock-and-balance pivot cell (`steric` bridge).
+    Pdk1Rotary,
+    /// M3 Monolithic cubic-diamond compliant leaf-spring flexure hinge.
+    FlexureHinge,
+    /// M3 Meshing diamondoid sun-and-planet involute-quantized gear pair.
+    InvoluteGear,
     /// L-shaped cubic diamond channel exercising `(100) 2×1` dimers & concave-corner passivation.
     ConcaveChannel,
     /// ~1,000,000-atom cubic-diamond benchmark block for 60 fps viewport testing.
@@ -23,10 +36,14 @@ pub enum PresetKind {
 }
 
 impl PresetKind {
-    /// Ordered list of all M1 built-in presets.
-    pub const ALL: [Self; 4] = [
+    /// Ordered list of all built-in presets.
+    pub const ALL: [Self; 8] = [
         Self::SleeveBearing,
         Self::TelescopingStrut,
+        Self::Pdk0Interlock,
+        Self::Pdk1Rotary,
+        Self::FlexureHinge,
+        Self::InvoluteGear,
         Self::ConcaveChannel,
         Self::MillionAtomBenchmark,
     ];
@@ -37,6 +54,10 @@ impl PresetKind {
         match self {
             Self::SleeveBearing => "Diamondoid Sleeve Bearing",
             Self::TelescopingStrut => "Telescoping Nanotube Strut",
+            Self::Pdk0Interlock => "PDK-0 Steric Interlock",
+            Self::Pdk1Rotary => "PDK-1 Rotary Linkage",
+            Self::FlexureHinge => "Diamondoid Flexure Hinge",
+            Self::InvoluteGear => "Diamondoid Planetary Gear",
             Self::ConcaveChannel => "Concave Diamond Channel",
             Self::MillionAtomBenchmark => "One-Million-Atom Benchmark",
         }
@@ -48,6 +69,10 @@ impl PresetKind {
         match self {
             Self::SleeveBearing => "sleeve-bearing",
             Self::TelescopingStrut => "telescoping-strut",
+            Self::Pdk0Interlock => "pdk0-interlock",
+            Self::Pdk1Rotary => "pdk1-rotary",
+            Self::FlexureHinge => "flexure-hinge",
+            Self::InvoluteGear => "involute-gear",
             Self::ConcaveChannel => "concave-channel",
             Self::MillionAtomBenchmark => "million-atom",
         }
@@ -59,6 +84,10 @@ impl PresetKind {
         match slug {
             "sleeve-bearing" => Some(Self::SleeveBearing),
             "telescoping-strut" => Some(Self::TelescopingStrut),
+            "pdk0-interlock" => Some(Self::Pdk0Interlock),
+            "pdk1-rotary" => Some(Self::Pdk1Rotary),
+            "flexure-hinge" => Some(Self::FlexureHinge),
+            "involute-gear" => Some(Self::InvoluteGear),
             "concave-channel" => Some(Self::ConcaveChannel),
             "million-atom" => Some(Self::MillionAtomBenchmark),
             _ => None,
@@ -153,13 +182,21 @@ impl Default for ConcaveChannelParams {
     }
 }
 
-/// Tagged parameter bundle for any M1 built-in preset.
+/// Tagged parameter bundle for any built-in preset.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PresetParams {
     /// Diamondoid/CNT sleeve bearing.
     SleeveBearing(SleeveBearingParams),
     /// Double-walled CNT telescoping strut.
     TelescopingStrut(TelescopingStrutParams),
+    /// Physical `PDK-0` diamondoid sliding-rod steric interlock cell.
+    Pdk0Interlock(Pdk0InterlockParams),
+    /// Physical `PDK-1` Merkle rotary lock-and-balance cell.
+    Pdk1Rotary(Pdk1RotaryParams),
+    /// Monolithic cubic-diamond compliant flexure hinge.
+    FlexureHinge(FlexureHingeParams),
+    /// Meshing diamondoid involute gear pair.
+    InvoluteGear(InvoluteGearParams),
     /// Concave diamond channel.
     ConcaveChannel(ConcaveChannelParams),
     /// ~1,000,000-atom diamond cube benchmark.
@@ -175,6 +212,10 @@ impl PresetParams {
             PresetKind::TelescopingStrut => {
                 Self::TelescopingStrut(TelescopingStrutParams::default())
             }
+            PresetKind::Pdk0Interlock => Self::Pdk0Interlock(Pdk0InterlockParams::default()),
+            PresetKind::Pdk1Rotary => Self::Pdk1Rotary(Pdk1RotaryParams::default()),
+            PresetKind::FlexureHinge => Self::FlexureHinge(FlexureHingeParams::default()),
+            PresetKind::InvoluteGear => Self::InvoluteGear(InvoluteGearParams::default()),
             PresetKind::ConcaveChannel => Self::ConcaveChannel(ConcaveChannelParams::default()),
             PresetKind::MillionAtomBenchmark => Self::MillionAtomBenchmark,
         }
@@ -186,6 +227,10 @@ impl PresetParams {
         match self {
             Self::SleeveBearing(_) => PresetKind::SleeveBearing,
             Self::TelescopingStrut(_) => PresetKind::TelescopingStrut,
+            Self::Pdk0Interlock(_) => PresetKind::Pdk0Interlock,
+            Self::Pdk1Rotary(_) => PresetKind::Pdk1Rotary,
+            Self::FlexureHinge(_) => PresetKind::FlexureHinge,
+            Self::InvoluteGear(_) => PresetKind::InvoluteGear,
             Self::ConcaveChannel(_) => PresetKind::ConcaveChannel,
             Self::MillionAtomBenchmark => PresetKind::MillionAtomBenchmark,
         }
@@ -212,6 +257,10 @@ pub fn build_preset(
     match *params {
         PresetParams::SleeveBearing(p) => build_sleeve_bearing(p, budget),
         PresetParams::TelescopingStrut(p) => build_telescoping_strut(p, budget),
+        PresetParams::Pdk0Interlock(p) => build_pdk0_interlock(p, budget),
+        PresetParams::Pdk1Rotary(p) => build_pdk1_rotary(p, budget),
+        PresetParams::FlexureHinge(p) => build_flexure_hinge(p, budget),
+        PresetParams::InvoluteGear(p) => build_involute_gear_pair(p, budget),
         PresetParams::ConcaveChannel(p) => build_concave_channel(p, budget),
         PresetParams::MillionAtomBenchmark => build_million_atom_benchmark(budget),
     }
@@ -534,7 +583,7 @@ fn build_million_atom_benchmark(budget: &BuildBudget) -> Result<BuildOutput, Mat
 }
 
 /// Iteratively removes isolated 0- or 1-bonded edge stubs left by curved CSG cuts.
-fn prune_undercoordinated_stubs(
+pub(crate) fn prune_undercoordinated_stubs(
     atoms: &mut Vec<eutactic_core::Atom>,
     part_id: u16,
     min_bonds: usize,

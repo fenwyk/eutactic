@@ -9,6 +9,7 @@ pub mod platform_io;
 pub mod pmf_panel;
 pub mod renderer;
 pub mod state;
+pub mod traj_panel;
 pub mod worker;
 pub mod workspace;
 

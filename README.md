@@ -12,9 +12,9 @@ Code-first atomic CAD, live GPU energy minimizer, Atomic DRC engine, and kinemat
 Pure Rust (`edition = "2024"`, `unsafe_code = "forbid"`), compiling cleanly to native desktop, headless CLI/CI, and browser WebGPU (`wasm32-unknown-unknown`):
 
 - **`eutactic-core`** — Pure-Rust headless crystallographic & molecular IR (`64`-byte cache-line-locked `Atom`), cubic diamond / lonsdaleite / silicon / 3C-SiC / chiral CNT `(n, m)` generators, analytic half-space / SDF crystal clipping (no polygon-mesh BSP CSG), virtual-carbon concave-clash-safe passivation and `(100) 2×1` dimer reconstruction, kinematic mate definitions, and **Atomic DRC**.
-- **`eutactic-phys`** — Automated UFF/MM3-class covalent force-field typing (`C, H, Si, Ge, N, O, F, S, P, Al, B`), exact `f64` CPU FIRE minimizer & kinematic PMF sweep engine, shared-device WGSL compute solver (`wgpu 31`, 7 storage buffers for default WebGPU compatibility), plus exporters for **LAMMPS** (`AIREBO`/`AIREBO-M`/`Tersoff`) and **Extended XYZ**.
-- **`eutactic-cad`** — Code-first parametric assembly kernel, reusable presets (`sleeve-bearing`, `telescoping-strut`, `concave-channel`, `million-atom`), and silent headless CLI (`build`, `relax`, `pmf`, `export-lammps`, `export-xyz`).
-- **`eutactic-app`** — Interactive 3D CAD workbench built on `lumina-ui` + `wgpu 31` (`foreign_viewport`, zero CPU readback) using analytical ray-impostor sphere/cylinder rendering (`120 fps` on 10k-atom assemblies), diagnostic lenses (CPK, Subassembly, Clearance, Atomic DRC, Strain Energy, Residual Force), one-click FIRE relaxation, and an interactive **Kinematic PMF** energy-barrier chart.
+- **`eutactic-phys`** — Automated UFF/MM3-class covalent force-field typing (`C, H, Si, Ge, N, O, F, S, P, Al, B`), exact `f64` CPU FIRE minimizer & kinematic PMF sweep engine, shared-device WGSL compute solver (`wgpu 31`, 7 storage buffers for default WebGPU compatibility), closed-loop **`steric-sim` PDK calibration** (`CalibratedMaterial` JSON + `pmf_force.csv`), **LAMMPS dump / Extended XYZ trajectory & RMSD importer**, and exporters for **LAMMPS** (`AIREBO`/`AIREBO-M`/`Tersoff`) and **Extended XYZ**.
+- **`eutactic-cad`** — Code-first parametric assembly kernel, reusable nanomechanical standard parts (`sleeve-bearing`, `telescoping-strut`, `pdk0-interlock`, `pdk1-rotary`, `flexure-hinge`, `involute-gear`, `concave-channel`, `million-atom`), and silent headless CLI (`build`, `relax`, `pmf`, `calibrate-steric`, `inspect-trajectory`, `export-lammps`, `export-xyz`).
+- **`eutactic-app`** — Interactive 3D CAD workbench built on `lumina-ui` + `wgpu 31` (`foreign_viewport`, zero CPU readback) using analytical ray-impostor sphere/cylinder rendering (`120–155 fps` on 2k–10k-atom assemblies), diagnostic lenses (CPK, Subassembly, Clearance, Atomic DRC, Strain Energy, Residual Force), one-click FIRE relaxation, interactive **Kinematic PMF** energy-barrier chart, and **Trajectory** playback / RMSD diffing drawer.
 
 ## Quick Start
 
@@ -22,11 +22,12 @@ Pure Rust (`edition = "2024"`, `unsafe_code = "forbid"`), compiling cleanly to n
 # Run all unit, naga WGSL, and headless layout tests
 cargo test --workspace --features eutactic-app/headless
 
-# Build, relax, sweep kinematic PMF, and export built-in presets headlessly
+# Build, relax, sweep kinematic PMF, calibrate steric PDKs, and export headlessly
 cargo run --release -p eutactic-cad --bin eutactic -- list-presets
 cargo run --release -p eutactic-cad --bin eutactic -- build --preset sleeve-bearing
 cargo run --release -p eutactic-cad --bin eutactic -- relax --preset sleeve-bearing --steps 150
 cargo run --release -p eutactic-cad --bin eutactic -- pmf --preset sleeve-bearing --samples 19
+cargo run --release -p eutactic-cad --bin eutactic -- calibrate-steric --cell pdk0-interlock --out ./pdk0_calibrated.json
 cargo run --release -p eutactic-cad --bin eutactic -- export-lammps --preset sleeve-bearing --out ./lammps_deck
 
 # Launch the interactive 3D atomic CAD workbench

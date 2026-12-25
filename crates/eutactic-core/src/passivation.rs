@@ -391,6 +391,7 @@ pub fn passivate_part(
 
     stats.concave_clashes_detected = concave_clusters.len();
 
+    let mut inserted_bridges: Vec<usize> = Vec::new();
     for cluster in concave_clusters {
         match opts.concave_policy {
             ConcavePolicy::FillWith(bridge_elem) => {
@@ -406,6 +407,13 @@ pub fn passivate_part(
                     continue;
                 }
                 let bridge_pos = sum / count;
+                // Skip if another atom already occupies this site (< 1.1 Å).
+                let too_close = atoms.iter().any(|a| {
+                    a.part_id == part_id && a.position().distance_squared(bridge_pos) < 1.1 * 1.1
+                });
+                if too_close {
+                    continue;
+                }
                 budget.check_count(atoms.len() + 1)?;
                 let bridge_idx = atoms.len();
                 let hyb = match bridge_elem {
@@ -438,29 +446,8 @@ pub fn passivate_part(
                         host.add_bond(bridge_idx, BondOrder::Single);
                     }
                 }
+                inserted_bridges.push(bridge_idx);
                 stats.concave_bridges_inserted += 1;
-
-                // Passivate remaining open valences on the inserted concave bridge atom.
-                if let Some(ba) = atoms.get(bridge_idx) {
-                    let rem = ba.target_valence().saturating_sub(ba.bond_count());
-                    if rem > 0 {
-                        let ndirs: Vec<DVec3> = ba
-                            .bonds
-                            .iter()
-                            .filter_map(|b| atoms.get(b.target()))
-                            .map(|n| (n.position() - ba.position()).normalize_or(DVec3::Z))
-                            .collect();
-                        let extra_dirs = compute_missing_bond_dirs(ba.hybridization, &ndirs, rem);
-                        for dir in extra_dirs {
-                            virtual_sites.push(VirtualSite {
-                                host_idx: bridge_idx,
-                                dir,
-                                v_pos: bridge_pos + dir * 1.544,
-                                resolved: false,
-                            });
-                        }
-                    }
-                }
             }
             ConcavePolicy::FlagOnly => {
                 // Leave unresolved so Atomic DRC reports the dangling/clashing concave pocket.
@@ -468,6 +455,83 @@ pub fn passivate_part(
                     if let Some(vs) = virtual_sites.get_mut(vi) {
                         vs.resolved = true;
                     }
+                }
+            }
+        }
+    }
+
+    // Stitch adjacent concave-bridge atoms along a crease into continuous covalent bonds
+    // before projecting their remaining open valences to passivants.
+    if inserted_bridges.len() >= 2 {
+        let mut bridge_grid = SpatialHash::new(2.2);
+        for &bi in &inserted_bridges {
+            if let Some(ba) = atoms.get(bi) {
+                bridge_grid.insert(bi, ba.position());
+            }
+        }
+        let mut stitch_pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for &bi in &inserted_bridges {
+            let Some(ba) = atoms.get(bi) else {
+                continue;
+            };
+            let pi = ba.position();
+            let ri = ba.element.covalent_radius_angstrom();
+            bridge_grid.for_each_in_radius(pi, 2.2, |bj| {
+                if bj <= bi {
+                    return;
+                }
+                let Some(bb) = atoms.get(bj) else {
+                    return;
+                };
+                if ba.is_bonded_to(bj) {
+                    return;
+                }
+                let max_b = 1.24 * (ri + bb.element.covalent_radius_angstrom());
+                let d2 = pi.distance_squared(bb.position());
+                if d2 > 0.64 && d2 <= max_b * max_b {
+                    stitch_pairs.push((d2, bi, bj));
+                }
+            });
+        }
+        stitch_pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (_, bi, bj) in stitch_pairs {
+            let can = match (atoms.get(bi), atoms.get(bj)) {
+                (Some(a), Some(b)) => {
+                    a.bond_count() < a.target_valence() && b.bond_count() < b.target_valence()
+                }
+                _ => false,
+            };
+            if can {
+                if let Some(a) = atoms.get_mut(bi) {
+                    a.add_bond(bj, BondOrder::Single);
+                }
+                if let Some(b) = atoms.get_mut(bj) {
+                    b.add_bond(bi, BondOrder::Single);
+                }
+            }
+        }
+    }
+
+    // Passivate remaining open valences on all inserted concave bridge atoms.
+    for bridge_idx in inserted_bridges {
+        if let Some(ba) = atoms.get(bridge_idx) {
+            let rem = ba.target_valence().saturating_sub(ba.bond_count());
+            if rem > 0 {
+                let bridge_pos = ba.position();
+                let ndirs: Vec<DVec3> = ba
+                    .bonds
+                    .iter()
+                    .filter_map(|b| atoms.get(b.target()))
+                    .map(|n| (n.position() - bridge_pos).normalize_or(DVec3::Z))
+                    .collect();
+                let extra_dirs = compute_missing_bond_dirs(ba.hybridization, &ndirs, rem);
+                for dir in extra_dirs {
+                    virtual_sites.push(VirtualSite {
+                        host_idx: bridge_idx,
+                        dir,
+                        v_pos: bridge_pos + dir * 1.544,
+                        resolved: false,
+                    });
                 }
             }
         }

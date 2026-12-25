@@ -6,6 +6,7 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::forcefield::ForceFieldTopology;
+use crate::trajectory::Trajectory;
 
 /// Detailed potential energy & force convergence breakdown in eV / Ångström units.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -299,6 +300,46 @@ pub fn relax_fire_cpu(
     initial_positions: &[DVec3],
     config: &FireConfig,
 ) -> RelaxationResult {
+    relax_fire_cpu_inner(topo, initial_positions, config, None).0
+}
+
+/// Relaxes `initial_positions` via FIRE in `f64` while recording a playback [`Trajectory`]
+/// sampled up to `max_frames` snapshots (always including frame 0 and the final converged frame).
+#[must_use]
+pub fn relax_fire_cpu_recorded(
+    topo: &ForceFieldTopology,
+    initial_positions: &[DVec3],
+    config: &FireConfig,
+    max_frames: usize,
+) -> (RelaxationResult, Trajectory) {
+    let cap = max_frames.clamp(2, 64);
+    let stride = (config.max_steps / (cap - 1)).max(1);
+    let (res, traj) = relax_fire_cpu_inner(topo, initial_positions, config, Some(stride));
+    let fallback = Trajectory::from_frames(
+        "FIRE Relaxation",
+        vec![(0, Some(res.final_energy.total_ev), res.positions.clone())],
+    );
+    (
+        res,
+        traj.unwrap_or_else(|| match fallback {
+            Ok(t) => t,
+            Err(_) => Trajectory {
+                source: "FIRE Relaxation".to_string(),
+                frames: Vec::new(),
+                per_atom_rms_jitter_angstrom: Vec::new(),
+                max_atom_jitter_angstrom: 0.0,
+                mean_atom_jitter_angstrom: 0.0,
+            },
+        }),
+    )
+}
+
+fn relax_fire_cpu_inner(
+    topo: &ForceFieldTopology,
+    initial_positions: &[DVec3],
+    config: &FireConfig,
+    record_stride: Option<usize>,
+) -> (RelaxationResult, Option<Trajectory>) {
     let n = topo.atom_count.min(initial_positions.len());
     let mut pos = initial_positions[..n].to_vec();
     let mut vel = vec![DVec3::ZERO; n];
@@ -306,16 +347,26 @@ pub fn relax_fire_cpu(
     let mut eval = evaluate_forces(topo, &pos);
     let initial_energy = eval.energy;
 
+    let mut recorded: Vec<(u64, Option<f64>, Vec<DVec3>)> = Vec::new();
+    if record_stride.is_some() {
+        recorded.push((0, Some(initial_energy.total_ev), pos.clone()));
+    }
+
     if eval.energy.max_force_ev_a <= config.force_tol_ev_a || config.max_steps == 0 {
-        return RelaxationResult {
-            positions: pos,
-            initial_energy,
-            final_energy: eval.energy,
-            per_atom_strain_ev: eval.per_atom_strain_ev,
-            per_atom_force_mag: eval.per_atom_force_mag,
-            steps_taken: 0,
-            converged: eval.energy.max_force_ev_a <= config.force_tol_ev_a,
-        };
+        let traj =
+            record_stride.and_then(|_| Trajectory::from_frames("FIRE Relaxation", recorded).ok());
+        return (
+            RelaxationResult {
+                positions: pos,
+                initial_energy,
+                final_energy: eval.energy,
+                per_atom_strain_ev: eval.per_atom_strain_ev,
+                per_atom_force_mag: eval.per_atom_force_mag,
+                steps_taken: 0,
+                converged: eval.energy.max_force_ev_a <= config.force_tol_ev_a,
+            },
+            traj,
+        );
     }
 
     let mut dt = config.dt_init;
@@ -349,6 +400,11 @@ pub fn relax_fire_cpu(
         }
 
         eval = evaluate_forces(topo, &pos);
+        if let Some(stride) = record_stride
+            && step % stride == 0
+        {
+            recorded.push((step as u64, Some(eval.energy.total_ev), pos.clone()));
+        }
         if eval.energy.max_force_ev_a <= config.force_tol_ev_a {
             break;
         }
@@ -396,15 +452,24 @@ pub fn relax_fire_cpu(
         }
     }
 
-    RelaxationResult {
-        positions: pos,
-        initial_energy,
-        final_energy: eval.energy,
-        per_atom_strain_ev: eval.per_atom_strain_ev,
-        per_atom_force_mag: eval.per_atom_force_mag,
-        steps_taken,
-        converged: eval.energy.max_force_ev_a <= config.force_tol_ev_a,
+    if record_stride.is_some() && recorded.last().map(|r| r.0) != Some(steps_taken as u64) {
+        recorded.push((steps_taken as u64, Some(eval.energy.total_ev), pos.clone()));
     }
+    let traj =
+        record_stride.and_then(|_| Trajectory::from_frames("FIRE Relaxation", recorded).ok());
+
+    (
+        RelaxationResult {
+            positions: pos,
+            initial_energy,
+            final_energy: eval.energy,
+            per_atom_strain_ev: eval.per_atom_strain_ev,
+            per_atom_force_mag: eval.per_atom_force_mag,
+            steps_taken,
+            converged: eval.energy.max_force_ev_a <= config.force_tol_ev_a,
+        },
+        traj,
+    )
 }
 
 /// Single sampled pose along a kinematic mate's Potential of Mean Force (PMF) sweep.

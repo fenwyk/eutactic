@@ -3,7 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eutactic_phys::{LammpsPotential, export_extxyz, export_lammps_deck};
+use eutactic_phys::{
+    LammpsPotential, StericCalibrationConfig, calibrate_steric_cell, export_extxyz,
+    export_lammps_deck,
+};
 use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{hstack, label, vstack};
 use lumina_ui::overlay::Modal;
@@ -130,7 +133,15 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         vstack(rows).gap(Space::Md).build().fill_width()
     });
 
-    let xyz_button = button("Export Extended XYZ…")
+    let has_mate = state
+        .borrow()
+        .assembly
+        .mates
+        .first()
+        .and_then(|m| m.scalar_range())
+        .is_some();
+
+    let xyz_button = button("Extended XYZ…")
         .variant(ButtonVariant::Ghost)
         .on_click(clone!([state, ui], move || {
             let (content, default_name) = {
@@ -156,12 +167,59 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         }))
         .build();
 
-    dialog_shell("Export to LAMMPS", body)
-        .subtitle("Generates coordinate data and simulation script at the active kinematic pose")
-        .size(520.0, 380.0)
-        .footer_leading(xyz_button)
+    let steric_button = button("steric PDK JSON…")
+        .variant(ButtonVariant::Ghost)
+        .disabled(!has_mate)
+        .on_click(clone!([state, ui], move || {
+            let (asm, slug) = {
+                let st = state.borrow();
+                (st.assembly.clone(), st.params.kind().cli_slug())
+            };
+            let cfg = StericCalibrationConfig {
+                name: format!("eutactic-{slug}-300k"),
+                samples: 19,
+                relax_steps: 12,
+                ..StericCalibrationConfig::default()
+            };
+            match calibrate_steric_cell(&asm, 0, &cfg).and_then(|r| {
+                let json = r.to_steric_json()?;
+                Ok((r, json))
+            }) {
+                Ok((report, json)) => {
+                    let fname = format!("{slug}_calibrated.json");
+                    match platform_io::save_json_file(&fname, &json) {
+                        Ok(Some(dest)) => {
+                            let _ = ui.toasts.success(format!(
+                                "Exported steric PDK ({:.1} N/m, R² = {:.3}) to {dest}",
+                                report.material.steric_stiffness_npm,
+                                report.material.pmf_fit.map_or(0.0, |f| f.r_squared)
+                            ));
+                            ui.export_open.set(false);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = ui.toasts.error(err.to_string());
+                }
+            }
+        }))
+        .build();
+
+    let leading_actions = hstack([xyz_button, steric_button])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build();
+
+    dialog_shell("Export Assembly", body)
+        .subtitle("Generates LAMMPS decks, Extended XYZ coordinates, or calibrated steric PDK JSON")
+        .size(560.0, 390.0)
+        .footer_leading(leading_actions)
         .cancel_label("Cancel")
-        .confirm_label("Export Deck…")
+        .confirm_label("Export LAMMPS…")
         .on_cancel(clone!([state, ui], move || {
             ui.cancel_export_dialog(&state);
         }))

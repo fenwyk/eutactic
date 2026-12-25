@@ -212,6 +212,239 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 ));
                 sections.push(passivant_row(state, ui));
             }
+            PresetParams::Pdk0Interlock(_) => {
+                sections.push(param_number_row(
+                    "Rod width (Å)",
+                    "pdk0-width",
+                    &ui.num_outer_r,
+                    7.0,
+                    14.0,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
+                            p.rod_width_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Rod length (Å)",
+                    "pdk0-length",
+                    &ui.num_length,
+                    24.0,
+                    48.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
+                            p.rod_length_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Resting gap (Å)",
+                    "pdk0-gap",
+                    &ui.num_bore_r,
+                    2.8,
+                    4.8,
+                    0.1,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
+                            p.initial_gap_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(passivant_row(state, ui));
+            }
+            PresetParams::Pdk1Rotary(_) => {
+                sections.push(param_number_row(
+                    "Balance arm (Å)",
+                    "pdk1-arm",
+                    &ui.num_outer_r,
+                    15.0,
+                    26.0,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
+                            p.arm_length_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Pivot bore (Å)",
+                    "pdk1-bore",
+                    &ui.num_bore_r,
+                    7.8,
+                    12.0,
+                    0.2,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
+                            p.bore_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Pivot CNT (n, n)",
+                    "pdk1-cnt",
+                    &ui.num_cnt_n,
+                    5.0,
+                    8.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
+                            p.pivot_cnt_n = v.round().clamp(5.0, 8.0) as u32;
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(passivant_row(state, ui));
+            }
+            PresetParams::FlexureHinge(_) => {
+                sections.push(param_number_row(
+                    "Blade length (Å)",
+                    "flex-len",
+                    &ui.num_outer_r,
+                    10.0,
+                    24.0,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::FlexureHinge(ref mut p) = st.params {
+                            p.blade_length_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Blade thickness (Å)",
+                    "flex-thick",
+                    &ui.num_bore_r,
+                    4.0,
+                    8.5,
+                    0.2,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::FlexureHinge(ref mut p) = st.params {
+                            p.blade_thickness_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Hinge depth (Å)",
+                    "flex-depth",
+                    &ui.num_length,
+                    8.0,
+                    18.0,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::FlexureHinge(ref mut p) = st.params {
+                            p.depth_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Tip bend (Å)",
+                    "flex-bend",
+                    &ui.num_cnt_n,
+                    -2.5,
+                    2.5,
+                    0.2,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::FlexureHinge(ref mut p) = st.params {
+                            p.tip_deflection_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(passivant_row(state, ui));
+            }
+            PresetParams::InvoluteGear(_) => {
+                sections.push(param_number_row(
+                    "Pitch radius (Å)",
+                    "gear-pitch",
+                    &ui.num_outer_r,
+                    11.0,
+                    20.0,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::InvoluteGear(ref mut p) = st.params {
+                            p.pitch_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Tooth count",
+                    "gear-teeth",
+                    &ui.num_cnt_n,
+                    6.0,
+                    12.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::InvoluteGear(ref mut p) = st.params {
+                            p.tooth_count = v.round().clamp(6.0, 12.0) as u32;
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Face width (Å)",
+                    "gear-width",
+                    &ui.num_length,
+                    7.2,
+                    14.4,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::InvoluteGear(ref mut p) = st.params {
+                            p.face_width_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(passivant_row(state, ui));
+            }
             PresetParams::ConcaveChannel(_) => {
                 sections.push(param_number_row(
                     "Channel span (Å)",
@@ -498,6 +731,10 @@ fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View 
                 match st.params {
                     PresetParams::SleeveBearing(ref mut p) => p.passivant = species,
                     PresetParams::TelescopingStrut(ref mut p) => p.passivant = species,
+                    PresetParams::Pdk0Interlock(ref mut p) => p.passivant = species,
+                    PresetParams::Pdk1Rotary(ref mut p) => p.passivant = species,
+                    PresetParams::FlexureHinge(ref mut p) => p.passivant = species,
+                    PresetParams::InvoluteGear(ref mut p) => p.passivant = species,
                     PresetParams::ConcaveChannel(ref mut p) => p.passivant = species,
                     PresetParams::MillionAtomBenchmark => {}
                 }

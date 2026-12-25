@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use eutactic_cad::{BuildOutput, PresetParams, build_preset};
 use eutactic_core::{Assembly, BuildBudget, DrcConfig, DrcReport, MaterializeError, run_drc};
 use eutactic_phys::{
-    FireConfig, ForceFieldTopology, PmfCurve, RelaxationResult, compute_mate_pmf, evaluate_forces,
-    relax_fire_cpu,
+    FireConfig, ForceFieldTopology, PmfCurve, RelaxationResult, Trajectory, compute_mate_pmf,
+    evaluate_forces, relax_fire_cpu_recorded,
 };
 use web_time::Instant;
 
@@ -25,12 +25,14 @@ pub enum WorkerPayload {
         /// Initial energy breakdown.
         initial_energy: eutactic_phys::EnergyBreakdown,
     },
-    /// Completed FIRE relaxation with updated assembly coordinates and refreshed DRC.
+    /// Completed FIRE relaxation with updated coordinates, refreshed DRC, and playback trajectory.
     Relaxed {
         /// Relaxation convergence and strain/force telemetry.
         result: RelaxationResult,
         /// Refreshed Atomic DRC report on relaxed geometry.
         drc: DrcReport,
+        /// Recorded FIRE minimization trajectory ready for playback & RMSD diffing.
+        trajectory: Trajectory,
     },
     /// Completed kinematic PMF curve along a mate.
     Pmf(Option<PmfCurve>),
@@ -159,7 +161,7 @@ impl BuildWorker {
             }
             let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
             let posed = assembly.posed_positions();
-            let result = relax_fire_cpu(&topo, &posed, &config);
+            let (result, trajectory) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
             for (atom, p) in assembly.atoms.iter_mut().zip(result.positions.iter()) {
                 atom.pos = [p.x, p.y, p.z];
             }
@@ -168,7 +170,11 @@ impl BuildWorker {
                 mate.set_scalar(0.0);
             }
             let drc = run_drc(&assembly, &DrcConfig::default());
-            Ok(WorkerPayload::Relaxed { result, drc })
+            Ok(WorkerPayload::Relaxed {
+                result,
+                drc,
+                trajectory,
+            })
         });
         job_id
     }

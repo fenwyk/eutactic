@@ -47,6 +47,58 @@ pub fn save_extxyz_file(default_name: &str, content: &str) -> Result<Option<Stri
     Ok(Some(default_name.to_string()))
 }
 
+/// Saves a `steric` calibrated PDK JSON file on desktop or downloads it on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_json_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export steric PDK Calibration JSON")
+        .set_file_name(default_name)
+        .add_filter("JSON", &["json"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Downloads a `steric` calibrated PDK JSON file via a browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_json_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
+    download_text(default_name, content)?;
+    Ok(Some(default_name.to_string()))
+}
+
+/// Opens a LAMMPS dump or Extended XYZ trajectory file on desktop.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_trajectory_file() -> Result<Option<(String, String)>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Open Trajectory (LAMMPS Dump or Extended XYZ)")
+        .add_filter(
+            "Trajectories",
+            &["lammpstrj", "dump", "xyz", "extxyz", "txt"],
+        )
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "trajectory".to_string());
+    Ok(Some((name, text)))
+}
+
+/// Browser trajectory file import placeholder (use desktop build for local disk trajectories).
+#[cfg(target_arch = "wasm32")]
+pub fn open_trajectory_file() -> Result<Option<(String, String)>, String> {
+    Err(
+        "Run Relax (FIRE) in browser mode to record trajectories, or open LAMMPS dumps on desktop."
+            .to_string(),
+    )
+}
+
 #[cfg(target_arch = "wasm32")]
 fn download_text(filename: &str, content: &str) -> Result<(), String> {
     use wasm_bindgen::JsCast;

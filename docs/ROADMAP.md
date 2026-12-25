@@ -48,7 +48,7 @@ See [M1_SPEC.md](M1_SPEC.md) for the complete specification.
 
 ---
 
-## M3 — Parametric Nanomechanics Library & Closed-Loop `steric` PDK Bridge
+## M3 — Parametric Nanomechanics Library & Closed-Loop `steric` PDK Bridge *(Complete)*
 
 **Problem solved:** Turns `eutactic` from a bearing/block workbench into a reusable nanomechanical standard-part catalog that physically grounds `../steric`'s reduced-order PDKs.
 

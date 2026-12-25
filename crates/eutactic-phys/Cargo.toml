@@ -19,6 +19,7 @@ bytemuck = { workspace = true, optional = true }
 eutactic-core = { path = "../eutactic-core" }
 glam.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
 

@@ -6,8 +6,9 @@ use std::process::ExitCode;
 use eutactic_cad::{PresetKind, PresetParams, build_preset};
 use eutactic_core::BuildBudget;
 use eutactic_phys::{
-    FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential, compute_mate_pmf,
-    export_extxyz, export_lammps_deck, relax_fire_cpu, write_lammps_deck,
+    FireConfig, ForceFieldTopology, LammpsExportOptions, LammpsPotential, StericCalibrationConfig,
+    calibrate_steric_cell, compute_mate_pmf, export_extxyz, export_lammps_deck,
+    parse_trajectory_auto, relax_fire_cpu, write_lammps_deck,
 };
 
 fn main() -> ExitCode {
@@ -27,6 +28,8 @@ fn main() -> ExitCode {
         "build" | "drc" => run_build_or_drc(&args[1..]),
         "relax" => run_relax(&args[1..]),
         "pmf" => run_pmf(&args[1..]),
+        "calibrate-steric" => run_calibrate_steric(&args[1..]),
+        "inspect-trajectory" => run_inspect_trajectory(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
         "export-xyz" => run_export_xyz(&args[1..]),
         "-h" | "--help" | "help" => {
@@ -47,8 +50,12 @@ fn print_usage() {
     println!("  list-presets");
     println!("  build         --preset <slug> [--json]");
     println!("  drc           --preset <slug> [--json]");
-    println!("  relax         --preset <slug> [--steps <n>] [--json]");
-    println!("  pmf           --preset <slug> [--samples <n>] [--relax-steps <n>] [--json]");
+    println!("  relax              --preset <slug> [--steps <n>] [--json]");
+    println!("  pmf                --preset <slug> [--samples <n>] [--relax-steps <n>] [--json]");
+    println!(
+        "  calibrate-steric   --cell <pdk0-interlock|pdk1-rotary|...> --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--csv <pmf.csv>]"
+    );
+    println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!(
         "  export-lammps --preset <slug> --out <dir> [--potential airebo|airebo-m|tersoff] [--potential-dir <dir>] [--steps <n>]"
     );
@@ -318,6 +325,128 @@ fn run_pmf(args: &[String]) -> ExitCode {
         println!(
             "Min / Max:    {:.1}{} / {:.1}{}",
             curve.min_coordinate, curve.unit_label, curve.max_coordinate, curve.unit_label
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_calibrate_steric(args: &[String]) -> ExitCode {
+    let slug = flag_value(args, "--cell")
+        .or_else(|| flag_value(args, "--preset"))
+        .unwrap_or("pdk0-interlock");
+    let Some(kind) = PresetKind::from_cli_slug(slug) else {
+        eprintln!("Unknown cell '{slug}'. Run `eutactic list-presets`.");
+        return ExitCode::from(2);
+    };
+    let samples = flag_value(args, "--samples")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(25);
+    let relax_steps = flag_value(args, "--relax-steps")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20);
+    let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("./calibrated.json"));
+    let csv_path = flag_value(args, "--csv").map(PathBuf::from);
+
+    let out = match build_preset(&PresetParams::default_for(kind), &BuildBudget::default()) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let cfg = StericCalibrationConfig {
+        name: format!("eutactic-{}-300k", kind.cli_slug()),
+        samples,
+        relax_steps,
+        ..StericCalibrationConfig::default()
+    };
+
+    let report = match calibrate_steric_cell(&out.assembly, 0, &cfg) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Calibration failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let json = match report.to_steric_json() {
+        Ok(j) => j,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = std::fs::write(&out_path, &json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::from(1);
+    }
+    if let Some(cp) = &csv_path
+        && let Err(err) = std::fs::write(cp, report.to_pmf_csv())
+    {
+        eprintln!("Failed to write {}: {err}", cp.display());
+        return ExitCode::from(1);
+    }
+
+    println!(
+        "Cell:         {} ({} atoms)",
+        out.assembly.name, report.atom_count
+    );
+    println!(
+        "Stiffness:    {:.2} N/m (onset {:.3} stroke, R² = {:.4})",
+        report.material.steric_stiffness_npm,
+        report.material.steric_onset_stroke,
+        report.material.pmf_fit.map_or(0.0, |f| f.r_squared)
+    );
+    println!(
+        "Peak force:   {:.3} nN · Moving mass {:.3e} kg",
+        report.peak_force_n * 1.0e9,
+        report.moving_part_mass_kg
+    );
+    println!("Written:      {}", out_path.display());
+    ExitCode::SUCCESS
+}
+
+fn run_inspect_trajectory(args: &[String]) -> ExitCode {
+    let Some(path) = flag_value(args, "--input") else {
+        eprintln!("Missing --input <path>.");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("Failed to read {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let traj = match parse_trajectory_auto(path, &text) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let summary = traj.summary();
+    if has_flag(args, "--json") {
+        if let Ok(s) = serde_json::to_string_pretty(&summary) {
+            println!("{s}");
+        }
+    } else {
+        println!("Source:       {}", summary.source);
+        println!(
+            "Frames:       {} ({} atoms/frame)",
+            summary.frame_count, summary.atom_count
+        );
+        println!(
+            "Final RMSD:   {:.4} Å ({:.4} nm)",
+            summary.final_rmsd_angstrom,
+            summary.final_rmsd_angstrom * 0.1
+        );
+        println!(
+            "RMS Jitter:   max {:.4} Å ({:.4} nm) · mean {:.4} Å",
+            summary.max_atom_jitter_angstrom,
+            summary.max_atom_jitter_angstrom * 0.1,
+            summary.mean_atom_jitter_angstrom
         );
     }
     ExitCode::SUCCESS
