@@ -6,12 +6,44 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use bytemuck::{Pod, Zeroable};
 #[cfg(not(target_arch = "wasm32"))]
+use eutactic_core::Element;
+#[cfg(not(target_arch = "wasm32"))]
 use glam::DVec3;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::delta_mlp::{DeltaAceMlpPotential, DeltaPotentialError, TwoScaleDeltaPotential};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::forcefield::ForceFieldTopology;
 
 const FIRE_COMPUTE_WGSL: &str = include_str!("fire_compute.wgsl");
+const DELTA_COMPUTE_WGSL: &str = include_str!("delta_compute.wgsl");
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WGSL_SB1: usize = 48;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WGSL_SB2: usize = 48;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WGSL_DESC: usize = 192;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WGSL_HIDDEN: usize = 128;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct DeltaUniforms {
+    dims_a: [u32; 4],
+    dims_b: [u32; 4],
+    dims_c: [u32; 4],
+    ace_grid: [u32; 4],
+    pair_grid: [u32; 4],
+    cell_bases: [u32; 4],
+    w_bases_a: [u32; 4],
+    w_bases_b: [u32; 4],
+    ace_origin: [f32; 4],
+    pair_origin: [f32; 4],
+    ace_params: [f32; 4],
+    pair_params: [f32; 4],
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
@@ -49,13 +81,17 @@ struct GpuCsrAngle {
     _pad1: u32,
 }
 
-/// Shared-device WGSL compute force & FIRE solver (`wgpu 31`).
+/// Shared-device WGSL compute force, two-scale Δ-NN, & FIRE solver (`wgpu 31`).
 pub struct GpuFireSolver {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     bgl: wgpu::BindGroupLayout,
     force_pipeline: wgpu::ComputePipeline,
     step_pipeline: wgpu::ComputePipeline,
+    delta_bgl: wgpu::BindGroupLayout,
+    delta_ace_forward_pipeline: wgpu::ComputePipeline,
+    delta_ace_gather_pipeline: wgpu::ComputePipeline,
+    delta_inter_pair_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuFireSolver {
@@ -65,6 +101,10 @@ impl GpuFireSolver {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("eutactic-fire-compute-wgsl"),
             source: wgpu::ShaderSource::Wgsl(FIRE_COMPUTE_WGSL.into()),
+        });
+        let delta_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("eutactic-delta-compute-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(DELTA_COMPUTE_WGSL.into()),
         });
 
         let ro = wgpu::BufferBindingType::Storage { read_only: true };
@@ -121,12 +161,126 @@ impl GpuFireSolver {
             cache: None,
         });
 
+        // Two-scale Δ-potential layout: 1 uniform + 6 storage buffers (<= 8 WebGPU limit).
+        let delta_entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: ro,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: rw,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: ro,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: ro,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: ro,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: rw,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ];
+        let delta_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("eutactic-delta-bgl"),
+            entries: &delta_entries,
+        });
+        let delta_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("eutactic-delta-pl"),
+            bind_group_layouts: &[Some(&delta_bgl)],
+            immediate_size: 0,
+        });
+        let delta_ace_forward_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("eutactic-delta-ace-forward"),
+                layout: Some(&delta_pl),
+                module: &delta_shader,
+                entry_point: Some("delta_ace_forward"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let delta_ace_gather_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("eutactic-delta-ace-gather"),
+                layout: Some(&delta_pl),
+                module: &delta_shader,
+                entry_point: Some("delta_ace_gather"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let delta_inter_pair_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("eutactic-delta-inter-pair"),
+                layout: Some(&delta_pl),
+                module: &delta_shader,
+                entry_point: Some("delta_inter_pair"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
         Self {
             device,
             queue,
             bgl,
             force_pipeline,
             step_pipeline,
+            delta_bgl,
+            delta_ace_forward_pipeline,
+            delta_ace_gather_pipeline,
+            delta_inter_pair_pipeline,
         }
     }
 
@@ -160,6 +314,12 @@ impl GpuFireSolver {
         &self.step_pipeline
     }
 
+    /// Returns the compute bind-group layout for the two-scale Δ-potential kernels.
+    #[must_use]
+    pub fn delta_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.delta_bgl
+    }
+
     /// Evaluates forces & per-atom strain on the GPU and reads back `(forces, per_atom_strain_ev)`.
     ///
     /// Used both for GPU-vs-CPU `f64` parity verification in CI and native GPU force evaluation.
@@ -175,7 +335,7 @@ impl GpuFireSolver {
             return (Vec::new(), Vec::new());
         }
 
-        let (grid_origin, grid_dims, cell_offsets, cell_atoms) =
+        let (grid_origin, grid_dims, eff_cell_size, cell_offsets, cell_atoms) =
             build_uniform_cell_list(&positions[..n], topo.lj_cutoff);
 
         let pos_data: Vec<[f32; 4]> = positions[..n]
@@ -264,7 +424,7 @@ impl GpuFireSolver {
                 grid_origin.x as f32,
                 grid_origin.y as f32,
                 grid_origin.z as f32,
-                (1.0 / topo.lj_cutoff) as f32,
+                (1.0 / eff_cell_size) as f32,
             ],
             sim_params: [topo.lj_cutoff as f32, 0.08, 0.1, 0.12],
             fire_params: [0.0, 0.0, 0.0, 0.0],
@@ -417,6 +577,707 @@ impl GpuFireSolver {
         readback.unmap();
         (forces, strain)
     }
+
+    /// Evaluates only the conservative [`TwoScaleDeltaPotential`] residual on the GPU and reads
+    /// back `(delta_forces_ev_a, per_atom_delta_energy_ev)` (whose sum equals `total_energy_ev`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn evaluate_delta_only_sync(
+        &self,
+        positions: &[DVec3],
+        elements: &[Element],
+        part_ids: &[u16],
+        frozen: &[bool],
+        delta: &TwoScaleDeltaPotential,
+    ) -> Result<(Vec<[f32; 3]>, Vec<f32>), DeltaPotentialError> {
+        let n = positions.len();
+        if elements.len() != n {
+            return Err(DeltaPotentialError::LengthMismatch {
+                positions: n,
+                elements: elements.len(),
+            });
+        }
+        if part_ids.len() != n {
+            return Err(DeltaPotentialError::InvalidModel(format!(
+                "part_ids length ({}) != positions length ({n})",
+                part_ids.len()
+            )));
+        }
+        if n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let pos_data: Vec<[f32; 4]> = positions
+            .iter()
+            .map(|p| [p.x as f32, p.y as f32, p.z as f32, 0.0])
+            .collect();
+        let force_data = vec![[0.0_f32; 4]; n];
+
+        let pos_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "delta-pos",
+            bytemuck::cast_slice(&pos_data),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let force_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "delta-force",
+            bytemuck::cast_slice(&force_data),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        );
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("eutactic-delta-only-enc"),
+            });
+        self.encode_two_scale_delta(
+            &mut encoder,
+            &pos_buf,
+            &force_buf,
+            positions,
+            elements,
+            part_ids,
+            frozen,
+            delta,
+        )?;
+        Ok(self.submit_and_readback_forces(encoder, &force_buf, n))
+    }
+
+    /// Evaluates fused UFF + conservative [`TwoScaleDeltaPotential`] forces and per-atom energies
+    /// in a single GPU command submission, reading back `(total_forces_ev_a, per_atom_strain_plus_delta_ev)`.
+    ///
+    /// Frozen atoms in `topo` receive zero net force while still contributing to energy, matching
+    /// [`crate::evaluate_forces_with_two_scale_delta`]. The returned per-atom energy channel sums
+    /// UFF per-atom strain (`fire_compute.wgsl`, repulsive LJ only) plus the exact per-atom Δ-NN
+    /// residual energy (`delta_compute.wgsl`), so its sum matches
+    /// `cpu_uff.per_atom_strain_ev.sum() + cpu_delta.total_energy_ev`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn evaluate_forces_with_delta_sync(
+        &self,
+        topo: &ForceFieldTopology,
+        positions: &[DVec3],
+        elements: &[Element],
+        part_ids: &[u16],
+        delta: &TwoScaleDeltaPotential,
+    ) -> Result<(Vec<[f32; 3]>, Vec<f32>), DeltaPotentialError> {
+        let n = topo.atom_count.min(positions.len());
+        if elements.len() != n {
+            return Err(DeltaPotentialError::LengthMismatch {
+                positions: n,
+                elements: elements.len(),
+            });
+        }
+        if part_ids.len() != n {
+            return Err(DeltaPotentialError::InvalidModel(format!(
+                "part_ids length ({}) != positions length ({n})",
+                part_ids.len()
+            )));
+        }
+        if n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let (grid_origin, grid_dims, eff_cell_size, cell_offsets, cell_atoms) =
+            build_uniform_cell_list(&positions[..n], topo.lj_cutoff);
+
+        let pos_data: Vec<[f32; 4]> = positions[..n]
+            .iter()
+            .map(|p| [p.x as f32, p.y as f32, p.z as f32, 0.0])
+            .collect();
+        let vel_data = vec![[0.0_f32; 4]; n];
+        let force_data = vec![[0.0_f32; 4]; n];
+        let atom_params: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                [
+                    topo.lj_sigma[i] as f32,
+                    topo.lj_epsilon[i] as f32,
+                    topo.inv_mass[i] as f32,
+                    if topo.frozen[i] { 1.0 } else { 0.0 },
+                ]
+            })
+            .collect();
+
+        let gpu_bonds: Vec<GpuCsrBond> = if topo.bond_csr_entries.is_empty() {
+            vec![GpuCsrBond::zeroed()]
+        } else {
+            topo.bond_csr_entries
+                .iter()
+                .map(|b| GpuCsrBond {
+                    other: b.other,
+                    r0: b.r0 as f32,
+                    k: b.k as f32,
+                    _pad: 0,
+                })
+                .collect()
+        };
+
+        let gpu_angles: Vec<GpuCsrAngle> = if topo.angle_csr_entries.is_empty() {
+            vec![GpuCsrAngle::zeroed()]
+        } else {
+            topo.angle_csr_entries
+                .iter()
+                .map(|a| GpuCsrAngle {
+                    i: a.i,
+                    j: a.j,
+                    k: a.k,
+                    role: a.role as u32,
+                    cos_theta0: a.cos_theta0 as f32,
+                    k_ev: a.k_ev as f32,
+                    _pad0: 0,
+                    _pad1: 0,
+                })
+                .collect()
+        };
+
+        let mut index_pool: Vec<u32> = Vec::with_capacity(
+            topo.bond_csr_offsets.len()
+                + topo.angle_csr_offsets.len()
+                + topo.excl_offsets.len()
+                + topo.excl_entries.len().max(1)
+                + cell_offsets.len()
+                + cell_atoms.len().max(1),
+        );
+        let bond_off_base = index_pool.len() as u32;
+        index_pool.extend_from_slice(&topo.bond_csr_offsets);
+        let angle_off_base = index_pool.len() as u32;
+        index_pool.extend_from_slice(&topo.angle_csr_offsets);
+        let excl_off_base = index_pool.len() as u32;
+        index_pool.extend_from_slice(&topo.excl_offsets);
+        let excl_ent_base = index_pool.len() as u32;
+        if topo.excl_entries.is_empty() {
+            index_pool.push(0);
+        } else {
+            index_pool.extend_from_slice(&topo.excl_entries);
+        }
+        let cell_off_base = index_pool.len() as u32;
+        index_pool.extend_from_slice(&cell_offsets);
+        let cell_atm_base = index_pool.len() as u32;
+        if cell_atoms.is_empty() {
+            index_pool.push(0);
+        } else {
+            index_pool.extend_from_slice(&cell_atoms);
+        }
+
+        let uniforms = SimUniforms {
+            counts: [n as u32, grid_dims[0], grid_dims[1], grid_dims[2]],
+            grid_origin: [
+                grid_origin.x as f32,
+                grid_origin.y as f32,
+                grid_origin.z as f32,
+                (1.0 / eff_cell_size) as f32,
+            ],
+            sim_params: [topo.lj_cutoff as f32, 0.08, 0.1, 0.12],
+            fire_params: [0.0, 0.0, 0.0, 0.0],
+            pool_bases_a: [bond_off_base, angle_off_base, excl_off_base, excl_ent_base],
+            pool_bases_b: [cell_off_base, cell_atm_base, 0, 0],
+        };
+
+        let u_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "u",
+            bytemuck::bytes_of(&uniforms),
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let pos_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "pos",
+            bytemuck::cast_slice(&pos_data),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let vel_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "vel",
+            bytemuck::cast_slice(&vel_data),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let force_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "force",
+            bytemuck::cast_slice(&force_data),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        );
+        let param_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "params",
+            bytemuck::cast_slice(&atom_params),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let be_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "be",
+            bytemuck::cast_slice(&gpu_bonds),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let ae_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "ae",
+            bytemuck::cast_slice(&gpu_angles),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let pool_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "index_pool",
+            bytemuck::cast_slice(&index_pool),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("eutactic-fire-bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pos_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: force_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: param_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: be_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: ae_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: pool_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("eutactic-uff-plus-delta-enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("eutactic-uff-force-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.force_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups((n as u32).div_ceil(128), 1, 1);
+        }
+
+        self.encode_two_scale_delta(
+            &mut encoder,
+            &pos_buf,
+            &force_buf,
+            &positions[..n],
+            elements,
+            part_ids,
+            &topo.frozen[..n],
+            delta,
+        )?;
+
+        Ok(self.submit_and_readback_forces(encoder, &force_buf, n))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_two_scale_delta(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pos_buf: &wgpu::Buffer,
+        force_buf: &wgpu::Buffer,
+        positions: &[DVec3],
+        elements: &[Element],
+        part_ids: &[u16],
+        frozen: &[bool],
+        delta: &TwoScaleDeltaPotential,
+    ) -> Result<(), DeltaPotentialError> {
+        // Stage 1: Intra-part ACE-MLP + inter-part pair residual in one bind group.
+        self.encode_delta_stage(
+            encoder,
+            pos_buf,
+            force_buf,
+            positions,
+            elements,
+            part_ids,
+            frozen,
+            &delta.intra,
+            1, // IntraPart
+            Some(&delta.inter_pair),
+        )?;
+
+        // Stage 2 (optional): zero-anchored inter-part many-body ACE-MLP.
+        if let Some(mb) = &delta.inter_manybody {
+            self.encode_delta_stage(
+                encoder, pos_buf, force_buf, positions, elements, part_ids, frozen, mb,
+                2, // InterPartZeroAnchored
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_delta_stage(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pos_buf: &wgpu::Buffer,
+        force_buf: &wgpu::Buffer,
+        positions: &[DVec3],
+        elements: &[Element],
+        part_ids: &[u16],
+        frozen: &[bool],
+        ace: &DeltaAceMlpPotential,
+        scope_mode: u32,
+        inter_pair: Option<&crate::delta_mlp::InterPartPairPotential>,
+    ) -> Result<(), DeltaPotentialError> {
+        let n = positions.len();
+        let s = ace.species.len();
+        let b0 = ace.rbf0_centers.len();
+        let b1 = ace.rbf1_centers.len();
+        let b2 = ace.rbf2_centers.len();
+        let d = ace.descriptor_dim();
+        let h = ace.hidden_dim;
+
+        if s * b1 > MAX_WGSL_SB1
+            || s * b2 > MAX_WGSL_SB2
+            || d > MAX_WGSL_DESC
+            || h > MAX_WGSL_HIDDEN
+        {
+            return Err(DeltaPotentialError::InvalidModel(format!(
+                "delta ACE-MLP dimensions exceed WGSL limits (S*b1={}<=48, S*b2={}<=48, D={d}<=192, H={h}<=128)",
+                s * b1,
+                s * b2
+            )));
+        }
+
+        let mut atom_meta = Vec::with_capacity(n);
+        for i in 0..n {
+            let el = elements[i];
+            let Some(ace_sp) = ace.species.iter().position(|&x| x == el) else {
+                return Err(DeltaPotentialError::UnsupportedElement(el.symbol()));
+            };
+            let pair_sp = if let Some(ip) = inter_pair {
+                let Some(idx) = ip.species.iter().position(|&x| x == el) else {
+                    return Err(DeltaPotentialError::UnsupportedElement(el.symbol()));
+                };
+                idx as u32
+            } else {
+                0
+            };
+            let flags = u32::from(frozen.get(i).copied().unwrap_or(false));
+            atom_meta.push([ace_sp as u32, pair_sp, u32::from(part_ids[i]), flags]);
+        }
+
+        // Pack uniform spatial cell lists into one `cell_pool`.
+        let (ace_origin, ace_dims, ace_cell_size, ace_offsets, ace_atoms) =
+            build_uniform_cell_list(positions, ace.r_cut);
+        let mut cell_pool = Vec::new();
+        let ace_cell_off_base = cell_pool.len() as u32;
+        cell_pool.extend_from_slice(&ace_offsets);
+        let ace_cell_atm_base = cell_pool.len() as u32;
+        if ace_atoms.is_empty() {
+            cell_pool.push(0);
+        } else {
+            cell_pool.extend_from_slice(&ace_atoms);
+        }
+
+        let (pair_origin, pair_dims, pair_cell_size, pair_cell_off_base, pair_cell_atm_base) =
+            if let Some(ip) = inter_pair
+                && !ip.rbf_centers.is_empty()
+            {
+                let (po, pd, pcs, poff, patm) = build_uniform_cell_list(positions, ip.r_cut);
+                let off_base = cell_pool.len() as u32;
+                cell_pool.extend_from_slice(&poff);
+                let atm_base = cell_pool.len() as u32;
+                if patm.is_empty() {
+                    cell_pool.push(0);
+                } else {
+                    cell_pool.extend_from_slice(&patm);
+                }
+                (po, pd, pcs, off_base, atm_base)
+            } else {
+                (DVec3::ZERO, [1, 1, 1], 1.0, 0, 0)
+            };
+
+        // Pack `weights_pool` in `f32`.
+        let mlp_stride = 2 * d + h * d + h + h * h + h + h + 1;
+        let mut weights_pool: Vec<f32> =
+            Vec::with_capacity(b0 + b1 + b2 + s * mlp_stride + s + 128);
+        let rbf0_base = weights_pool.len() as u32;
+        weights_pool.extend(ace.rbf0_centers.iter().map(|&v| v as f32));
+        let rbf1_base = weights_pool.len() as u32;
+        weights_pool.extend(ace.rbf1_centers.iter().map(|&v| v as f32));
+        let rbf2_base = weights_pool.len() as u32;
+        weights_pool.extend(ace.rbf2_centers.iter().map(|&v| v as f32));
+
+        let mlp_base = weights_pool.len() as u32;
+        for mlp in &ace.species_mlps {
+            weights_pool.extend(mlp.feat_mean.iter().map(|&v| v as f32));
+            weights_pool.extend(mlp.feat_inv_std.iter().map(|&v| v as f32));
+            weights_pool.extend(mlp.w1.iter().map(|&v| v as f32));
+            weights_pool.extend(mlp.b1.iter().map(|&v| v as f32));
+            weights_pool.extend(mlp.w2.iter().map(|&v| v as f32));
+            weights_pool.extend(mlp.b2.iter().map(|&v| v as f32));
+            weights_pool.extend(mlp.w_out.iter().map(|&v| v as f32));
+            weights_pool.push(mlp.b_out as f32);
+        }
+
+        let e_zero_base = weights_pool.len() as u32;
+        for mlp in &ace.species_mlps {
+            if scope_mode == 2 {
+                weights_pool.push(eval_species_mlp_zero_f64(mlp, d, h) as f32);
+            } else {
+                weights_pool.push(0.0);
+            }
+        }
+
+        let (s_pair, k_pair, pair_rbf_base, pair_w_base, pair_rcut, pair_inv_sig2) = if let Some(ip) =
+            inter_pair
+            && !ip.rbf_centers.is_empty()
+        {
+            let rbf_base = weights_pool.len() as u32;
+            weights_pool.extend(ip.rbf_centers.iter().map(|&v| v as f32));
+            let w_base = weights_pool.len() as u32;
+            weights_pool.extend(ip.weights.iter().map(|&v| v as f32));
+            (
+                ip.species.len() as u32,
+                ip.rbf_centers.len() as u32,
+                rbf_base,
+                w_base,
+                ip.r_cut as f32,
+                (1.0 / (ip.rbf_sigma * ip.rbf_sigma)) as f32,
+            )
+        } else {
+            (0, 0, 0, 0, 0.0, 0.0)
+        };
+
+        let adj_stride = s * b0 + s * b1 * 3 + s * b2 * 6;
+        let adj_byte_size = ((n * adj_stride).max(4) * std::mem::size_of::<f32>()) as u64;
+
+        let uniforms = DeltaUniforms {
+            dims_a: [n as u32, s as u32, b0 as u32, b1 as u32],
+            dims_b: [b2 as u32, d as u32, h as u32, scope_mode],
+            dims_c: [s_pair, k_pair, adj_stride as u32, mlp_stride as u32],
+            ace_grid: [ace_dims[0], ace_dims[1], ace_dims[2], ace_cell_off_base],
+            pair_grid: [ace_cell_atm_base, pair_dims[0], pair_dims[1], pair_dims[2]],
+            cell_bases: [pair_cell_off_base, pair_cell_atm_base, 0, 0],
+            w_bases_a: [rbf0_base, rbf1_base, rbf2_base, mlp_base],
+            w_bases_b: [e_zero_base, pair_rbf_base, pair_w_base, 0],
+            ace_origin: [
+                ace_origin.x as f32,
+                ace_origin.y as f32,
+                ace_origin.z as f32,
+                (1.0 / ace_cell_size) as f32,
+            ],
+            pair_origin: [
+                pair_origin.x as f32,
+                pair_origin.y as f32,
+                pair_origin.z as f32,
+                (1.0 / pair_cell_size) as f32,
+            ],
+            ace_params: [
+                ace.r_cut as f32,
+                (1.0 / (ace.rbf0_sigma * ace.rbf0_sigma)) as f32,
+                (1.0 / (ace.rbf1_sigma * ace.rbf1_sigma)) as f32,
+                (1.0 / (ace.rbf2_sigma * ace.rbf2_sigma)) as f32,
+            ],
+            pair_params: [pair_rcut, pair_inv_sig2, 0.0, 0.0],
+        };
+
+        let u_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "delta-u",
+            bytemuck::bytes_of(&uniforms),
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let meta_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "delta-meta",
+            bytemuck::cast_slice(&atom_meta),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let cell_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "delta-cells",
+            bytemuck::cast_slice(&cell_pool),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let weights_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "delta-weights",
+            bytemuck::cast_slice(&weights_pool),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let adj_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("delta-adj-scratch"),
+            size: adj_byte_size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("eutactic-delta-bg"),
+            layout: &self.delta_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pos_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: force_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: meta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: cell_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: weights_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: adj_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let groups = (n as u32).div_ceil(64);
+        // Separate compute passes guarantee memory visibility between `adj_scratch` write and read.
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("eutactic-delta-ace-forward-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.delta_ace_forward_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("eutactic-delta-ace-gather-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.delta_ace_gather_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        if k_pair > 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("eutactic-delta-inter-pair-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.delta_inter_pair_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn submit_and_readback_forces(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        force_buf: &wgpu::Buffer,
+        n: usize,
+    ) -> (Vec<[f32; 3]>, Vec<f32>) {
+        let byte_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("eutactic-force-readback"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(force_buf, 0, &readback, 0, byte_size);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = rx.recv();
+
+        let (forces, strain) = if let Ok(mapped) = slice.get_mapped_range() {
+            let raw: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+            let f: Vec<[f32; 3]> = raw.iter().map(|v| [v[0], v[1], v[2]]).collect();
+            let s: Vec<f32> = raw.iter().map(|v| v[3]).collect();
+            drop(mapped);
+            (f, s)
+        } else {
+            (vec![[0.0; 3]; n], vec![0.0; n])
+        };
+        readback.unmap();
+        (forces, strain)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn eval_species_mlp_zero_f64(mlp: &crate::delta_mlp::SpeciesMlp, d: usize, h: usize) -> f64 {
+    let mut x0 = vec![0.0_f64; d];
+    for (k, slot) in x0.iter_mut().enumerate() {
+        let mean = mlp.feat_mean.get(k).copied().unwrap_or(0.0);
+        let inv_std = mlp.feat_inv_std.get(k).copied().unwrap_or(1.0);
+        *slot = -mean * inv_std;
+    }
+    let mut h1 = vec![0.0_f64; h];
+    for (r, h1_slot) in h1.iter_mut().enumerate() {
+        let mut acc = mlp.b1.get(r).copied().unwrap_or(0.0);
+        let row = r * d;
+        for (k, &xk) in x0.iter().enumerate() {
+            acc += mlp.w1.get(row + k).copied().unwrap_or(0.0) * xk;
+        }
+        *h1_slot = acc.tanh();
+    }
+    let mut e = mlp.b_out;
+    for r in 0..h {
+        let mut acc = mlp.b2.get(r).copied().unwrap_or(0.0);
+        let row = r * h;
+        for (c, &hc) in h1.iter().enumerate() {
+            acc += mlp.w2.get(row + c).copied().unwrap_or(0.0) * hc;
+        }
+        e += mlp.w_out.get(r).copied().unwrap_or(0.0) * acc.tanh();
+    }
+    e
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -444,7 +1305,7 @@ fn make_buf(
 fn build_uniform_cell_list(
     positions: &[DVec3],
     cell_size: f64,
-) -> (DVec3, [u32; 3], Vec<u32>, Vec<u32>) {
+) -> (DVec3, [u32; 3], f64, Vec<u32>, Vec<u32>) {
     let mut min = DVec3::splat(f64::INFINITY);
     let mut max = DVec3::splat(f64::NEG_INFINITY);
     for &p in positions {
@@ -453,14 +1314,17 @@ fn build_uniform_cell_list(
     }
     let origin = min - DVec3::splat(0.1);
     let span = (max - origin).max(DVec3::splat(cell_size));
-    let nx = ((span.x / cell_size).ceil() as usize).clamp(1, 128);
-    let ny = ((span.y / cell_size).ceil() as usize).clamp(1, 128);
-    let nz = ((span.z / cell_size).ceil() as usize).clamp(1, 128);
+    // Guarantee `nx, ny, nz <= 128` while ensuring `eff_cell_size >= cell_size` so every neighbor
+    // within `r_cut <= cell_size` lies strictly inside the 27-cell stencil.
+    let eff_cell_size = cell_size.max(span.max_element() / 127.0);
+    let nx = ((span.x / eff_cell_size).ceil() as usize).clamp(1, 128);
+    let ny = ((span.y / eff_cell_size).ceil() as usize).clamp(1, 128);
+    let nz = ((span.z / eff_cell_size).ceil() as usize).clamp(1, 128);
     let total = nx * ny * nz;
 
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); total];
     for (idx, &p) in positions.iter().enumerate() {
-        let rel = (p - origin) / cell_size;
+        let rel = (p - origin) / eff_cell_size;
         let cx = (rel.x.floor() as isize).clamp(0, (nx - 1) as isize) as usize;
         let cy = (rel.y.floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let cz = (rel.z.floor() as isize).clamp(0, (nz - 1) as isize) as usize;
@@ -480,7 +1344,13 @@ fn build_uniform_cell_list(
         offsets.push(u32::try_from(atoms.len()).unwrap_or(u32::MAX));
     }
 
-    (origin, [nx as u32, ny as u32, nz as u32], offsets, atoms)
+    (
+        origin,
+        [nx as u32, ny as u32, nz as u32],
+        eff_cell_size,
+        offsets,
+        atoms,
+    )
 }
 
 #[cfg(test)]
@@ -498,6 +1368,19 @@ mod tests {
         validator
             .validate(&module)
             .expect("fire_compute.wgsl failed naga validation");
+    }
+
+    #[test]
+    fn wgsl_delta_compute_shader_validates_with_naga() {
+        let module = naga::front::wgsl::parse_str(DELTA_COMPUTE_WGSL)
+            .expect("delta_compute.wgsl failed WGSL parsing");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("delta_compute.wgsl failed naga validation");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -621,6 +1504,217 @@ mod tests {
         assert!(
             max_strain_err < 1e-3,
             "GPU vs CPU f64 strain mismatch: max |ΔE| = {max_strain_err:.6e} eV"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_two_scale_delta_forces_match_cpu_f64_oracle() {
+        use eutactic_core::{
+            Assembly, Atom, AtomFlags, BondOrder, Element, Hybridization, PartMeta,
+        };
+
+        // Two strained C2H6 / CH4 diamondoid clusters on DIFFERENT parts (`part_id = 0, 1`)
+        // separated by ~3.1 Å so both `intra` ACE-MLP (r_cut=3.2 Å) and `inter_pair` (r_cut=10.5 Å)
+        // plus frozen-atom handling execute simultaneously.
+        let mut asm = Assembly::new("dual-part-strained-ch");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "PartA".to_string(),
+            material_summary: "C/H".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "PartB".to_string(),
+            material_summary: "C/H".to_string(),
+            visible: true,
+            frozen: false,
+        });
+
+        let offsets = [DVec3::ZERO, DVec3::new(3.05, 0.35, -0.20)];
+        let mut next_uid = 1u32;
+        for (part_idx, shift) in offsets.iter().enumerate() {
+            let pid = part_idx as u16;
+            let c0_pos = *shift + DVec3::new(0.06, -0.05, 0.04);
+            let mut c0 = Atom::new(
+                [c0_pos.x, c0_pos.y, c0_pos.z],
+                Element::C,
+                Hybridization::Sp3,
+                pid,
+                next_uid,
+            );
+            next_uid += 1;
+            if part_idx == 1 {
+                c0.flags = AtomFlags::FROZEN;
+            }
+            let c0_idx = asm.atoms.len();
+            asm.atoms.push(c0);
+
+            let c1_pos = *shift + DVec3::new(1.56, 0.12, -0.09);
+            let mut c1 = Atom::new(
+                [c1_pos.x, c1_pos.y, c1_pos.z],
+                Element::C,
+                Hybridization::Sp3,
+                pid,
+                next_uid,
+            );
+            next_uid += 1;
+            let c1_idx = asm.atoms.len();
+            c1.add_bond(c0_idx, BondOrder::Single);
+            asm.atoms[c0_idx].add_bond(c1_idx, BondOrder::Single);
+            asm.atoms.push(c1);
+
+            let h_offsets = [
+                (c0_idx, DVec3::new(-0.45, 0.96, 0.25)),
+                (c0_idx, DVec3::new(-0.38, -0.78, 0.68)),
+                (c0_idx, DVec3::new(-0.32, -0.26, -0.99)),
+                (c1_idx, DVec3::new(0.42, 0.92, -0.34)),
+                (c1_idx, DVec3::new(0.49, -0.76, -0.61)),
+                (c1_idx, DVec3::new(0.36, -0.18, 1.02)),
+            ];
+            for (parent_idx, rel) in h_offsets {
+                let p = asm.atoms[parent_idx].position() + rel;
+                let mut h = Atom::new(
+                    [p.x, p.y, p.z],
+                    Element::H,
+                    Hybridization::Terminal,
+                    pid,
+                    next_uid,
+                );
+                next_uid += 1;
+                let h_idx = asm.atoms.len();
+                h.add_bond(parent_idx, BondOrder::Single);
+                asm.atoms[parent_idx].add_bond(h_idx, BondOrder::Single);
+                asm.atoms.push(h);
+            }
+        }
+
+        let topo = ForceFieldTopology::from_assembly(&asm, &[]);
+        let positions = asm.posed_positions();
+        let elements: Vec<Element> = asm.atoms.iter().map(|a| a.element).collect();
+        let part_ids: Vec<u16> = asm.atoms.iter().map(|a| a.part_id).collect();
+        let mut delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
+            .expect("bundled two-scale delta potential must load");
+        // Also attach an `inter_manybody` clone (with scaled weights) in a second check below.
+        let cpu_delta = delta
+            .evaluate(&positions, &elements, &part_ids)
+            .expect("CPU delta eval");
+        let cpu_fused = crate::delta_mlp::evaluate_forces_with_two_scale_delta(
+            &topo, &positions, &elements, &part_ids, &delta,
+        )
+        .expect("CPU UFF+delta eval");
+
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("gpu_two_scale_delta_forces_match_cpu_f64_oracle: no GPU adapter; skipped");
+            return;
+        };
+        let adapter_name = adapter.get_info().name;
+        let Ok((device, queue)) =
+            block_on_simple(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let solver = GpuFireSolver::new(Arc::new(device), Arc::new(queue));
+
+        // 1. Delta-only parity check (mobile atoms only for delta-only with frozen=false).
+        let no_frozen = vec![false; positions.len()];
+        let (gpu_df, gpu_de) = solver
+            .evaluate_delta_only_sync(&positions, &elements, &part_ids, &no_frozen, &delta)
+            .expect("GPU delta-only eval");
+        let mut max_df_err = 0.0_f64;
+        for i in 0..positions.len() {
+            let cf = cpu_delta.forces[i];
+            let gf = DVec3::new(
+                f64::from(gpu_df[i][0]),
+                f64::from(gpu_df[i][1]),
+                f64::from(gpu_df[i][2]),
+            );
+            max_df_err = max_df_err.max((cf - gf).length());
+        }
+        let gpu_de_tot: f64 = gpu_de.iter().map(|&v| f64::from(v)).sum();
+        let de_err = (gpu_de_tot - cpu_delta.total_energy_ev).abs();
+        eprintln!(
+            "gpu_two_scale_delta_only ({adapter_name}): max |ΔF| = {max_df_err:.3e} eV/Å, |ΔE_tot| = {de_err:.3e} eV"
+        );
+        assert!(
+            max_df_err < 1e-4,
+            "GPU vs CPU f64 delta-only force mismatch: max |ΔF| = {max_df_err:.6e} eV/Å"
+        );
+        assert!(
+            de_err < 1e-3,
+            "GPU vs CPU f64 delta-only energy mismatch: |ΔE| = {de_err:.6e} eV"
+        );
+
+        // 2. Fused UFF + TwoScaleDelta parity check (including frozen atom zeroing).
+        let (gpu_f, gpu_e) = solver
+            .evaluate_forces_with_delta_sync(&topo, &positions, &elements, &part_ids, &delta)
+            .expect("GPU fused UFF+delta eval");
+        let mut max_fused_f_err = 0.0_f64;
+        for i in 0..positions.len() {
+            let cf = cpu_fused.forces[i];
+            let gf = DVec3::new(
+                f64::from(gpu_f[i][0]),
+                f64::from(gpu_f[i][1]),
+                f64::from(gpu_f[i][2]),
+            );
+            max_fused_f_err = max_fused_f_err.max((cf - gf).length());
+        }
+        let gpu_e_tot: f64 = gpu_e.iter().map(|&v| f64::from(v)).sum();
+        let cpu_strain_plus_delta: f64 = cpu_fused
+            .per_atom_strain_ev
+            .iter()
+            .map(|&v| f64::from(v))
+            .sum::<f64>()
+            + cpu_delta.total_energy_ev;
+        let fused_e_err = (gpu_e_tot - cpu_strain_plus_delta).abs();
+        eprintln!(
+            "gpu_fused_uff_plus_delta ({adapter_name}): max |ΔF| = {max_fused_f_err:.3e} eV/Å, |ΔE_tot| = {fused_e_err:.3e} eV"
+        );
+        assert!(
+            max_fused_f_err < 1e-3,
+            "GPU vs CPU f64 fused UFF+delta force mismatch: max |ΔF| = {max_fused_f_err:.6e} eV/Å"
+        );
+        assert!(
+            fused_e_err < 1e-3,
+            "GPU vs CPU f64 fused UFF+delta energy mismatch: |ΔE| = {fused_e_err:.6e} eV"
+        );
+
+        // 3. Optional `inter_manybody` (InterPartZeroAnchored) parity check.
+        delta.inter_manybody = Some(delta.intra.clone());
+        let cpu_mb = delta
+            .evaluate(&positions, &elements, &part_ids)
+            .expect("CPU delta+inter_manybody eval");
+        let (gpu_mb_f, gpu_mb_e) = solver
+            .evaluate_delta_only_sync(&positions, &elements, &part_ids, &no_frozen, &delta)
+            .expect("GPU delta+inter_manybody eval");
+        let mut max_mb_f_err = 0.0_f64;
+        for i in 0..positions.len() {
+            let cf = cpu_mb.forces[i];
+            let gf = DVec3::new(
+                f64::from(gpu_mb_f[i][0]),
+                f64::from(gpu_mb_f[i][1]),
+                f64::from(gpu_mb_f[i][2]),
+            );
+            max_mb_f_err = max_mb_f_err.max((cf - gf).length());
+        }
+        let gpu_mb_e_tot: f64 = gpu_mb_e.iter().map(|&v| f64::from(v)).sum();
+        let mb_e_err = (gpu_mb_e_tot - cpu_mb.total_energy_ev).abs();
+        eprintln!(
+            "gpu_delta_with_inter_manybody ({adapter_name}): max |ΔF| = {max_mb_f_err:.3e} eV/Å, |ΔE_tot| = {mb_e_err:.3e} eV"
+        );
+        assert!(
+            max_mb_f_err < 2e-4,
+            "GPU vs CPU f64 inter_manybody force mismatch: max |ΔF| = {max_mb_f_err:.6e} eV/Å"
+        );
+        assert!(
+            mb_e_err < 2e-3,
+            "GPU vs CPU f64 inter_manybody energy mismatch: |ΔE| = {mb_e_err:.6e} eV"
         );
     }
 }

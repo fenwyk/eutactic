@@ -36,6 +36,43 @@ pub fn run() {
     let ui = WorkbenchUi::new();
 
     #[cfg(not(target_arch = "wasm32"))]
+    if let Some(delta_spec) = parse_startup_delta_arg() {
+        let mut st = state.borrow_mut();
+        if delta_spec.eq_ignore_ascii_case("bundled") {
+            st.force_model = crate::state::ForceModelKind::BundledAireboDelta;
+            st.recompute_active_forces();
+            ui.force_model_select.selected_signal().set(Some(
+                crate::state::ForceModelKind::BundledAireboDelta.index(),
+            ));
+        } else {
+            match std::fs::read_to_string(&delta_spec) {
+                Ok(text) => {
+                    let lbl = std::path::Path::new(&delta_spec)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| delta_spec.clone());
+                    match st.load_custom_delta_json(lbl, &text) {
+                        Ok(_) => {
+                            ui.force_model_select
+                                .selected_signal()
+                                .set(Some(crate::state::ForceModelKind::CustomDelta.index()));
+                        }
+                        Err(err) => {
+                            st.pending_toast = Some((true, err));
+                        }
+                    }
+                }
+                Err(err) => {
+                    st.pending_toast = Some((
+                        true,
+                        format!("Failed to read --delta-potential '{delta_spec}': {err}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(startup_recipe) = parse_startup_recipe_arg() {
         match state
             .borrow_mut()
@@ -201,6 +238,14 @@ pub fn run() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_startup_delta_arg() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--delta-potential"))
+        .and_then(|w| w.get(1).cloned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(val) = args
@@ -210,7 +255,17 @@ fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
     {
         return Some(std::path::PathBuf::from(val));
     }
-    args.into_iter()
-        .find(|a| !a.starts_with('-') && (a.ends_with(".toml") || a.ends_with(".json")))
-        .map(std::path::PathBuf::from)
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--delta-potential" || a == "--recipe" {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') && (a.ends_with(".toml") || a.ends_with(".json")) {
+            return Some(std::path::PathBuf::from(a));
+        }
+        i += 1;
+    }
+    None
 }

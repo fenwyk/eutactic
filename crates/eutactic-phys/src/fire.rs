@@ -353,6 +353,41 @@ pub fn relax_fire_cpu_with_delta(
     Ok(res)
 }
 
+/// Relaxes `initial_positions` via FIRE combining UFF + [`TwoScaleDeltaPotential`] and records
+/// up to `max_frames` intermediate coordinate snapshots as a [`Trajectory`] for playback.
+pub fn relax_fire_cpu_recorded_with_delta(
+    topo: &ForceFieldTopology,
+    initial_positions: &[DVec3],
+    elements: &[Element],
+    part_ids: &[u16],
+    delta: &TwoScaleDeltaPotential,
+    config: &FireConfig,
+    max_frames: usize,
+) -> Result<(RelaxationResult, Trajectory), DeltaPotentialError> {
+    let cap = max_frames.clamp(2, 64);
+    let stride = (config.max_steps / (cap - 1)).max(1);
+    let (res, traj) =
+        relax_fire_cpu_generic(topo, initial_positions, config, Some(stride), |pos| {
+            evaluate_forces_with_two_scale_delta(topo, pos, elements, part_ids, delta)
+        })?;
+    let source = format!("FIRE Relaxation ({})", delta.metadata.name);
+    let fallback = Trajectory::from_frames(
+        source.clone(),
+        vec![(0, Some(res.final_energy.total_ev), res.positions.clone())],
+    );
+    let trajectory = traj.unwrap_or_else(|| match fallback {
+        Ok(t) => t,
+        Err(_) => Trajectory {
+            source,
+            frames: Vec::new(),
+            per_atom_rms_jitter_angstrom: Vec::new(),
+            max_atom_jitter_angstrom: 0.0,
+            mean_atom_jitter_angstrom: 0.0,
+        },
+    });
+    Ok((res, trajectory))
+}
+
 fn relax_fire_cpu_inner(
     topo: &ForceFieldTopology,
     initial_positions: &[DVec3],

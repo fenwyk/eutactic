@@ -9,12 +9,13 @@
 
 use std::fmt::Write as _;
 
-use eutactic_core::{Assembly, KinematicMate, SpatialHash};
+use eutactic_core::{Assembly, Element, KinematicMate, SpatialHash};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::fire::{FireConfig, relax_fire_cpu, shifted_force_lj};
+use crate::delta_mlp::{DeltaPotentialError, TwoScaleDeltaPotential};
+use crate::fire::{FireConfig, relax_fire_cpu, relax_fire_cpu_with_delta, shifted_force_lj};
 use crate::forcefield::ForceFieldTopology;
 
 /// Exact conversion factor from `eV / Å` to SI Newtons (`e / 1e-10 m`).
@@ -47,6 +48,9 @@ pub enum StericCalibrationError {
     /// JSON serialization error.
     #[error("Failed to serialize calibration JSON: {0}")]
     Serialize(#[from] serde_json::Error),
+    /// Two-scale Δ-potential evaluation error (e.g. unsupported element in assembly).
+    #[error("Two-scale delta potential failed: {0}")]
+    DeltaPotential(#[from] DeltaPotentialError),
 }
 
 /// Wire-compatible mirror of `steric_sim::units::UnitScale`.
@@ -231,6 +235,30 @@ pub fn calibrate_steric_cell(
     mate_idx: usize,
     cfg: &StericCalibrationConfig,
 ) -> Result<StericCalibrationReport, StericCalibrationError> {
+    calibrate_steric_cell_inner(assembly, mate_idx, cfg, None)
+}
+
+/// Runs an automated atomistic steric-wall sweep on `assembly.mates[mate_idx]` combining
+/// `eutactic`'s UFF baseline with a conservative [`TwoScaleDeltaPotential`] residual and fits a
+/// drop-in [`StericCalibratedMaterial`] for `steric-sim`.
+///
+/// Both constrained per-pose FIRE relaxations (when `cfg.relax_steps > 0`) and Newton's third-law
+/// inter-part blocking forces / torques include the Δ-potential's inter-part steric/vdW residual.
+pub fn calibrate_steric_cell_with_delta(
+    assembly: &Assembly,
+    mate_idx: usize,
+    cfg: &StericCalibrationConfig,
+    delta: &TwoScaleDeltaPotential,
+) -> Result<StericCalibrationReport, StericCalibrationError> {
+    calibrate_steric_cell_inner(assembly, mate_idx, cfg, Some(delta))
+}
+
+fn calibrate_steric_cell_inner(
+    assembly: &Assembly,
+    mate_idx: usize,
+    cfg: &StericCalibrationConfig,
+    delta: Option<&TwoScaleDeltaPotential>,
+) -> Result<StericCalibrationReport, StericCalibrationError> {
     let mate = assembly
         .mates
         .get(mate_idx)
@@ -274,6 +302,8 @@ pub fn calibrate_steric_cell(
     };
 
     let topo = ForceFieldTopology::from_assembly(assembly, &[]);
+    let elements: Vec<Element> = assembly.atoms.iter().map(|a| a.element).collect();
+    let part_ids: Vec<u16> = assembly.atoms.iter().map(|a| a.part_id).collect();
     let mut scratch = assembly.clone();
     let mut pmf_samples_m_n = Vec::with_capacity(n_samples);
     let mut peak_force_n = 0.0_f64;
@@ -293,26 +323,40 @@ pub fn calibrate_steric_cell(
         }
         let mut pos = scratch.posed_positions();
         if cfg.relax_steps > 0 {
-            let rel = relax_fire_cpu(
-                &topo,
-                &pos,
-                &FireConfig {
-                    max_steps: cfg.relax_steps,
-                    force_tol_ev_a: 0.04,
-                    ..FireConfig::default()
-                },
-            );
+            let fire_cfg = FireConfig {
+                max_steps: cfg.relax_steps,
+                force_tol_ev_a: 0.04,
+                ..FireConfig::default()
+            };
+            let rel = if let Some(d) = delta {
+                relax_fire_cpu_with_delta(&topo, &pos, &elements, &part_ids, d, &fire_cfg)?
+            } else {
+                relax_fire_cpu(&topo, &pos, &fire_cfg)
+            };
             pos = rel.positions;
         }
 
+        let delta_inter_forces = if let Some(d) = delta {
+            Some(d.evaluate_inter_part(&pos, &elements, &part_ids)?.1)
+        } else {
+            None
+        };
+
         let (q_m, f_block_ev_a) = match mate {
             KinematicMate::Prismatic { .. } => {
-                let f_inter = inter_part_lj_force_on_part(assembly, &topo, &pos, moving_part);
+                let mut f_inter = inter_part_lj_force_on_part(assembly, &topo, &pos, moving_part);
+                if let Some(ref df) = delta_inter_forces {
+                    for (a, &f_i) in assembly.atoms.iter().zip(df.iter()) {
+                        if a.part_id == moving_part {
+                            f_inter += f_i;
+                        }
+                    }
+                }
                 let f_block = (-f_inter.dot(axis_dir)).max(0.0);
                 ((coord - sweep_lo) * 1.0e-10, f_block)
             }
             KinematicMate::Revolute { .. } => {
-                let torque = inter_part_lj_torque_on_part(
+                let mut torque = inter_part_lj_torque_on_part(
                     assembly,
                     &topo,
                     &pos,
@@ -320,6 +364,13 @@ pub fn calibrate_steric_cell(
                     axis_origin,
                     axis_dir,
                 );
+                if let Some(ref df) = delta_inter_forces {
+                    for ((a, &p_i), &f_i) in assembly.atoms.iter().zip(pos.iter()).zip(df.iter()) {
+                        if a.part_id == moving_part {
+                            torque += (p_i - axis_origin).cross(f_i).dot(axis_dir);
+                        }
+                    }
+                }
                 let arc_a = (coord - sweep_lo).to_radians() * eff_lever_a;
                 let f_block = (-torque / eff_lever_a).max(0.0);
                 (arc_a * 1.0e-10, f_block)
@@ -354,13 +405,24 @@ pub fn calibrate_steric_cell(
         r_squared: 1.0,
     };
 
-    let source = format!(
-        "eutactic UFF/MM3+LJ FIRE calibration ({} atoms, {} samples, {} FIRE steps/pose, {:.0} K; drag scaled from LAMMPS AIREBO C(100):2H ringdown)",
-        assembly.atoms.len(),
-        n_samples,
-        cfg.relax_steps,
-        cfg.temp_k
-    );
+    let source = match delta {
+        Some(d) => format!(
+            "eutactic UFF + Two-Scale Δ-NN '{}' ({}; {} atoms, {} samples, {} FIRE steps/pose, {:.0} K; drag scaled from LAMMPS AIREBO C(100):2H ringdown)",
+            d.metadata.name,
+            d.metadata.teacher,
+            assembly.atoms.len(),
+            n_samples,
+            cfg.relax_steps,
+            cfg.temp_k
+        ),
+        None => format!(
+            "eutactic UFF/MM3+LJ FIRE calibration ({} atoms, {} samples, {} FIRE steps/pose, {:.0} K; drag scaled from LAMMPS AIREBO C(100):2H ringdown)",
+            assembly.atoms.len(),
+            n_samples,
+            cfg.relax_steps,
+            cfg.temp_k
+        ),
+    };
 
     let material = StericCalibratedMaterial {
         name: cfg.name.clone(),
@@ -616,5 +678,96 @@ mod tests {
         assert!((fit.stiffness_npm - 120.0).abs() < 1.5);
         assert!((fit.onset_m - 6.0e-11).abs() < 2.0e-12);
         assert!(fit.r_squared > 0.999);
+    }
+
+    #[test]
+    fn calibrate_steric_cell_with_delta_includes_inter_part_residual_and_provenance() {
+        use eutactic_core::{Atom, AtomFlags, BondOrder, Hybridization, PartMeta};
+
+        let mut asm = Assembly::new("two-part-ch-contact");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Anvil".to_string(),
+            material_summary: "CH4".to_string(),
+            visible: true,
+            frozen: true,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Slider".to_string(),
+            material_summary: "CH4".to_string(),
+            visible: true,
+            frozen: false,
+        });
+
+        let add_ch4 = |asm: &mut Assembly, center: DVec3, part_id: u16, frozen: bool| {
+            let base = asm.atoms.len();
+            let mut c = Atom::new(
+                [center.x, center.y, center.z],
+                Element::C,
+                Hybridization::Sp3,
+                part_id,
+                (base + 1) as u32,
+            );
+            if frozen {
+                c.flags = AtomFlags::FROZEN;
+            }
+            asm.atoms.push(c);
+            let dirs = [
+                DVec3::new(1.0, 1.0, 1.0).normalize() * 1.09,
+                DVec3::new(1.0, -1.0, -1.0).normalize() * 1.09,
+                DVec3::new(-1.0, 1.0, -1.0).normalize() * 1.09,
+                DVec3::new(-1.0, -1.0, 1.0).normalize() * 1.09,
+            ];
+            for (k, d) in dirs.iter().enumerate() {
+                let p = center + *d;
+                let mut h = Atom::new(
+                    [p.x, p.y, p.z],
+                    Element::H,
+                    Hybridization::Terminal,
+                    part_id,
+                    (base + k + 2) as u32,
+                );
+                if frozen {
+                    h.flags = AtomFlags::FROZEN;
+                }
+                let h_idx = asm.atoms.len();
+                h.add_bond(base, BondOrder::Single);
+                asm.atoms[base].add_bond(h_idx, BondOrder::Single);
+                asm.atoms.push(h);
+            }
+        };
+
+        add_ch4(&mut asm, DVec3::new(0.0, 0.0, 0.0), 0, true);
+        add_ch4(&mut asm, DVec3::new(5.2, 0.0, 0.0), 1, false);
+        asm.mates.push(KinematicMate::Prismatic {
+            name: "Compression Stroke".to_string(),
+            part_id: 1,
+            axis_dir: DVec3::NEG_X,
+            offset_angstrom: 0.0,
+            min_angstrom: 0.0,
+            max_angstrom: 2.3,
+        });
+
+        let cfg = StericCalibrationConfig {
+            name: "test-delta-cell".to_string(),
+            samples: 12,
+            relax_steps: 0,
+            ..StericCalibrationConfig::default()
+        };
+        let delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
+            .expect("bundled two-scale delta potential must load");
+        let rep_uff = calibrate_steric_cell(&asm, 0, &cfg).expect("UFF calibration");
+        let rep_delta =
+            calibrate_steric_cell_with_delta(&asm, 0, &cfg, &delta).expect("Delta calibration");
+
+        assert!(rep_delta.material.source.contains(&delta.metadata.name));
+        assert!(rep_delta.peak_force_n > 0.0);
+        assert!(
+            (rep_delta.peak_force_n - rep_uff.peak_force_n).abs() > 1e-13,
+            "delta inter-part residual must measurably shift steric contact force"
+        );
+        let json = rep_delta.to_steric_json().expect("steric JSON");
+        assert!(json.contains("steric_stiffness_npm"));
     }
 }

@@ -17,10 +17,17 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
+use crate::platform_io;
 use crate::recipe_inspector::build_recipe_inspector_sections;
-use crate::state::{WorkbenchState, WorkbenchUi, idx_to_passivant};
+use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi, format_count, idx_to_passivant};
 
 const PASSIVANT_OPTIONS: &[&str] = &["Hydrogen (H)", "Fluorine (F)", "Bare active site"];
+const FORCE_MODEL_BASE_OPTIONS: &[&str] = &["UFF Baseline", "Two-Scale Δ-NN (AIREBO)"];
+const FORCE_MODEL_CUSTOM_OPTIONS: &[&str] = &[
+    "UFF Baseline",
+    "Two-Scale Δ-NN (AIREBO)",
+    "Custom Δ-NN Weights",
+];
 
 /// Builds the right-hand parametric inspector, cutaway controls, kinematic mate scrubber,
 /// and selected-atom properties card.
@@ -44,6 +51,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             error_msg,
             energy,
             is_relaxed,
+            force_model_info,
         ) = {
             let st = state.borrow();
             let mate = st.assembly.mates.first().and_then(|m| {
@@ -76,6 +84,24 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     fmag,
                 ))
             });
+            let fm_meta = match st.force_model {
+                ForceModelKind::UffBaseline => None,
+                ForceModelKind::BundledAireboDelta => st.bundled_delta.as_ref().map(|d| {
+                    format!(
+                        "{} · {} params",
+                        d.supported_species_label(),
+                        format_count(d.parameter_count())
+                    )
+                }),
+                ForceModelKind::CustomDelta => st.custom_delta.as_ref().map(|d| {
+                    let lbl = st.custom_delta_label.as_deref().unwrap_or(&d.metadata.name);
+                    format!(
+                        "{lbl} ({}, {} params)",
+                        d.supported_species_label(),
+                        format_count(d.parameter_count())
+                    )
+                }),
+            };
             (
                 st.params,
                 st.active_recipe.clone(),
@@ -85,6 +111,11 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 st.build_error.clone(),
                 st.energy,
                 st.is_relaxed,
+                (
+                    st.custom_delta.is_some(),
+                    fm_meta,
+                    st.force_model_notice.clone(),
+                ),
             )
         };
 
@@ -1067,13 +1098,93 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             .fill_width(),
         );
 
-        // Section 4: Force-Field Energetics Summary
+        // Section 4: Force Model & Energetics Summary
         sections.push(divider().build());
         sections.push(section_heading(if is_relaxed {
             "ENERGETICS (RELAXED)"
         } else {
             "ENERGETICS (AS BUILT)"
         }));
+        {
+            let (has_custom, fm_meta, fm_notice) = force_model_info;
+            let opts = if has_custom {
+                FORCE_MODEL_CUSTOM_OPTIONS
+            } else {
+                FORCE_MODEL_BASE_OPTIONS
+            };
+            let mut fm_rows: Vec<View> = vec![
+                hstack([
+                    label("Force model").caption().secondary().build(),
+                    spacer().build(),
+                    button("Load Weights…")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::FOLDER_OPEN)
+                        .on_click(clone!([state, ui], move || {
+                            match platform_io::open_delta_weights_file() {
+                                Ok(Some((name, text))) => {
+                                    let res =
+                                        state.borrow_mut().load_custom_delta_json(name, &text);
+                                    match res {
+                                        Ok(summary) => {
+                                            ui.force_model_select
+                                                .selected_signal()
+                                                .set(Some(ForceModelKind::CustomDelta.index()));
+                                            let _ = ui
+                                                .toasts
+                                                .success(format!("Loaded Δ-NN weights: {summary}"));
+                                            ui.bump_scene();
+                                        }
+                                        Err(err) => {
+                                            let _ = ui.toasts.error(err);
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
+                            }
+                        }))
+                        .build(),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+                select_with_state(opts, &ui.force_model_select)
+                    .on_change(clone!([state, ui], move |idx, _| {
+                        ui.select_force_model(idx, &state);
+                    }))
+                    .build()
+                    .fill_width(),
+            ];
+            if let Some(meta_txt) = fm_meta {
+                fm_rows.push(
+                    label(meta_txt)
+                        .caption()
+                        .secondary()
+                        .monospace()
+                        .tabular_nums()
+                        .build(),
+                );
+            }
+            if let Some(notice_txt) = fm_notice {
+                fm_rows.push(
+                    lumina_ui::widgets::alert(notice_txt)
+                        .variant(lumina_ui::widgets::AlertVariant::Warning)
+                        .build()
+                        .key("force-model-fallback-alert"),
+                );
+            }
+            sections.push(
+                vstack(fm_rows)
+                    .gap(Space::Xs)
+                    .align(AlignItems::Stretch)
+                    .build()
+                    .fill_width()
+                    .key("force-model-section"),
+            );
+        }
         sections.push(kv_row("Total energy", format!("{:.1} eV", energy.total_ev)));
         sections.push(kv_row(
             "Bonds / Angles",

@@ -16,9 +16,9 @@ use eutactic_core::{
 use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsExportOptions,
     LammpsPotential, MlipClientConfig, MlipHttpClient, ReactiveDriveProtocol,
-    StericCalibrationConfig, TwoScaleDeltaPotential, calibrate_steric_cell, compute_mate_pmf,
-    compute_mate_pmf_with_delta, export_extxyz, export_lammps_deck,
-    export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
+    StericCalibrationConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
+    calibrate_steric_cell_with_delta, compute_mate_pmf, compute_mate_pmf_with_delta, export_extxyz,
+    export_lammps_deck, export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
     relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_mlip_reactive_subbox,
     write_lammps_deck, write_reactive_lammps_deck,
 };
@@ -79,13 +79,13 @@ fn print_usage() {
         "  dfm                (--preset <slug> | --recipe <file>) [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
     );
     println!(
-        "  relax              (--preset <slug> | --recipe <file>) [--steps <n>] [--delta-potential <weights.json>] [--json]"
+        "  relax              (--preset <slug> | --recipe <file>) [--steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
     );
     println!(
-        "  pmf                (--preset <slug> | --recipe <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json>] [--json]"
+        "  pmf                (--preset <slug> | --recipe <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
     );
     println!(
-        "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--csv <pmf.csv>]"
+        "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json|bundled>] [--csv <pmf.csv>]"
     );
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
@@ -400,6 +400,16 @@ fn run_export_xyz(args: &[String]) -> ExitCode {
     }
 }
 
+fn load_cli_delta_potential(spec: &str) -> Result<TwoScaleDeltaPotential, String> {
+    if spec.eq_ignore_ascii_case("bundled") {
+        TwoScaleDeltaPotential::bundled_airebo_ch_v1()
+            .map_err(|err| format!("Failed to load bundled delta potential: {err}"))
+    } else {
+        TwoScaleDeltaPotential::from_json_file(spec)
+            .map_err(|err| format!("Failed to load delta potential '{spec}': {err}"))
+    }
+}
+
 fn run_relax(args: &[String]) -> ExitCode {
     let steps = flag_value(args, "--steps")
         .and_then(|s| s.parse::<usize>().ok())
@@ -416,11 +426,11 @@ fn run_relax(args: &[String]) -> ExitCode {
         max_steps: steps,
         ..FireConfig::default()
     };
-    let res = if let Some(pot_path) = flag_value(args, "--delta-potential") {
-        let delta = match TwoScaleDeltaPotential::from_json_file(pot_path) {
+    let res = if let Some(pot_spec) = flag_value(args, "--delta-potential") {
+        let delta = match load_cli_delta_potential(pot_spec) {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("Failed to load delta potential '{pot_path}': {err}");
+                eprintln!("{err}");
                 return ExitCode::from(1);
             }
         };
@@ -489,11 +499,11 @@ fn run_pmf(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let curve_opt = if let Some(pot_path) = flag_value(args, "--delta-potential") {
-        let delta = match TwoScaleDeltaPotential::from_json_file(pot_path) {
+    let curve_opt = if let Some(pot_spec) = flag_value(args, "--delta-potential") {
+        let delta = match load_cli_delta_potential(pot_spec) {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("Failed to load delta potential '{pot_path}': {err}");
+                eprintln!("{err}");
                 return ExitCode::from(1);
             }
         };
@@ -578,11 +588,28 @@ fn run_calibrate_steric(args: &[String]) -> ExitCode {
         ..StericCalibrationConfig::default()
     };
 
-    let report = match calibrate_steric_cell(&out.assembly, 0, &cfg) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("Calibration failed: {err}");
-            return ExitCode::from(1);
+    let report = if let Some(pot_spec) = flag_value(args, "--delta-potential") {
+        let delta = match load_cli_delta_potential(pot_spec) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        };
+        match calibrate_steric_cell_with_delta(&out.assembly, 0, &cfg, &delta) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Delta calibration failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match calibrate_steric_cell(&out.assembly, 0, &cfg) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Calibration failed: {err}");
+                return ExitCode::from(1);
+            }
         }
     };
 

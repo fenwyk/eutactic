@@ -570,7 +570,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             let _hud = ui.hud_rev.get();
             let _scene = ui.scene_rev.get();
 
-            let (atoms, gap, unit, fps, errors, recipe_status) = {
+            let (atoms, gap, unit, fps, errors, recipe_status, force_model_status) = {
                 let st = state.borrow();
                 let r_stat = if st.active_recipe.is_some() {
                     if st.recipe_live_watch && st.active_recipe_path.is_some() {
@@ -581,6 +581,8 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                 } else {
                     None
                 };
+                let fm_stat = (st.force_model != crate::state::ForceModelKind::UffBaseline)
+                    .then(|| st.effective_force_model_label());
                 (
                     st.assembly.atoms.len(),
                     st.drc.min_inter_part_clearance_angstrom,
@@ -588,6 +590,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     st.fps,
                     st.drc.error_count,
                     r_stat,
+                    fm_stat,
                 )
             };
 
@@ -634,6 +637,9 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             ];
             if let Some(rs) = recipe_status {
                 left_items.push(label(rs).caption().secondary().build());
+            }
+            if let Some(fm) = force_model_status {
+                left_items.push(label(fm).caption().secondary().build());
             }
 
             status_bar()
@@ -960,5 +966,55 @@ mod headless_tests {
             err_banner.width >= 160.0 && err_banner.height >= 24.0,
             "recipe error banner collapsed: {err_banner:?}"
         );
+    }
+
+    #[test]
+    fn force_model_selector_and_fallback_alert_lay_out_cleanly() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        // Default preset is Heteroatomic Bearing (contains Si/O/S/N/F), so selecting the bundled
+        // C/H Δ-NN model exercises both the selector and the plain-language fallback alert.
+        ui.select_force_model(
+            crate::state::ForceModelKind::BundledAireboDelta.index(),
+            &state,
+        );
+        ui.force_model_select.selected_signal().set(Some(
+            crate::state::ForceModelKind::BundledAireboDelta.index(),
+        ));
+
+        assert!(
+            state.borrow().force_model_notice.is_some(),
+            "heteroatomic assembly should surface plain-language C/H fallback notice"
+        );
+
+        for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("force model view tree");
+            tree.compute_layout(w, h).expect("force model layout");
+
+            let fm_sec = tree
+                .find_view_by_key("force-model-section")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("force model section must have layout");
+            assert!(
+                fm_sec.width >= 160.0 && fm_sec.height >= 64.0,
+                "force model section collapsed at {w}x{h}: {fm_sec:?}"
+            );
+            let alert_rect = tree
+                .find_view_by_key("force-model-fallback-alert")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("force model fallback alert must have layout");
+            assert!(
+                alert_rect.width >= 160.0 && alert_rect.height >= 24.0,
+                "force model fallback alert collapsed at {w}x{h}: {alert_rect:?}"
+            );
+        }
     }
 }

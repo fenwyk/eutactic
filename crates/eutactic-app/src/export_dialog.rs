@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_phys::{
-    LammpsPotential, StericCalibrationConfig, calibrate_steric_cell, export_extxyz,
-    export_lammps_deck,
+    LammpsPotential, StericCalibrationConfig, calibrate_steric_cell,
+    calibrate_steric_cell_with_delta, export_extxyz, export_lammps_deck,
 };
 use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{hstack, label, vstack};
@@ -172,9 +172,15 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .variant(ButtonVariant::Ghost)
         .disabled(!has_mate)
         .on_click(clone!([state, ui], move || {
-            let (asm, slug) = {
+            let (asm, slug, active_delta, model_lbl) = {
                 let st = state.borrow();
-                (st.assembly.clone(), st.params.kind().cli_slug())
+                let (d, _) = st.active_delta_for_assembly(&st.assembly);
+                (
+                    st.assembly.clone(),
+                    st.params.kind().cli_slug(),
+                    d,
+                    st.effective_force_model_label(),
+                )
             };
             let cfg = StericCalibrationConfig {
                 name: format!("eutactic-{slug}-300k"),
@@ -182,7 +188,12 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 relax_steps: 12,
                 ..StericCalibrationConfig::default()
             };
-            match calibrate_steric_cell(&asm, 0, &cfg).and_then(|r| {
+            let cal_res = if let Some(ref delta) = active_delta {
+                calibrate_steric_cell_with_delta(&asm, 0, &cfg, delta)
+            } else {
+                calibrate_steric_cell(&asm, 0, &cfg)
+            };
+            match cal_res.and_then(|r| {
                 let json = r.to_steric_json()?;
                 Ok((r, json))
             }) {
@@ -191,7 +202,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     match platform_io::save_json_file(&fname, &json) {
                         Ok(Some(dest)) => {
                             let _ = ui.toasts.success(format!(
-                                "Exported steric PDK ({:.1} N/m, R² = {:.3}) to {dest}",
+                                "Exported steric PDK [{model_lbl}] ({:.1} N/m, R² = {:.3}) to {dest}",
                                 report.material.steric_stiffness_npm,
                                 report.material.pmf_fit.map_or(0.0, |f| f.r_squared)
                             ));

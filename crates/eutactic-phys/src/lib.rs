@@ -15,17 +15,18 @@ pub mod stewart_ik;
 pub mod trajectory;
 
 pub use delta_mlp::{
-    DELTA_POTENTIAL_SCHEMA_VERSION, DeltaAceMlpPotential, DeltaEvaluation, DeltaPotentialError,
-    DeltaPotentialMetadata, InterPartPairPotential, NeighborScope, SpeciesMlp,
-    TwoScaleDeltaEvaluation, TwoScaleDeltaPotential, evaluate_forces_with_delta,
-    evaluate_forces_with_two_scale_delta,
+    BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON, DELTA_POTENTIAL_SCHEMA_VERSION, DeltaAceMlpPotential,
+    DeltaEvaluation, DeltaPotentialError, DeltaPotentialMetadata, InterPartPairPotential,
+    NeighborScope, SpeciesMlp, TwoScaleDeltaEvaluation, TwoScaleDeltaPotential,
+    evaluate_forces_with_delta, evaluate_forces_with_two_scale_delta,
 };
 
 pub use extxyz::export_extxyz;
 pub use fire::{
     EnergyBreakdown, FireConfig, ForceEvaluation, PmfCurve, PmfSample, RelaxationResult,
     compute_mate_pmf, compute_mate_pmf_with_delta, evaluate_forces, relax_fire_cpu,
-    relax_fire_cpu_recorded, relax_fire_cpu_with_delta, shifted_force_lj,
+    relax_fire_cpu_recorded, relax_fire_cpu_recorded_with_delta, relax_fire_cpu_with_delta,
+    shifted_force_lj,
 };
 pub use forcefield::{
     AngleRole, AngleTerm, BondTerm, CsrAngleEntry, CsrBondEntry, ForceFieldTopology,
@@ -53,7 +54,7 @@ pub use steric_bridge::{
     AMU_TO_KG, EV_PER_ANGSTROM_TO_NEWTON, MacroFrictionFit, PhononDragFit,
     StericCalibratedMaterial, StericCalibrationConfig, StericCalibrationError,
     StericCalibrationReport, StericPmfFit, StericRegime, StericUnitScale, calibrate_steric_cell,
-    fit_steric_pmf,
+    calibrate_steric_cell_with_delta, fit_steric_pmf,
 };
 pub use stewart_ik::{
     BOLTZMANN_J_PER_K, StewartGeometry, StewartMechanicsReport, StewartPose, StrutIkSolution,

@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use eutactic_cad::{
     AssemblyRecipe, BuildOutput, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario,
@@ -17,7 +18,7 @@ use eutactic_core::{
 use eutactic_phys::{
     BoundarySpringCalibration, EnergyBreakdown, FireConfig, ForceFieldTopology,
     LammpsExportOptions, LammpsPotential, PmfCurve, ReactiveBackendKind, ReactiveRunReport,
-    Trajectory, evaluate_forces,
+    Trajectory, TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
 };
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{NumberInputState, SelectState, TextFieldState, ToastHost};
@@ -53,6 +54,49 @@ impl LengthUnit {
         match self {
             Self::Nanometers => format!("{:.3} nm", val_a * 0.1),
             Self::Angstroms => format!("{:.2} Å", val_a),
+        }
+    }
+}
+
+/// Active interatomic force model driving interactive strain, FIRE relaxation, PMF, and steric calibration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceModelKind {
+    /// Classical UFF/MM3 covalent + shifted-force Lennard-Jones baseline (all supported elements).
+    UffBaseline,
+    /// UFF baseline plus the bundled two-scale AIREBO `C/H` Δ-NN residual (`0.01 meV` PMF RMSE).
+    BundledAireboDelta,
+    /// UFF baseline plus a user-loaded two-scale Δ-NN JSON weight pack.
+    CustomDelta,
+}
+
+impl ForceModelKind {
+    /// Converts a dropdown selector index into a [`ForceModelKind`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::BundledAireboDelta,
+            2 => Self::CustomDelta,
+            _ => Self::UffBaseline,
+        }
+    }
+
+    /// Dropdown selector index corresponding to this force model.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::UffBaseline => 0,
+            Self::BundledAireboDelta => 1,
+            Self::CustomDelta => 2,
+        }
+    }
+
+    /// Plain-language display label.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::UffBaseline => "UFF Baseline",
+            Self::BundledAireboDelta => "Two-Scale Δ-NN (AIREBO)",
+            Self::CustomDelta => "Custom Δ-NN Weights",
         }
     }
 }
@@ -153,6 +197,16 @@ pub struct WorkbenchState {
     pub per_atom_force_mag: Vec<f32>,
     /// Latest total/bond/angle/vdW energy and convergence breakdown.
     pub energy: EnergyBreakdown,
+    /// Active interatomic force model (`UFF Baseline`, `Two-Scale Δ-NN (AIREBO)`, or custom pack).
+    pub force_model: ForceModelKind,
+    /// Bundled `C/H` two-scale AIREBO Δ-potential (embedded at compile time for native & `wasm32`).
+    pub bundled_delta: Option<Arc<TwoScaleDeltaPotential>>,
+    /// User-loaded custom two-scale Δ-potential JSON pack, if any.
+    pub custom_delta: Option<Arc<TwoScaleDeltaPotential>>,
+    /// Plain-language display name / filename of the loaded custom Δ-potential pack.
+    pub custom_delta_label: Option<String>,
+    /// Plain-language notice when the selected Δ-potential fell back to UFF for unsupported elements.
+    pub force_model_notice: Option<String>,
     /// Whether the active assembly has been relaxed via FIRE since its last build.
     pub is_relaxed: bool,
     /// Latest computed kinematic PMF sweep curve, if any.
@@ -235,6 +289,9 @@ impl WorkbenchState {
             let n = initial.assembly.atoms.len();
             (vec![0.0; n], vec![0.0; n], EnergyBreakdown::default())
         };
+        let bundled_delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
+            .ok()
+            .map(Arc::new);
         let now = Instant::now();
 
         Self {
@@ -264,6 +321,11 @@ impl WorkbenchState {
             per_atom_strain_ev: strain,
             per_atom_force_mag: fmag,
             energy,
+            force_model: ForceModelKind::UffBaseline,
+            bundled_delta,
+            custom_delta: None,
+            custom_delta_label: None,
+            force_model_notice: None,
             is_relaxed: false,
             pmf_curve: None,
             trajectory: None,
@@ -291,6 +353,103 @@ impl WorkbenchState {
         }
     }
 
+    /// Returns the currently selected [`TwoScaleDeltaPotential`] (if not in `UFF Baseline` mode).
+    #[must_use]
+    pub fn selected_delta(&self) -> Option<Arc<TwoScaleDeltaPotential>> {
+        match self.force_model {
+            ForceModelKind::UffBaseline => None,
+            ForceModelKind::BundledAireboDelta => self.bundled_delta.clone(),
+            ForceModelKind::CustomDelta => self
+                .custom_delta
+                .clone()
+                .or_else(|| self.bundled_delta.clone()),
+        }
+    }
+
+    /// Returns the active [`TwoScaleDeltaPotential`] if selected and compatible with every element
+    /// in `assembly`, plus an optional plain-language fallback notice otherwise.
+    #[must_use]
+    pub fn active_delta_for_assembly(
+        &self,
+        assembly: &Assembly,
+    ) -> (Option<Arc<TwoScaleDeltaPotential>>, Option<String>) {
+        let Some(delta) = self.selected_delta() else {
+            return (None, None);
+        };
+        let elements: Vec<Element> = assembly.atoms.iter().map(|a| a.element).collect();
+        match delta.check_elements_supported(&elements) {
+            Ok(()) => (Some(delta), None),
+            Err(el) => (
+                None,
+                Some(format!(
+                    "Loaded Δ-NN weights support {} only; using UFF Baseline because this assembly contains {} ({}).",
+                    delta.supported_species_label(),
+                    el.display_name(),
+                    el.symbol()
+                )),
+            ),
+        }
+    }
+
+    /// Short plain-language label of the force model currently applied to `self.assembly`.
+    #[must_use]
+    pub fn effective_force_model_label(&self) -> String {
+        if self.force_model == ForceModelKind::UffBaseline || self.force_model_notice.is_some() {
+            return "UFF Baseline".to_string();
+        }
+        match self.force_model {
+            ForceModelKind::UffBaseline => "UFF Baseline".to_string(),
+            ForceModelKind::BundledAireboDelta => "Two-Scale Δ-NN (AIREBO)".to_string(),
+            ForceModelKind::CustomDelta => self
+                .custom_delta_label
+                .clone()
+                .unwrap_or_else(|| "Custom Δ-NN".to_string()),
+        }
+    }
+
+    /// Parses and activates a custom [`TwoScaleDeltaPotential`] JSON weight pack.
+    pub fn load_custom_delta_json(&mut self, label: String, json: &str) -> Result<String, String> {
+        let pot = TwoScaleDeltaPotential::from_json_str(json)
+            .map_err(|e| format!("Invalid Δ-NN weight pack: {e}"))?;
+        let summary = format!(
+            "{} ({}, {} params)",
+            pot.metadata.name,
+            pot.supported_species_label(),
+            format_count(pot.parameter_count())
+        );
+        self.custom_delta = Some(Arc::new(pot));
+        self.custom_delta_label = Some(label);
+        self.force_model = ForceModelKind::CustomDelta;
+        self.recompute_active_forces();
+        Ok(summary)
+    }
+
+    /// Re-evaluates forces and energetics on `self.assembly` using the active force model.
+    pub fn recompute_active_forces(&mut self) {
+        self.pmf_curve = None;
+        if self.assembly.atoms.len() > 50_000 {
+            let (_, notice) = self.active_delta_for_assembly(&self.assembly);
+            self.force_model_notice = notice;
+            return;
+        }
+        let topo = ForceFieldTopology::from_assembly(&self.assembly, &[]);
+        let posed = self.assembly.posed_positions();
+        let (active_delta, notice) = self.active_delta_for_assembly(&self.assembly);
+        self.force_model_notice = notice;
+        let eval = if let Some(ref d) = active_delta {
+            let elements: Vec<Element> = self.assembly.atoms.iter().map(|a| a.element).collect();
+            let part_ids: Vec<u16> = self.assembly.atoms.iter().map(|a| a.part_id).collect();
+            evaluate_forces_with_two_scale_delta(&topo, &posed, &elements, &part_ids, d)
+                .unwrap_or_else(|_| evaluate_forces(&topo, &posed))
+        } else {
+            evaluate_forces(&topo, &posed)
+        };
+        self.per_atom_strain_ev = eval.per_atom_strain_ev;
+        self.per_atom_force_mag = eval.per_atom_force_mag;
+        self.energy = eval.energy;
+        self.gpu_dirty = true;
+    }
+
     /// Re-runs Atomic DRC and force evaluation at the current kinematic mate pose.
     pub fn refresh_pose_and_drc(&mut self) {
         if self.assembly.atoms.len() <= 200_000 {
@@ -298,7 +457,18 @@ impl WorkbenchState {
         }
         if self.assembly.atoms.len() <= 50_000 {
             let topo = ForceFieldTopology::from_assembly(&self.assembly, &[]);
-            let eval = evaluate_forces(&topo, &self.assembly.posed_positions());
+            let posed = self.assembly.posed_positions();
+            let (active_delta, notice) = self.active_delta_for_assembly(&self.assembly);
+            self.force_model_notice = notice;
+            let eval = if let Some(ref d) = active_delta {
+                let elements: Vec<Element> =
+                    self.assembly.atoms.iter().map(|a| a.element).collect();
+                let part_ids: Vec<u16> = self.assembly.atoms.iter().map(|a| a.part_id).collect();
+                evaluate_forces_with_two_scale_delta(&topo, &posed, &elements, &part_ids, d)
+                    .unwrap_or_else(|_| evaluate_forces(&topo, &posed))
+            } else {
+                evaluate_forces(&topo, &posed)
+            };
             self.per_atom_strain_ev = eval.per_atom_strain_ev;
             self.per_atom_force_mag = eval.per_atom_force_mag;
             self.energy = eval.energy;
@@ -322,10 +492,12 @@ impl WorkbenchState {
         self.trajectory = None;
         self.traj_frame = 0;
         self.traj_playing = false;
+        let delta = self.selected_delta();
         if let Some(ref recipe) = self.active_recipe {
-            self.worker.submit_recipe_build(recipe.clone(), 5_000_000);
+            self.worker
+                .submit_recipe_build(recipe.clone(), 5_000_000, delta);
         } else {
-            self.worker.submit_build(self.params, 5_000_000);
+            self.worker.submit_build(self.params, 5_000_000, delta);
         }
     }
 
@@ -445,14 +617,17 @@ impl WorkbenchState {
     /// Submits a background FIRE energy minimization pass on the current assembly.
     pub fn request_relax(&mut self) {
         self.build_error = None;
+        let delta = self.selected_delta();
         self.worker
-            .submit_relax(self.assembly.clone(), FireConfig::default());
+            .submit_relax(self.assembly.clone(), FireConfig::default(), delta);
     }
 
     /// Submits a background kinematic PMF sweep along the primary movable mate.
     pub fn request_pmf_sweep(&mut self, samples: usize) {
         self.build_error = None;
-        self.worker.submit_pmf(self.assembly.clone(), 0, samples);
+        let delta = self.selected_delta();
+        self.worker
+            .submit_pmf(self.assembly.clone(), 0, samples, delta);
     }
 
     /// Submits a background 5-axis Atomic DFM tooltip accessibility audit.
@@ -472,6 +647,7 @@ impl WorkbenchState {
                     initial_strain_ev,
                     initial_force_mag,
                     initial_energy,
+                    force_model_notice,
                 }) => {
                     self.assembly = output.assembly;
                     self.drc = output.drc;
@@ -480,6 +656,7 @@ impl WorkbenchState {
                     self.per_atom_strain_ev = initial_strain_ev;
                     self.per_atom_force_mag = initial_force_mag;
                     self.energy = initial_energy;
+                    self.force_model_notice = force_model_notice;
                     self.is_relaxed = false;
                     self.pmf_curve = None;
                     self.trajectory = None;
@@ -496,6 +673,8 @@ impl WorkbenchState {
                     result,
                     drc,
                     trajectory,
+                    model_label,
+                    force_model_notice,
                 }) => {
                     for (atom, p) in self.assembly.atoms.iter_mut().zip(result.positions.iter()) {
                         atom.pos = [p.x, p.y, p.z];
@@ -508,6 +687,7 @@ impl WorkbenchState {
                     self.per_atom_strain_ev = result.per_atom_strain_ev;
                     self.per_atom_force_mag = result.per_atom_force_mag;
                     self.energy = result.final_energy;
+                    self.force_model_notice = force_model_notice;
                     self.is_relaxed = true;
                     self.pmf_curve = None;
                     self.traj_frame = trajectory.frames.len().saturating_sub(1);
@@ -517,7 +697,7 @@ impl WorkbenchState {
                     self.pending_toast = Some((
                         false,
                         format!(
-                            "FIRE relaxed ({} steps, {:.0} ms) · ΔE = {:.1} eV · max |F| = {:.2} eV/Å",
+                            "FIRE [{model_label}] ({} steps, {:.0} ms) · ΔE = {:.1} eV · max |F| = {:.2} eV/Å",
                             result.steps_taken,
                             res.elapsed_ms,
                             delta,
@@ -527,12 +707,17 @@ impl WorkbenchState {
                     self.gpu_dirty = true;
                     state_changed = true;
                 }
-                Ok(WorkerPayload::Pmf(curve)) => {
+                Ok(WorkerPayload::Pmf {
+                    curve,
+                    force_model_notice,
+                }) => {
+                    self.force_model_notice = force_model_notice;
                     if let Some(ref c) = curve {
+                        let model_lbl = self.effective_force_model_label();
                         self.pending_toast = Some((
                             false,
                             format!(
-                                "PMF sweep ready ({:.0} ms) · barrier {:.2} meV",
+                                "PMF [{model_lbl}] ready ({:.0} ms) · barrier {:.2} meV",
                                 res.elapsed_ms,
                                 c.barrier_ev * 1_000.0
                             ),
@@ -814,6 +999,8 @@ pub struct WorkbenchUi {
     pub si_shell_toggle: Signal<bool>,
     /// Passivation species selector (`0` = Hydrogen, `1` = Fluorine, `2` = Bare active site).
     pub passivant_select: SelectState,
+    /// Inspector force model selector (`0` = UFF Baseline, `1` = Two-Scale Δ-NN (AIREBO), `2` = Custom Δ-NN).
+    pub force_model_select: SelectState,
     /// Toast notification host.
     pub toasts: ToastHost,
 }
@@ -869,6 +1056,7 @@ impl WorkbenchUi {
             o_stripes_toggle: Signal::new(hetero.oxygen_stripes),
             si_shell_toggle: Signal::new(hetero.silicon_shell),
             passivant_select: SelectState::new(Some(0)),
+            force_model_select: SelectState::new(Some(0)),
             toasts: ToastHost::new(),
         }
     }
@@ -1076,6 +1264,25 @@ impl WorkbenchUi {
         }
         st.gpu_dirty = true;
         drop(st);
+        self.bump_scene();
+    }
+
+    /// Applies the selected interatomic force model index and re-evaluates active energetics.
+    pub fn select_force_model(&self, idx: usize, state: &Rc<RefCell<WorkbenchState>>) {
+        let next = ForceModelKind::from_index(idx);
+        let mut st = state.borrow_mut();
+        st.force_model = next;
+        st.recompute_active_forces();
+        let notice = st.force_model_notice.clone();
+        let effective = st.effective_force_model_label();
+        drop(st);
+        if let Some(msg) = notice {
+            let _ = self.toasts.info(msg);
+        } else {
+            let _ = self
+                .toasts
+                .success(format!("Active force model: {effective}"));
+        }
         self.bump_scene();
     }
 

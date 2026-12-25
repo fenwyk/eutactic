@@ -18,13 +18,20 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (has_mate, mate_name, active_coord, pmf, is_busy) = {
+    let (has_mate, mate_name, active_coord, pmf, is_busy, model_label) = {
         let st = state.borrow();
         let mate = st.assembly.mates.first();
         let has = mate.and_then(|m| m.scalar_range()).is_some();
         let name = mate.map_or_else(String::new, |m| m.name().to_string());
         let coord = mate.and_then(|m| m.scalar_range()).map(|(v, _, _, _)| v);
-        (has, name, coord, st.pmf_curve.clone(), st.worker.is_busy())
+        (
+            has,
+            name,
+            coord,
+            st.pmf_curve.clone(),
+            st.worker.is_busy(),
+            st.effective_force_model_label(),
+        )
     };
 
     if !has_mate {
@@ -54,7 +61,8 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     format!("{:.3} eV ({:.1} kT @ 300 K)", c.barrier_ev, kt)
                 };
                 format!(
-                    "{} · Barrier {} · Min {:.1}{} · Max {:.1}{}",
+                    "[{}] {} · Barrier {} · Min {:.1}{} · Max {:.1}{}",
+                    model_label,
                     c.mate_name,
                     barrier_str,
                     c.min_coordinate,
@@ -64,8 +72,8 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 )
             }
             None => format!(
-                "Sweep {} across its full range to measure the steric sliding energy barrier.",
-                mate_name
+                "[{}] Sweep {} across its full range to measure the steric sliding energy barrier.",
+                model_label, mate_name
             ),
         };
 

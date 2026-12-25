@@ -15,9 +15,10 @@ use eutactic_core::{
 use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsPotential, MlipClientConfig,
     MlipHttpClient, PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport,
-    RelaxationResult, Trajectory, compute_mate_pmf, evaluate_forces,
-    export_reactive_subbox_lammps_deck, relax_fire_cpu_recorded, run_lammps_reactive_subbox,
-    run_mlip_reactive_subbox,
+    RelaxationResult, Trajectory, TwoScaleDeltaPotential, compute_mate_pmf,
+    compute_mate_pmf_with_delta, evaluate_forces, evaluate_forces_with_two_scale_delta,
+    export_reactive_subbox_lammps_deck, relax_fire_cpu_recorded,
+    relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox, run_mlip_reactive_subbox,
 };
 use web_time::Instant;
 
@@ -34,6 +35,8 @@ pub enum WorkerPayload {
         initial_force_mag: Vec<f32>,
         /// Initial energy breakdown.
         initial_energy: eutactic_phys::EnergyBreakdown,
+        /// Plain-language fallback notice if the selected Δ-potential skipped unsupported elements.
+        force_model_notice: Option<String>,
     },
     /// Completed FIRE relaxation with updated coordinates, refreshed DRC, and playback trajectory.
     Relaxed {
@@ -43,9 +46,18 @@ pub enum WorkerPayload {
         drc: DrcReport,
         /// Recorded FIRE minimization trajectory ready for playback & RMSD diffing.
         trajectory: Trajectory,
+        /// Human-readable force model label used for this relaxation.
+        model_label: String,
+        /// Plain-language fallback notice if the selected Δ-potential skipped unsupported elements.
+        force_model_notice: Option<String>,
     },
     /// Completed kinematic PMF curve along a mate.
-    Pmf(Option<PmfCurve>),
+    Pmf {
+        /// Swept PMF curve (if the assembly has a movable mate).
+        curve: Option<PmfCurve>,
+        /// Plain-language fallback notice if the selected Δ-potential skipped unsupported elements.
+        force_model_notice: Option<String>,
+    },
     /// Completed Atomic DFM 5-axis tooltip accessibility report.
     Dfm(DfmReport),
     /// Carved and spring-calibrated M5b reactive sub-box ready to inspect or run.
@@ -145,7 +157,12 @@ impl BuildWorker {
     }
 
     /// Submits a cancel-safe parametric build + DRC + initial strain evaluation.
-    pub fn submit_build(&mut self, params: PresetParams, max_atoms: usize) -> u64 {
+    pub fn submit_build(
+        &mut self,
+        params: PresetParams,
+        max_atoms: usize,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Building…");
         let budget = BuildBudget {
             max_atoms,
@@ -153,34 +170,26 @@ impl BuildWorker {
         };
         self.dispatch(job_id, move || {
             let output = build_preset(&params, &budget)?;
-            let (strain, fmag, energy) = if output.assembly.atoms.len() <= 100_000 {
-                let topo = ForceFieldTopology::from_assembly(&output.assembly, &[]);
-                let eval = evaluate_forces(&topo, &output.assembly.posed_positions());
-                (
-                    eval.per_atom_strain_ev,
-                    eval.per_atom_force_mag,
-                    eval.energy,
-                )
-            } else {
-                let n = output.assembly.atoms.len();
-                (
-                    vec![0.0; n],
-                    vec![0.0; n],
-                    eutactic_phys::EnergyBreakdown::default(),
-                )
-            };
+            let (strain, fmag, energy, notice) =
+                evaluate_initial_assembly(&output.assembly, delta.as_deref());
             Ok(WorkerPayload::Built {
                 output,
                 initial_strain_ev: strain,
                 initial_force_mag: fmag,
                 initial_energy: energy,
+                force_model_notice: notice,
             })
         });
         job_id
     }
 
     /// Submits a cancel-safe declarative recipe build + DRC + initial strain evaluation.
-    pub fn submit_recipe_build(&mut self, recipe: AssemblyRecipe, max_atoms: usize) -> u64 {
+    pub fn submit_recipe_build(
+        &mut self,
+        recipe: AssemblyRecipe,
+        max_atoms: usize,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Building Recipe…");
         let budget = BuildBudget {
             max_atoms,
@@ -189,34 +198,26 @@ impl BuildWorker {
         self.dispatch(job_id, move || {
             let output = build_recipe(&recipe, &budget)
                 .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-            let (strain, fmag, energy) = if output.assembly.atoms.len() <= 100_000 {
-                let topo = ForceFieldTopology::from_assembly(&output.assembly, &[]);
-                let eval = evaluate_forces(&topo, &output.assembly.posed_positions());
-                (
-                    eval.per_atom_strain_ev,
-                    eval.per_atom_force_mag,
-                    eval.energy,
-                )
-            } else {
-                let n = output.assembly.atoms.len();
-                (
-                    vec![0.0; n],
-                    vec![0.0; n],
-                    eutactic_phys::EnergyBreakdown::default(),
-                )
-            };
+            let (strain, fmag, energy, notice) =
+                evaluate_initial_assembly(&output.assembly, delta.as_deref());
             Ok(WorkerPayload::Built {
                 output,
                 initial_strain_ev: strain,
                 initial_force_mag: fmag,
                 initial_energy: energy,
+                force_model_notice: notice,
             })
         });
         job_id
     }
 
     /// Submits a FIRE energy minimization pass on `assembly`.
-    pub fn submit_relax(&mut self, mut assembly: Assembly, config: FireConfig) -> u64 {
+    pub fn submit_relax(
+        &mut self,
+        mut assembly: Assembly,
+        config: FireConfig,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
         let (job_id, _cancel) = self.alloc_job("Relaxing (FIRE)…");
         self.dispatch(job_id, move || {
             if assembly.atoms.len() > 150_000 {
@@ -227,7 +228,32 @@ impl BuildWorker {
             }
             let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
             let posed = assembly.posed_positions();
-            let (result, trajectory) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
+            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+            let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
+            let (result, trajectory, model_label, notice) = match delta.as_deref() {
+                Some(d) => match d.check_elements_supported(&elements) {
+                    Ok(()) => {
+                        let (res, traj) = relax_fire_cpu_recorded_with_delta(
+                            &topo, &posed, &elements, &part_ids, d, &config, 24,
+                        )
+                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                        (res, traj, "Two-Scale Δ-NN".to_string(), None)
+                    }
+                    Err(el) => {
+                        let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
+                        (
+                            res,
+                            traj,
+                            "UFF Baseline".to_string(),
+                            Some(unsupported_element_notice(d, el)),
+                        )
+                    }
+                },
+                None => {
+                    let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
+                    (res, traj, "UFF Baseline".to_string(), None)
+                }
+            };
             for (atom, p) in assembly.atoms.iter_mut().zip(result.positions.iter()) {
                 atom.pos = [p.x, p.y, p.z];
             }
@@ -240,13 +266,21 @@ impl BuildWorker {
                 result,
                 drc,
                 trajectory,
+                model_label,
+                force_model_notice: notice,
             })
         });
         job_id
     }
 
     /// Submits a kinematic PMF sweep along `mate_index`.
-    pub fn submit_pmf(&mut self, assembly: Assembly, mate_index: usize, samples: usize) -> u64 {
+    pub fn submit_pmf(
+        &mut self,
+        assembly: Assembly,
+        mate_index: usize,
+        samples: usize,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
         let (job_id, _cancel) = self.alloc_job("Computing PMF…");
         self.dispatch(job_id, move || {
             if assembly.atoms.len() > 150_000 {
@@ -255,8 +289,25 @@ impl BuildWorker {
                     max_atoms: 150_000,
                 });
             }
-            let curve = compute_mate_pmf(&assembly, mate_index, samples, 0);
-            Ok(WorkerPayload::Pmf(curve))
+            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+            let (curve, notice) = match delta.as_deref() {
+                Some(d) => match d.check_elements_supported(&elements) {
+                    Ok(()) => {
+                        let c = compute_mate_pmf_with_delta(&assembly, mate_index, samples, 0, d)
+                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                        (c, None)
+                    }
+                    Err(el) => (
+                        compute_mate_pmf(&assembly, mate_index, samples, 0),
+                        Some(unsupported_element_notice(d, el)),
+                    ),
+                },
+                None => (compute_mate_pmf(&assembly, mate_index, samples, 0), None),
+            };
+            Ok(WorkerPayload::Pmf {
+                curve,
+                force_model_notice: notice,
+            })
         });
         job_id
     }
@@ -453,4 +504,78 @@ impl BuildWorker {
             }
         }
     }
+}
+
+fn unsupported_element_notice(
+    delta: &TwoScaleDeltaPotential,
+    el: eutactic_core::Element,
+) -> String {
+    format!(
+        "Loaded Δ-NN weights support {} only; using UFF Baseline because this assembly contains {} ({}).",
+        delta.supported_species_label(),
+        el.display_name(),
+        el.symbol()
+    )
+}
+
+fn evaluate_initial_assembly(
+    assembly: &Assembly,
+    delta: Option<&TwoScaleDeltaPotential>,
+) -> (
+    Vec<f32>,
+    Vec<f32>,
+    eutactic_phys::EnergyBreakdown,
+    Option<String>,
+) {
+    let n = assembly.atoms.len();
+    if n > 100_000 {
+        let notice = delta.and_then(|d| {
+            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+            d.check_elements_supported(&elements)
+                .err()
+                .map(|el| unsupported_element_notice(d, el))
+        });
+        return (
+            vec![0.0; n],
+            vec![0.0; n],
+            eutactic_phys::EnergyBreakdown::default(),
+            notice,
+        );
+    }
+    let topo = ForceFieldTopology::from_assembly(assembly, &[]);
+    let posed = assembly.posed_positions();
+    if let Some(d) = delta {
+        let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+        match d.check_elements_supported(&elements) {
+            Ok(()) => {
+                let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
+                if let Ok(eval) =
+                    evaluate_forces_with_two_scale_delta(&topo, &posed, &elements, &part_ids, d)
+                {
+                    return (
+                        eval.per_atom_strain_ev,
+                        eval.per_atom_force_mag,
+                        eval.energy,
+                        None,
+                    );
+                }
+            }
+            Err(el) => {
+                let eval = evaluate_forces(&topo, &posed);
+                return (
+                    eval.per_atom_strain_ev,
+                    eval.per_atom_force_mag,
+                    eval.energy,
+                    Some(unsupported_element_notice(d, el)),
+                );
+            }
+        }
+    }
+    let eval = evaluate_forces(&topo, &posed);
+    (
+        eval.per_atom_strain_ev,
+        eval.per_atom_force_mag,
+        eval.energy,
+        None,
+    )
 }

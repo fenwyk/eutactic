@@ -22,6 +22,10 @@ use crate::forcefield::ForceFieldTopology;
 /// Current JSON schema version for [`DeltaAceMlpPotential`].
 pub const DELTA_POTENTIAL_SCHEMA_VERSION: u32 = 1;
 
+/// Bundled `C/H` two-scale Δ-potential (`LAMMPS AIREBO − UFF`, `0.01 meV` PMF RMSE, MIT OR Apache-2.0).
+pub const BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON: &str =
+    include_str!("../../../training/models/twoscale_airebo_ch_v1.json");
+
 /// Provenance and model-card metadata embedded inside every serialized Δ-potential pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeltaPotentialMetadata {
@@ -1001,6 +1005,13 @@ impl InterPartPairPotential {
 }
 
 impl TwoScaleDeltaPotential {
+    /// Parses and validates the bundled `C/H` two-scale AIREBO Δ-potential weight pack.
+    ///
+    /// Available on both native desktop and `wasm32` targets without filesystem access.
+    pub fn bundled_airebo_ch_v1() -> Result<Self, DeltaPotentialError> {
+        Self::from_json_str(BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON)
+    }
+
     /// Loads and validates a serialized [`TwoScaleDeltaPotential`] JSON file.
     pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, DeltaPotentialError> {
         let text = std::fs::read_to_string(path)?;
@@ -1012,6 +1023,60 @@ impl TwoScaleDeltaPotential {
         let pot: Self = serde_json::from_str(json)?;
         pot.validate()?;
         Ok(pot)
+    }
+
+    /// Returns `Ok(())` if every element in `elements` is supported by all sub-models,
+    /// or `Err(first_unsupported)` otherwise.
+    pub fn check_elements_supported(&self, elements: &[Element]) -> Result<(), Element> {
+        for &el in elements {
+            if !self.intra.species.contains(&el) || !self.inter_pair.species.contains(&el) {
+                return Err(el);
+            }
+            if let Some(mb) = &self.inter_manybody
+                && !mb.species.contains(&el)
+            {
+                return Err(el);
+            }
+        }
+        Ok(())
+    }
+
+    /// Human-readable comma-separated species list supported by this potential (e.g. `"C, H"`).
+    #[must_use]
+    pub fn supported_species_label(&self) -> String {
+        self.intra
+            .species
+            .iter()
+            .map(|e| e.symbol())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Evaluates only the inter-part steric/vdW residual (`inter_pair` + optional `inter_manybody`).
+    ///
+    /// Every returned force vector on an atom in part `P` originates strictly from atoms in parts
+    /// `Q != P`, making it directly usable for Newton's third-law inter-part blocking force and
+    /// torque tallies.
+    pub fn evaluate_inter_part(
+        &self,
+        positions: &[DVec3],
+        elements: &[Element],
+        part_ids: &[u16],
+    ) -> Result<(f64, Vec<DVec3>), DeltaPotentialError> {
+        let (mut inter_e, mut forces) = self.inter_pair.evaluate(positions, elements, part_ids)?;
+        if let Some(mb) = &self.inter_manybody {
+            let mb_eval = mb.evaluate_scoped(
+                positions,
+                elements,
+                Some(part_ids),
+                NeighborScope::InterPartZeroAnchored,
+            )?;
+            inter_e += mb_eval.total_energy_ev;
+            for (dst, &f_mb) in forces.iter_mut().zip(&mb_eval.forces) {
+                *dst += f_mb;
+            }
+        }
+        Ok((inter_e, forces))
     }
 
     /// Validates all sub-models and schema invariants.
