@@ -1,0 +1,663 @@
+//! Top-level Studio workbench shell (`lumina-ui` + `wgpu 31` `foreign_viewport`)
+//! plus headless `ViewTree::compute_layout` regression tests.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use eutactic_cad::PresetKind;
+use lumina::{
+    AlignItems, CursorStyle, EventResult, ForeignTextureId, Key, KeyEvent, Overflow, Position,
+    Role, Space, View, clone,
+};
+use lumina_ui::component;
+use lumina_ui::layout::{columns, divider, hstack, label, spacer, vstack};
+use lumina_ui::overlay::{ToastLayerExt, Tooltip};
+use lumina_ui::prelude::*;
+use lumina_ui::theme::ThemeContext;
+use lumina_ui::widgets::{
+    ButtonVariant, ControlSize, ToolbarItem, button, icon_button, interactive_surface, scroll_view,
+    select_with_state, split_view, status_bar, toolbar, with_control_size,
+};
+
+use crate::drc_panel::build_drc_drawer;
+use crate::export_dialog::build_export_modal;
+use crate::icons;
+use crate::inspector::build_inspector_pane;
+use crate::renderer::ViewportLens;
+use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi, format_count};
+
+const PRESET_LABELS: &[&str] = &[
+    PresetKind::SleeveBearing.display_name(),
+    PresetKind::TelescopingStrut.display_name(),
+    PresetKind::ConcaveChannel.display_name(),
+    PresetKind::MillionAtomBenchmark.display_name(),
+];
+
+const LENS_LABELS: &[&str] = &[
+    ViewportLens::ElementCpk.display_name(),
+    ViewportLens::Subassembly.display_name(),
+    ViewportLens::ClearanceMap.display_name(),
+    ViewportLens::AtomicDrc.display_name(),
+];
+
+/// Builds the full workbench shell. Kept pure so headless layout tests verify the exact
+/// production view hierarchy across desktop, narrow, light/dark, and stressed modal states.
+pub fn build_workbench_shell(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    viewport_view: View,
+) -> View {
+    let _dark = ui.dark_mode.get();
+    let is_drawer_open = ui.drawer_open.get();
+    let _scene_rev = ui.scene_rev.get();
+
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+
+    let top_bar = build_studio_toolbar(state, ui);
+    let left_tree = build_assembly_tree(state, ui);
+    let right_insp = build_inspector_pane(state, ui);
+
+    let center_host = View::new()
+        .key("eutactic-viewport-host")
+        .with_style(|s| {
+            s.position(Position::Relative)
+                .column()
+                .flex(1.0)
+                .min_width(0.0)
+                .min_height(0.0)
+                .overflow(Overflow::Hidden)
+        })
+        .child(viewport_view);
+
+    let center_and_right = split_view(center_host, right_insp)
+        .ratio(&ui.right_split)
+        .min_first(320.0)
+        .min_second(240.0)
+        .build()
+        .with_style(|s| s.flex(1.0).min_width(0.0).min_height(0.0));
+
+    let main_split = split_view(left_tree, center_and_right)
+        .ratio(&ui.left_split)
+        .min_first(180.0)
+        .min_second(560.0)
+        .build()
+        .with_style(|s| s.flex(1.0).min_width(0.0).min_height(0.0));
+
+    let main_row = columns([main_split])
+        .gap(Space::Px(0.0))
+        .build()
+        .with_style(|s| {
+            s.flex_grow(1.0)
+                .min_width(0.0)
+                .min_height(0.0)
+                .overflow(Overflow::Hidden)
+        });
+
+    let mut shell_children = vec![top_bar, divider().build(), main_row];
+    if is_drawer_open {
+        shell_children.push(build_drc_drawer(state, ui));
+    }
+    shell_children.push(divider().build());
+    shell_children.push(build_status_bar(state, ui));
+
+    let root = vstack(shell_children)
+        .gap(Space::Px(0.0))
+        .build()
+        .with_style(move |s| s.background(tc.background).fill())
+        .toasts(&ui.toasts);
+
+    if let Some(modal) = build_export_modal(state, ui) {
+        View::new()
+            .with_style(|s| s.position(Position::Relative).fill())
+            .children(vec![root, modal])
+    } else {
+        root
+    }
+}
+
+/// Builds the interactive 3D `foreign_viewport` hosting `AtomicRenderer`.
+pub fn build_3d_viewport(
+    vp_id: Option<ForeignTextureId>,
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    foreign_updater: lumina_ui::ForeignTextureUpdater,
+) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+
+    if let Some(id) = vp_id {
+        foreign_viewport(id)
+            .key("eutactic-3d-viewport")
+            .label("Eutactic 3D Atomic Assembly Viewport")
+            .flex_grow(1.0)
+            .min_size(240.0, 240.0)
+            .cursor(CursorStyle::Grab)
+            .on_input(clone!(
+                [state, ui, foreign_updater],
+                move |event| match event {
+                    ViewportEvent::Resize(e) => {
+                        let mut st = state.borrow_mut();
+                        let w = e.physical_width.max(64);
+                        let h = e.physical_height.max(64);
+                        if let Some(r) = st.renderer.as_mut()
+                            && let Some(new_view) = r.resize(w, h)
+                        {
+                            foreign_updater.update(id, Arc::new(new_view));
+                        }
+                        EventResult::Consume
+                    }
+                    ViewportEvent::PointerDown(e) => {
+                        let mut st = state.borrow_mut();
+                        st.pointer_down = true;
+                        st.pan_mode = e.modifiers.shift || (e.buttons_down & 2) != 0;
+                        st.last_pos = [e.local_x, e.local_y];
+                        st.drag_distance = 0.0;
+                        EventResult::ConsumeAndCapture
+                    }
+                    ViewportEvent::PointerMove(e) => {
+                        let mut st = state.borrow_mut();
+                        if st.pointer_down && e.buttons_down != 0 {
+                            let dx = e.local_x - st.last_pos[0];
+                            let dy = e.local_y - st.last_pos[1];
+                            st.drag_distance += dx.hypot(dy);
+                            st.last_pos = [e.local_x, e.local_y];
+                            let pan = st.pan_mode || e.modifiers.shift;
+                            if let Some(r) = st.renderer.as_mut() {
+                                if pan {
+                                    r.camera.pan(dx, dy, e.view_height.max(1.0));
+                                } else {
+                                    r.camera.orbit(dx, dy);
+                                }
+                            }
+                        }
+                        EventResult::Consume
+                    }
+                    ViewportEvent::PointerUp(e) => {
+                        let mut st = state.borrow_mut();
+                        let was_click = st.pointer_down && st.drag_distance < 5.0;
+                        st.pointer_down = false;
+                        if was_click && e.view_width > 0.0 && e.view_height > 0.0 {
+                            let u = e.local_x / e.view_width;
+                            let v = e.local_y / e.view_height;
+                            let picked = st.renderer.as_ref().and_then(|r| r.pick_atom_at_uv(u, v));
+                            st.view.selected_atom = picked;
+                            st.gpu_dirty = true;
+                            drop(st);
+                            ui.bump_scene();
+                        }
+                        EventResult::Consume
+                    }
+                    ViewportEvent::Scroll(e) => {
+                        let mut st = state.borrow_mut();
+                        if let Some(r) = st.renderer.as_mut() {
+                            r.camera.zoom(e.delta_y);
+                        }
+                        EventResult::Consume
+                    }
+                    _ => EventResult::Propagate,
+                }
+            ))
+            .build()
+    } else {
+        View::new()
+            .key("eutactic-viewport-placeholder")
+            .with_style(move |s| {
+                s.background(tc.background)
+                    .flex_grow(1.0)
+                    .min_width(240.0)
+                    .min_height(240.0)
+                    .align(AlignItems::Center)
+                    .justify(lumina::JustifyContent::Center)
+            })
+            .child(
+                label("Initializing 3D Atomic Viewport…")
+                    .secondary()
+                    .build(),
+            )
+    }
+}
+
+fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let is_dark = ui.dark_mode.get_untracked();
+    let is_drawer = ui.drawer_open.get_untracked();
+    let (errors, warnings, is_busy) = {
+        let st = state.borrow();
+        (
+            st.drc.error_count,
+            st.drc.warning_count,
+            st.worker.is_busy(),
+        )
+    };
+
+    with_control_size(ControlSize::Small, || {
+        let preset_picker = select_with_state(PRESET_LABELS, &ui.preset_select)
+            .in_toolbar()
+            .on_change(clone!([state, ui], move |idx, _| {
+                if let Some(&kind) = PresetKind::ALL.get(idx) {
+                    ui.select_preset(kind, &state);
+                }
+            }))
+            .build();
+
+        let lens_picker = select_with_state(LENS_LABELS, &ui.lens_select)
+            .in_toolbar()
+            .on_change(clone!([state, ui], move |idx, _| {
+                ui.select_lens(idx, &state);
+            }))
+            .build();
+
+        let fit_btn = Tooltip::new("Fit camera to assembly (R)")
+            .trigger(
+                icon_button(icons::FIT_VIEW, "Fit camera to assembly")
+                    .on_click(clone!([state], move || {
+                        let mut st = state.borrow_mut();
+                        if let Some(bb) = st.assembly.posed_bounds()
+                            && let Some(r) = st.renderer.as_mut()
+                        {
+                            r.camera.fit_bounds(bb);
+                        }
+                    }))
+                    .build(),
+            )
+            .build();
+
+        let drc_label = if is_busy {
+            "Building…".to_string()
+        } else if errors > 0 {
+            format!("{errors} DRC Errors")
+        } else if warnings > 0 {
+            format!("0 Errors · {warnings} Warn")
+        } else {
+            "DRC Clean".to_string()
+        };
+        let drc_icon = if errors > 0 {
+            icons::ALERT_OCTAGON
+        } else if warnings > 0 {
+            icons::ALERT_TRIANGLE
+        } else {
+            icons::CHECK_CIRCLE
+        };
+        let drc_btn = Tooltip::new("Toggle Atomic DRC panel (D)")
+            .trigger(
+                button(&drc_label)
+                    .variant(ButtonVariant::Ghost)
+                    .icon(drc_icon)
+                    .active(is_drawer)
+                    .on_click(clone!([ui], move || {
+                        ui.drawer_open.set(!ui.drawer_open.get_untracked());
+                    }))
+                    .build(),
+            )
+            .build();
+
+        let theme_tip = if is_dark {
+            "Switch to Studio Light mode"
+        } else {
+            "Switch to Studio Dark mode"
+        };
+        let theme_btn = Tooltip::new(theme_tip)
+            .trigger(
+                icon_button(if is_dark { icons::SUN } else { icons::MOON }, theme_tip)
+                    .on_click(clone!([state, ui], move || ui.toggle_theme(&state)))
+                    .build(),
+            )
+            .build();
+
+        let export_btn = button("Export to LAMMPS…")
+            .variant(ButtonVariant::Primary)
+            .icon(icons::EXPORT)
+            .on_click(clone!([state, ui], move || {
+                ui.open_export_dialog(&state);
+            }))
+            .build();
+
+        toolbar(vec![
+            ToolbarItem::custom(label("eutactic").subheading().build()),
+            ToolbarItem::Separator,
+            ToolbarItem::custom(preset_picker),
+            ToolbarItem::custom(lens_picker),
+            ToolbarItem::Separator,
+            ToolbarItem::custom(fit_btn),
+            ToolbarItem::custom(drc_btn),
+            ToolbarItem::Spacer,
+            ToolbarItem::custom(theme_btn),
+            ToolbarItem::custom(export_btn),
+        ])
+        .build()
+    })
+}
+
+fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+
+    let (parts, selected_part, counts) = {
+        let st = state.borrow();
+        let counts: Vec<usize> = st
+            .assembly
+            .parts
+            .iter()
+            .map(|p| st.assembly.part_atom_count(p.id))
+            .collect();
+        (st.assembly.parts.clone(), st.selected_part, counts)
+    };
+
+    let header = hstack([
+        label("Assembly").subheading().build(),
+        spacer().build(),
+        label(format!("{} parts", parts.len()))
+            .caption()
+            .secondary()
+            .tabular_nums()
+            .build(),
+    ])
+    .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+    .build()
+    .no_shrink();
+
+    let rows: Vec<View> = with_control_size(ControlSize::Small, || {
+        parts
+            .iter()
+            .enumerate()
+            .map(|(idx, part)| {
+                let is_sel = selected_part == Some(part.id);
+                let count = counts.get(idx).copied().unwrap_or(0);
+                let part_id = part.id;
+                let vis = part.visible;
+
+                let vis_btn = icon_button(
+                    if vis { icons::EYE } else { icons::EYE_OFF },
+                    if vis { "Hide part" } else { "Show part" },
+                )
+                .on_click(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    if let Some(p) = st.assembly.parts.iter_mut().find(|p| p.id == part_id) {
+                        p.visible = !p.visible;
+                        st.gpu_dirty = true;
+                    }
+                    drop(st);
+                    ui.bump_scene();
+                }))
+                .build();
+
+                let text_col = vstack([
+                    label(&part.name).body().build(),
+                    label(format!(
+                        "{} · {} atoms",
+                        part.material_summary,
+                        format_count(count)
+                    ))
+                    .caption()
+                    .secondary()
+                    .tabular_nums()
+                    .build(),
+                ])
+                .gap(Space::Px(2.0))
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0));
+
+                let sel_tint = lumina_ui::theme::tinted_surface(tc.primary, tc.surface, 0.16, 0.0);
+                let inner = hstack([text_col, vis_btn])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
+                    .build()
+                    .with_style(move |s| {
+                        let s = s.width_percent(100.0);
+                        if is_sel {
+                            s.background(sel_tint.background)
+                        } else {
+                            s
+                        }
+                    });
+
+                interactive_surface(inner)
+                    .key(format!("part-row-{part_id}"))
+                    .role(Role::ListItem)
+                    .label(format!("{}, {} atoms", part.name, count))
+                    .selected(is_sel)
+                    .on_click(clone!([state, ui], move || {
+                        state.borrow_mut().selected_part = Some(part_id);
+                        ui.bump_scene();
+                    }))
+                    .build()
+            })
+            .collect()
+    });
+
+    let part_ids: Vec<u16> = parts.iter().map(|p| p.id).collect();
+    let list_inner = vstack(rows).gap(Space::Px(1.0)).build().fill_width();
+    let scroller = scroll_view(list_inner).key_prefix("parts-scroll").build();
+    let list_wrap = View::new()
+        .with_style(|s| {
+            s.column()
+                .flex_grow(1.0)
+                .min_width(0.0)
+                .min_height(0.0)
+                .overflow(Overflow::Hidden)
+        })
+        .on_key_down(clone!([state, ui], move |e: &KeyEvent| {
+            let Some(key) = e.key() else {
+                return EventResult::Propagate;
+            };
+            if part_ids.is_empty() {
+                return EventResult::Propagate;
+            }
+            let cur_pos = state
+                .borrow()
+                .selected_part
+                .and_then(|id| part_ids.iter().position(|&p| p == id))
+                .unwrap_or(0);
+            let next_pos = match key {
+                Key::Down => (cur_pos + 1).min(part_ids.len() - 1),
+                Key::Up => cur_pos.saturating_sub(1),
+                _ => return EventResult::Propagate,
+            };
+            if let Some(&next_id) = part_ids.get(next_pos) {
+                state.borrow_mut().selected_part = Some(next_id);
+                ui.bump_scene();
+            }
+            EventResult::Consume
+        }))
+        .child(scroller);
+
+    vstack([header, divider().build(), list_wrap])
+        .gap(Space::Px(0.0))
+        .build()
+        .with_style(move |s| {
+            s.background(tc.surface)
+                .height_percent(100.0)
+                .min_width(0.0)
+                .overflow(Overflow::Hidden)
+        })
+}
+
+fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    component(
+        "eutactic-status-bar",
+        clone!([state, ui], move || {
+            let _hud = ui.hud_rev.get();
+            let _scene = ui.scene_rev.get();
+
+            let (atoms, gap, unit, fps, errors) = {
+                let st = state.borrow();
+                (
+                    st.assembly.atoms.len(),
+                    st.drc.min_inter_part_clearance_angstrom,
+                    st.length_unit,
+                    st.fps,
+                    st.drc.error_count,
+                )
+            };
+
+            let atoms_txt = format!("{} atoms", format_count(atoms));
+            let gap_txt = match gap {
+                Some(g) => format!("Min clearance {}", unit.format_angstrom(g)),
+                None => "Single-part assembly".to_string(),
+            };
+            let drc_txt = if errors == 0 {
+                "DRC clean".to_string()
+            } else {
+                format!("{errors} DRC errors")
+            };
+            let fps_txt = format!("{fps:.0} fps");
+
+            let unit_btn = with_control_size(ControlSize::Small, || {
+                button(unit.suffix())
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(clone!([state, ui], move || {
+                        let mut st = state.borrow_mut();
+                        st.length_unit = match st.length_unit {
+                            LengthUnit::Nanometers => LengthUnit::Angstroms,
+                            LengthUnit::Angstroms => LengthUnit::Nanometers,
+                        };
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+            });
+
+            status_bar()
+                .left(vec![
+                    label(&atoms_txt)
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .build(),
+                    label(&gap_txt)
+                        .caption()
+                        .secondary()
+                        .monospace()
+                        .tabular_nums()
+                        .build(),
+                    label(&drc_txt).caption().secondary().build(),
+                ])
+                .right(vec![
+                    unit_btn,
+                    label(&fps_txt)
+                        .caption()
+                        .secondary()
+                        .monospace()
+                        .tabular_nums()
+                        .build(),
+                ])
+                .build()
+        }),
+    )
+}
+
+#[cfg(all(test, feature = "headless"))]
+#[allow(clippy::expect_used)]
+mod headless_tests {
+    use super::*;
+    use eutactic_core::{DrcFinding, DrcRule, DrcSeverity};
+    use lumina::{Color, ViewTree};
+    use lumina_ui::theme::{FrostedTheme, ObsidianTheme};
+
+    fn assert_layout_invariants(width: f32, height: f32, dark: bool, stressed: bool) {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.dark_mode.set(dark);
+
+        if stressed {
+            // Stress layout with active DRC error findings, expanded bottom drawer, and open Export modal.
+            {
+                let mut st = state.borrow_mut();
+                st.drc.error_count = 2;
+                st.drc.findings.push(DrcFinding {
+                    rule: DrcRule::InterPartHardClash,
+                    severity: DrcSeverity::Error,
+                    primary_atom: 0,
+                    secondary_atom: Some(1),
+                    focus_pos: [0.0, 0.0, 0.0],
+                    summary: "Inter-part clash (0.21 nm) between Diamond Housing and Shaft"
+                        .to_string(),
+                    remediation: "Increase radial clearance toward 0.35 nm.".to_string(),
+                });
+            }
+            ui.drawer_open.set(true);
+            ui.export_open.set(true);
+        }
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("view tree build");
+        tree.compute_layout(width, height).expect("layout compute");
+
+        let vp_rect = tree
+            .find_view_by_key("eutactic-viewport-host")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("viewport host must have layout");
+        assert!(
+            vp_rect.width >= 200.0 && vp_rect.height >= 200.0,
+            "viewport collapsed at {width}x{height} (stressed={stressed}): {vp_rect:?}"
+        );
+
+        if stressed {
+            let drc_row = tree
+                .find_view_by_key("drc-row-0")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("stressed DRC row must have layout");
+            assert!(
+                drc_row.width >= 300.0 && drc_row.height >= 16.0,
+                "DRC row collapsed: {drc_row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_dialog_shell_holds_stressed_warning_invariants() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        state.borrow_mut().drc.error_count = 3;
+        let ui = WorkbenchUi::new();
+        ui.export_open.set(true);
+
+        let shell = crate::export_dialog::build_export_shell(&state, &ui);
+        let mut tree = ViewTree::new(shell).expect("dialog tree");
+        tree.compute_layout(520.0, 380.0).expect("dialog layout");
+
+        let modal_body = tree
+            .find_view_by_key("dialog-shell-body")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("export dialog body must have layout");
+        assert!(
+            modal_body.height >= 120.0,
+            "export dialog body crushed: {modal_body:?}"
+        );
+        let top_sep = tree
+            .find_view_by_key("dialog-shell-top-sep")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("dialog top separator must exist");
+        assert!(
+            top_sep.height >= 1.0,
+            "dialog separator collapsed: {top_sep:?}"
+        );
+        let bottom_sep = tree
+            .find_view_by_key("dialog-shell-bottom-sep")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("dialog bottom separator must exist");
+        assert!(
+            bottom_sep.height >= 1.0,
+            "dialog bottom separator collapsed: {bottom_sep:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_and_narrow_layouts_hold_resting_and_stressed_invariants() {
+        assert_layout_invariants(1360.0, 840.0, true, false);
+        assert_layout_invariants(1360.0, 840.0, false, true);
+        assert_layout_invariants(960.0, 600.0, true, true);
+    }
+}

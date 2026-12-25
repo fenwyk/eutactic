@@ -1,0 +1,24 @@
+//! Pure-Rust crystallographic IR, analytic crystal clipping, virtual-carbon passivation,
+//! kinematic subassemblies, and Atomic DRC for `eutactic`.
+
+pub mod assembly;
+pub mod drc;
+pub mod element;
+pub mod lattice;
+pub mod passivation;
+pub mod spatial;
+pub mod volume;
+
+pub use assembly::{Assembly, KinematicMate, PartMeta};
+pub use drc::{DrcConfig, DrcFinding, DrcReport, DrcRule, DrcSeverity, run_drc};
+pub use element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond, MAX_ATOM_INDEX};
+pub use lattice::{
+    BuildBudget, CntSpec, CrystalFrame, MillerPlane, Motif, MotifSite, RigidTransform, UnitCell,
+    generate_cnt, materialize_crystal,
+};
+pub use passivation::{
+    ConcavePolicy, Passivant, PassivationOptions, PassivationRegion, PassivationStats,
+    infer_part_bonds, passivate_part, reconstruct_diamond_100_dimers,
+};
+pub use spatial::SpatialHash;
+pub use volume::{Aabb, MaterializeError, VolumeExpr};

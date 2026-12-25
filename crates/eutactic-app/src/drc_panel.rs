@@ -1,0 +1,193 @@
+//! Collapsible bottom Atomic DRC drawer with click-to-frame navigation.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use eutactic_core::DrcSeverity;
+use lumina::{AlignItems, Overflow, Role, Space, View, clone};
+use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
+use lumina_ui::theme::ThemeContext;
+use lumina_ui::widgets::{
+    BadgeVariant, ControlSize, badge, icon_button, interactive_surface, scroll_view,
+    with_control_size,
+};
+
+use crate::icons;
+use crate::state::{WorkbenchState, WorkbenchUi};
+
+/// Builds the collapsible Atomic DRC bottom drawer.
+pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+
+    let (errors, warnings, advisories, build_ms, pass_stats, findings) = {
+        let st = state.borrow();
+        (
+            st.drc.error_count,
+            st.drc.warning_count,
+            st.drc.advisory_count,
+            st.last_build_ms,
+            st.passivation,
+            st.drc.findings.clone(),
+        )
+    };
+
+    let header = with_control_size(ControlSize::Small, || {
+        let err_badge = badge(format!("{errors} Errors"))
+            .variant(if errors > 0 {
+                BadgeVariant::Error
+            } else {
+                BadgeVariant::Success
+            })
+            .build();
+        let warn_badge = badge(format!("{warnings} Warnings"))
+            .variant(if warnings > 0 {
+                BadgeVariant::Warning
+            } else {
+                BadgeVariant::Default
+            })
+            .build();
+        let meta = format!(
+            "Build {:.1} ms · {} passivants · {} dimers · {} concave bridges",
+            build_ms,
+            pass_stats.passivants_added,
+            pass_stats.dimers_formed,
+            pass_stats.concave_bridges_inserted
+        );
+
+        hstack([
+            label("Atomic DRC").subheading().build(),
+            err_badge,
+            warn_badge,
+            label(format!("{advisories} Advisories"))
+                .caption()
+                .secondary()
+                .build(),
+            spacer().build(),
+            label(&meta)
+                .caption()
+                .secondary()
+                .monospace()
+                .tabular_nums()
+                .build(),
+            icon_button(icons::CLOSE, "Close Atomic DRC drawer")
+                .on_click(clone!([ui], move || ui.drawer_open.set(false)))
+                .build(),
+        ])
+        .gap(Space::Sm)
+        .align(AlignItems::Center)
+        .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+        .build()
+        .no_shrink()
+    });
+
+    let rows: Vec<View> = if findings.is_empty() {
+        vec![
+            hstack([
+                lumina_ui::widgets::icon(icons::CHECK_CIRCLE)
+                    .size(16.0)
+                    .color(tc.success)
+                    .build(),
+                label("All Atomic DRC checks passed with zero violations.")
+                    .body()
+                    .secondary()
+                    .build(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .padding(Space::Md)
+            .build(),
+        ]
+    } else {
+        findings
+            .into_iter()
+            .enumerate()
+            .map(|(row_idx, finding)| {
+                let sev_color = match finding.severity {
+                    DrcSeverity::Error => tc.error,
+                    DrcSeverity::Warning => tc.warning,
+                    DrcSeverity::Advisory => tc.text_secondary,
+                };
+                let sev_icon = match finding.severity {
+                    DrcSeverity::Error => icons::ALERT_OCTAGON,
+                    DrcSeverity::Warning => icons::ALERT_TRIANGLE,
+                    DrcSeverity::Advisory => icons::CHECK_CIRCLE,
+                };
+                let focus_pos = finding.focus_pos;
+                let primary_atom = finding.primary_atom;
+                let spoken = format!(
+                    "{}: {}. {}",
+                    finding.severity.display_name(),
+                    finding.summary,
+                    finding.remediation
+                );
+
+                let row_inner = hstack([
+                    lumina_ui::widgets::icon(sev_icon)
+                        .size(15.0)
+                        .color(sev_color)
+                        .build()
+                        .no_shrink(),
+                    label(finding.rule.display_title())
+                        .caption()
+                        .build()
+                        .with_style(|s| s.width(148.0).flex_shrink(0.0)),
+                    label(&finding.summary)
+                        .caption()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    label(&finding.remediation)
+                        .caption()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.width(280.0).flex_shrink(0.0)),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+                .build()
+                .fill_width();
+
+                interactive_surface(row_inner)
+                    .key(format!("drc-row-{row_idx}"))
+                    .role(Role::Button)
+                    .label(spoken)
+                    .on_click(clone!([state, ui], move || {
+                        let mut st = state.borrow_mut();
+                        st.view.selected_atom = Some(primary_atom);
+                        st.gpu_dirty = true;
+                        if let Some(r) = st.renderer.as_mut() {
+                            r.camera.focus_point(focus_pos, 18.0);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+            })
+            .collect()
+    };
+
+    let list_view = scroll_view(vstack(rows).gap(Space::Px(1.0)).build().fill_width())
+        .key_prefix("drc-scroll")
+        .build();
+    let list_wrap = View::new()
+        .with_style(|s| {
+            s.column()
+                .flex_grow(1.0)
+                .min_width(0.0)
+                .min_height(0.0)
+                .overflow(Overflow::Hidden)
+        })
+        .child(list_view);
+
+    vstack([divider().build(), header, divider().build(), list_wrap])
+        .gap(Space::Px(0.0))
+        .build()
+        .with_style(move |s| {
+            s.background(tc.surface)
+                .height(210.0)
+                .flex_shrink(0.0)
+                .width_percent(100.0)
+                .overflow(Overflow::Hidden)
+        })
+}

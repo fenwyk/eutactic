@@ -1,0 +1,534 @@
+//! Dense right-side Inspector pane following `docs/UI_DESIGN_SYSTEM.md`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use eutactic_cad::PresetParams;
+use eutactic_core::AtomFlags;
+use lumina::{AlignItems, Overflow, Space, View, clone};
+use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
+use lumina_ui::theme::ThemeContext;
+use lumina_ui::widgets::{
+    ButtonVariant, ControlSize, NumberInputState, button, number_input, scroll_view,
+    select_with_state, slider, toggle, with_control_size,
+};
+
+use crate::icons;
+use crate::state::{WorkbenchState, WorkbenchUi, idx_to_passivant};
+
+const PASSIVANT_OPTIONS: &[&str] = &["Hydrogen (H)", "Fluorine (F)", "Bare active site"];
+
+/// Builds the right-hand parametric inspector, cutaway controls, kinematic mate scrubber,
+/// and selected-atom properties card.
+pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+
+    let header = hstack([label("Inspector").subheading().build(), spacer().build()])
+        .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+        .build()
+        .no_shrink();
+
+    let body = with_control_size(ControlSize::Small, || {
+        let mut sections: Vec<View> = Vec::new();
+        let (params, unit, mate_info, selected_atom_info, error_msg) = {
+            let st = state.borrow();
+            let mate = st.assembly.mates.first().and_then(|m| {
+                m.scalar_range().map(|(val, min, max, unit_lbl)| {
+                    (m.name().to_string(), val, min, max, unit_lbl)
+                })
+            });
+            let sel = st.view.selected_atom.and_then(|idx| {
+                let a = st.assembly.atoms.get(idx)?;
+                let pos = st.assembly.posed_positions().get(idx).copied()?;
+                let clearance = st
+                    .drc
+                    .per_atom_clearance_angstrom
+                    .get(idx)
+                    .copied()
+                    .filter(|c| c.is_finite());
+                Some((
+                    idx,
+                    a.element,
+                    a.hybridization,
+                    a.bond_count(),
+                    a.target_valence(),
+                    a.flags,
+                    st.assembly.part_name(a.part_id).to_string(),
+                    pos,
+                    clearance,
+                ))
+            });
+            (st.params, st.length_unit, mate, sel, st.build_error.clone())
+        };
+
+        if let Some(msg) = error_msg {
+            sections.push(
+                lumina_ui::widgets::alert(msg)
+                    .variant(lumina_ui::widgets::AlertVariant::Error)
+                    .build(),
+            );
+        }
+
+        // Section 1: Parametric Dimensions & Surface Chemistry
+        sections.push(section_heading("PARAMETERS"));
+        match params {
+            PresetParams::SleeveBearing(_) => {
+                sections.push(param_number_row(
+                    "Outer radius (Å)",
+                    "outer-r",
+                    &ui.num_outer_r,
+                    14.0,
+                    32.0,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::SleeveBearing(ref mut p) = st.params {
+                            p.outer_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Bore radius (Å)",
+                    "bore-r",
+                    &ui.num_bore_r,
+                    9.0,
+                    22.0,
+                    0.2,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::SleeveBearing(ref mut p) = st.params {
+                            p.bore_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Housing length (Å)",
+                    "length",
+                    &ui.num_length,
+                    14.0,
+                    60.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::SleeveBearing(ref mut p) = st.params {
+                            p.housing_length_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Shaft CNT (n, n)",
+                    "cnt-n",
+                    &ui.num_cnt_n,
+                    6.0,
+                    16.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::SleeveBearing(ref mut p) = st.params {
+                            p.shaft_cnt_n = v.round().clamp(6.0, 16.0) as u32;
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(passivant_row(state, ui));
+                sections.push(dimer_toggle_row(state, ui));
+            }
+            PresetParams::TelescopingStrut(_) => {
+                sections.push(param_number_row(
+                    "Outer CNT (n, n)",
+                    "strut-outer-n",
+                    &ui.num_outer_r,
+                    8.0,
+                    18.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::TelescopingStrut(ref mut p) = st.params {
+                            p.outer_cnt_n = v.round().clamp(8.0, 18.0) as u32;
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Inner CNT (n, n)",
+                    "strut-inner-n",
+                    &ui.num_bore_r,
+                    4.0,
+                    14.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::TelescopingStrut(ref mut p) = st.params {
+                            p.inner_cnt_n = v.round().clamp(4.0, 14.0) as u32;
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Sleeve length (Å)",
+                    "strut-len",
+                    &ui.num_length,
+                    16.0,
+                    72.0,
+                    2.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::TelescopingStrut(ref mut p) = st.params {
+                            p.sleeve_length_angstrom = f64::from(v);
+                            p.piston_length_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(passivant_row(state, ui));
+            }
+            PresetParams::ConcaveChannel(_) => {
+                sections.push(param_number_row(
+                    "Channel span (Å)",
+                    "chan-span",
+                    &ui.num_outer_r,
+                    10.0,
+                    32.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::ConcaveChannel(ref mut p) = st.params {
+                            p.span_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Channel depth (Å)",
+                    "chan-depth",
+                    &ui.num_length,
+                    7.0,
+                    28.0,
+                    1.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::ConcaveChannel(ref mut p) = st.params {
+                            p.depth_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(passivant_row(state, ui));
+                sections.push(dimer_toggle_row(state, ui));
+            }
+            PresetParams::MillionAtomBenchmark => {
+                sections.push(
+                    label("Bulk cubic-diamond stress scene (>1,000,000 atoms) for viewport frame-rate verification.")
+                        .caption()
+                        .secondary()
+                        .build(),
+                );
+            }
+        }
+
+        // Section 2: Kinematic Mate Scrubber
+        if let Some((mate_name, val, min, max, unit_lbl)) = mate_info {
+            sections.push(divider().build());
+            sections.push(section_heading("KINEMATIC MATE"));
+            ui.mate_val.set(val as f32);
+            let readout = format!("{val:.1}{unit_lbl}");
+            sections.push(
+                hstack([
+                    label(&mate_name).caption().secondary().build(),
+                    spacer().build(),
+                    label(&readout).caption().monospace().tabular_nums().build(),
+                ])
+                .build()
+                .fill_width(),
+            );
+            sections.push(
+                slider(&ui.mate_val)
+                    .range(min as f32, max as f32)
+                    .on_change(clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let Some(m) = st.assembly.mates.first_mut() {
+                            m.set_scalar(f64::from(v));
+                            st.refresh_pose_and_drc();
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .fill_width(),
+            );
+        }
+
+        // Section 3: Cross-Section Cutaway Planes
+        sections.push(divider().build());
+        sections.push(
+            hstack([
+                section_heading("CUTAWAY PLANES"),
+                spacer().build(),
+                button("Reset")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::RESET)
+                    .on_click(clone!([state, ui], move || {
+                        ui.slice_x.set(1.0);
+                        ui.slice_y.set(1.0);
+                        ui.slice_z.set(1.0);
+                        let mut st = state.borrow_mut();
+                        st.view.slice_x = 1.0;
+                        st.view.slice_y = 1.0;
+                        st.view.slice_z = 1.0;
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build(),
+            ])
+            .build()
+            .fill_width(),
+        );
+        sections.push(slice_row(
+            "X slice",
+            &ui.slice_x,
+            clone!([state, ui], move |v| {
+                state.borrow_mut().view.slice_x = v;
+                ui.bump_hud();
+            }),
+        ));
+        sections.push(slice_row(
+            "Y slice",
+            &ui.slice_y,
+            clone!([state, ui], move |v| {
+                state.borrow_mut().view.slice_y = v;
+                ui.bump_hud();
+            }),
+        ));
+        sections.push(slice_row(
+            "Z slice",
+            &ui.slice_z,
+            clone!([state, ui], move |v| {
+                state.borrow_mut().view.slice_z = v;
+                ui.bump_hud();
+            }),
+        ));
+
+        // Section 4: Selected Atom Readout
+        sections.push(divider().build());
+        sections.push(section_heading("SELECTED ATOM"));
+        if let Some((idx, elem, hyb, bonds, target, flags, part_name, pos, clearance)) =
+            selected_atom_info
+        {
+            sections.push(kv_row("Atom", format!("#{idx} · {}", elem.display_name())));
+            sections.push(kv_row("Subassembly", part_name));
+            sections.push(kv_row("Hybridization", hyb.display_name().to_string()));
+            sections.push(kv_row("Valence", format!("{bonds} / {target} bonds")));
+            sections.push(kv_row(
+                "Position",
+                format!(
+                    "({}, {}, {})",
+                    unit.format_angstrom(pos.x),
+                    unit.format_angstrom(pos.y),
+                    unit.format_angstrom(pos.z)
+                ),
+            ));
+            if let Some(gap) = clearance {
+                sections.push(kv_row(
+                    "Nearest part gap",
+                    unit.format_angstrom(f64::from(gap)),
+                ));
+            }
+            let mut tags: Vec<&str> = Vec::new();
+            if flags.contains(AtomFlags::FROZEN) {
+                tags.push("Frozen");
+            }
+            if flags.contains(AtomFlags::PASSIVANT) {
+                tags.push("Passivant");
+            }
+            if flags.contains(AtomFlags::RECONSTRUCTED) {
+                tags.push("Dimer row");
+            }
+            if flags.contains(AtomFlags::CONCAVE_BRIDGE) {
+                tags.push("Concave bridge");
+            }
+            if !tags.is_empty() {
+                sections.push(kv_row("Role", tags.join(", ")));
+            }
+        } else {
+            sections.push(
+                label("Click any atom in the 3D viewport to inspect its chemistry and clearance.")
+                    .caption()
+                    .secondary()
+                    .build(),
+            );
+        }
+
+        vstack(sections)
+            .gap(Space::Sm)
+            .padding(Space::Md)
+            .build()
+            .fill_width()
+    });
+
+    let scroller = scroll_view(body).key_prefix("inspector-scroll").build();
+    let scroller_wrap = View::new()
+        .with_style(|s| {
+            s.column()
+                .flex_grow(1.0)
+                .min_width(0.0)
+                .min_height(0.0)
+                .overflow(Overflow::Hidden)
+        })
+        .child(scroller);
+
+    vstack([header, divider().build(), scroller_wrap])
+        .gap(Space::Px(0.0))
+        .build()
+        .with_style(move |s| {
+            s.background(tc.surface)
+                .height_percent(100.0)
+                .min_width(0.0)
+                .overflow(Overflow::Hidden)
+        })
+}
+
+fn section_heading(text: &str) -> View {
+    label(text).caption().secondary().build()
+}
+
+fn param_number_row(
+    caption: &str,
+    key: &str,
+    num_state: &NumberInputState,
+    min: f32,
+    max: f32,
+    step: f32,
+    on_commit: impl Fn(f32) + 'static,
+) -> View {
+    hstack([
+        label(caption)
+            .caption()
+            .secondary()
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        number_input(num_state)
+            .key(key)
+            .range(min, max)
+            .step(step)
+            .on_change(on_commit)
+            .build()
+            .with_style(|s| s.width(96.0)),
+    ])
+    .gap(Space::Sm)
+    .align(AlignItems::Center)
+    .build()
+    .fill_width()
+}
+
+fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    vstack([
+        label("Surface passivation").caption().secondary().build(),
+        select_with_state(PASSIVANT_OPTIONS, &ui.passivant_select)
+            .on_change(clone!([state, ui], move |idx, _| {
+                let species = idx_to_passivant(idx);
+                let mut st = state.borrow_mut();
+                match st.params {
+                    PresetParams::SleeveBearing(ref mut p) => p.passivant = species,
+                    PresetParams::TelescopingStrut(ref mut p) => p.passivant = species,
+                    PresetParams::ConcaveChannel(ref mut p) => p.passivant = species,
+                    PresetParams::MillionAtomBenchmark => {}
+                }
+                st.request_rebuild(false);
+                drop(st);
+                ui.bump_scene();
+            }))
+            .build()
+            .fill_width(),
+    ])
+    .gap(Space::Xs)
+    .build()
+    .fill_width()
+}
+
+fn dimer_toggle_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    hstack([
+        label("Diamond (100) 2×1 dimers")
+            .caption()
+            .secondary()
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        toggle(&ui.recon_toggle, "")
+            .on_change(clone!([state, ui], move |enabled| {
+                let mut st = state.borrow_mut();
+                match st.params {
+                    PresetParams::SleeveBearing(ref mut p) => p.reconstruct_100_dimers = enabled,
+                    PresetParams::ConcaveChannel(ref mut p) => p.reconstruct_100_dimers = enabled,
+                    _ => {}
+                }
+                st.request_rebuild(false);
+                drop(st);
+                ui.bump_scene();
+            }))
+            .build(),
+    ])
+    .gap(Space::Sm)
+    .align(AlignItems::Center)
+    .build()
+    .fill_width()
+}
+
+fn slice_row(title: &str, sig: &lumina::Signal<f32>, on_change: impl Fn(f32) + 'static) -> View {
+    let pct = (sig.get_untracked() * 100.0).round() as i32;
+    hstack([
+        label(title)
+            .caption()
+            .secondary()
+            .build()
+            .with_style(|s| s.width(62.0).flex_shrink(0.0)),
+        slider(sig)
+            .range(0.05, 1.0)
+            .on_change(on_change)
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        label(format!("{pct}%"))
+            .caption()
+            .monospace()
+            .tabular_nums()
+            .secondary()
+            .build()
+            .with_style(|s| s.width(36.0)),
+    ])
+    .gap(Space::Sm)
+    .align(AlignItems::Center)
+    .build()
+    .fill_width()
+}
+
+fn kv_row(key: &str, value: String) -> View {
+    hstack([
+        label(key).caption().secondary().build(),
+        spacer().build(),
+        label(&value).caption().monospace().tabular_nums().build(),
+    ])
+    .gap(Space::Sm)
+    .align(AlignItems::Center)
+    .build()
+    .fill_width()
+}

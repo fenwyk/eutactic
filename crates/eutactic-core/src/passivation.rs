@@ -1,0 +1,775 @@
+//! Covalent bond inference, diamond `(100) 2×1` dimer reconstruction, virtual-carbon
+//! concave-corner clash detection, and region-scoped surface passivation.
+
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+
+use crate::element::{Atom, AtomFlags, BondOrder, Element, Hybridization};
+use crate::lattice::BuildBudget;
+use crate::spatial::SpatialHash;
+use crate::volume::{MaterializeError, VolumeExpr};
+
+/// Species placed on dangling surface bonds during passivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Passivant {
+    /// Terminate with hydrogen (`C–H = 1.09 Å`).
+    Hydrogen,
+    /// Terminate with fluorine (`C–F = 1.35 Å`).
+    Fluorine,
+    /// Leave bare as an intentional mechanosynthesis active site.
+    BareActiveSite,
+}
+
+impl Passivant {
+    /// Plain-language name for UI controls.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Hydrogen => "Hydrogen (H)",
+            Self::Fluorine => "Fluorine (F)",
+            Self::BareActiveSite => "Bare active site",
+        }
+    }
+
+    #[must_use]
+    const fn element_and_bond_length(self, host: Element) -> Option<(Element, f64)> {
+        match self {
+            Self::Hydrogen => {
+                let d = match host {
+                    Element::Si => 1.48,
+                    Element::Ge => 1.53,
+                    _ => 1.09,
+                };
+                Some((Element::H, d))
+            }
+            Self::Fluorine => {
+                let d = match host {
+                    Element::Si => 1.58,
+                    _ => 1.35,
+                };
+                Some((Element::F, d))
+            }
+            Self::BareActiveSite => None,
+        }
+    }
+}
+
+/// Resolution policy when virtual-carbon projections collide in a concave edge or corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConcavePolicy {
+    /// Bridge the colliding site with a real covalent atom (`C`, `O`, or `N`).
+    FillWith(Element),
+    /// Skip placing colliding passivants and let Atomic DRC flag the site explicitly.
+    FlagOnly,
+}
+
+/// Region-scoped surface passivation rule evaluated in order (first matching region wins).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PassivationRegion {
+    /// Volume where this rule applies, or `None` for the entire part.
+    pub region: Option<VolumeExpr>,
+    /// Passivation species to apply inside `region`.
+    pub passivant: Passivant,
+}
+
+/// Full configuration for surface chemistry on a single part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PassivationOptions {
+    /// Enable `(100) 2×1` diamond dimer-row reconstruction before passivation.
+    pub reconstruct_100_dimers: bool,
+    /// Preferred dimer-row pairing axis in world coordinates (default `[1, 1, 0]` normalized).
+    pub dimer_axis: DVec3,
+    /// How to resolve concave corner/edge H-overcrowding detected via virtual-carbon overlap.
+    pub concave_policy: ConcavePolicy,
+    /// Ordered region overrides evaluated before `default_passivant`.
+    pub regions: Vec<PassivationRegion>,
+    /// Default passivation species outside custom regions.
+    pub default_passivant: Passivant,
+}
+
+impl Default for PassivationOptions {
+    fn default() -> Self {
+        Self {
+            reconstruct_100_dimers: false,
+            dimer_axis: DVec3::new(1.0, 1.0, 0.0).normalize(),
+            concave_policy: ConcavePolicy::FillWith(Element::C),
+            regions: Vec::new(),
+            default_passivant: Passivant::Hydrogen,
+        }
+    }
+}
+
+/// Telemetry returned by [`passivate_part`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassivationStats {
+    /// Number of `(100) 2×1` dimer bonds formed.
+    pub dimers_formed: usize,
+    /// Number of concave-clash clusters detected via virtual-carbon projection.
+    pub concave_clashes_detected: usize,
+    /// Number of concave bridging atoms inserted.
+    pub concave_bridges_inserted: usize,
+    /// Number of passivant atoms (`H`/`F`) added.
+    pub passivants_added: usize,
+}
+
+/// Infers covalent bonds among atoms belonging to `part_id` using covalent radii.
+pub fn infer_part_bonds(atoms: &mut [Atom], part_id: u16) {
+    let mut part_indices: Vec<usize> = Vec::new();
+    let mut grid = SpatialHash::new(2.6);
+
+    for (idx, atom) in atoms.iter().enumerate() {
+        if atom.part_id == part_id {
+            part_indices.push(idx);
+            grid.insert(idx, atom.position());
+        }
+    }
+
+    // Collect candidate pairs sorted by distance so shortest physical bonds always win.
+    let mut pairs: Vec<(f64, usize, usize, BondOrder)> = Vec::new();
+    for &i in &part_indices {
+        let Some(ai) = atoms.get(i) else {
+            continue;
+        };
+        let pi = ai.position();
+        let ri = ai.element.covalent_radius_angstrom();
+        let hyb_i = ai.hybridization;
+        let max_search = ri + 1.45;
+
+        grid.for_each_in_radius(pi, max_search, |j| {
+            if j <= i {
+                return;
+            }
+            let Some(aj) = atoms.get(j) else {
+                return;
+            };
+            let max_bond = 1.22 * (ri + aj.element.covalent_radius_angstrom());
+            let d2 = pi.distance_squared(aj.position());
+            if d2 > 0.16 && d2 <= max_bond * max_bond {
+                let order = if hyb_i == Hybridization::Sp2 && aj.hybridization == Hybridization::Sp2
+                {
+                    BondOrder::Aromatic
+                } else {
+                    BondOrder::Single
+                };
+                pairs.push((d2, i, j, order));
+            }
+        });
+    }
+
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+    for (_, i, j, order) in pairs {
+        let can_bond = match (atoms.get(i), atoms.get(j)) {
+            (Some(ai), Some(aj)) => {
+                ai.bond_count() < ai.target_valence() && aj.bond_count() < aj.target_valence()
+            }
+            _ => false,
+        };
+        if can_bond {
+            if let Some(ai) = atoms.get_mut(i) {
+                ai.add_bond(j, order);
+            }
+            if let Some(aj) = atoms.get_mut(j) {
+                aj.add_bond(i, order);
+            }
+        }
+    }
+}
+
+/// Forms diamond `(100) 2×1` surface dimers among 2-coordinated `sp3` surface carbons.
+pub fn reconstruct_diamond_100_dimers(
+    atoms: &mut [Atom],
+    part_id: u16,
+    dimer_axis: DVec3,
+) -> usize {
+    let axis = dimer_axis.normalize_or(DVec3::new(1.0, 1.0, 0.0).normalize());
+    let mut grid = SpatialHash::new(3.0);
+    let mut candidates: Vec<usize> = Vec::new();
+
+    for (idx, atom) in atoms.iter().enumerate() {
+        if atom.part_id == part_id
+            && atom.element == Element::C
+            && atom.hybridization == Hybridization::Sp3
+            && atom.bond_count() == 2
+        {
+            candidates.push(idx);
+            grid.insert(idx, atom.position());
+        }
+    }
+
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for &i in &candidates {
+        let Some(ai) = atoms.get(i) else {
+            continue;
+        };
+        let pi = ai.position();
+        grid.for_each_in_radius(pi, 2.85, |j| {
+            if j <= i {
+                return;
+            }
+            let Some(aj) = atoms.get(j) else {
+                return;
+            };
+            if ai.is_bonded_to(j) {
+                return;
+            }
+            let delta = aj.position() - pi;
+            let dist = delta.length();
+            // Ideal diamond (100) nearest surface C–C spacing is a / sqrt(2) ≈ 2.522 Å.
+            if (2.25..=2.75).contains(&dist) {
+                let align = (delta / dist).dot(axis).abs();
+                if align > 0.85 {
+                    pairs.push((dist, i, j));
+                }
+            }
+        });
+    }
+
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+    let mut paired = vec![false; atoms.len()];
+    let mut formed = 0usize;
+
+    for (_, i, j) in pairs {
+        if paired.get(i).copied().unwrap_or(true) || paired.get(j).copied().unwrap_or(true) {
+            continue;
+        }
+        let (Some(pi), Some(pj)) = (
+            atoms.get(i).map(Atom::position),
+            atoms.get(j).map(Atom::position),
+        ) else {
+            continue;
+        };
+        let delta = pj - pi;
+        let dist = delta.length();
+        if dist < 1e-6 {
+            continue;
+        }
+        // Pull each dimer atom slightly inward toward the 1.62 Å reconstructed C–C dimer length.
+        let shift = (delta / dist) * ((dist - 1.62).max(0.0) * 0.45);
+        if let Some(ai) = atoms.get_mut(i) {
+            let new_p = pi + shift;
+            ai.pos = [new_p.x, new_p.y, new_p.z];
+            ai.add_bond(j, BondOrder::Reconstructed);
+            ai.flags = ai
+                .flags
+                .with(AtomFlags::RECONSTRUCTED)
+                .with(AtomFlags::SURFACE);
+        }
+        if let Some(aj) = atoms.get_mut(j) {
+            let new_p = pj - shift;
+            aj.pos = [new_p.x, new_p.y, new_p.z];
+            aj.add_bond(i, BondOrder::Reconstructed);
+            aj.flags = aj
+                .flags
+                .with(AtomFlags::RECONSTRUCTED)
+                .with(AtomFlags::SURFACE);
+        }
+        if let Some(slot) = paired.get_mut(i) {
+            *slot = true;
+        }
+        if let Some(slot) = paired.get_mut(j) {
+            *slot = true;
+        }
+        formed += 1;
+    }
+
+    formed
+}
+
+/// Runs surface reconstruction, virtual-carbon concave clash resolution, and region-scoped
+/// passivation on `part_id` without altering any base atom's index or `stable_id`.
+pub fn passivate_part(
+    atoms: &mut Vec<Atom>,
+    part_id: u16,
+    opts: &PassivationOptions,
+    next_stable_id: &mut u32,
+    budget: &BuildBudget,
+) -> Result<PassivationStats, MaterializeError> {
+    let mut stats = PassivationStats::default();
+
+    if opts.reconstruct_100_dimers {
+        stats.dimers_formed = reconstruct_diamond_100_dimers(atoms, part_id, opts.dimer_axis);
+    }
+
+    // Step 1: Collect missing bond vectors for every under-coordinated atom in this part.
+    struct VirtualSite {
+        host_idx: usize,
+        dir: DVec3,
+        v_pos: DVec3,
+        resolved: bool,
+    }
+
+    let mut virtual_sites: Vec<VirtualSite> = Vec::new();
+    let base_len = atoms.len();
+
+    for idx in 0..base_len {
+        let Some(atom) = atoms.get(idx) else {
+            continue;
+        };
+        if atom.part_id != part_id || atom.flags.contains(AtomFlags::PASSIVANT) {
+            continue;
+        }
+        let missing = atom.target_valence().saturating_sub(atom.bond_count());
+        if missing == 0 {
+            continue;
+        }
+        let neighbor_dirs: Vec<DVec3> = atom
+            .bonds
+            .iter()
+            .filter_map(|b| atoms.get(b.target()))
+            .map(|n| (n.position() - atom.position()).normalize_or(DVec3::Z))
+            .collect();
+
+        let missing_dirs = compute_missing_bond_dirs(atom.hybridization, &neighbor_dirs, missing);
+        let v_len = 2.0 * atom.element.covalent_radius_angstrom();
+        let host_pos = atom.position();
+
+        for dir in missing_dirs {
+            virtual_sites.push(VirtualSite {
+                host_idx: idx,
+                dir,
+                v_pos: host_pos + dir * v_len,
+                resolved: false,
+            });
+        }
+    }
+
+    // Mark surface atoms.
+    for vs in &virtual_sites {
+        if let Some(host) = atoms.get_mut(vs.host_idx) {
+            host.flags = host.flags.with(AtomFlags::SURFACE);
+        }
+    }
+
+    // Step 2: Detect concave clashes via coinciding virtual-carbon extensions.
+    let mut v_grid = SpatialHash::new(1.0);
+    for (vi, vs) in virtual_sites.iter().enumerate() {
+        v_grid.insert(vi, vs.v_pos);
+    }
+
+    let mut visited = vec![false; virtual_sites.len()];
+    let mut concave_clusters: Vec<Vec<usize>> = Vec::new();
+
+    for vi in 0..virtual_sites.len() {
+        if visited.get(vi).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(seed) = virtual_sites.get(vi) else {
+            continue;
+        };
+        let mut cluster = vec![vi];
+        v_grid.for_each_in_radius(seed.v_pos, 0.55, |vj| {
+            if vj != vi
+                && !visited.get(vj).copied().unwrap_or(true)
+                && let Some(other) = virtual_sites.get(vj)
+                && other.host_idx != seed.host_idx
+                && other.v_pos.distance_squared(seed.v_pos) < 0.55 * 0.55
+            {
+                cluster.push(vj);
+            }
+        });
+        if cluster.len() >= 2 {
+            // Avoid bridging flat (100) dihydride pairs (whose hosts are ~2.52 Å apart with
+            // nearly parallel missing bonds); genuine concave pockets converge inward.
+            let mut is_converging = false;
+            if let (Some(&a_i), Some(&b_i)) = (cluster.first(), cluster.get(1))
+                && let (Some(va), Some(vb)) = (virtual_sites.get(a_i), virtual_sites.get(b_i))
+            {
+                is_converging = va.dir.dot(vb.dir) < 0.5;
+            }
+            if is_converging {
+                for &member in &cluster {
+                    if let Some(slot) = visited.get_mut(member) {
+                        *slot = true;
+                    }
+                }
+                concave_clusters.push(cluster);
+            }
+        }
+    }
+
+    stats.concave_clashes_detected = concave_clusters.len();
+
+    for cluster in concave_clusters {
+        match opts.concave_policy {
+            ConcavePolicy::FillWith(bridge_elem) => {
+                let mut sum = DVec3::ZERO;
+                let mut count = 0.0;
+                for &vi in &cluster {
+                    if let Some(vs) = virtual_sites.get(vi) {
+                        sum += vs.v_pos;
+                        count += 1.0;
+                    }
+                }
+                if count < 2.0 {
+                    continue;
+                }
+                let bridge_pos = sum / count;
+                budget.check_count(atoms.len() + 1)?;
+                let bridge_idx = atoms.len();
+                let hyb = match bridge_elem {
+                    Element::C | Element::Si | Element::Ge => Hybridization::Sp3,
+                    _ => Hybridization::Unassigned,
+                };
+                let mut bridge_atom = Atom::new(
+                    [bridge_pos.x, bridge_pos.y, bridge_pos.z],
+                    bridge_elem,
+                    hyb,
+                    part_id,
+                    *next_stable_id,
+                );
+                *next_stable_id = next_stable_id.wrapping_add(1);
+                bridge_atom.flags = AtomFlags::CONCAVE_BRIDGE.with(AtomFlags::SURFACE);
+
+                let mut hosts = Vec::new();
+                for &vi in &cluster {
+                    if let Some(vs) = virtual_sites.get_mut(vi) {
+                        vs.resolved = true;
+                        hosts.push(vs.host_idx);
+                    }
+                }
+                for &host_idx in &hosts {
+                    bridge_atom.add_bond(host_idx, BondOrder::Single);
+                }
+                atoms.push(bridge_atom);
+                for host_idx in hosts {
+                    if let Some(host) = atoms.get_mut(host_idx) {
+                        host.add_bond(bridge_idx, BondOrder::Single);
+                    }
+                }
+                stats.concave_bridges_inserted += 1;
+
+                // Passivate remaining open valences on the inserted concave bridge atom.
+                if let Some(ba) = atoms.get(bridge_idx) {
+                    let rem = ba.target_valence().saturating_sub(ba.bond_count());
+                    if rem > 0 {
+                        let ndirs: Vec<DVec3> = ba
+                            .bonds
+                            .iter()
+                            .filter_map(|b| atoms.get(b.target()))
+                            .map(|n| (n.position() - ba.position()).normalize_or(DVec3::Z))
+                            .collect();
+                        let extra_dirs = compute_missing_bond_dirs(ba.hybridization, &ndirs, rem);
+                        for dir in extra_dirs {
+                            virtual_sites.push(VirtualSite {
+                                host_idx: bridge_idx,
+                                dir,
+                                v_pos: bridge_pos + dir * 1.544,
+                                resolved: false,
+                            });
+                        }
+                    }
+                }
+            }
+            ConcavePolicy::FlagOnly => {
+                // Leave unresolved so Atomic DRC reports the dangling/clashing concave pocket.
+                for &vi in &cluster {
+                    if let Some(vs) = virtual_sites.get_mut(vi) {
+                        vs.resolved = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3: Place region-scoped passivants on all remaining open valences.
+    let mut placed_passivants: Vec<(usize, usize, f64)> = Vec::new();
+
+    for vs in virtual_sites {
+        if vs.resolved {
+            continue;
+        }
+        budget.check_cancelled()?;
+        let Some((host_pos, host_elem)) = atoms.get(vs.host_idx).map(|a| (a.position(), a.element))
+        else {
+            continue;
+        };
+
+        let species = resolve_passivant(host_pos, opts);
+        let Some((p_elem, bond_len)) = species.element_and_bond_length(host_elem) else {
+            if let Some(host) = atoms.get_mut(vs.host_idx) {
+                host.flags = host.flags.with(AtomFlags::ACTIVE_SITE);
+            }
+            continue;
+        };
+
+        let p_pos = host_pos + vs.dir * bond_len;
+
+        budget.check_count(atoms.len() + 1)?;
+        let p_idx = atoms.len();
+        let mut p_atom = Atom::new(
+            [p_pos.x, p_pos.y, p_pos.z],
+            p_elem,
+            Hybridization::Terminal,
+            part_id,
+            *next_stable_id,
+        );
+        *next_stable_id = next_stable_id.wrapping_add(1);
+        p_atom.flags = AtomFlags::PASSIVANT.with(AtomFlags::SURFACE);
+        p_atom.add_bond(vs.host_idx, BondOrder::Single);
+
+        atoms.push(p_atom);
+        if let Some(host) = atoms.get_mut(vs.host_idx) {
+            host.add_bond(p_idx, BondOrder::Single);
+        }
+        placed_passivants.push((p_idx, vs.host_idx, bond_len));
+        stats.passivants_added += 1;
+    }
+
+    // Step 4: Symmetric spherical-projection canting of passivants (reproduces physical
+    // canted-dihydride (100):2H relief while keeping every host–passivant bond length exact).
+    if !placed_passivants.is_empty() {
+        relax_passivant_angles(atoms, part_id, &placed_passivants);
+    }
+
+    Ok(stats)
+}
+
+fn relax_passivant_angles(atoms: &mut [Atom], part_id: u16, passivants: &[(usize, usize, f64)]) {
+    let mut part_indices: Vec<usize> = Vec::new();
+    for (idx, a) in atoms.iter().enumerate() {
+        if a.part_id == part_id {
+            part_indices.push(idx);
+        }
+    }
+
+    let mut deltas = vec![DVec3::ZERO; passivants.len()];
+
+    for _iter in 0..10 {
+        let mut grid = SpatialHash::with_capacity(2.6, part_indices.len() / 2 + 1);
+        for &idx in &part_indices {
+            if let Some(a) = atoms.get(idx) {
+                grid.insert(idx, a.position());
+            }
+        }
+
+        let mut max_push = 0.0_f64;
+        for (slot, &(p_idx, host_idx, _)) in passivants.iter().enumerate() {
+            let Some(pa) = atoms.get(p_idx) else {
+                continue;
+            };
+            let p_pos = pa.position();
+            let r_p = pa.element.vdw_radius_angstrom();
+            let mut push = DVec3::ZERO;
+
+            grid.for_each_in_radius(p_pos, 2.55, |other_idx| {
+                if other_idx == p_idx || other_idx == host_idx {
+                    return;
+                }
+                let Some(other) = atoms.get(other_idx) else {
+                    return;
+                };
+                // Skip geminal passivant sharing the exact same host atom (fixed tetrahedral H-C-H ~1.78 Å).
+                if other.is_bonded_to(host_idx) && other.flags.contains(AtomFlags::PASSIVANT) {
+                    return;
+                }
+                let target_sep = if other.flags.contains(AtomFlags::PASSIVANT) {
+                    0.72 * (r_p + other.element.vdw_radius_angstrom())
+                } else {
+                    0.68 * (r_p + other.element.vdw_radius_angstrom())
+                };
+                let diff = p_pos - other.position();
+                let dist = diff.length();
+                if dist > 1e-5 && dist < target_sep {
+                    let overlap = target_sep - dist;
+                    let weight = if other.flags.contains(AtomFlags::PASSIVANT) {
+                        0.45
+                    } else {
+                        0.75
+                    };
+                    push += (diff / dist) * (overlap * weight);
+                }
+            });
+
+            max_push = max_push.max(push.length());
+            if let Some(d) = deltas.get_mut(slot) {
+                *d = push;
+            }
+        }
+
+        if max_push < 1e-3 {
+            break;
+        }
+
+        for (slot, &(p_idx, host_idx, bond_len)) in passivants.iter().enumerate() {
+            let push = deltas.get(slot).copied().unwrap_or(DVec3::ZERO);
+            if push.length_squared() < 1e-10 {
+                continue;
+            }
+            let (Some(host_pos), Some(cur_pos)) = (
+                atoms.get(host_idx).map(Atom::position),
+                atoms.get(p_idx).map(Atom::position),
+            ) else {
+                continue;
+            };
+            // Clamp step so canting stays smooth and never flips a passivant through its host.
+            let clamped = if push.length() > 0.35 {
+                push.normalize() * 0.35
+            } else {
+                push
+            };
+            let new_dir = (cur_pos + clamped - host_pos)
+                .normalize_or((cur_pos - host_pos).normalize_or(DVec3::Z));
+            let new_pos = host_pos + new_dir * bond_len;
+            if let Some(pa) = atoms.get_mut(p_idx) {
+                pa.pos = [new_pos.x, new_pos.y, new_pos.z];
+            }
+        }
+    }
+}
+
+fn resolve_passivant(pos: DVec3, opts: &PassivationOptions) -> Passivant {
+    for rule in &opts.regions {
+        match &rule.region {
+            Some(vol) if vol.contains(pos) => return rule.passivant,
+            None => return rule.passivant,
+            _ => {}
+        }
+    }
+    opts.default_passivant
+}
+
+/// Computes ideal unit directions for `missing` open covalent bonds around a host atom.
+fn compute_missing_bond_dirs(hyb: Hybridization, existing: &[DVec3], missing: usize) -> Vec<DVec3> {
+    if missing == 0 {
+        return Vec::new();
+    }
+    match hyb {
+        Hybridization::Sp2 => match (existing.first(), existing.get(1)) {
+            (Some(&d0), Some(&d1)) => {
+                // Bisect exterior of two sp2 bonds in their plane.
+                let sum = d0 + d1;
+                let dir = if sum.length_squared() > 1e-8 {
+                    -sum.normalize()
+                } else {
+                    any_perpendicular(d0)
+                };
+                vec![dir]
+            }
+            (Some(&d0), None) => {
+                let perp = any_perpendicular(d0);
+                let a = (-0.5 * d0 + (3.0_f64.sqrt() * 0.5) * perp).normalize();
+                let b = (-0.5 * d0 - (3.0_f64.sqrt() * 0.5) * perp).normalize();
+                [a, b].into_iter().take(missing).collect()
+            }
+            _ => vec![DVec3::X, DVec3::Y, DVec3::Z]
+                .into_iter()
+                .take(missing)
+                .collect(),
+        },
+        _ => {
+            // Tetrahedral sp3 completion.
+            match existing {
+                [d0, d1, d2] => {
+                    let dir = -(d0 + d1 + d2).normalize_or(DVec3::Z);
+                    vec![dir]
+                }
+                [d0, d1] => {
+                    let bisector = -(d0 + d1).normalize_or(any_perpendicular(*d0));
+                    let normal = d0.cross(*d1).normalize_or(any_perpendicular(bisector));
+                    // Half tetrahedral angle: cos(54.7356°) = 1/sqrt(3), sin = sqrt(2/3).
+                    let c = (1.0_f64 / 3.0).sqrt();
+                    let s = (2.0_f64 / 3.0).sqrt();
+                    let v1 = (bisector * c + normal * s).normalize();
+                    let v2 = (bisector * c - normal * s).normalize();
+                    [v1, v2].into_iter().take(missing).collect()
+                }
+                [d0] => {
+                    let p1 = any_perpendicular(*d0);
+                    let p2 = d0.cross(p1).normalize();
+                    // Tetrahedral cone around -d0: cos(70.53°) = 1/3, sin = sqrt(8/9).
+                    let axial = -(*d0) * (1.0 / 3.0);
+                    let rad = (8.0_f64 / 9.0).sqrt();
+                    let dirs = [
+                        0.0,
+                        2.0 * std::f64::consts::FRAC_PI_3,
+                        4.0 * std::f64::consts::FRAC_PI_3,
+                    ]
+                    .map(|ang| (axial + (p1 * ang.cos() + p2 * ang.sin()) * rad).normalize());
+                    dirs.into_iter().take(missing).collect()
+                }
+                _ => {
+                    let t = [
+                        DVec3::new(1.0, 1.0, 1.0).normalize(),
+                        DVec3::new(1.0, -1.0, -1.0).normalize(),
+                        DVec3::new(-1.0, 1.0, -1.0).normalize(),
+                        DVec3::new(-1.0, -1.0, 1.0).normalize(),
+                    ];
+                    t.into_iter().take(missing).collect()
+                }
+            }
+        }
+    }
+}
+
+fn any_perpendicular(v: DVec3) -> DVec3 {
+    let ref_axis = if v.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
+    v.cross(ref_axis).normalize_or(DVec3::Z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lattice::{CrystalFrame, Motif, materialize_crystal};
+
+    #[test]
+    fn toggling_passivation_preserves_base_stable_ids() {
+        let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+        let box_vol = VolumeExpr::aabb(DVec3::ZERO, DVec3::splat(7.2));
+        let budget = BuildBudget::default();
+
+        let base = materialize_crystal(&frame, &box_vol, 0, 100, &budget).unwrap();
+        let base_ids: Vec<u32> = base.iter().map(|a| a.stable_id).collect();
+
+        let mut passivated = base.clone();
+        infer_part_bonds(&mut passivated, 0);
+        let mut next_id = 10_000;
+        let stats = passivate_part(
+            &mut passivated,
+            0,
+            &PassivationOptions::default(),
+            &mut next_id,
+            &budget,
+        )
+        .unwrap();
+
+        assert!(stats.passivants_added > 0);
+        let kept_ids: Vec<u32> = passivated
+            .iter()
+            .take(base.len())
+            .map(|a| a.stable_id)
+            .collect();
+        assert_eq!(base_ids, kept_ids);
+    }
+
+    #[test]
+    fn l_shaped_concave_diamond_passivates_without_dangling_valences() {
+        let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+        let full = VolumeExpr::aabb(DVec3::ZERO, DVec3::new(10.8, 10.8, 7.2));
+        let notch = VolumeExpr::aabb(DVec3::new(5.4, 5.4, -1.0), DVec3::new(12.0, 12.0, 9.0));
+        let l_shape = full.difference(notch);
+        let budget = BuildBudget::default();
+
+        let mut atoms = materialize_crystal(&frame, &l_shape, 0, 1, &budget).unwrap();
+        infer_part_bonds(&mut atoms, 0);
+        let mut next_id = 100_000;
+        let opts = PassivationOptions {
+            reconstruct_100_dimers: true,
+            ..PassivationOptions::default()
+        };
+        let stats = passivate_part(&mut atoms, 0, &opts, &mut next_id, &budget).unwrap();
+        assert!(stats.passivants_added > 0);
+        for a in &atoms {
+            assert_eq!(
+                a.bond_count(),
+                a.target_valence(),
+                "atom {:?} at {:?} had {} bonds vs target {}",
+                a.element,
+                a.pos,
+                a.bond_count(),
+                a.target_valence()
+            );
+        }
+    }
+}

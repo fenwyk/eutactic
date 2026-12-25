@@ -1,0 +1,472 @@
+//! Shared application state and reactive UI signals for `eutactic-app`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use eutactic_cad::{BuildOutput, PresetKind, PresetParams, build_preset};
+use eutactic_core::{Assembly, BuildBudget, DrcConfig, DrcReport, PassivationStats, run_drc};
+use eutactic_phys::{LammpsExportOptions, LammpsPotential};
+use lumina::{ColorScheme, PreferenceOverrides, Signal};
+use lumina_ui::widgets::{NumberInputState, SelectState, ToastHost};
+use web_time::Instant;
+
+use crate::renderer::{AtomicRenderer, ViewportLens, ViewportSettings};
+use crate::worker::BuildWorker;
+
+/// Display unit for lengths in inspector and status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LengthUnit {
+    /// Nanometers (`1 nm = 10 Å`).
+    Nanometers,
+    /// Ångströms (`1 Å = 0.1 nm`).
+    Angstroms,
+}
+
+impl LengthUnit {
+    /// Short unit suffix for tabular readouts.
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Nanometers => "nm",
+            Self::Angstroms => "Å",
+        }
+    }
+
+    /// Formats a length given in Ångströms into the active display unit.
+    #[must_use]
+    pub fn format_angstrom(self, val_a: f64) -> String {
+        match self {
+            Self::Nanometers => format!("{:.3} nm", val_a * 0.1),
+            Self::Angstroms => format!("{:.2} Å", val_a),
+        }
+    }
+}
+
+/// Snapshot stored on Export dialog open so Cancel / Escape cleanly reverts previewed edits.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportDraft {
+    /// Selected potential index (`0` = AIREBO, `1` = AIREBO-M, `2` = Tersoff).
+    pub potential_idx: usize,
+    /// Equilibration temperature in Kelvin.
+    pub temperature_k: f32,
+    /// NVT/NVE step count.
+    pub steps: f32,
+}
+
+impl Default for ExportDraft {
+    fn default() -> Self {
+        Self {
+            potential_idx: 0,
+            temperature_k: 300.0,
+            steps: 2_000.0,
+        }
+    }
+}
+
+impl ExportDraft {
+    /// Converts the UI draft into [`LammpsExportOptions`].
+    #[must_use]
+    pub fn to_options(self) -> LammpsExportOptions {
+        let potential = match self.potential_idx {
+            1 => LammpsPotential::AireboMorse,
+            2 => LammpsPotential::Tersoff,
+            _ => LammpsPotential::Airebo,
+        };
+        let steps = (self.steps.max(0.0).round()) as usize;
+        LammpsExportOptions {
+            potential,
+            temperature_k: f64::from(self.temperature_k.clamp(1.0, 5_000.0)),
+            nvt_steps: steps,
+            nve_steps: steps,
+            ..LammpsExportOptions::default()
+        }
+    }
+}
+
+/// Single mutable workbench state cell shared across viewport, worker, and UI callbacks.
+pub struct WorkbenchState {
+    /// Active parametric preset configuration.
+    pub params: PresetParams,
+    /// Currently materialized assembly.
+    pub assembly: Assembly,
+    /// Latest Atomic DRC report for `assembly` at its active mate pose.
+    pub drc: DrcReport,
+    /// Passivation summary from the last build.
+    pub passivation: PassivationStats,
+    /// Last build duration in milliseconds.
+    pub last_build_ms: f64,
+    /// Last build error message (e.g. circuit-breaker or invalid parameter), if any.
+    pub build_error: Option<String>,
+    /// Active viewport rendering settings (lens, cutaways, selection).
+    pub view: ViewportSettings,
+    /// Selected part index in the left assembly tree.
+    pub selected_part: Option<u16>,
+    /// Active display length unit (`nm` or `Å`).
+    pub length_unit: LengthUnit,
+    /// Shared-device `wgpu 31` analytical impostor renderer (initialized on GPU setup).
+    pub renderer: Option<AtomicRenderer>,
+    /// Cancel-safe background build worker.
+    pub worker: BuildWorker,
+    /// Whether the GPU atom/bond buffers need re-upload before the next render.
+    pub gpu_dirty: bool,
+    /// Whether the camera should refit bounds on the next GPU upload.
+    pub pending_refit: bool,
+    /// Pointer drag tracking inside the 3D viewport.
+    pub pointer_down: bool,
+    /// Whether the current drag is panning (`Shift` or secondary mouse button).
+    pub pan_mode: bool,
+    /// Last pointer position in viewport-local logical pixels.
+    pub last_pos: [f32; 2],
+    /// Cumulative drag distance to distinguish clicks from orbits.
+    pub drag_distance: f32,
+    /// Rolling FPS measurement.
+    pub fps: f32,
+    /// Last frame timestamp for FPS calculation (`web_time::Instant` for `wasm32`).
+    pub last_frame: Instant,
+    /// Last HUD sync timestamp (throttled to ~10 Hz).
+    pub last_hud_sync: Instant,
+    /// Snapshot captured when the Export dialog opens so Cancel/Escape reverts cleanly.
+    pub export_snapshot: Option<ExportDraft>,
+}
+
+impl WorkbenchState {
+    /// Boots immediately into the DRC-clean M1 Reference Sleeve Bearing (~10k atoms).
+    #[must_use]
+    pub fn new_default() -> Self {
+        let params = PresetParams::default_for(PresetKind::SleeveBearing);
+        let start = Instant::now();
+        let initial =
+            build_preset(&params, &BuildBudget::default()).unwrap_or_else(|_| BuildOutput {
+                assembly: Assembly::new("Empty Assembly"),
+                drc: DrcReport {
+                    findings: Vec::new(),
+                    error_count: 0,
+                    warning_count: 0,
+                    advisory_count: 0,
+                    min_inter_part_clearance_angstrom: None,
+                    per_atom_clearance_angstrom: Vec::new(),
+                },
+                passivation: PassivationStats::default(),
+            });
+        let build_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let now = Instant::now();
+
+        Self {
+            params,
+            assembly: initial.assembly,
+            drc: initial.drc,
+            passivation: initial.passivation,
+            last_build_ms: build_ms,
+            build_error: None,
+            view: ViewportSettings::default(),
+            selected_part: Some(0),
+            length_unit: LengthUnit::Nanometers,
+            renderer: None,
+            worker: BuildWorker::new(),
+            gpu_dirty: true,
+            pending_refit: true,
+            pointer_down: false,
+            pan_mode: false,
+            last_pos: [0.0, 0.0],
+            drag_distance: 0.0,
+            fps: 60.0,
+            last_frame: now,
+            last_hud_sync: now,
+            export_snapshot: None,
+        }
+    }
+
+    /// Re-runs Atomic DRC at the current kinematic mate pose and flags GPU re-upload.
+    pub fn refresh_pose_and_drc(&mut self) {
+        if self.assembly.atoms.len() <= 200_000 {
+            self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        }
+        self.gpu_dirty = true;
+    }
+
+    /// Submits a background rebuild for `self.params`.
+    pub fn request_rebuild(&mut self, refit: bool) {
+        self.pending_refit = self.pending_refit || refit;
+        self.build_error = None;
+        self.worker.submit(self.params, 5_000_000);
+    }
+
+    /// Polls the background worker and renders one impostor frame if the renderer is initialized.
+    pub fn tick_and_render(&mut self) -> (Option<wgpu::CommandBuffer>, bool) {
+        let mut state_changed = false;
+        if let Some(res) = self.worker.poll() {
+            match res.outcome {
+                Ok(out) => {
+                    self.assembly = out.assembly;
+                    self.drc = out.drc;
+                    self.passivation = out.passivation;
+                    self.last_build_ms = res.elapsed_ms;
+                    self.build_error = None;
+                    self.view.selected_atom = None;
+                    self.selected_part = self.assembly.parts.first().map(|p| p.id);
+                    self.gpu_dirty = true;
+                    state_changed = true;
+                }
+                Err(err) => {
+                    if !matches!(err, eutactic_core::MaterializeError::Cancelled) {
+                        self.build_error = Some(err.to_string());
+                        state_changed = true;
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        if dt > 1e-4 && dt < 1.0 {
+            let inst_fps = 1.0 / dt;
+            self.fps = self.fps * 0.88 + inst_fps * 0.12;
+        }
+
+        let cmd = if let Some(r) = self.renderer.as_mut() {
+            if self.gpu_dirty {
+                r.upload_assembly(&self.assembly, &self.drc, self.view, self.pending_refit);
+                self.gpu_dirty = false;
+                self.pending_refit = false;
+            }
+            Some(r.render(self.view))
+        } else {
+            None
+        };
+
+        (cmd, state_changed)
+    }
+}
+
+/// Reactive UI signal bundle driving `lumina-ui` components cleanly without duplicating state.
+#[derive(Clone)]
+pub struct WorkbenchUi {
+    /// Active dark/light appearance mode.
+    pub dark_mode: Signal<bool>,
+    /// Bottom Atomic DRC drawer open state.
+    pub drawer_open: Signal<bool>,
+    /// Export to LAMMPS modal open state.
+    pub export_open: Signal<bool>,
+    /// Revision bumped whenever the assembly, DRC, or selection changes.
+    pub scene_rev: Signal<u64>,
+    /// Revision bumped at low rate for status bar FPS / worker progress.
+    pub hud_rev: Signal<u64>,
+    /// Toolbar preset dropdown state.
+    pub preset_select: SelectState,
+    /// Toolbar visualization lens dropdown state.
+    pub lens_select: SelectState,
+    /// Export modal potential dropdown state.
+    pub export_pot_select: SelectState,
+    /// Export modal temperature input state.
+    pub export_temp_input: NumberInputState,
+    /// Export modal step count input state.
+    pub export_steps_input: NumberInputState,
+    /// Split ratio for left assembly sidebar.
+    pub left_split: Signal<f32>,
+    /// Split ratio for right inspector sidebar.
+    pub right_split: Signal<f32>,
+    /// Cutaway X/Y/Z normalized sliders (`0.05..=1.0`).
+    pub slice_x: Signal<f32>,
+    /// Cutaway Y normalized slider (`0.05..=1.0`).
+    pub slice_y: Signal<f32>,
+    /// Cutaway Z normalized slider (`0.05..=1.0`).
+    pub slice_z: Signal<f32>,
+    /// Active kinematic mate scalar slider value.
+    pub mate_val: Signal<f32>,
+    /// Inspector numeric inputs (synced from `state.params` without rebuilding during edits).
+    pub num_outer_r: NumberInputState,
+    /// Inspector bore radius / inner CNT index.
+    pub num_bore_r: NumberInputState,
+    /// Inspector axial length / span.
+    pub num_length: NumberInputState,
+    /// Inspector CNT chiral index `n`.
+    pub num_cnt_n: NumberInputState,
+    /// Surface reconstruction toggle signal.
+    pub recon_toggle: Signal<bool>,
+    /// Passivation species selector (`0` = Hydrogen, `1` = Fluorine, `2` = Bare active site).
+    pub passivant_select: SelectState,
+    /// Toast notification host.
+    pub toasts: ToastHost,
+}
+
+impl WorkbenchUi {
+    /// Initializes all UI signals synchronized with the default Sleeve Bearing preset.
+    #[must_use]
+    pub fn new() -> Self {
+        let bearing = eutactic_cad::SleeveBearingParams::default();
+        let draft = ExportDraft::default();
+        Self {
+            dark_mode: Signal::new(true),
+            drawer_open: Signal::new(false),
+            export_open: Signal::new(false),
+            scene_rev: Signal::new(0),
+            hud_rev: Signal::new(0),
+            preset_select: SelectState::new(Some(0)),
+            lens_select: SelectState::new(Some(0)),
+            export_pot_select: SelectState::new(Some(draft.potential_idx)),
+            export_temp_input: NumberInputState::new(draft.temperature_k),
+            export_steps_input: NumberInputState::new(draft.steps),
+            left_split: Signal::new(0.18),
+            right_split: Signal::new(0.75),
+            slice_x: Signal::new(1.0),
+            slice_y: Signal::new(1.0),
+            slice_z: Signal::new(1.0),
+            mate_val: Signal::new(0.0),
+            num_outer_r: NumberInputState::new(bearing.outer_radius_angstrom as f32),
+            num_bore_r: NumberInputState::new(bearing.bore_radius_angstrom as f32),
+            num_length: NumberInputState::new(bearing.housing_length_angstrom as f32),
+            num_cnt_n: NumberInputState::new(bearing.shaft_cnt_n as f32),
+            recon_toggle: Signal::new(bearing.reconstruct_100_dimers),
+            passivant_select: SelectState::new(Some(0)),
+            toasts: ToastHost::new(),
+        }
+    }
+
+    /// Bumps the reactive scene revision signal.
+    pub fn bump_scene(&self) {
+        self.scene_rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Bumps the lightweight status-bar HUD revision signal.
+    pub fn bump_hud(&self) {
+        self.hud_rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Toggles dark/light appearance and updates `lumina-ui` preference overrides.
+    pub fn toggle_theme(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let next = !self.dark_mode.get_untracked();
+        self.dark_mode.set(next);
+        lumina_ui::set_preference_overrides(PreferenceOverrides {
+            color_scheme: Some(if next {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            }),
+            ..Default::default()
+        });
+        state.borrow_mut().view.is_dark = next;
+        self.bump_scene();
+    }
+
+    /// Synchronizes inspector numeric inputs with the active preset parameters.
+    pub fn sync_inspector_from_params(&self, params: PresetParams) {
+        match params {
+            PresetParams::SleeveBearing(p) => {
+                self.num_outer_r.sync(p.outer_radius_angstrom as f32);
+                self.num_bore_r.sync(p.bore_radius_angstrom as f32);
+                self.num_length.sync(p.housing_length_angstrom as f32);
+                self.num_cnt_n.sync(p.shaft_cnt_n as f32);
+                self.recon_toggle.set(p.reconstruct_100_dimers);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::TelescopingStrut(p) => {
+                self.num_outer_r.sync(p.outer_cnt_n as f32);
+                self.num_bore_r.sync(p.inner_cnt_n as f32);
+                self.num_length.sync(p.sleeve_length_angstrom as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::ConcaveChannel(p) => {
+                self.num_outer_r.sync(p.span_angstrom as f32);
+                self.num_length.sync(p.depth_angstrom as f32);
+                self.recon_toggle.set(p.reconstruct_100_dimers);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::MillionAtomBenchmark => {}
+        }
+    }
+
+    /// Opens the Export to LAMMPS modal, capturing a snapshot for Cancel/Escape revert.
+    pub fn open_export_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let draft = ExportDraft {
+            potential_idx: self
+                .export_pot_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+            temperature_k: self.export_temp_input.get_untracked(),
+            steps: self.export_steps_input.get_untracked(),
+        };
+        state.borrow_mut().export_snapshot = Some(draft);
+        self.export_open.set(true);
+    }
+
+    /// Cancels the Export modal and reverts draft controls to the captured snapshot.
+    pub fn cancel_export_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if let Some(snap) = state.borrow_mut().export_snapshot.take() {
+            self.export_pot_select
+                .selected_signal()
+                .set(Some(snap.potential_idx));
+            self.export_temp_input.set(snap.temperature_k);
+            self.export_steps_input.set(snap.steps);
+        }
+        self.export_open.set(false);
+    }
+
+    /// Switches to a new preset and kicks off a cancel-safe background build.
+    pub fn select_preset(&self, kind: PresetKind, state: &Rc<RefCell<WorkbenchState>>) {
+        let new_params = PresetParams::default_for(kind);
+        self.sync_inspector_from_params(new_params);
+        {
+            let mut st = state.borrow_mut();
+            st.params = new_params;
+            st.request_rebuild(true);
+        }
+        self.bump_scene();
+    }
+
+    /// Applies the selected viewport lens index.
+    pub fn select_lens(&self, idx: usize, state: &Rc<RefCell<WorkbenchState>>) {
+        let mut st = state.borrow_mut();
+        st.view.lens = ViewportLens::from_index(idx);
+        st.gpu_dirty = true;
+        drop(st);
+        self.bump_scene();
+    }
+}
+
+impl Default for WorkbenchUi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Converts a [`eutactic_core::Passivant`] into its selector index.
+#[must_use]
+pub const fn passivant_to_idx(p: eutactic_core::Passivant) -> usize {
+    match p {
+        eutactic_core::Passivant::Hydrogen => 0,
+        eutactic_core::Passivant::Fluorine => 1,
+        eutactic_core::Passivant::BareActiveSite => 2,
+    }
+}
+
+/// Converts a selector index back into a [`eutactic_core::Passivant`].
+#[must_use]
+pub const fn idx_to_passivant(idx: usize) -> eutactic_core::Passivant {
+    match idx {
+        1 => eutactic_core::Passivant::Fluorine,
+        2 => eutactic_core::Passivant::BareActiveSite,
+        _ => eutactic_core::Passivant::Hydrogen,
+    }
+}
+
+/// Plain-language helper formatting an atom count with thousands separators.
+#[must_use]
+pub fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}

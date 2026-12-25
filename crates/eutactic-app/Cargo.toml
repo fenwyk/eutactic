@@ -1,0 +1,48 @@
+[package]
+name = "eutactic-app"
+description = "Interactive 3D atomic CAD workbench built on lumina-ui and wgpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+devtools = ["lumina-ui/devtools"]
+headless = ["lumina-ui/headless"]
+
+[dependencies]
+bytemuck.workspace = true
+eutactic-cad = { path = "../eutactic-cad" }
+eutactic-core = { path = "../eutactic-core" }
+eutactic-phys = { path = "../eutactic-phys" }
+glam.workspace = true
+lumina.workspace = true
+lumina-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+web-time.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+naga = { version = "31.0.1", features = ["wgsl-in"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = "0.16.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "BlobPropertyBag",
+    "Document",
+    "Element",
+    "HtmlAnchorElement",
+    "Url",
+    "Window",
+] }

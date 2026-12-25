@@ -1,0 +1,622 @@
+//! Built-in parametric nanomechanical assembly presets for `eutactic`.
+
+use eutactic_core::{
+    Assembly, AtomFlags, BuildBudget, CntSpec, ConcavePolicy, CrystalFrame, DrcConfig, DrcReport,
+    Element, KinematicMate, MaterializeError, Motif, PartMeta, Passivant, PassivationOptions,
+    PassivationStats, VolumeExpr, generate_cnt, infer_part_bonds, materialize_crystal,
+    passivate_part, run_drc,
+};
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+
+/// Built-in M1 assembly preset selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PresetKind {
+    /// M1 Hero assembly: H-passivated cubic-diamond housing + concentric CNT shaft (~8–10k atoms).
+    SleeveBearing,
+    /// Concentric double-walled CNT linear actuator with prismatic stroke mate.
+    TelescopingStrut,
+    /// L-shaped cubic diamond channel exercising `(100) 2×1` dimers & concave-corner passivation.
+    ConcaveChannel,
+    /// ~1,000,000-atom cubic-diamond benchmark block for 60 fps viewport testing.
+    MillionAtomBenchmark,
+}
+
+impl PresetKind {
+    /// Ordered list of all M1 built-in presets.
+    pub const ALL: [Self; 4] = [
+        Self::SleeveBearing,
+        Self::TelescopingStrut,
+        Self::ConcaveChannel,
+        Self::MillionAtomBenchmark,
+    ];
+
+    /// Plain-language display title for UI selectors.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::SleeveBearing => "Diamondoid Sleeve Bearing",
+            Self::TelescopingStrut => "Telescoping Nanotube Strut",
+            Self::ConcaveChannel => "Concave Diamond Channel",
+            Self::MillionAtomBenchmark => "One-Million-Atom Benchmark",
+        }
+    }
+
+    /// CLI slug identifier.
+    #[must_use]
+    pub const fn cli_slug(self) -> &'static str {
+        match self {
+            Self::SleeveBearing => "sleeve-bearing",
+            Self::TelescopingStrut => "telescoping-strut",
+            Self::ConcaveChannel => "concave-channel",
+            Self::MillionAtomBenchmark => "million-atom",
+        }
+    }
+
+    /// Parses a CLI slug into a [`PresetKind`].
+    #[must_use]
+    pub fn from_cli_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "sleeve-bearing" => Some(Self::SleeveBearing),
+            "telescoping-strut" => Some(Self::TelescopingStrut),
+            "concave-channel" => Some(Self::ConcaveChannel),
+            "million-atom" => Some(Self::MillionAtomBenchmark),
+            _ => None,
+        }
+    }
+}
+
+/// Parametric controls for the M1 Hero diamondoid/CNT sleeve bearing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SleeveBearingParams {
+    /// Housing outer radius in Ångströms (`15.0..=30.0`).
+    pub outer_radius_angstrom: f64,
+    /// Housing inner bore radius in Ångströms (`9.0..=20.0`).
+    pub bore_radius_angstrom: f64,
+    /// Housing axial length in Ångströms (`14.0..=60.0`).
+    pub housing_length_angstrom: f64,
+    /// Extra shaft overhang beyond each housing face in Ångströms.
+    pub shaft_overhang_angstrom: f64,
+    /// Armchair CNT shaft chiral index `n` (generates `(n, n)`).
+    pub shaft_cnt_n: u32,
+    /// Enable `(100) 2×1` dimer-row reconstruction on the diamond housing.
+    pub reconstruct_100_dimers: bool,
+    /// Surface passivation species for exposed diamond and CNT rims.
+    pub passivant: Passivant,
+}
+
+impl Default for SleeveBearingParams {
+    fn default() -> Self {
+        Self {
+            outer_radius_angstrom: 21.0,
+            bore_radius_angstrom: 11.9,
+            housing_length_angstrom: 36.0,
+            shaft_overhang_angstrom: 10.0,
+            shaft_cnt_n: 10,
+            reconstruct_100_dimers: false,
+            passivant: Passivant::Hydrogen,
+        }
+    }
+}
+
+/// Parametric controls for the concentric double-walled CNT telescoping strut.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TelescopingStrutParams {
+    /// Outer armchair CNT chiral index `n` (default `10`, radius `6.79 Å`).
+    pub outer_cnt_n: u32,
+    /// Inner armchair CNT chiral index `n` (default `5`, radius `3.39 Å`, gap `0.34 nm`).
+    pub inner_cnt_n: u32,
+    /// Outer sleeve length in Ångströms.
+    pub sleeve_length_angstrom: f64,
+    /// Inner piston length in Ångströms.
+    pub piston_length_angstrom: f64,
+    /// Surface passivation species on open nanotube rims.
+    pub passivant: Passivant,
+}
+
+impl Default for TelescopingStrutParams {
+    fn default() -> Self {
+        Self {
+            outer_cnt_n: 10,
+            inner_cnt_n: 5,
+            sleeve_length_angstrom: 36.0,
+            piston_length_angstrom: 36.0,
+            passivant: Passivant::Hydrogen,
+        }
+    }
+}
+
+/// Parametric controls for the concave L-shaped diamond channel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ConcaveChannelParams {
+    /// Outer block width and height in Ångströms.
+    pub span_angstrom: f64,
+    /// Depth along Z in Ångströms.
+    pub depth_angstrom: f64,
+    /// Enable `(100) 2×1` diamond dimer reconstruction.
+    pub reconstruct_100_dimers: bool,
+    /// Concave-corner clash resolution policy.
+    pub bridge_concave_corners: bool,
+    /// Surface passivation species.
+    pub passivant: Passivant,
+}
+
+impl Default for ConcaveChannelParams {
+    fn default() -> Self {
+        Self {
+            span_angstrom: 18.0,
+            depth_angstrom: 14.4,
+            reconstruct_100_dimers: true,
+            bridge_concave_corners: true,
+            passivant: Passivant::Hydrogen,
+        }
+    }
+}
+
+/// Tagged parameter bundle for any M1 built-in preset.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum PresetParams {
+    /// Diamondoid/CNT sleeve bearing.
+    SleeveBearing(SleeveBearingParams),
+    /// Double-walled CNT telescoping strut.
+    TelescopingStrut(TelescopingStrutParams),
+    /// Concave diamond channel.
+    ConcaveChannel(ConcaveChannelParams),
+    /// ~1,000,000-atom diamond cube benchmark.
+    MillionAtomBenchmark,
+}
+
+impl PresetParams {
+    /// Returns the default parameter set for `kind`.
+    #[must_use]
+    pub fn default_for(kind: PresetKind) -> Self {
+        match kind {
+            PresetKind::SleeveBearing => Self::SleeveBearing(SleeveBearingParams::default()),
+            PresetKind::TelescopingStrut => {
+                Self::TelescopingStrut(TelescopingStrutParams::default())
+            }
+            PresetKind::ConcaveChannel => Self::ConcaveChannel(ConcaveChannelParams::default()),
+            PresetKind::MillionAtomBenchmark => Self::MillionAtomBenchmark,
+        }
+    }
+
+    /// Returns the matching [`PresetKind`].
+    #[must_use]
+    pub const fn kind(&self) -> PresetKind {
+        match self {
+            Self::SleeveBearing(_) => PresetKind::SleeveBearing,
+            Self::TelescopingStrut(_) => PresetKind::TelescopingStrut,
+            Self::ConcaveChannel(_) => PresetKind::ConcaveChannel,
+            Self::MillionAtomBenchmark => PresetKind::MillionAtomBenchmark,
+        }
+    }
+}
+
+/// Complete output of a parametric build + Atomic DRC pass.
+#[derive(Debug, Clone)]
+pub struct BuildOutput {
+    /// Materialized and passivated assembly.
+    pub assembly: Assembly,
+    /// Atomic DRC audit report.
+    pub drc: DrcReport,
+    /// Combined passivation telemetry across all parts.
+    pub passivation: PassivationStats,
+}
+
+/// Builds the requested preset and runs Atomic DRC (skipped on the 1M-atom render benchmark
+/// so the viewport stress scene builds in under a second).
+pub fn build_preset(
+    params: &PresetParams,
+    budget: &BuildBudget,
+) -> Result<BuildOutput, MaterializeError> {
+    match *params {
+        PresetParams::SleeveBearing(p) => build_sleeve_bearing(p, budget),
+        PresetParams::TelescopingStrut(p) => build_telescoping_strut(p, budget),
+        PresetParams::ConcaveChannel(p) => build_concave_channel(p, budget),
+        PresetParams::MillionAtomBenchmark => build_million_atom_benchmark(budget),
+    }
+}
+
+fn build_sleeve_bearing(
+    p: SleeveBearingParams,
+    budget: &BuildBudget,
+) -> Result<BuildOutput, MaterializeError> {
+    if p.outer_radius_angstrom <= p.bore_radius_angstrom + 2.5 {
+        return Err(MaterializeError::InvalidParameters(
+            "Housing outer radius must exceed bore radius by at least 2.5 Å.".to_string(),
+        ));
+    }
+
+    let mut asm = Assembly::new("Diamondoid Sleeve Bearing");
+    let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+    let housing_vol = VolumeExpr::tube(
+        DVec3::ZERO,
+        DVec3::Z,
+        p.bore_radius_angstrom,
+        p.outer_radius_angstrom,
+        p.housing_length_angstrom * 0.5,
+    );
+
+    let mut housing_atoms =
+        materialize_crystal(&frame, &housing_vol, 0, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(housing_atoms.len()).unwrap_or(0));
+
+    // Prune isolated 0- or 1-bonded protruding edge carbons produced by curved cylindrical cuts
+    // so the bore wall is structurally clean before passivation.
+    prune_undercoordinated_stubs(&mut housing_atoms, 0, 2);
+
+    // Freeze the outer rim of the housing so MD simulations anchor the bearing shell cleanly.
+    let freeze_r = p.outer_radius_angstrom - 2.2;
+    for a in &mut housing_atoms {
+        if a.pos[0].hypot(a.pos[1]) >= freeze_r {
+            a.flags = a.flags.with(AtomFlags::FROZEN);
+        }
+    }
+
+    infer_part_bonds(&mut housing_atoms, 0);
+    let opts = PassivationOptions {
+        reconstruct_100_dimers: p.reconstruct_100_dimers,
+        default_passivant: p.passivant,
+        concave_policy: ConcavePolicy::FillWith(Element::C),
+        ..PassivationOptions::default()
+    };
+    let mut total_stats = passivate_part(
+        &mut housing_atoms,
+        0,
+        &opts,
+        &mut asm.next_stable_id,
+        budget,
+    )?;
+
+    let shaft_len = p.housing_length_angstrom + 2.0 * p.shaft_overhang_angstrom;
+    let cnt_spec = CntSpec::carbon(p.shaft_cnt_n, p.shaft_cnt_n, shaft_len);
+    let mut shaft_atoms = generate_cnt(&cnt_spec, 1, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(shaft_atoms.len()).unwrap_or(0));
+    infer_part_bonds(&mut shaft_atoms, 1);
+    let shaft_opts = PassivationOptions {
+        reconstruct_100_dimers: false,
+        default_passivant: p.passivant,
+        concave_policy: ConcavePolicy::FlagOnly,
+        ..PassivationOptions::default()
+    };
+    let s_stats = passivate_part(
+        &mut shaft_atoms,
+        1,
+        &shaft_opts,
+        &mut asm.next_stable_id,
+        budget,
+    )?;
+    total_stats.passivants_added += s_stats.passivants_added;
+
+    // Offset shaft bond targets before concatenating into `asm.atoms`.
+    let offset = housing_atoms.len();
+    for a in &mut shaft_atoms {
+        let remapped: Vec<_> = a
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                u32::try_from(b.target() + offset)
+                    .ok()
+                    .and_then(|t| eutactic_core::InlineBond::new(t, b.order()))
+            })
+            .collect();
+        a.bonds.clear();
+        for b in remapped {
+            a.bonds.push(b);
+        }
+    }
+
+    asm.parts.push(PartMeta {
+        id: 0,
+        name: "Diamond Housing".to_string(),
+        material_summary: format!("Cubic diamond ({})", p.passivant.display_name()),
+        visible: true,
+        frozen: true,
+    });
+    asm.parts.push(PartMeta {
+        id: 1,
+        name: format!(
+            "Carbon Nanotube Shaft ({},{})",
+            p.shaft_cnt_n, p.shaft_cnt_n
+        ),
+        material_summary: format!(
+            "Armchair CNT, radius {:.2} nm",
+            cnt_spec.radius_angstrom() * 0.1
+        ),
+        visible: true,
+        frozen: false,
+    });
+
+    asm.mates.push(KinematicMate::Revolute {
+        name: "Shaft rotation".to_string(),
+        part_id: 1,
+        axis_origin: DVec3::ZERO,
+        axis_dir: DVec3::Z,
+        angle_deg: 0.0,
+        min_deg: 0.0,
+        max_deg: 360.0,
+    });
+
+    asm.atoms = housing_atoms;
+    asm.atoms.extend(shaft_atoms);
+
+    let drc = run_drc(&asm, &DrcConfig::default());
+    Ok(BuildOutput {
+        assembly: asm,
+        drc,
+        passivation: total_stats,
+    })
+}
+
+fn build_telescoping_strut(
+    p: TelescopingStrutParams,
+    budget: &BuildBudget,
+) -> Result<BuildOutput, MaterializeError> {
+    if p.outer_cnt_n <= p.inner_cnt_n + 1 {
+        return Err(MaterializeError::InvalidParameters(
+            "Outer nanotube index must exceed inner nanotube index by at least 2.".to_string(),
+        ));
+    }
+    let mut asm = Assembly::new("Telescoping Nanotube Strut");
+    let outer_spec = CntSpec::carbon(p.outer_cnt_n, p.outer_cnt_n, p.sleeve_length_angstrom);
+    let inner_spec = CntSpec::carbon(p.inner_cnt_n, p.inner_cnt_n, p.piston_length_angstrom);
+
+    let mut outer = generate_cnt(&outer_spec, 0, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(outer.len()).unwrap_or(0));
+    for a in &mut outer {
+        if a.pos[2] < -p.sleeve_length_angstrom * 0.35 {
+            a.flags = a.flags.with(AtomFlags::FROZEN);
+        }
+    }
+    infer_part_bonds(&mut outer, 0);
+    let opts = PassivationOptions {
+        default_passivant: p.passivant,
+        concave_policy: ConcavePolicy::FlagOnly,
+        ..PassivationOptions::default()
+    };
+    let mut stats = passivate_part(&mut outer, 0, &opts, &mut asm.next_stable_id, budget)?;
+
+    let mut inner = generate_cnt(&inner_spec, 1, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(inner.len()).unwrap_or(0));
+    infer_part_bonds(&mut inner, 1);
+    let s2 = passivate_part(&mut inner, 1, &opts, &mut asm.next_stable_id, budget)?;
+    stats.passivants_added += s2.passivants_added;
+
+    let offset = outer.len();
+    for a in &mut inner {
+        let remapped: Vec<_> = a
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                u32::try_from(b.target() + offset)
+                    .ok()
+                    .and_then(|t| eutactic_core::InlineBond::new(t, b.order()))
+            })
+            .collect();
+        a.bonds.clear();
+        for b in remapped {
+            a.bonds.push(b);
+        }
+    }
+
+    asm.parts.push(PartMeta {
+        id: 0,
+        name: format!("Outer Sleeve ({},{})", p.outer_cnt_n, p.outer_cnt_n),
+        material_summary: format!("Radius {:.2} nm", outer_spec.radius_angstrom() * 0.1),
+        visible: true,
+        frozen: true,
+    });
+    asm.parts.push(PartMeta {
+        id: 1,
+        name: format!("Inner Piston ({},{})", p.inner_cnt_n, p.inner_cnt_n),
+        material_summary: format!("Radius {:.2} nm", inner_spec.radius_angstrom() * 0.1),
+        visible: true,
+        frozen: false,
+    });
+
+    let max_stroke = (p.sleeve_length_angstrom * 0.5).max(4.0);
+    asm.mates.push(KinematicMate::Prismatic {
+        name: "Telescoping stroke".to_string(),
+        part_id: 1,
+        axis_dir: DVec3::Z,
+        offset_angstrom: 6.0,
+        min_angstrom: -max_stroke,
+        max_angstrom: max_stroke,
+    });
+
+    asm.atoms = outer;
+    asm.atoms.extend(inner);
+    let drc = run_drc(&asm, &DrcConfig::default());
+    Ok(BuildOutput {
+        assembly: asm,
+        drc,
+        passivation: stats,
+    })
+}
+
+fn build_concave_channel(
+    p: ConcaveChannelParams,
+    budget: &BuildBudget,
+) -> Result<BuildOutput, MaterializeError> {
+    let mut asm = Assembly::new("Concave Diamond Channel");
+    let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+    let half = p.span_angstrom * 0.5;
+    let half_z = p.depth_angstrom * 0.5;
+    let full = VolumeExpr::aabb(
+        DVec3::new(-half, -half, -half_z),
+        DVec3::new(half, half, half_z),
+    );
+    let notch = VolumeExpr::aabb(
+        DVec3::new(0.0, 0.0, -half_z - 1.0),
+        DVec3::new(half + 1.0, half + 1.0, half_z + 1.0),
+    );
+    let vol = full.difference(notch);
+
+    let mut atoms = materialize_crystal(&frame, &vol, 0, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(atoms.len()).unwrap_or(0));
+    prune_undercoordinated_stubs(&mut atoms, 0, 2);
+    infer_part_bonds(&mut atoms, 0);
+
+    let opts = PassivationOptions {
+        reconstruct_100_dimers: p.reconstruct_100_dimers,
+        concave_policy: if p.bridge_concave_corners {
+            ConcavePolicy::FillWith(Element::C)
+        } else {
+            ConcavePolicy::FlagOnly
+        },
+        default_passivant: p.passivant,
+        ..PassivationOptions::default()
+    };
+    let stats = passivate_part(&mut atoms, 0, &opts, &mut asm.next_stable_id, budget)?;
+
+    asm.parts.push(PartMeta {
+        id: 0,
+        name: "Diamond L-Channel".to_string(),
+        material_summary: format!("Cubic diamond ({})", p.passivant.display_name()),
+        visible: true,
+        frozen: false,
+    });
+    asm.atoms = atoms;
+
+    let drc = run_drc(&asm, &DrcConfig::default());
+    Ok(BuildOutput {
+        assembly: asm,
+        drc,
+        passivation: stats,
+    })
+}
+
+fn build_million_atom_benchmark(budget: &BuildBudget) -> Result<BuildOutput, MaterializeError> {
+    let mut asm = Assembly::new("One-Million-Atom Diamond Benchmark");
+    let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+    // 178.5 Å cube in cubic diamond (176 atoms/nm³) yields ~1,001,000 atoms.
+    let half = 89.25;
+    let vol = VolumeExpr::aabb(DVec3::splat(-half), DVec3::splat(half));
+    let atoms = materialize_crystal(&frame, &vol, 0, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(atoms.len()).unwrap_or(0));
+
+    let count = atoms.len();
+    asm.parts.push(PartMeta {
+        id: 0,
+        name: "Bulk Diamond Cube".to_string(),
+        material_summary: format!("Cubic diamond benchmark ({count} atoms)"),
+        visible: true,
+        frozen: false,
+    });
+    asm.atoms = atoms;
+
+    let drc = DrcReport {
+        findings: Vec::new(),
+        error_count: 0,
+        warning_count: 0,
+        advisory_count: 0,
+        min_inter_part_clearance_angstrom: None,
+        per_atom_clearance_angstrom: vec![f32::INFINITY; count],
+    };
+
+    Ok(BuildOutput {
+        assembly: asm,
+        drc,
+        passivation: PassivationStats::default(),
+    })
+}
+
+/// Iteratively removes isolated 0- or 1-bonded edge stubs left by curved CSG cuts.
+fn prune_undercoordinated_stubs(
+    atoms: &mut Vec<eutactic_core::Atom>,
+    part_id: u16,
+    min_bonds: usize,
+) {
+    for _ in 0..4 {
+        for a in atoms.iter_mut() {
+            a.bonds.clear();
+        }
+        infer_part_bonds(atoms, part_id);
+        let before = atoms.len();
+        atoms.retain(|a| a.bond_count() >= min_bonds);
+        if atoms.len() == before {
+            break;
+        }
+    }
+    for a in atoms.iter_mut() {
+        a.bonds.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleeve_bearing_preset_is_drc_clean_across_full_rotation() {
+        let out = build_preset(
+            &PresetParams::SleeveBearing(SleeveBearingParams::default()),
+            &BuildBudget::default(),
+        )
+        .unwrap();
+        assert!(
+            out.assembly.atoms.len() >= 5_000,
+            "expected substantial bearing, got {}",
+            out.assembly.atoms.len()
+        );
+        assert_eq!(
+            out.drc.error_count,
+            0,
+            "unexpected DRC errors: {:?}",
+            out.drc.findings.iter().take(5).collect::<Vec<_>>()
+        );
+        let gap = out.drc.min_inter_part_clearance_angstrom.unwrap();
+        assert!(
+            (3.0..=4.2).contains(&gap),
+            "expected ~3.3-3.8 Å clearance, got {gap:.3} Å"
+        );
+
+        // Verify clearance remains clean across a full 360° mate sweep.
+        let mut asm = out.assembly;
+        for deg in [0.0, 45.0, 90.0, 180.0, 270.0] {
+            asm.mates[0].set_scalar(deg);
+            let r = run_drc(&asm, &DrcConfig::default());
+            assert_eq!(
+                r.error_count,
+                0,
+                "clash at {deg}°: {:?}",
+                r.findings.first()
+            );
+        }
+    }
+
+    #[test]
+    fn telescoping_strut_has_clean_034nm_vdw_clearance() {
+        let out = build_preset(
+            &PresetParams::TelescopingStrut(TelescopingStrutParams::default()),
+            &BuildBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(out.drc.error_count, 0, "{:?}", out.drc.findings);
+        let gap = out.drc.min_inter_part_clearance_angstrom.unwrap();
+        assert!((3.1..=3.8).contains(&gap), "got {gap:.3} Å");
+    }
+
+    #[test]
+    fn million_atom_benchmark_exceeds_one_million_atoms() {
+        let out =
+            build_preset(&PresetParams::MillionAtomBenchmark, &BuildBudget::default()).unwrap();
+        assert!(
+            out.assembly.atoms.len() >= 1_000_000,
+            "got {} atoms",
+            out.assembly.atoms.len()
+        );
+    }
+}

@@ -1,0 +1,74 @@
+//! Cross-platform file export helpers (native `rfd` dialogs + `wasm32` Blob downloads).
+
+use eutactic_phys::{LammpsDeck, write_lammps_deck};
+
+/// Saves a LAMMPS deck (`atoms.data` + `in.lmp`) to a chosen folder on desktop, or triggers
+/// browser downloads on `wasm32`. Returns `Ok(Some(label))` on save, `Ok(None)` if cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_lammps_deck(deck: &LammpsDeck) -> Result<Option<String>, String> {
+    let Some(dir) = rfd::FileDialog::new()
+        .set_title("Export LAMMPS Deck Folder")
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    write_lammps_deck(deck, &dir).map_err(|e| e.to_string())?;
+    Ok(Some(dir.display().to_string()))
+}
+
+/// Downloads `atoms.data` and `in.lmp` as browser Blobs on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_lammps_deck(deck: &LammpsDeck) -> Result<Option<String>, String> {
+    let _ = write_lammps_deck;
+    download_text("atoms.data", &deck.data_file)?;
+    download_text("in.lmp", &deck.input_script)?;
+    Ok(Some("atoms.data & in.lmp".to_string()))
+}
+
+/// Saves an Extended XYZ file on desktop or downloads it on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_extxyz_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export Extended XYZ")
+        .set_file_name(default_name)
+        .add_filter("Extended XYZ", &["xyz", "extxyz"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Downloads an Extended XYZ file via a browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_extxyz_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
+    download_text(default_name, content)?;
+    Ok(Some(default_name.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn download_text(filename: &str, content: &str) -> Result<(), String> {
+    use wasm_bindgen::JsCast;
+    let window = web_sys::window().ok_or("Browser window unavailable")?;
+    let document = window.document().ok_or("Browser document unavailable")?;
+    let arr = js_sys::Array::new();
+    arr.push(&wasm_bindgen::JsValue::from_str(content));
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type("text/plain;charset=utf-8");
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(&arr, &opts)
+        .map_err(|_| "Could not create download Blob")?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob)
+        .map_err(|_| "Could not create object URL")?;
+    let el = document
+        .create_element("a")
+        .map_err(|_| "Could not create anchor")?;
+    let anchor: web_sys::HtmlAnchorElement = el
+        .dyn_into()
+        .map_err(|_| "Unexpected anchor element type")?;
+    anchor.set_href(&url);
+    anchor.set_download(filename);
+    anchor.click();
+    let _ = web_sys::Url::revoke_object_url(&url);
+    Ok(())
+}

@@ -1,0 +1,794 @@
+//! Zero-copy shared-device `wgpu 31` analytical ray-impostor renderer for `eutactic-app`.
+
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use eutactic_core::{Aabb, Assembly, DrcReport, DrcSeverity};
+use glam::Vec3;
+
+use crate::camera::OrbitCamera;
+
+const IMPOSTOR_WGSL: &str = include_str!("impostors.wgsl");
+
+/// Diagnostic visualization lens for the 3D atomic viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ViewportLens {
+    /// Standard CPK chemical element colors.
+    ElementCpk = 0,
+    /// Distinct color per subassembly part.
+    Subassembly = 1,
+    /// Inter-part nearest-neighbor van der Waals clearance color ramp.
+    ClearanceMap = 2,
+    /// Dims healthy atoms and highlights Atomic DRC violations.
+    AtomicDrc = 3,
+}
+
+impl ViewportLens {
+    /// Ordered list of all lenses for toolbar selectors.
+    pub const ALL: [Self; 4] = [
+        Self::ElementCpk,
+        Self::Subassembly,
+        Self::ClearanceMap,
+        Self::AtomicDrc,
+    ];
+
+    /// Plain-language display label for UI selectors.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ElementCpk => "Element (CPK)",
+            Self::Subassembly => "Subassemblies",
+            Self::ClearanceMap => "Clearance Map",
+            Self::AtomicDrc => "Atomic DRC",
+        }
+    }
+
+    /// Converts a `Select` index into a [`ViewportLens`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Subassembly,
+            2 => Self::ClearanceMap,
+            3 => Self::AtomicDrc,
+            _ => Self::ElementCpk,
+        }
+    }
+}
+
+/// Per-frame viewport shading and cutaway configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportSettings {
+    /// Active diagnostic color lens.
+    pub lens: ViewportLens,
+    /// Currently selected atom index for highlight halo.
+    pub selected_atom: Option<usize>,
+    /// Normalized X upper clip fraction `[0.05, 1.0]`.
+    pub slice_x: f32,
+    /// Normalized Y upper clip fraction `[0.05, 1.0]`.
+    pub slice_y: f32,
+    /// Normalized Z upper clip fraction `[0.05, 1.0]`.
+    pub slice_z: f32,
+    /// Dark vs. light viewport backdrop.
+    pub is_dark: bool,
+    /// Whether covalent bond cylinders are drawn (automatically disabled above 150k atoms for crisp speed).
+    pub show_bonds: bool,
+}
+
+impl Default for ViewportSettings {
+    fn default() -> Self {
+        Self {
+            lens: ViewportLens::ElementCpk,
+            selected_atom: None,
+            slice_x: 1.0,
+            slice_y: 1.0,
+            slice_z: 1.0,
+            is_dark: true,
+            show_bonds: true,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Uniforms {
+    view: [[f32; 4]; 4],
+    proj: [[f32; 4]; 4],
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    clip_min: [f32; 4],
+    clip_max: [f32; 4],
+    light_dir: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuAtom {
+    pos_radius: [f32; 4],
+    color_state: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuBond {
+    a_pos: [f32; 4],
+    b_pos: [f32; 4],
+    color: [f32; 4],
+}
+
+/// Shared-device `wgpu 31` analytical impostor renderer writing straight into a `foreign_viewport`.
+pub struct AtomicRenderer {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    width: u32,
+    height: u32,
+    color_texture: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    uniform_buf: wgpu::Buffer,
+    atom_buf: wgpu::Buffer,
+    atom_capacity: usize,
+    atom_count: u32,
+    bond_buf: wgpu::Buffer,
+    bond_capacity: usize,
+    bond_count: u32,
+    bind_group_layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
+    atom_pipeline: wgpu::RenderPipeline,
+    bond_pipeline: wgpu::RenderPipeline,
+    /// Interactive orbit camera.
+    pub camera: OrbitCamera,
+    scene_bounds: Option<Aabb>,
+    cached_positions: Vec<Vec3>,
+    cached_radii: Vec<f32>,
+}
+
+impl AtomicRenderer {
+    /// Creates a new analytical impostor renderer attached to `lumina-ui`'s shared `wgpu` device.
+    #[must_use]
+    pub fn new(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let w = width.max(64);
+        let h = height.max(64);
+        let (color_texture, color_view, depth_view) = create_targets(&device, w, h);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("eutactic-impostors-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(IMPOSTOR_WGSL.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("eutactic-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("eutactic-pl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let atom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("eutactic-atom-impostor"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_atom"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_atom"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let bond_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("eutactic-bond-impostor"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_bond"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_bond"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("eutactic-uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let atom_capacity = 16_384;
+        let atom_buf = create_storage_buf(
+            &device,
+            "eutactic-atoms",
+            atom_capacity,
+            std::mem::size_of::<GpuAtom>(),
+        );
+        let bond_capacity = 32_768;
+        let bond_buf = create_storage_buf(
+            &device,
+            "eutactic-bonds",
+            bond_capacity,
+            std::mem::size_of::<GpuBond>(),
+        );
+
+        let bind_group = create_bind_group(
+            &device,
+            &bind_group_layout,
+            &uniform_buf,
+            &atom_buf,
+            &bond_buf,
+        );
+
+        Self {
+            device,
+            queue,
+            width: w,
+            height: h,
+            color_texture,
+            color_view,
+            depth_view,
+            uniform_buf,
+            atom_buf,
+            atom_capacity,
+            atom_count: 0,
+            bond_buf,
+            bond_capacity,
+            bond_count: 0,
+            bind_group_layout,
+            bind_group,
+            atom_pipeline,
+            bond_pipeline,
+            camera: OrbitCamera::default(),
+            scene_bounds: None,
+            cached_positions: Vec::new(),
+            cached_radii: Vec::new(),
+        }
+    }
+
+    /// Returns a cloned handle to the color target view for `foreign_viewport` registration.
+    #[must_use]
+    pub fn color_view(&self) -> wgpu::TextureView {
+        self.color_view.clone()
+    }
+
+    /// Resizes offscreen targets when the viewport pane changes size, returning the new view if resized.
+    pub fn resize(&mut self, width: u32, height: u32) -> Option<wgpu::TextureView> {
+        let w = width.clamp(64, 4096);
+        let h = height.clamp(64, 4096);
+        if w == self.width && h == self.height {
+            return None;
+        }
+        self.width = w;
+        self.height = h;
+        let (ct, cv, dv) = create_targets(&self.device, w, h);
+        self.color_texture = ct;
+        self.color_view = cv;
+        self.depth_view = dv;
+        Some(self.color_view.clone())
+    }
+
+    /// Uploads posed atom & bond impostors to GPU storage buffers.
+    pub fn upload_assembly(
+        &mut self,
+        assembly: &Assembly,
+        drc: &DrcReport,
+        settings: ViewportSettings,
+        refit_camera: bool,
+    ) {
+        let positions = assembly.posed_positions();
+        let n = assembly.atoms.len();
+        self.scene_bounds = assembly.posed_bounds();
+        if refit_camera && let Some(bb) = self.scene_bounds {
+            self.camera.fit_bounds(bb);
+        }
+
+        // Precompute per-atom DRC severity map for fast O(1) coloring.
+        let mut atom_drc_level = vec![0u8; n];
+        for f in &drc.findings {
+            let lvl = match f.severity {
+                DrcSeverity::Error => 2,
+                DrcSeverity::Warning => 1,
+                DrcSeverity::Advisory => 0,
+            };
+            if let Some(s) = atom_drc_level.get_mut(f.primary_atom) {
+                *s = (*s).max(lvl);
+            }
+            if let Some(sec) = f.secondary_atom
+                && let Some(s) = atom_drc_level.get_mut(sec)
+            {
+                *s = (*s).max(lvl);
+            }
+        }
+
+        let mut visible_parts = vec![true; assembly.parts.len().max(1)];
+        for part in &assembly.parts {
+            if let Some(slot) = visible_parts.get_mut(usize::from(part.id)) {
+                *slot = part.visible;
+            }
+        }
+
+        let mut gpu_atoms = Vec::with_capacity(n);
+        self.cached_positions.clear();
+        self.cached_positions.reserve(n);
+        self.cached_radii.clear();
+        self.cached_radii.reserve(n);
+
+        for (idx, (atom, pos)) in assembly.atoms.iter().zip(positions.iter()).enumerate() {
+            let p3 = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
+            let is_vis = visible_parts
+                .get(usize::from(atom.part_id))
+                .copied()
+                .unwrap_or(true);
+            let radius = if is_vis {
+                atom.element.display_radius_angstrom()
+            } else {
+                0.0
+            };
+
+            self.cached_positions.push(p3);
+            self.cached_radii.push(radius);
+
+            let drc_lvl = atom_drc_level.get(idx).copied().unwrap_or(0);
+            let clearance = drc
+                .per_atom_clearance_angstrom
+                .get(idx)
+                .copied()
+                .unwrap_or(f32::INFINITY);
+
+            let rgb = match settings.lens {
+                ViewportLens::ElementCpk => atom.element.cpk_rgb(),
+                ViewportLens::Subassembly => part_palette(atom.part_id),
+                ViewportLens::ClearanceMap => clearance_color(clearance),
+                ViewportLens::AtomicDrc => match drc_lvl {
+                    2 => [0.92, 0.24, 0.18],
+                    1 => [0.92, 0.68, 0.16],
+                    _ => [0.34, 0.35, 0.37],
+                },
+            };
+
+            let state = if settings.selected_atom == Some(idx) {
+                1.0
+            } else if settings.lens == ViewportLens::AtomicDrc && drc_lvl == 2 {
+                2.0
+            } else if settings.lens == ViewportLens::AtomicDrc && drc_lvl == 1 {
+                3.0
+            } else {
+                0.0
+            };
+
+            gpu_atoms.push(GpuAtom {
+                pos_radius: [p3.x, p3.y, p3.z, radius],
+                color_state: [rgb[0], rgb[1], rgb[2], state],
+            });
+        }
+
+        let mut rebind = false;
+        if n > self.atom_capacity {
+            self.atom_capacity = n.next_power_of_two().max(16_384);
+            self.atom_buf = create_storage_buf(
+                &self.device,
+                "eutactic-atoms",
+                self.atom_capacity,
+                std::mem::size_of::<GpuAtom>(),
+            );
+            rebind = true;
+        }
+        if !gpu_atoms.is_empty() {
+            self.queue
+                .write_buffer(&self.atom_buf, 0, bytemuck::cast_slice(&gpu_atoms));
+        }
+        self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
+
+        // Upload covalent bonds for scenes <= 150k atoms (above that, space-filling atoms dominate visually).
+        let mut gpu_bonds: Vec<GpuBond> = Vec::new();
+        if settings.show_bonds && n <= 150_000 {
+            for (i, atom) in assembly.atoms.iter().enumerate() {
+                let r_i = self.cached_radii.get(i).copied().unwrap_or(0.0);
+                if r_i <= 0.0 {
+                    continue;
+                }
+                let Some(&pa) = self.cached_positions.get(i) else {
+                    continue;
+                };
+                for bond in &atom.bonds {
+                    let j = bond.target();
+                    if j <= i {
+                        continue;
+                    }
+                    let r_j = self.cached_radii.get(j).copied().unwrap_or(0.0);
+                    if r_j <= 0.0 {
+                        continue;
+                    }
+                    let Some(&pb) = self.cached_positions.get(j) else {
+                        continue;
+                    };
+                    let dim = if settings.lens == ViewportLens::AtomicDrc {
+                        0.45
+                    } else {
+                        0.85
+                    };
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [pa.x, pa.y, pa.z, 0.14],
+                        b_pos: [pb.x, pb.y, pb.z, dim],
+                        color: [0.58, 0.59, 0.62, 1.0],
+                    });
+                }
+            }
+        }
+
+        if gpu_bonds.len() > self.bond_capacity {
+            self.bond_capacity = gpu_bonds.len().next_power_of_two().max(32_768);
+            self.bond_buf = create_storage_buf(
+                &self.device,
+                "eutactic-bonds",
+                self.bond_capacity,
+                std::mem::size_of::<GpuBond>(),
+            );
+            rebind = true;
+        }
+        if !gpu_bonds.is_empty() {
+            self.queue
+                .write_buffer(&self.bond_buf, 0, bytemuck::cast_slice(&gpu_bonds));
+        }
+        self.bond_count = u32::try_from(gpu_bonds.len()).unwrap_or(0);
+
+        if rebind {
+            self.bind_group = create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                &self.atom_buf,
+                &self.bond_buf,
+            );
+        }
+    }
+
+    /// Encodes one 3D impostor frame into a `wgpu::CommandBuffer` for `lumina-ui`'s pre-render hook.
+    #[must_use]
+    pub fn render(&self, settings: ViewportSettings) -> wgpu::CommandBuffer {
+        let aspect = self.width as f32 / self.height.max(1) as f32;
+        let view = self.camera.view_matrix();
+        let proj = self.camera.proj_matrix(aspect);
+        let vp = proj * view;
+        let eye = self.camera.eye();
+
+        let (clip_min, clip_max) = match self.scene_bounds {
+            Some(bb) => {
+                let min = Vec3::new(
+                    bb.min.x as f32 - 2.0,
+                    bb.min.y as f32 - 2.0,
+                    bb.min.z as f32 - 2.0,
+                );
+                let max_full = Vec3::new(
+                    bb.max.x as f32 + 2.0,
+                    bb.max.y as f32 + 2.0,
+                    bb.max.z as f32 + 2.0,
+                );
+                let span = max_full - min;
+                let max = Vec3::new(
+                    min.x + span.x * settings.slice_x.clamp(0.05, 1.0),
+                    min.y + span.y * settings.slice_y.clamp(0.05, 1.0),
+                    min.z + span.z * settings.slice_z.clamp(0.05, 1.0),
+                );
+                ([min.x, min.y, min.z, 0.0], [max.x, max.y, max.z, 0.0])
+            }
+            None => ([-1e6, -1e6, -1e6, 0.0], [1e6, 1e6, 1e6, 0.0]),
+        };
+
+        let uniforms = Uniforms {
+            view: view.to_cols_array_2d(),
+            proj: proj.to_cols_array_2d(),
+            view_proj: vp.to_cols_array_2d(),
+            camera_pos: [eye.x, eye.y, eye.z, 1.0],
+            clip_min,
+            clip_max,
+            light_dir: [0.55, 0.45, 0.70, 0.0],
+            params: [
+                settings.lens as u32 as f32,
+                if settings.is_dark { 1.0 } else { 0.0 },
+                0.0,
+                0.14,
+            ],
+        };
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        // Studio viewport backdrop distinct from chrome (`#302E2A` dark, `#FAF9F7` light).
+        let clear_color = if settings.is_dark {
+            wgpu::Color {
+                r: 0.030,
+                g: 0.028,
+                b: 0.024,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color {
+                r: 0.94,
+                g: 0.93,
+                b: 0.91,
+                a: 1.0,
+            }
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("eutactic-render-encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("eutactic-impostor-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            if self.bond_count > 0 {
+                pass.set_pipeline(&self.bond_pipeline);
+                pass.draw(0..6, 0..self.bond_count);
+            }
+            if self.atom_count > 0 {
+                pass.set_pipeline(&self.atom_pipeline);
+                pass.draw(0..6, 0..self.atom_count);
+            }
+        }
+
+        encoder.finish()
+    }
+
+    /// Analytical ray–sphere picking against all visible atoms (works identically on native & WebGPU).
+    #[must_use]
+    pub fn pick_atom_at_uv(&self, u: f32, v: f32) -> Option<usize> {
+        let aspect = self.width as f32 / self.height.max(1) as f32;
+        let (ray_o, ray_d) = self.camera.ray_from_uv(u, v, aspect);
+        let mut best_t = f32::INFINITY;
+        let mut best_idx = None;
+
+        for (idx, (&center, &radius)) in self
+            .cached_positions
+            .iter()
+            .zip(self.cached_radii.iter())
+            .enumerate()
+        {
+            if radius <= 0.0 {
+                continue;
+            }
+            let oc = center - ray_o;
+            let b = oc.dot(ray_d);
+            if b <= 0.0 || b >= best_t {
+                continue;
+            }
+            let d2 = oc.length_squared() - b * b;
+            let r2 = (radius * 1.15) * (radius * 1.15);
+            if d2 <= r2 {
+                let t = b - (r2 - d2).sqrt();
+                if t > 0.0 && t < best_t {
+                    best_t = t;
+                    best_idx = Some(idx);
+                }
+            }
+        }
+        best_idx
+    }
+}
+
+fn part_palette(part_id: u16) -> [f32; 3] {
+    match part_id % 6 {
+        0 => [0.38, 0.56, 0.74],
+        1 => [0.84, 0.62, 0.28],
+        2 => [0.36, 0.68, 0.50],
+        3 => [0.76, 0.42, 0.48],
+        4 => [0.58, 0.48, 0.78],
+        _ => [0.66, 0.64, 0.58],
+    }
+}
+
+fn clearance_color(dist_angstrom: f32) -> [f32; 3] {
+    if !dist_angstrom.is_finite() || dist_angstrom > 5.0 {
+        [0.42, 0.44, 0.48]
+    } else if dist_angstrom < 2.4 {
+        [0.92, 0.22, 0.18]
+    } else if dist_angstrom < 3.1 {
+        [0.92, 0.64, 0.16]
+    } else if dist_angstrom <= 4.1 {
+        [0.24, 0.74, 0.46]
+    } else {
+        [0.34, 0.54, 0.78]
+    }
+}
+
+fn create_targets(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("eutactic-color-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("eutactic-depth-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let cv = color.create_view(&wgpu::TextureViewDescriptor::default());
+    let dv = depth.create_view(&wgpu::TextureViewDescriptor::default());
+    (color, cv, dv)
+}
+
+fn create_storage_buf(
+    device: &wgpu::Device,
+    label: &str,
+    capacity: usize,
+    stride: usize,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (capacity.max(1) * stride) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    atom_buf: &wgpu::Buffer,
+    bond_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("eutactic-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: atom_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: bond_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgsl_impostor_shader_validates_with_naga() {
+        let module = naga::front::wgsl::parse_str(IMPOSTOR_WGSL)
+            .expect("impostors.wgsl failed WGSL parsing");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("impostors.wgsl failed naga validation");
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "eutactic-cad"
+description = "Code-first parametric nanomechanical assembly builders and headless CLI for eutactic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "eutactic"
+path = "src/bin/eutactic.rs"
+
+[dependencies]
+eutactic-core = { path = "../eutactic-core" }
+eutactic-phys = { path = "../eutactic-phys" }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

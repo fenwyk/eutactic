@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/eutactic-core",
+    "crates/eutactic-phys",
+    "crates/eutactic-cad",
+    "crates/eutactic-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fenwyk/eutactic"
+rust-version = "1.94"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[workspace.dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = { version = "0.30.9", features = ["serde"] }
+lumina = { package = "lumina-engine", version = "0.3.2", default-features = false, features = ["text", "webgpu"] }
+lumina-ui = "0.3.1"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = { version = "1.15", features = ["union", "serde"] }
+thiserror = "2.0"
+web-time = "1.1"
+wgpu = "31.0.1"
+
+[profile.release]
+lto = "thin"

@@ -16,6 +16,24 @@ Pure Rust (`edition = "2024"`, `unsafe_code = "forbid"`), compiling cleanly to n
 - **`eutactic-cad`** — Code-first parametric assembly kernel and reusable standard-part library (sleeve bearings, CNT telescoping struts, flexure joints, gears, `PDK-0`/`PDK-1` cells, 6-DOF Stewart platform) with deterministic rebuilds and headless CLI.
 - **`eutactic-app`** — Interactive 3D CAD workbench built on `lumina-ui` + `wgpu 31` (`foreign_viewport`, zero CPU readback) using analytical ray-impostor sphere/cylinder rendering (`1M–5M` atoms at 60 fps), diagnostic lenses (strain heatmap, vdW clearance, DRC highlights), and live joint scrubbing.
 
+## Quick Start
+
+```bash
+# Run all unit, naga WGSL, and headless layout tests
+cargo test --workspace --features eutactic-app/headless
+
+# Build and audit the built-in presets headlessly
+cargo run --release -p eutactic-cad --bin eutactic -- list-presets
+cargo run --release -p eutactic-cad --bin eutactic -- build --preset sleeve-bearing
+cargo run --release -p eutactic-cad --bin eutactic -- export-lammps --preset sleeve-bearing --out ./lammps_deck
+
+# Launch the interactive 3D atomic CAD workbench
+cargo run --release -p eutactic-app
+
+# Verify browser WebGPU / wasm32 compilation
+cargo check --target wasm32-unknown-unknown --workspace
+```
+
 ## Documentation
 
 - [M1 Specification](docs/M1_SPEC.md) — Outside-in workflows, `Atom` memory layout, analytic crystal clipping, virtual-carbon passivation, Atomic DRC, impostor viewport, and M1 stopping-rule verification gates.

@@ -1,0 +1,146 @@
+//! Interactive 3D atomic CAD workbench for `eutactic`, built on `lumina-ui` + `wgpu 31`.
+
+pub mod camera;
+pub mod drc_panel;
+pub mod export_dialog;
+pub mod icons;
+pub mod inspector;
+pub mod platform_io;
+pub mod renderer;
+pub mod state;
+pub mod worker;
+pub mod workspace;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use lumina::{
+    Color, ColorScheme, ForeignTextureId, Key, PreferenceOverrides, Shortcut, Signal, clone,
+};
+use lumina_ui::theme::{FrostedTheme, ObsidianTheme, ThemeContext};
+use web_time::Instant;
+
+use crate::renderer::AtomicRenderer;
+use crate::state::{WorkbenchState, WorkbenchUi};
+use crate::workspace::{build_3d_viewport, build_workbench_shell};
+
+/// Launches the `eutactic` interactive 3D atomic CAD workbench.
+pub fn run() {
+    let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+    let ui = WorkbenchUi::new();
+    let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
+
+    // Studio warm-amber accent over Lumina's Light / Dark themes.
+    ThemeContext::set_current(ThemeContext::new(
+        FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+        ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+    ));
+    lumina_ui::set_preference_overrides(PreferenceOverrides {
+        color_scheme: Some(ColorScheme::Dark),
+        ..Default::default()
+    });
+
+    let app_result = lumina_ui::app("eutactic — Atomic CAD & Nanomechanics Workbench")
+        .size(1360, 840)
+        .min_size(960, 600)
+        .continuous_redraw()
+        .shortcut(
+            Shortcut::key_only(Key::R),
+            "Fit Camera to Assembly",
+            clone!([state, ui], move || {
+                if ui.export_open.get_untracked() {
+                    return;
+                }
+                let mut st = state.borrow_mut();
+                if let Some(bb) = st.assembly.posed_bounds()
+                    && let Some(r) = st.renderer.as_mut()
+                {
+                    r.camera.fit_bounds(bb);
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::D),
+            "Toggle Atomic DRC Panel",
+            clone!([ui], move || {
+                if ui.export_open.get_untracked() {
+                    return;
+                }
+                ui.drawer_open.set(!ui.drawer_open.get_untracked());
+            }),
+        )
+        .global_shortcut(
+            Shortcut::key_only(Key::Escape),
+            "Dismiss Modal / Clear Selection",
+            clone!([state, ui], move || {
+                if ui.export_open.get_untracked() {
+                    ui.cancel_export_dialog(&state);
+                    return;
+                }
+                let had_sel = state.borrow_mut().view.selected_atom.take().is_some();
+                if had_sel {
+                    state.borrow_mut().gpu_dirty = true;
+                    ui.bump_scene();
+                    return;
+                }
+                if ui.drawer_open.get_untracked() {
+                    ui.drawer_open.set(false);
+                }
+            }),
+        )
+        .on_setup({
+            let st_slot = Rc::clone(&state);
+            let id_sig = foreign_id.clone();
+            let ui_clone = ui.clone();
+            move |ctx| {
+                let device = ctx.device_arc();
+                let queue = ctx.queue_arc();
+                let view = {
+                    let mut st = st_slot.borrow_mut();
+                    let renderer = AtomicRenderer::new(device, queue, 800, 640);
+                    let view = renderer.color_view();
+                    st.renderer = Some(renderer);
+                    st.gpu_dirty = true;
+                    st.pending_refit = true;
+                    view
+                };
+                if let Ok(id) = ctx.register_foreign_texture(Arc::new(view)) {
+                    id_sig.set(Some(id));
+                    let st_render = Rc::clone(&st_slot);
+                    let ui_render = ui_clone.clone();
+                    ctx.on_pre_render(move |_device, _queue| {
+                        let (cmd, scene_changed, sync_hud) = {
+                            let mut st = st_render.borrow_mut();
+                            let (cmd, changed) = st.tick_and_render();
+                            let now = Instant::now();
+                            let sync = if (now - st.last_hud_sync).as_millis() >= 200 {
+                                st.last_hud_sync = now;
+                                true
+                            } else {
+                                false
+                            };
+                            (cmd, changed, sync)
+                        };
+                        if scene_changed {
+                            ui_render.bump_scene();
+                        } else if sync_hud {
+                            ui_render.bump_hud();
+                        }
+                        cmd
+                    });
+                }
+            }
+        })
+        .build(move |cx| {
+            let foreign_updater = cx.foreign_textures();
+            let vp_id = foreign_id.get();
+            let viewport_view = build_3d_viewport(vp_id, &state, &ui, foreign_updater);
+            build_workbench_shell(&state, &ui, viewport_view)
+        })
+        .run();
+
+    if let Err(err) = app_result {
+        eprintln!("eutactic-app failed: {err}");
+    }
+}
