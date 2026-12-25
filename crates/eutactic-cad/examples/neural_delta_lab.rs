@@ -16,8 +16,8 @@ use eutactic_core::{
     passivate_part,
 };
 use eutactic_phys::{
-    DeltaAceMlpPotential, FireConfig, ForceFieldTopology, evaluate_forces,
-    evaluate_forces_with_delta, relax_fire_cpu,
+    DeltaAceMlpPotential, FireConfig, ForceFieldTopology, TwoScaleDeltaPotential, evaluate_forces,
+    evaluate_forces_with_delta, evaluate_forces_with_two_scale_delta, relax_fire_cpu,
 };
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,12 @@ struct FrameRecord {
     uff_forces_ev_a: Vec<[f64; 3]>,
     airebo_energy_ev: f64,
     airebo_forces_ev_a: Vec<[f64; 3]>,
+    /// Exact isolated interaction residual `(E_int_AIREBO - E_int_UFF)` for 2-part frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inter_delta_energy_ev: Option<f64>,
+    /// Exact isolated interaction force residual `(F_int_AIREBO - F_int_UFF)` for 2-part frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inter_delta_forces_ev_a: Option<Vec<[f64; 3]>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +75,8 @@ struct TemplateDataset {
     name: String,
     split: String,
     elements: Vec<String>,
+    #[serde(default)]
+    part_ids: Vec<u16>,
     frames: Vec<FrameRecord>,
 }
 
@@ -105,10 +113,28 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("eval-two-scale") => {
+            let Some(data_dir) = args.get(1) else {
+                eprintln!("Usage: neural_delta_lab eval-two-scale <dataset_dir> <weights.json>");
+                return ExitCode::from(2);
+            };
+            let Some(weights_path) = args.get(2) else {
+                eprintln!("Usage: neural_delta_lab eval-two-scale <dataset_dir> <weights.json>");
+                return ExitCode::from(2);
+            };
+            match run_eval_two_scale(Path::new(data_dir), Path::new(weights_path)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("eval-two-scale failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
             eprintln!("Usage:");
             eprintln!("  neural_delta_lab generate <out_dir>");
             eprintln!("  neural_delta_lab eval <dataset_dir> <weights.json>");
+            eprintln!("  neural_delta_lab eval-two-scale <dataset_dir> <weights.json>");
             ExitCode::from(2)
         }
     }
@@ -495,9 +521,79 @@ fn process_template(
 ) -> Result<usize, String> {
     let topo = ForceFieldTopology::from_assembly(asm, &[]);
     let elements: Vec<Element> = asm.atoms.iter().map(|a| a.element).collect();
+    let part_ids: Vec<u16> = asm.atoms.iter().map(|a| a.part_id).collect();
     let pos_only: Vec<Vec<DVec3>> = frames.iter().map(|(_, p)| p.clone()).collect();
 
     let (airebo_e, airebo_f) = write_lammps_and_eval_airebo(out_dir, name, &elements, &pos_only)?;
+
+    // For 2-part assemblies, also evaluate Part 0 and Part 1 in isolation so we extract
+    // the exact intermolecular interaction residual `ΔE_int = (E_AB - E_A - E_B)_AIREBO - (E_AB - E_A - E_B)_UFF`.
+    let has_two_parts = asm.parts.len() == 2;
+    let isolated_inter: Option<AireboBatch> = if has_two_parts {
+        let mut idx_a = Vec::new();
+        let mut idx_b = Vec::new();
+        for (i, &pid) in part_ids.iter().enumerate() {
+            if pid == 0 {
+                idx_a.push(i);
+            } else {
+                idx_b.push(i);
+            }
+        }
+        let elems_a: Vec<Element> = idx_a.iter().map(|&i| elements[i]).collect();
+        let elems_b: Vec<Element> = idx_b.iter().map(|&i| elements[i]).collect();
+        let pos_a: Vec<Vec<DVec3>> = pos_only
+            .iter()
+            .map(|fr| idx_a.iter().map(|&i| fr[i]).collect())
+            .collect();
+        let pos_b: Vec<Vec<DVec3>> = pos_only
+            .iter()
+            .map(|fr| idx_b.iter().map(|&i| fr[i]).collect())
+            .collect();
+
+        let (ae_a, af_a) =
+            write_lammps_and_eval_airebo(out_dir, &format!("{name}_isoA"), &elems_a, &pos_a)?;
+        let (ae_b, af_b) =
+            write_lammps_and_eval_airebo(out_dir, &format!("{name}_isoB"), &elems_b, &pos_b)?;
+
+        // Build isolated UFF topologies by shifting Part 1 far away (+500 Å along Z) once per frame.
+        let mut inter_de_all = Vec::with_capacity(frames.len());
+        let mut inter_df_all = Vec::with_capacity(frames.len());
+        let far_shift = DVec3::new(0.0, 0.0, 500.0);
+
+        for (f_idx, pos) in pos_only.iter().enumerate() {
+            let uff_ab = evaluate_forces(&topo, pos);
+            let pos_sep: Vec<DVec3> = pos
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| if part_ids[i] == 1 { p + far_shift } else { p })
+                .collect();
+            let uff_sep = evaluate_forces(&topo, &pos_sep);
+
+            let e_int_airebo = airebo_e[f_idx] - ae_a[f_idx] - ae_b[f_idx];
+            let e_int_uff = uff_ab.energy.total_ev - uff_sep.energy.total_ev;
+            inter_de_all.push(e_int_airebo - e_int_uff);
+
+            let mut df_int = vec![[0.0_f64; 3]; elements.len()];
+            for (local_i, &glob_i) in idx_a.iter().enumerate() {
+                let fa_int = DVec3::from_array(airebo_f[f_idx][glob_i])
+                    - DVec3::from_array(af_a[f_idx][local_i]);
+                let fu_int = uff_ab.forces[glob_i] - uff_sep.forces[glob_i];
+                let d = fa_int - fu_int;
+                df_int[glob_i] = [d.x, d.y, d.z];
+            }
+            for (local_i, &glob_i) in idx_b.iter().enumerate() {
+                let fa_int = DVec3::from_array(airebo_f[f_idx][glob_i])
+                    - DVec3::from_array(af_b[f_idx][local_i]);
+                let fu_int = uff_ab.forces[glob_i] - uff_sep.forces[glob_i];
+                let d = fa_int - fu_int;
+                df_int[glob_i] = [d.x, d.y, d.z];
+            }
+            inter_df_all.push(df_int);
+        }
+        Some((inter_de_all, inter_df_all))
+    } else {
+        None
+    };
 
     let mut records = Vec::with_capacity(frames.len());
     let mut sum_f2_err = 0.0_f64;
@@ -514,6 +610,10 @@ fn process_template(
             sum_f2_err += dx * dx + dy * dy + dz * dz;
             count_f += 3;
         }
+        let (inter_de, inter_df) = match &isolated_inter {
+            Some((es, fs)) => (Some(es[idx]), Some(fs[idx].clone())),
+            None => (None, None),
+        };
         records.push(FrameRecord {
             tag,
             positions: pos.iter().map(|p| [p.x, p.y, p.z]).collect(),
@@ -521,6 +621,8 @@ fn process_template(
             uff_forces_ev_a: uff.forces.iter().map(|f| [f.x, f.y, f.z]).collect(),
             airebo_energy_ev: ae,
             airebo_forces_ev_a: af.clone(),
+            inter_delta_energy_ev: inter_de,
+            inter_delta_forces_ev_a: inter_df,
         });
     }
 
@@ -536,6 +638,7 @@ fn process_template(
         name: name.to_owned(),
         split: split.to_owned(),
         elements: elements.iter().map(|e| e.symbol().to_owned()).collect(),
+        part_ids,
         frames: records,
     };
     let json_path = out_dir.join(format!("{name}.json"));
@@ -783,14 +886,36 @@ fn run_generate(out_dir: &Path) -> Result<(), String> {
         total_atom_frames += process_template(out_dir, "diamond_cube", "train", &asm, frames)?;
     }
 
-    // 2. Diamond (100) 2x1 dimer-reconstructed slab: 300 K + 600 K MD + clean elastic strains.
+    // 2. Diamond (100) 2x1 dimer-reconstructed slab: align UFF covalent bond topology to AIREBO-relaxed geometry.
     {
         let vol = VolumeExpr::aabb(DVec3::new(-5.4, -3.6, -2.7), DVec3::new(5.4, 3.6, 2.7));
-        let atoms = build_diamond_part(&vol, 0, true, &mut next_id, &budget)?;
+        let mut atoms = build_diamond_part(&vol, 0, true, &mut next_id, &budget)?;
+        let asm0 = assembly_from_single_part("diamond_dimer_slab", atoms.clone());
+        let elems: Vec<Element> = asm0.atoms.iter().map(|a| a.element).collect();
+        let topo0 = ForceFieldTopology::from_assembly(&asm0, &[]);
+        let base_uff =
+            relax_fire_cpu(&topo0, &asm0.posed_positions(), &FireConfig::default()).positions;
+
+        // Relax under AIREBO (10 K) and re-infer covalent bond topology so UFF matches AIREBO's bonding.
+        let eq_airebo = sample_airebo_nvt_frames(
+            out_dir,
+            "dd_10",
+            &elems,
+            &base_uff,
+            NvtSampleConfig {
+                temp_k: 10.0,
+                n_frames: 2,
+                stride_steps: 10,
+                vel_seed: 301,
+            },
+        )?;
+        for (a, &p) in atoms.iter_mut().zip(&eq_airebo[0]) {
+            a.pos = [p.x, p.y, p.z];
+            a.bonds.clear();
+        }
+        infer_part_bonds(&mut atoms, 0);
         let asm = assembly_from_single_part("diamond_dimer_slab", atoms);
-        let elems: Vec<Element> = asm.atoms.iter().map(|a| a.element).collect();
-        let topo = ForceFieldTopology::from_assembly(&asm, &[]);
-        let base = relax_fire_cpu(&topo, &asm.posed_positions(), &FireConfig::default()).positions;
+        let base = eq_airebo[0].clone();
 
         let md300 = sample_airebo_nvt_frames(
             out_dir,
@@ -818,14 +943,13 @@ fn run_generate(out_dir: &Path) -> Result<(), String> {
         )?;
 
         let mut frames = Vec::with_capacity(72);
-        frames.push(("eq_uff".to_owned(), base));
+        frames.push(("eq_airebo".to_owned(), base.clone()));
         for (k, p) in md300.into_iter().enumerate() {
             frames.push((format!("md300_{k:02}"), p));
         }
         for (k, p) in md600.into_iter().enumerate() {
             frames.push((format!("md600_{k:02}"), p));
         }
-        let eq_ref = frames[1].1.clone();
         for k in 0..23 {
             let scale = DVec3::new(
                 rng.uniform(0.96, 1.04),
@@ -837,7 +961,7 @@ fn run_generate(out_dir: &Path) -> Result<(), String> {
             let sig = if k < 6 { 0.0 } else { 0.012 };
             frames.push((
                 format!("slab_{k:02}"),
-                apply_strain_and_rattle(&eq_ref, scale, sxy, sxz, sig, &mut rng),
+                apply_strain_and_rattle(&base, scale, sxy, sxz, sig, &mut rng),
             ));
         }
         total_atom_frames +=
@@ -1146,6 +1270,79 @@ fn run_generate(out_dir: &Path) -> Result<(), String> {
         total_atom_frames += process_template(out_dir, "heldout_cyl_cnt", "test", &asm, frames)?;
     }
 
+    // 7. Parallel sliding (6,6) CNTs (train): teaches C-C non-bonded dispersion/sterics across parts.
+    {
+        let cnt_a = build_cnt_part(6, 6, 8.5, 0, &mut next_id, &budget)?;
+        let cnt_b = build_cnt_part(6, 6, 8.5, 1, &mut next_id, &budget)?;
+        let asm_s = assembly_from_single_part("cnt_s", cnt_a.clone());
+        let elems_s: Vec<Element> = asm_s.atoms.iter().map(|a| a.element).collect();
+        let rel_uff = relax_fire_cpu(
+            &ForceFieldTopology::from_assembly(&asm_s, &[]),
+            &asm_s.posed_positions(),
+            &FireConfig::default(),
+        )
+        .positions;
+        let cnt_eq = sample_airebo_nvt_frames(
+            out_dir,
+            "sc_10",
+            &elems_s,
+            &rel_uff,
+            NvtSampleConfig {
+                temp_k: 10.0,
+                n_frames: 2,
+                stride_steps: 10,
+                vel_seed: 1313,
+            },
+        )?;
+        let cnt_md = sample_airebo_nvt_frames(
+            out_dir,
+            "sc_300",
+            &elems_s,
+            &rel_uff,
+            NvtSampleConfig {
+                temp_k: 300.0,
+                n_frames: 20,
+                stride_steps: 35,
+                vel_seed: 1414,
+            },
+        )?;
+        let x_max = cnt_eq[0]
+            .iter()
+            .map(|p| p.x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let x_min = cnt_eq[0].iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let diam_x = x_max - x_min;
+
+        let asm = assembly_from_two_parts(
+            "sliding_cnts",
+            cnt_a,
+            cnt_b,
+            DVec3::new(diam_x + 3.2, 0.0, 0.0),
+        );
+        let mut frames = Vec::with_capacity(60);
+        for k in 0..30 {
+            let gap = rng.uniform(2.55, 5.2);
+            let dz = rng.uniform(-2.0, 2.0);
+            let shift = DVec3::new(diam_x + gap, 0.0, dz);
+            let mut pos = cnt_eq[0].clone();
+            pos.extend(cnt_eq[0].iter().map(|&p| p + shift));
+            frames.push((format!("clean_cnt_slide_{k:02}"), pos));
+        }
+        for k in 0..30 {
+            let gap = rng.uniform(2.65, 5.0);
+            let dz = rng.uniform(-2.0, 2.0);
+            let shift = DVec3::new(diam_x + gap, 0.0, dz);
+            let mut pos = cnt_md[k % cnt_md.len()].clone();
+            pos.extend(
+                cnt_md[(k * 3 + 5) % cnt_md.len()]
+                    .iter()
+                    .map(|&p| p + shift),
+            );
+            frames.push((format!("md_cnt_slide_{k:02}"), pos));
+        }
+        total_atom_frames += process_template(out_dir, "sliding_cnts", "train", &asm, frames)?;
+    }
+
     println!(
         "Done: {total_atom_frames} atomic force environments generated in {:.2} s.",
         t0.elapsed().as_secs_f64()
@@ -1304,6 +1501,203 @@ fn run_eval(data_dir: &Path, weights_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("evaluate_forces_with_delta: {e}"))?;
     println!(
         "Combined UFF+ΔNN smoke check ({} atoms): E_total = {:.3} eV, max |F| = {:.4} eV/Å",
+        elems.len(),
+        combined.energy.total_ev,
+        combined.energy.max_force_ev_a
+    );
+
+    Ok(())
+}
+
+fn run_eval_two_scale(data_dir: &Path, weights_path: &Path) -> Result<(), String> {
+    let pot = TwoScaleDeltaPotential::from_json_file(weights_path)
+        .map_err(|e| format!("load two-scale weights: {e}"))?;
+    let total_params = pot.parameter_count();
+    let intra_params = pot.intra.parameter_count();
+    let inter_pair_params = pot.inter_pair.parameter_count();
+    let inter_mb_params = pot
+        .inter_manybody
+        .as_ref()
+        .map_or(0, DeltaAceMlpPotential::parameter_count);
+    println!(
+        "Loaded {} ({total_params} params = {:.1} KB f32 | intra={} r_cut={:.2} Å, inter_pair={} r_cut={:.2} Å, inter_mb={})",
+        pot.metadata.name,
+        (total_params * 4) as f64 / 1024.0,
+        intra_params,
+        pot.intra.r_cut,
+        inter_pair_params,
+        pot.inter_pair.r_cut,
+        inter_mb_params,
+    );
+    println!();
+
+    let mut files: Vec<PathBuf> = fs::read_dir(data_dir)
+        .map_err(|e| format!("read_dir: {e}"))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+
+    println!(
+        "{:<22} {:<6} {:>12} {:>12} {:>10} {:>12} {:>12}",
+        "Template", "Split", "UFF F-RMSE", "2S-Δ F-RMSE", "Gain", "UFF ΔE-RMSE", "2S-Δ ΔE-RMSE"
+    );
+    println!("{}", "-".repeat(94));
+
+    let mut total_atoms_eval = 0usize;
+    let mut total_eval_secs = 0.0_f64;
+
+    for file in files {
+        let text =
+            fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        let ds: TemplateDataset =
+            serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", file.display()))?;
+        let elements: Vec<Element> = ds
+            .elements
+            .iter()
+            .map(|s| parse_element(s))
+            .collect::<Result<_, _>>()?;
+        let n = elements.len();
+        let part_ids = if ds.part_ids.len() == n {
+            ds.part_ids.clone()
+        } else {
+            vec![0u16; n]
+        };
+
+        let mut uff_f2 = 0.0_f64;
+        let mut nn_f2 = 0.0_f64;
+        let mut f_comp = 0usize;
+
+        let mut uff_e_diffs = Vec::with_capacity(ds.frames.len());
+        let mut nn_e_diffs = Vec::with_capacity(ds.frames.len());
+
+        let mut inter_e_se = 0.0_f64;
+        let mut inter_e_cnt = 0usize;
+
+        let mut pmf_uff = Vec::new();
+        let mut pmf_nn = Vec::new();
+        let mut pmf_airebo = Vec::new();
+
+        for fr in &ds.frames {
+            let pos: Vec<DVec3> = fr.positions.iter().map(|&p| DVec3::from_array(p)).collect();
+            let t0 = Instant::now();
+            let delta = pot
+                .evaluate(&pos, &elements, &part_ids)
+                .map_err(|e| format!("evaluate: {e}"))?;
+            total_eval_secs += t0.elapsed().as_secs_f64();
+            total_atoms_eval += n;
+
+            let pred_e = fr.uff_energy_ev + delta.total_energy_ev;
+            uff_e_diffs.push((fr.uff_energy_ev - fr.airebo_energy_ev) / (n as f64));
+            nn_e_diffs.push((pred_e - fr.airebo_energy_ev) / (n as f64));
+
+            if let Some(true_inter_de) = fr.inter_delta_energy_ev {
+                let err = delta.inter_energy_ev - true_inter_de;
+                inter_e_se += err * err;
+                inter_e_cnt += 1;
+            }
+
+            if fr.tag.starts_with("pmf_slip_") {
+                pmf_uff.push(fr.uff_energy_ev);
+                pmf_nn.push(pred_e);
+                pmf_airebo.push(fr.airebo_energy_ev);
+            }
+
+            for i in 0..n {
+                let fa = DVec3::from_array(fr.airebo_forces_ev_a[i]);
+                let fu = DVec3::from_array(fr.uff_forces_ev_a[i]);
+                let fn_tot = fu + delta.forces[i];
+                uff_f2 += (fa - fu).length_squared();
+                nn_f2 += (fa - fn_tot).length_squared();
+                f_comp += 3;
+            }
+        }
+
+        let uff_f_rmse = (uff_f2 / (f_comp as f64)).sqrt() * 1000.0;
+        let nn_f_rmse = (nn_f2 / (f_comp as f64)).sqrt() * 1000.0;
+        let gain = uff_f_rmse / nn_f_rmse.max(1e-9);
+
+        let mean_u = uff_e_diffs.iter().sum::<f64>() / (uff_e_diffs.len() as f64);
+        let mean_n = nn_e_diffs.iter().sum::<f64>() / (nn_e_diffs.len() as f64);
+        let uff_e_rmse = (uff_e_diffs
+            .iter()
+            .map(|v| (v - mean_u).powi(2))
+            .sum::<f64>()
+            / (uff_e_diffs.len() as f64))
+            .sqrt()
+            * 1000.0;
+        let nn_e_rmse = (nn_e_diffs.iter().map(|v| (v - mean_n).powi(2)).sum::<f64>()
+            / (nn_e_diffs.len() as f64))
+            .sqrt()
+            * 1000.0;
+
+        println!(
+            "{:<22} {:<6} {:>9.1} meV/Å {:>9.1} meV/Å {:>9.2}× {:>8.2} meV/at {:>8.2} meV/at",
+            ds.name, ds.split, uff_f_rmse, nn_f_rmse, gain, uff_e_rmse, nn_e_rmse
+        );
+
+        if inter_e_cnt > 0 {
+            let inter_rmse_mev = (inter_e_se / (inter_e_cnt as f64)).sqrt() * 1000.0;
+            println!("  -> Isolated inter-part ΔE_int RMSE = {inter_rmse_mev:.2} meV total");
+        }
+
+        if !pmf_airebo.is_empty() {
+            let barrier = |vals: &[f64]| -> f64 {
+                let min_v = vals.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                (max_v - min_v) * 1000.0
+            };
+            let b_uff = barrier(&pmf_uff);
+            let b_nn = barrier(&pmf_nn);
+            let b_air = barrier(&pmf_airebo);
+            // Also compute curve-shape RMSE after aligning curve means.
+            let m_u = pmf_uff.iter().sum::<f64>() / (pmf_uff.len() as f64);
+            let m_n = pmf_nn.iter().sum::<f64>() / (pmf_nn.len() as f64);
+            let m_a = pmf_airebo.iter().sum::<f64>() / (pmf_airebo.len() as f64);
+            let curve_rmse_u = (pmf_uff
+                .iter()
+                .zip(&pmf_airebo)
+                .map(|(u, a)| ((u - m_u) - (a - m_a)).powi(2))
+                .sum::<f64>()
+                / (pmf_airebo.len() as f64))
+                .sqrt()
+                * 1000.0;
+            let curve_rmse_n = (pmf_nn
+                .iter()
+                .zip(&pmf_airebo)
+                .map(|(p, a)| ((p - m_n) - (a - m_a)).powi(2))
+                .sum::<f64>()
+                / (pmf_airebo.len() as f64))
+                .sqrt()
+                * 1000.0;
+            println!(
+                "  -> PMF barrier (2.65 Å): UFF = {b_uff:.1} meV (curve RMSE {curve_rmse_u:.2}) | UFF+2SΔ = {b_nn:.1} meV (curve RMSE {curve_rmse_n:.2}) | AIREBO = {b_air:.1} meV"
+            );
+        }
+    }
+
+    let us_per_atom = (total_eval_secs * 1e6) / (total_atoms_eval as f64);
+    println!();
+    println!(
+        "Pure-Rust Two-Scale CPU throughput (single-threaded f64): {:.2} µs/atom ({:.0} atoms/ms)",
+        us_per_atom,
+        1000.0 / us_per_atom
+    );
+
+    // Smoke check integration helper.
+    let vol = VolumeExpr::aabb(DVec3::splat(-2.5), DVec3::splat(2.5));
+    let mut next_id = 1u32;
+    let atoms = build_diamond_part(&vol, 0, false, &mut next_id, &BuildBudget::default())?;
+    let asm = assembly_from_single_part("smoke", atoms);
+    let topo = ForceFieldTopology::from_assembly(&asm, &[]);
+    let elems: Vec<Element> = asm.atoms.iter().map(|a| a.element).collect();
+    let pids: Vec<u16> = asm.atoms.iter().map(|a| a.part_id).collect();
+    let combined =
+        evaluate_forces_with_two_scale_delta(&topo, &asm.posed_positions(), &elems, &pids, &pot)
+            .map_err(|e| format!("evaluate_forces_with_two_scale_delta: {e}"))?;
+    println!(
+        "Combined UFF+2SΔ smoke check ({} atoms): E_total = {:.3} eV, max |F| = {:.4} eV/Å",
         elems.len(),
         combined.energy.total_ev,
         combined.energy.max_force_ev_a

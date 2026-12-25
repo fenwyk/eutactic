@@ -96,6 +96,62 @@ pub struct DeltaEvaluation {
     pub forces: Vec<DVec3>,
 }
 
+/// Neighbor filtering scope for [`DeltaAceMlpPotential::evaluate_scoped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeighborScope {
+    /// Include all neighbors within `r_cut` regardless of part membership.
+    All,
+    /// Include only intra-part neighbors (`part_ids[j] == part_ids[i]`).
+    IntraPart,
+    /// Include only inter-part neighbors (`part_ids[j] != part_ids[i]`) and zero-anchor
+    /// per-atom energy by subtracting `MLP(0)` so isolated parts contribute identically `0.0 eV`.
+    InterPartZeroAnchored,
+}
+
+/// Smooth `$C^2$` quintic-cutoff radial pair potential evaluated strictly across distinct parts
+/// (`part_ids[i] != part_ids[j]`) to capture `meV`-scale steric/vdW interface corrugation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterPartPairPotential {
+    /// Ordered chemical species supported by this pair table (`0..S`).
+    pub species: Vec<Element>,
+    /// Smooth `$C^2$` quintic cutoff radius in Ångströms.
+    pub r_cut: f64,
+    /// Gaussian radial basis centers in Ångströms (`K` knots).
+    pub rbf_centers: Vec<f64>,
+    /// Gaussian radial basis width `σ` in Ångströms.
+    pub rbf_sigma: f64,
+    /// Linear spline weights `[P * K]` for unordered species pairs `(sa <= sb)` in lexicographic order.
+    pub weights: Vec<f64>,
+}
+
+/// Two-scale conservative Δ-potential separating stiff intra-part covalent physics from
+/// `meV`-scale inter-part steric/vdW interface corrugation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TwoScaleDeltaPotential {
+    /// Model-card provenance metadata.
+    pub metadata: DeltaPotentialMetadata,
+    /// Short-range intra-part covalent ACE-MLP (strictly `part_id[j] == part_id[i]`).
+    pub intra: DeltaAceMlpPotential,
+    /// Dedicated inter-part radial pair residual (strictly `part_id[j] != part_id[i]`).
+    pub inter_pair: InterPartPairPotential,
+    /// Optional zero-anchored inter-part many-body ACE-MLP residual (`part_id[j] != part_id[i]`).
+    #[serde(default)]
+    pub inter_manybody: Option<DeltaAceMlpPotential>,
+}
+
+/// Detailed energy & force output from [`TwoScaleDeltaPotential::evaluate`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwoScaleDeltaEvaluation {
+    /// Combined residual potential energy `ΔE_intra + ΔE_inter` in eV.
+    pub total_energy_ev: f64,
+    /// Intra-part covalent residual energy `ΔE_intra` in eV (constant under rigid part motion).
+    pub intra_energy_ev: f64,
+    /// Inter-part steric/vdW residual energy `ΔE_inter` in eV (zero when parts are separated).
+    pub inter_energy_ev: f64,
+    /// Exact conservative combined residual force `ΔF_i = -∂(ΔE)/∂r_i` in `eV / Å`.
+    pub forces: Vec<DVec3>,
+}
+
 /// Errors arising when loading, validating, or evaluating a [`DeltaAceMlpPotential`].
 #[derive(Debug, Error)]
 pub enum DeltaPotentialError {
@@ -317,11 +373,38 @@ impl DeltaAceMlpPotential {
         positions: &[DVec3],
         elements: &[Element],
     ) -> Result<DeltaEvaluation, DeltaPotentialError> {
+        self.evaluate_scoped(positions, elements, None, NeighborScope::All)
+    }
+
+    /// Evaluates residual potential energy `ΔE` and exact conservative forces `ΔF` under an
+    /// explicit intra-part or inter-part neighbor filter.
+    pub fn evaluate_scoped(
+        &self,
+        positions: &[DVec3],
+        elements: &[Element],
+        part_ids: Option<&[u16]>,
+        scope: NeighborScope,
+    ) -> Result<DeltaEvaluation, DeltaPotentialError> {
         if positions.len() != elements.len() {
             return Err(DeltaPotentialError::LengthMismatch {
                 positions: positions.len(),
                 elements: elements.len(),
             });
+        }
+        if let Some(pids) = part_ids
+            && pids.len() != positions.len()
+        {
+            return Err(DeltaPotentialError::InvalidModel(format!(
+                "part_ids length ({}) does not match positions length ({})",
+                pids.len(),
+                positions.len()
+            )));
+        }
+        if scope != NeighborScope::All && part_ids.is_none() {
+            return Err(DeltaPotentialError::InvalidModel(
+                "part_ids must be provided for IntraPart or InterPartZeroAnchored evaluation"
+                    .to_owned(),
+            ));
         }
         let n = positions.len();
         if n == 0 {
@@ -355,6 +438,47 @@ impl DeltaAceMlpPotential {
         let inv_sig0_2 = 1.0 / (self.rbf0_sigma * self.rbf0_sigma);
         let inv_sig1_2 = 1.0 / (self.rbf1_sigma * self.rbf1_sigma);
         let inv_sig2_2 = 1.0 / (self.rbf2_sigma * self.rbf2_sigma);
+
+        // Precompute `MLP_s(0)` once per species for zero-anchored inter-part evaluation.
+        let zero_anchor = scope == NeighborScope::InterPartZeroAnchored;
+        let mut e_zero_by_sp = vec![0.0_f64; s];
+        if zero_anchor {
+            let mut x0 = vec![0.0_f64; d];
+            let mut h1_0 = vec![0.0_f64; h];
+            for (s_idx, mlp) in self.species_mlps.iter().enumerate() {
+                for k in 0..d {
+                    let mean = mlp.feat_mean.get(k).copied().unwrap_or(0.0);
+                    let inv_std = mlp.feat_inv_std.get(k).copied().unwrap_or(1.0);
+                    if let Some(dst) = x0.get_mut(k) {
+                        *dst = -mean * inv_std;
+                    }
+                }
+                for r_idx in 0..h {
+                    let mut acc = mlp.b1.get(r_idx).copied().unwrap_or(0.0);
+                    let row_off = r_idx * d;
+                    for k in 0..d {
+                        acc += mlp.w1.get(row_off + k).copied().unwrap_or(0.0)
+                            * x0.get(k).copied().unwrap_or(0.0);
+                    }
+                    if let Some(dst) = h1_0.get_mut(r_idx) {
+                        *dst = acc.tanh();
+                    }
+                }
+                let mut e0 = mlp.b_out;
+                for r_idx in 0..h {
+                    let mut acc = mlp.b2.get(r_idx).copied().unwrap_or(0.0);
+                    let row_off = r_idx * h;
+                    for c_idx in 0..h {
+                        acc += mlp.w2.get(row_off + c_idx).copied().unwrap_or(0.0)
+                            * h1_0.get(c_idx).copied().unwrap_or(0.0);
+                    }
+                    e0 += mlp.w_out.get(r_idx).copied().unwrap_or(0.0) * acc.tanh();
+                }
+                if let Some(dst) = e_zero_by_sp.get_mut(s_idx) {
+                    *dst = e0;
+                }
+            }
+        }
 
         let mut hash = SpatialHash::with_capacity(r_cut, n);
         for (i, &pos) in positions.iter().enumerate() {
@@ -394,11 +518,21 @@ impl DeltaAceMlpPotential {
             let Some(mlp) = self.species_mlps.get(si) else {
                 continue;
             };
+            let part_i = part_ids.and_then(|pids| pids.get(i).copied());
 
             nbrs.clear();
             hash.for_each_in_radius(pi, r_cut, |j| {
                 if j == i {
                     return;
+                }
+                if let (Some(pids), Some(pi_id)) = (part_ids, part_i) {
+                    let pj_id = pids.get(j).copied().unwrap_or(pi_id);
+                    match scope {
+                        NeighborScope::All => {}
+                        NeighborScope::IntraPart if pj_id != pi_id => return,
+                        NeighborScope::InterPartZeroAnchored if pj_id == pi_id => return,
+                        _ => {}
+                    }
                 }
                 if let (Some(&pj), Some(&sj)) = (positions.get(j), sp_ids.get(j)) {
                     let delta = pj - pi;
@@ -408,6 +542,11 @@ impl DeltaAceMlpPotential {
                     }
                 }
             });
+
+            // Fast skip: zero-anchored inter-part atoms with no cross-part neighbors contribute 0.
+            if zero_anchor && nbrs.is_empty() {
+                continue;
+            }
 
             // Pass 1: accumulate L=0, L=1, L=2 atomic-density projections.
             a0.fill(0.0);
@@ -499,6 +638,9 @@ impl DeltaAceMlpPotential {
                 }
                 let wo = mlp.w_out.get(r_idx).copied().unwrap_or(0.0);
                 energy_i += wo * act2;
+            }
+            if zero_anchor {
+                energy_i -= e_zero_by_sp.get(si).copied().unwrap_or(0.0);
             }
             if let Some(slot) = per_atom_energy_ev.get_mut(i) {
                 *slot = energy_i;
@@ -666,6 +808,291 @@ pub fn evaluate_forces_with_delta(
 ) -> Result<ForceEvaluation, DeltaPotentialError> {
     let mut base = evaluate_forces(topo, positions);
     let corr = delta.evaluate(positions, elements)?;
+
+    let mut max_f = 0.0_f64;
+    let mut sum_f2 = 0.0_f64;
+    let mut mobile = 0usize;
+
+    for i in 0..base.forces.len() {
+        let is_frozen = topo.frozen.get(i).copied().unwrap_or(false);
+        if let (Some(f_base), Some(&f_delta)) = (base.forces.get_mut(i), corr.forces.get(i)) {
+            if is_frozen {
+                *f_base = DVec3::ZERO;
+            } else {
+                *f_base += f_delta;
+                let mag2 = f_base.length_squared();
+                let mag = mag2.sqrt();
+                max_f = max_f.max(mag);
+                sum_f2 += mag2;
+                mobile += 1;
+            }
+            if let Some(f_mag) = base.per_atom_force_mag.get_mut(i) {
+                *f_mag = f_base.length() as f32;
+            }
+        }
+    }
+
+    let rms_f = if mobile > 0 {
+        (sum_f2 / mobile as f64).sqrt()
+    } else {
+        0.0
+    };
+    base.energy = EnergyBreakdown {
+        total_ev: base.energy.total_ev + corr.total_energy_ev,
+        bond_ev: base.energy.bond_ev,
+        angle_ev: base.energy.angle_ev,
+        vdw_ev: base.energy.vdw_ev,
+        max_force_ev_a: max_f,
+        rms_force_ev_a: rms_f,
+    };
+    Ok(base)
+}
+
+impl InterPartPairPotential {
+    /// Number of unordered species pairs `S * (S + 1) / 2`.
+    #[must_use]
+    pub fn pair_count(&self) -> usize {
+        let s = self.species.len();
+        s * (s + 1) / 2
+    }
+
+    /// Total scalar parameter count (`P * K`).
+    #[must_use]
+    pub fn parameter_count(&self) -> usize {
+        self.weights.len()
+    }
+
+    /// Validates shapes, cutoffs, and basis parameters.
+    pub fn validate(&self) -> Result<(), DeltaPotentialError> {
+        if self.species.is_empty() {
+            return Err(DeltaPotentialError::InvalidModel(
+                "inter_pair species must not be empty".to_owned(),
+            ));
+        }
+        if !self.r_cut.is_finite() || self.r_cut <= 0.0 {
+            return Err(DeltaPotentialError::InvalidModel(
+                "inter_pair r_cut must be positive and finite".to_owned(),
+            ));
+        }
+        if !self.rbf_sigma.is_finite() || self.rbf_sigma <= 0.0 {
+            return Err(DeltaPotentialError::InvalidModel(
+                "inter_pair rbf_sigma must be positive".to_owned(),
+            ));
+        }
+        let expected = self.pair_count() * self.rbf_centers.len();
+        if self.weights.len() != expected {
+            return Err(DeltaPotentialError::InvalidModel(format!(
+                "inter_pair weights length ({}) != P*K ({expected})",
+                self.weights.len()
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn pair_index(&self, sa: usize, sb: usize) -> usize {
+        let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };
+        let s = self.species.len();
+        lo * s - (lo * (lo.saturating_sub(1))) / 2 + (hi - lo)
+    }
+
+    /// Evaluates exact inter-part pair residual energy & conservative forces across `part_ids[i] != part_ids[j]`.
+    pub fn evaluate(
+        &self,
+        positions: &[DVec3],
+        elements: &[Element],
+        part_ids: &[u16],
+    ) -> Result<(f64, Vec<DVec3>), DeltaPotentialError> {
+        let n = positions.len();
+        if elements.len() != n {
+            return Err(DeltaPotentialError::LengthMismatch {
+                positions: n,
+                elements: elements.len(),
+            });
+        }
+        if part_ids.len() != n {
+            return Err(DeltaPotentialError::InvalidModel(format!(
+                "part_ids length ({}) != positions length ({n})",
+                part_ids.len()
+            )));
+        }
+        if n == 0 || self.rbf_centers.is_empty() {
+            return Ok((0.0, vec![DVec3::ZERO; n]));
+        }
+
+        let mut sp_ids = Vec::with_capacity(n);
+        for &el in elements {
+            let Some(idx) = self.species.iter().position(|&s| s == el) else {
+                return Err(DeltaPotentialError::UnsupportedElement(el.symbol()));
+            };
+            sp_ids.push(idx);
+        }
+
+        let r_cut = self.r_cut;
+        let r_cut2 = r_cut * r_cut;
+        let k = self.rbf_centers.len();
+        let inv_sig2 = 1.0 / (self.rbf_sigma * self.rbf_sigma);
+
+        let mut hash = SpatialHash::with_capacity(r_cut, n);
+        for (i, &pos) in positions.iter().enumerate() {
+            hash.insert(i, pos);
+        }
+
+        let mut total_e = 0.0_f64;
+        let mut forces = vec![DVec3::ZERO; n];
+
+        for i in 0..n {
+            let Some(&pi) = positions.get(i) else {
+                continue;
+            };
+            let Some(&si) = sp_ids.get(i) else {
+                continue;
+            };
+            let Some(&part_i) = part_ids.get(i) else {
+                continue;
+            };
+
+            hash.for_each_in_radius(pi, r_cut, |j| {
+                if j <= i {
+                    return;
+                }
+                let part_j = part_ids.get(j).copied().unwrap_or(part_i);
+                if part_j == part_i {
+                    return;
+                }
+                let (Some(&pj), Some(&sj)) = (positions.get(j), sp_ids.get(j)) else {
+                    return;
+                };
+                let delta = pj - pi;
+                let r2 = delta.length_squared();
+                if r2 <= 1e-16 || r2 >= r_cut2 {
+                    return;
+                }
+                let r = r2.sqrt();
+                let u = delta / r;
+                let (fc, dfc_dr) = quintic_cutoff(r, r_cut);
+                let p_off = self.pair_index(si, sj) * k;
+
+                let mut e_pair = 0.0_f64;
+                let mut de_dr = 0.0_f64;
+                for (b, &mu) in self.rbf_centers.iter().enumerate() {
+                    let w = self.weights.get(p_off + b).copied().unwrap_or(0.0);
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let (val, dval_dr) = gaussian_rbf(r, mu, inv_sig2, fc, dfc_dr);
+                    e_pair += w * val;
+                    de_dr += w * dval_dr;
+                }
+
+                total_e += e_pair;
+                let f_on_j = -u * de_dr;
+                if let Some(fj) = forces.get_mut(j) {
+                    *fj += f_on_j;
+                }
+                if let Some(fi) = forces.get_mut(i) {
+                    *fi -= f_on_j;
+                }
+            });
+        }
+
+        Ok((total_e, forces))
+    }
+}
+
+impl TwoScaleDeltaPotential {
+    /// Loads and validates a serialized [`TwoScaleDeltaPotential`] JSON file.
+    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, DeltaPotentialError> {
+        let text = std::fs::read_to_string(path)?;
+        Self::from_json_str(&text)
+    }
+
+    /// Parses and validates a serialized [`TwoScaleDeltaPotential`] from a JSON string.
+    pub fn from_json_str(json: &str) -> Result<Self, DeltaPotentialError> {
+        let pot: Self = serde_json::from_str(json)?;
+        pot.validate()?;
+        Ok(pot)
+    }
+
+    /// Validates all sub-models and schema invariants.
+    pub fn validate(&self) -> Result<(), DeltaPotentialError> {
+        if self.metadata.schema_version != DELTA_POTENTIAL_SCHEMA_VERSION {
+            return Err(DeltaPotentialError::InvalidModel(format!(
+                "unsupported schema_version {} (expected {})",
+                self.metadata.schema_version, DELTA_POTENTIAL_SCHEMA_VERSION
+            )));
+        }
+        self.intra.validate()?;
+        self.inter_pair.validate()?;
+        if let Some(mb) = &self.inter_manybody {
+            mb.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Total scalar parameter count across intra-part and inter-part models.
+    #[must_use]
+    pub fn parameter_count(&self) -> usize {
+        self.intra.parameter_count()
+            + self.inter_pair.parameter_count()
+            + self
+                .inter_manybody
+                .as_ref()
+                .map_or(0, DeltaAceMlpPotential::parameter_count)
+    }
+
+    /// Evaluates both intra-part covalent and inter-part steric/vdW residuals conservatively.
+    pub fn evaluate(
+        &self,
+        positions: &[DVec3],
+        elements: &[Element],
+        part_ids: &[u16],
+    ) -> Result<TwoScaleDeltaEvaluation, DeltaPotentialError> {
+        let intra_eval = self.intra.evaluate_scoped(
+            positions,
+            elements,
+            Some(part_ids),
+            NeighborScope::IntraPart,
+        )?;
+        let (inter_pair_e, mut forces) = self.inter_pair.evaluate(positions, elements, part_ids)?;
+
+        for (dst, &f_intra) in forces.iter_mut().zip(&intra_eval.forces) {
+            *dst += f_intra;
+        }
+
+        let mut inter_e = inter_pair_e;
+        if let Some(mb) = &self.inter_manybody {
+            let mb_eval = mb.evaluate_scoped(
+                positions,
+                elements,
+                Some(part_ids),
+                NeighborScope::InterPartZeroAnchored,
+            )?;
+            inter_e += mb_eval.total_energy_ev;
+            for (dst, &f_mb) in forces.iter_mut().zip(&mb_eval.forces) {
+                *dst += f_mb;
+            }
+        }
+
+        Ok(TwoScaleDeltaEvaluation {
+            total_energy_ev: intra_eval.total_energy_ev + inter_e,
+            intra_energy_ev: intra_eval.total_energy_ev,
+            inter_energy_ev: inter_e,
+            forces,
+        })
+    }
+}
+
+/// Evaluates `eutactic`'s UFF baseline plus a conservative [`TwoScaleDeltaPotential`] residual.
+pub fn evaluate_forces_with_two_scale_delta(
+    topo: &ForceFieldTopology,
+    positions: &[DVec3],
+    elements: &[Element],
+    part_ids: &[u16],
+    delta: &TwoScaleDeltaPotential,
+) -> Result<ForceEvaluation, DeltaPotentialError> {
+    let mut base = evaluate_forces(topo, positions);
+    let corr = delta.evaluate(positions, elements, part_ids)?;
 
     let mut max_f = 0.0_f64;
     let mut sum_f2 = 0.0_f64;
@@ -893,5 +1320,138 @@ mod tests {
         let e0 = pot.evaluate(&pos, &elems).expect("e0");
         let e1 = loaded.evaluate(&pos, &elems).expect("e1");
         assert!((e0.total_energy_ev - e1.total_energy_ev).abs() < 1e-12);
+    }
+
+    #[test]
+    fn two_scale_potential_matches_finite_differences_and_isolates_rigid_slip() {
+        let intra = make_random_ch_potential(0x1111_2222_3333_4444);
+        let inter_mb = make_random_ch_potential(0x5555_6666_7777_8888);
+        let inter_pair = InterPartPairPotential {
+            species: vec![Element::C, Element::H],
+            r_cut: 6.0,
+            rbf_centers: vec![2.0, 2.8, 3.6, 4.4, 5.2],
+            rbf_sigma: 0.6,
+            weights: vec![
+                0.08, -0.03, 0.02, -0.01, 0.005, // CC
+                0.06, -0.025, 0.015, -0.008, 0.003, // CH
+                0.04, -0.015, 0.01, -0.005, 0.002, // HH
+            ],
+        };
+        let two_scale = TwoScaleDeltaPotential {
+            metadata: DeltaPotentialMetadata {
+                schema_version: DELTA_POTENTIAL_SCHEMA_VERSION,
+                name: "test-two-scale".to_owned(),
+                license: "MIT OR Apache-2.0".to_owned(),
+                teacher: "synthetic".to_owned(),
+                notes: "two-scale finite-diff & slip isolation test".to_owned(),
+            },
+            intra,
+            inter_pair,
+            inter_manybody: Some(inter_mb),
+        };
+        two_scale.validate().expect("two-scale validates");
+
+        // Two small molecules separated by ~2.5 Å with distinct part_ids (0 and 1).
+        let (part0, elems0) = sample_hydrocarbon_cluster();
+        let mut pos = part0.clone();
+        let mut elems = elems0.clone();
+        let mut part_ids = vec![0u16; part0.len()];
+        let shift = DVec3::new(0.4, -0.3, 4.3);
+        for (&p, &el) in part0.iter().zip(&elems0) {
+            pos.push(p + shift);
+            elems.push(el);
+            part_ids.push(1);
+        }
+
+        let eval = two_scale.evaluate(&pos, &elems, &part_ids).expect("eval");
+
+        // 1. Exact Newton's 3rd law and torque cancellation.
+        let net_f: DVec3 = eval.forces.iter().copied().sum();
+        let net_t: DVec3 = pos
+            .iter()
+            .zip(&eval.forces)
+            .map(|(&r, &f)| r.cross(f))
+            .sum();
+        assert!(net_f.length() < 1e-12, "net force = {net_f:?}");
+        assert!(net_t.length() < 1e-12, "net torque = {net_t:?}");
+
+        // 2. Central finite-difference check across atoms from both parts.
+        let eps = 1e-6_f64;
+        let mut max_err = 0.0_f64;
+        for i in [0usize, 4, 10, 14] {
+            for axis in 0..3 {
+                let orig = pos[i];
+                let mut plus = orig;
+                let mut minus = orig;
+                match axis {
+                    0 => {
+                        plus.x += eps;
+                        minus.x -= eps;
+                    }
+                    1 => {
+                        plus.y += eps;
+                        minus.y -= eps;
+                    }
+                    _ => {
+                        plus.z += eps;
+                        minus.z -= eps;
+                    }
+                }
+                pos[i] = plus;
+                let e_plus = two_scale
+                    .evaluate(&pos, &elems, &part_ids)
+                    .expect("plus")
+                    .total_energy_ev;
+                pos[i] = minus;
+                let e_minus = two_scale
+                    .evaluate(&pos, &elems, &part_ids)
+                    .expect("minus")
+                    .total_energy_ev;
+                pos[i] = orig;
+
+                let fd_f = -(e_plus - e_minus) / (2.0 * eps);
+                let ana_f = match axis {
+                    0 => eval.forces[i].x,
+                    1 => eval.forces[i].y,
+                    _ => eval.forces[i].z,
+                };
+                max_err = max_err.max((ana_f - fd_f).abs());
+            }
+        }
+        assert!(
+            max_err < 1e-7,
+            "two-scale analytical vs FD mismatch: {max_err:.3e} eV/Å"
+        );
+
+        // 3. Rigid slip invariance: moving part 1 rigidly leaves `intra_energy_ev` IDENTICALLY constant!
+        let mut pos_slid = pos.clone();
+        for (i, p) in pos_slid.iter_mut().enumerate() {
+            if part_ids[i] == 1 {
+                *p += DVec3::new(1.2, 0.5, 0.0);
+            }
+        }
+        let eval_slid = two_scale
+            .evaluate(&pos_slid, &elems, &part_ids)
+            .expect("slid");
+        assert!(
+            (eval.intra_energy_ev - eval_slid.intra_energy_ev).abs() < 1e-13,
+            "intra energy leaked across rigid slip!"
+        );
+
+        // 4. Far separation (> r_cut_inter): inter_energy_ev vanishes identically to 0.0!
+        let mut pos_far = pos.clone();
+        for (i, p) in pos_far.iter_mut().enumerate() {
+            if part_ids[i] == 1 {
+                *p += DVec3::new(0.0, 0.0, 50.0);
+            }
+        }
+        let eval_far = two_scale
+            .evaluate(&pos_far, &elems, &part_ids)
+            .expect("far");
+        assert!(
+            eval_far.inter_energy_ev.abs() < 1e-14,
+            "inter energy did not vanish at far separation: {}",
+            eval_far.inter_energy_ev
+        );
     }
 }

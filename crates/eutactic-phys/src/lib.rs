@@ -16,7 +16,9 @@ pub mod trajectory;
 
 pub use delta_mlp::{
     DELTA_POTENTIAL_SCHEMA_VERSION, DeltaAceMlpPotential, DeltaEvaluation, DeltaPotentialError,
-    DeltaPotentialMetadata, SpeciesMlp, evaluate_forces_with_delta,
+    DeltaPotentialMetadata, InterPartPairPotential, NeighborScope, SpeciesMlp,
+    TwoScaleDeltaEvaluation, TwoScaleDeltaPotential, evaluate_forces_with_delta,
+    evaluate_forces_with_two_scale_delta,
 };
 
 pub use extxyz::export_extxyz;
