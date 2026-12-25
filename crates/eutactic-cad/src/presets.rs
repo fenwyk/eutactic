@@ -9,6 +9,7 @@ use eutactic_core::{
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
+use crate::heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
 use crate::standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
     build_flexure_hinge, build_involute_gear_pair, build_pdk0_interlock, build_pdk1_rotary,
@@ -20,6 +21,8 @@ use crate::stewart_platform::{StewartPlatformParams, build_stewart_platform};
 pub enum PresetKind {
     /// M1 Hero assembly: H-passivated cubic-diamond housing + concentric CNT shaft (~10k atoms).
     SleeveBearing,
+    /// M4.5 Heteroatomic strained-shell bearing (`C, Si, O, S, N, F, H` striped housing & sulfur race).
+    HeteroatomicBearing,
     /// Concentric double-walled CNT linear actuator with prismatic stroke mate.
     TelescopingStrut,
     /// M4 Showcase: 6-DOF Diamondoid/CNT Stewart Platform (Hexapod) mechanical arm.
@@ -40,7 +43,8 @@ pub enum PresetKind {
 
 impl PresetKind {
     /// Ordered list of all built-in presets.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
+        Self::HeteroatomicBearing,
         Self::SleeveBearing,
         Self::TelescopingStrut,
         Self::StewartArm,
@@ -56,6 +60,7 @@ impl PresetKind {
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::HeteroatomicBearing => "Heteroatomic Bearing",
             Self::SleeveBearing => "Diamondoid Sleeve Bearing",
             Self::TelescopingStrut => "Telescoping Nanotube Strut",
             Self::StewartArm => "6-DOF Mechanical Arm (Hexapod)",
@@ -72,6 +77,7 @@ impl PresetKind {
     #[must_use]
     pub const fn cli_slug(self) -> &'static str {
         match self {
+            Self::HeteroatomicBearing => "heteroatomic-bearing",
             Self::SleeveBearing => "sleeve-bearing",
             Self::TelescopingStrut => "telescoping-strut",
             Self::StewartArm => "stewart-arm",
@@ -88,6 +94,7 @@ impl PresetKind {
     #[must_use]
     pub fn from_cli_slug(slug: &str) -> Option<Self> {
         match slug {
+            "heteroatomic-bearing" => Some(Self::HeteroatomicBearing),
             "sleeve-bearing" => Some(Self::SleeveBearing),
             "telescoping-strut" => Some(Self::TelescopingStrut),
             "stewart-arm" => Some(Self::StewartArm),
@@ -192,6 +199,8 @@ impl Default for ConcaveChannelParams {
 /// Tagged parameter bundle for any built-in preset.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PresetParams {
+    /// Heteroatomic strained-shell bearing (`C/Si/O/S/N/F/H`).
+    HeteroatomicBearing(HeteroatomicBearingParams),
     /// Diamondoid/CNT sleeve bearing.
     SleeveBearing(SleeveBearingParams),
     /// Double-walled CNT telescoping strut.
@@ -217,6 +226,9 @@ impl PresetParams {
     #[must_use]
     pub fn default_for(kind: PresetKind) -> Self {
         match kind {
+            PresetKind::HeteroatomicBearing => {
+                Self::HeteroatomicBearing(HeteroatomicBearingParams::default())
+            }
             PresetKind::SleeveBearing => Self::SleeveBearing(SleeveBearingParams::default()),
             PresetKind::TelescopingStrut => {
                 Self::TelescopingStrut(TelescopingStrutParams::default())
@@ -235,6 +247,7 @@ impl PresetParams {
     #[must_use]
     pub const fn kind(&self) -> PresetKind {
         match self {
+            Self::HeteroatomicBearing(_) => PresetKind::HeteroatomicBearing,
             Self::SleeveBearing(_) => PresetKind::SleeveBearing,
             Self::TelescopingStrut(_) => PresetKind::TelescopingStrut,
             Self::StewartArm(_) => PresetKind::StewartArm,
@@ -266,6 +279,7 @@ pub fn build_preset(
     budget: &BuildBudget,
 ) -> Result<BuildOutput, MaterializeError> {
     match *params {
+        PresetParams::HeteroatomicBearing(p) => build_heteroatomic_bearing(p, budget),
         PresetParams::SleeveBearing(p) => build_sleeve_bearing(p, budget),
         PresetParams::TelescopingStrut(p) => build_telescoping_strut(p, budget),
         PresetParams::StewartArm(p) => build_stewart_platform(p, budget),

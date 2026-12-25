@@ -24,10 +24,11 @@ use crate::drc_panel::build_drc_drawer;
 use crate::export_dialog::build_export_modal;
 use crate::icons;
 use crate::inspector::build_inspector_pane;
-use crate::renderer::ViewportLens;
+use crate::renderer::{RenderStyle, ViewportLens};
 use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi, format_count};
 
 const PRESET_LABELS: &[&str] = &[
+    PresetKind::HeteroatomicBearing.display_name(),
     PresetKind::SleeveBearing.display_name(),
     PresetKind::TelescopingStrut.display_name(),
     PresetKind::StewartArm.display_name(),
@@ -37,6 +38,12 @@ const PRESET_LABELS: &[&str] = &[
     PresetKind::InvoluteGear.display_name(),
     PresetKind::ConcaveChannel.display_name(),
     PresetKind::MillionAtomBenchmark.display_name(),
+];
+
+const STYLE_LABELS: &[&str] = &[
+    RenderStyle::SpaceFilling.display_name(),
+    RenderStyle::BallAndStick.display_name(),
+    RenderStyle::CovalentLattice.display_name(),
 ];
 
 const LENS_LABELS: &[&str] = &[
@@ -250,6 +257,13 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }))
             .build();
 
+        let style_picker = select_with_state(STYLE_LABELS, &ui.style_select)
+            .in_toolbar()
+            .on_change(clone!([state, ui], move |idx, _| {
+                ui.select_render_style(idx, &state);
+            }))
+            .build();
+
         let lens_picker = select_with_state(LENS_LABELS, &ui.lens_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
@@ -347,6 +361,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ToolbarItem::custom(label("eutactic").subheading().build()),
             ToolbarItem::Separator,
             ToolbarItem::custom(preset_picker),
+            ToolbarItem::custom(style_picker),
             ToolbarItem::custom(lens_picker),
             ToolbarItem::Separator,
             ToolbarItem::custom(fit_btn),

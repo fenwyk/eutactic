@@ -22,6 +22,7 @@ const POTENTIAL_OPTIONS: &[&str] = &[
     LammpsPotential::Airebo.display_name(),
     LammpsPotential::AireboMorse.display_name(),
     LammpsPotential::Tersoff.display_name(),
+    LammpsPotential::BondedMolecular.display_name(),
 ];
 
 /// Builds the Export to LAMMPS modal overlay when `ui.export_open` is `true`.

@@ -1,9 +1,11 @@
 //! Code-first parametric nanomechanical assembly builders and standard parts for `eutactic`.
 
+pub mod heteroatomic;
 pub mod presets;
 pub mod standard_parts;
 pub mod stewart_platform;
 
+pub use heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
 pub use presets::{
     BuildOutput, ConcaveChannelParams, PresetKind, PresetParams, SleeveBearingParams,
     TelescopingStrutParams, build_preset,

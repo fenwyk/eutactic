@@ -87,6 +87,107 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         // Section 1: Parametric Dimensions & Surface Chemistry
         sections.push(section_heading("PARAMETERS"));
         match params {
+            PresetParams::HeteroatomicBearing(_) => {
+                sections.push(param_number_row(
+                    "Outer radius (Å)",
+                    "hetero-outer-r",
+                    &ui.num_outer_r,
+                    19.0,
+                    28.0,
+                    0.5,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
+                            p.outer_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Bore radius (Å)",
+                    "hetero-bore-r",
+                    &ui.num_bore_r,
+                    12.5,
+                    17.5,
+                    0.3,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
+                            p.bore_radius_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(param_number_row(
+                    "Housing length (Å)",
+                    "hetero-len",
+                    &ui.num_length,
+                    24.0,
+                    48.0,
+                    2.0,
+                    clone!([state, ui], move |v| {
+                        let mut st = state.borrow_mut();
+                        if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
+                            p.housing_length_angstrom = f64::from(v);
+                            st.request_rebuild(false);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }),
+                ));
+                sections.push(
+                    hstack([
+                        label("Oxygen exterior stripes")
+                            .caption()
+                            .secondary()
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        toggle(&ui.o_stripes_toggle, "")
+                            .on_change(clone!([state, ui], move |enabled| {
+                                let mut st = state.borrow_mut();
+                                if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
+                                    p.oxygen_stripes = enabled;
+                                    st.request_rebuild(false);
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build(),
+                    ])
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                );
+                sections.push(
+                    hstack([
+                        label("Silicon tension bands")
+                            .caption()
+                            .secondary()
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        toggle(&ui.si_shell_toggle, "")
+                            .on_change(clone!([state, ui], move |enabled| {
+                                let mut st = state.borrow_mut();
+                                if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
+                                    p.silicon_shell = enabled;
+                                    st.request_rebuild(false);
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build(),
+                    ])
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                );
+            }
             PresetParams::SleeveBearing(_) => {
                 sections.push(param_number_row(
                     "Outer radius (Å)",
@@ -805,7 +906,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             &ui.slice_x,
             clone!([state, ui], move |v| {
                 state.borrow_mut().view.slice_x = v;
-                ui.bump_hud();
+                ui.bump_scene();
             }),
         ));
         sections.push(slice_row(
@@ -813,7 +914,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             &ui.slice_y,
             clone!([state, ui], move |v| {
                 state.borrow_mut().view.slice_y = v;
-                ui.bump_hud();
+                ui.bump_scene();
             }),
         ));
         sections.push(slice_row(
@@ -821,9 +922,50 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             &ui.slice_z,
             clone!([state, ui], move |v| {
                 state.borrow_mut().view.slice_z = v;
-                ui.bump_hud();
+                ui.bump_scene();
             }),
         ));
+        sections.push(
+            hstack([
+                label("Slice housing only")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                toggle(&ui.cut_housing_toggle, "")
+                    .on_change(clone!([state, ui], move |enabled| {
+                        state.borrow_mut().view.cut_housing_only = enabled;
+                        ui.bump_scene();
+                    }))
+                    .build(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+        sections.push(
+            hstack([
+                label("Hide surface hydrogens")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                toggle(&ui.hide_h_toggle, "")
+                    .on_change(clone!([state, ui], move |enabled| {
+                        let mut st = state.borrow_mut();
+                        st.view.hide_hydrogens = enabled;
+                        st.gpu_dirty = true;
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
 
         // Section 4: Force-Field Energetics Summary
         sections.push(divider().build());
@@ -987,7 +1129,7 @@ fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View 
                     PresetParams::FlexureHinge(ref mut p) => p.passivant = species,
                     PresetParams::InvoluteGear(ref mut p) => p.passivant = species,
                     PresetParams::ConcaveChannel(ref mut p) => p.passivant = species,
-                    PresetParams::MillionAtomBenchmark => {}
+                    PresetParams::HeteroatomicBearing(_) | PresetParams::MillionAtomBenchmark => {}
                 }
                 st.request_rebuild(false);
                 drop(st);

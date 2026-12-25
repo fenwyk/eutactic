@@ -13,7 +13,7 @@ use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{NumberInputState, SelectState, ToastHost};
 use web_time::Instant;
 
-use crate::renderer::{AtomicRenderer, ViewportLens, ViewportSettings};
+use crate::renderer::{AtomicRenderer, RenderStyle, ViewportLens, ViewportSettings};
 use crate::worker::{BuildWorker, WorkerPayload};
 
 /// Display unit for lengths in inspector and status bar.
@@ -48,7 +48,7 @@ impl LengthUnit {
 /// Snapshot stored on Export dialog open so Cancel / Escape cleanly reverts previewed edits.
 #[derive(Debug, Clone, Copy)]
 pub struct ExportDraft {
-    /// Selected potential index (`0` = AIREBO, `1` = AIREBO-M, `2` = Tersoff).
+    /// Selected potential index (`0` = AIREBO, `1` = AIREBO-M, `2` = Tersoff, `3` = Bonded Molecular).
     pub potential_idx: usize,
     /// Equilibration temperature in Kelvin.
     pub temperature_k: f32,
@@ -59,7 +59,7 @@ pub struct ExportDraft {
 impl Default for ExportDraft {
     fn default() -> Self {
         Self {
-            potential_idx: 0,
+            potential_idx: 3,
             temperature_k: 300.0,
             steps: 2_000.0,
         }
@@ -73,6 +73,7 @@ impl ExportDraft {
         let potential = match self.potential_idx {
             1 => LammpsPotential::AireboMorse,
             2 => LammpsPotential::Tersoff,
+            3 => LammpsPotential::BondedMolecular,
             _ => LammpsPotential::Airebo,
         };
         let steps = (self.steps.max(0.0).round()) as usize;
@@ -153,10 +154,10 @@ pub struct WorkbenchState {
 }
 
 impl WorkbenchState {
-    /// Boots immediately into the DRC-clean M1 Reference Sleeve Bearing (~10k atoms).
+    /// Boots immediately into the DRC-clean Heteroatomic Strained-Shell Bearing (`C, Si, O, S, N, F, H`).
     #[must_use]
     pub fn new_default() -> Self {
-        let params = PresetParams::default_for(PresetKind::SleeveBearing);
+        let params = PresetParams::default_for(PresetKind::HeteroatomicBearing);
         let start = Instant::now();
         let initial =
             build_preset(&params, &BuildBudget::default()).unwrap_or_else(|_| BuildOutput {
@@ -430,6 +431,8 @@ pub struct WorkbenchUi {
     pub hud_rev: Signal<u64>,
     /// Toolbar preset dropdown state.
     pub preset_select: SelectState,
+    /// Toolbar molecular representation style dropdown state (`Space-Filling`, `Ball & Stick`, `Covalent Lattice`).
+    pub style_select: SelectState,
     /// Toolbar visualization lens dropdown state.
     pub lens_select: SelectState,
     /// Export modal potential dropdown state.
@@ -448,6 +451,10 @@ pub struct WorkbenchUi {
     pub slice_y: Signal<f32>,
     /// Cutaway Z normalized slider (`0.05..=1.0`).
     pub slice_z: Signal<f32>,
+    /// Cutaway mode toggle: when `true`, slices only frozen housing parts while keeping moving internals intact.
+    pub cut_housing_toggle: Signal<bool>,
+    /// Toggle to hide terminal surface Hydrogen passivants for uncluttered crystallographic inspection.
+    pub hide_h_toggle: Signal<bool>,
     /// Active kinematic mate scalar slider value.
     pub mate_val: Signal<f32>,
     /// Active trajectory playback frame slider value.
@@ -474,6 +481,10 @@ pub struct WorkbenchUi {
     pub num_pose_rz: NumberInputState,
     /// Surface reconstruction toggle signal.
     pub recon_toggle: Signal<bool>,
+    /// Heteroatomic bearing Oxygen exterior stripes toggle.
+    pub o_stripes_toggle: Signal<bool>,
+    /// Heteroatomic bearing Silicon outer tension bands toggle.
+    pub si_shell_toggle: Signal<bool>,
     /// Passivation species selector (`0` = Hydrogen, `1` = Fluorine, `2` = Bare active site).
     pub passivant_select: SelectState,
     /// Toast notification host.
@@ -481,10 +492,10 @@ pub struct WorkbenchUi {
 }
 
 impl WorkbenchUi {
-    /// Initializes all UI signals synchronized with the default Sleeve Bearing preset.
+    /// Initializes all UI signals synchronized with the default Heteroatomic Bearing preset.
     #[must_use]
     pub fn new() -> Self {
-        let bearing = eutactic_cad::SleeveBearingParams::default();
+        let hetero = eutactic_cad::HeteroatomicBearingParams::default();
         let draft = ExportDraft::default();
         Self {
             dark_mode: Signal::new(true),
@@ -494,6 +505,7 @@ impl WorkbenchUi {
             scene_rev: Signal::new(0),
             hud_rev: Signal::new(0),
             preset_select: SelectState::new(Some(0)),
+            style_select: SelectState::new(Some(0)),
             lens_select: SelectState::new(Some(0)),
             export_pot_select: SelectState::new(Some(draft.potential_idx)),
             export_temp_input: NumberInputState::new(draft.temperature_k),
@@ -503,19 +515,23 @@ impl WorkbenchUi {
             slice_x: Signal::new(1.0),
             slice_y: Signal::new(1.0),
             slice_z: Signal::new(1.0),
+            cut_housing_toggle: Signal::new(false),
+            hide_h_toggle: Signal::new(false),
             mate_val: Signal::new(0.0),
             traj_frame_sig: Signal::new(0.0),
-            num_outer_r: NumberInputState::new(bearing.outer_radius_angstrom as f32),
-            num_bore_r: NumberInputState::new(bearing.bore_radius_angstrom as f32),
-            num_length: NumberInputState::new(bearing.housing_length_angstrom as f32),
-            num_cnt_n: NumberInputState::new(bearing.shaft_cnt_n as f32),
+            num_outer_r: NumberInputState::new(hetero.outer_radius_angstrom as f32),
+            num_bore_r: NumberInputState::new(hetero.bore_radius_angstrom as f32),
+            num_length: NumberInputState::new(hetero.housing_length_angstrom as f32),
+            num_cnt_n: NumberInputState::new(10.0),
             num_pose_tx: NumberInputState::new(0.0),
             num_pose_ty: NumberInputState::new(0.0),
             num_pose_tz: NumberInputState::new(0.0),
             num_pose_rx: NumberInputState::new(0.0),
             num_pose_ry: NumberInputState::new(0.0),
             num_pose_rz: NumberInputState::new(0.0),
-            recon_toggle: Signal::new(bearing.reconstruct_100_dimers),
+            recon_toggle: Signal::new(true),
+            o_stripes_toggle: Signal::new(hetero.oxygen_stripes),
+            si_shell_toggle: Signal::new(hetero.silicon_shell),
             passivant_select: SelectState::new(Some(0)),
             toasts: ToastHost::new(),
         }
@@ -550,6 +566,13 @@ impl WorkbenchUi {
     /// Synchronizes inspector numeric inputs with the active preset parameters.
     pub fn sync_inspector_from_params(&self, params: PresetParams) {
         match params {
+            PresetParams::HeteroatomicBearing(p) => {
+                self.num_outer_r.sync(p.outer_radius_angstrom as f32);
+                self.num_bore_r.sync(p.bore_radius_angstrom as f32);
+                self.num_length.sync(p.housing_length_angstrom as f32);
+                self.o_stripes_toggle.set(p.oxygen_stripes);
+                self.si_shell_toggle.set(p.silicon_shell);
+            }
             PresetParams::SleeveBearing(p) => {
                 self.num_outer_r.sync(p.outer_radius_angstrom as f32);
                 self.num_bore_r.sync(p.bore_radius_angstrom as f32);
@@ -629,12 +652,23 @@ impl WorkbenchUi {
 
     /// Opens the Export to LAMMPS modal, capturing a snapshot for Cancel/Escape revert.
     pub fn open_export_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let has_heteroatoms = state.borrow().assembly.atoms.iter().any(|a| {
+            !matches!(
+                a.element,
+                eutactic_core::Element::C | eutactic_core::Element::H
+            )
+        });
+        let mut pot_idx = self
+            .export_pot_select
+            .selected_signal()
+            .get_untracked()
+            .unwrap_or(0);
+        if has_heteroatoms && pot_idx != 3 {
+            pot_idx = 3;
+            self.export_pot_select.selected_signal().set(Some(3));
+        }
         let draft = ExportDraft {
-            potential_idx: self
-                .export_pot_select
-                .selected_signal()
-                .get_untracked()
-                .unwrap_or(0),
+            potential_idx: pot_idx,
             temperature_k: self.export_temp_input.get_untracked(),
             steps: self.export_steps_input.get_untracked(),
         };
@@ -670,6 +704,15 @@ impl WorkbenchUi {
     pub fn select_lens(&self, idx: usize, state: &Rc<RefCell<WorkbenchState>>) {
         let mut st = state.borrow_mut();
         st.view.lens = ViewportLens::from_index(idx);
+        st.gpu_dirty = true;
+        drop(st);
+        self.bump_scene();
+    }
+
+    /// Applies the selected molecular representation style index.
+    pub fn select_render_style(&self, idx: usize, state: &Rc<RefCell<WorkbenchState>>) {
+        let mut st = state.borrow_mut();
+        st.view.render_style = RenderStyle::from_index(idx);
         st.gpu_dirty = true;
         drop(st);
         self.bump_scene();

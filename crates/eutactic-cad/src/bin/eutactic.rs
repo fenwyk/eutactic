@@ -62,7 +62,7 @@ fn print_usage() {
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
     println!(
-        "  export-lammps --preset <slug> --out <dir> [--potential airebo|airebo-m|tersoff] [--potential-dir <dir>] [--steps <n>]"
+        "  export-lammps --preset <slug> --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>]"
     );
     println!("  export-xyz    --preset <slug> --out <file.xyz>");
 }
@@ -153,6 +153,7 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
     let potential = match flag_value(args, "--potential").unwrap_or("airebo") {
         "airebo-m" => LammpsPotential::AireboMorse,
         "tersoff" => LammpsPotential::Tersoff,
+        "bonded" | "molecular" => LammpsPotential::BondedMolecular,
         _ => LammpsPotential::Airebo,
     };
     let steps = flag_value(args, "--steps")

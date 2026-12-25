@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use eutactic_core::{Aabb, Assembly, DrcReport, DrcSeverity};
-use glam::Vec3;
+use eutactic_core::{Aabb, Assembly, DrcReport, DrcSeverity, Element, SpatialHash};
+use glam::{DVec3, Vec3};
 
 use crate::camera::OrbitCamera;
 
@@ -65,11 +65,53 @@ impl ViewportLens {
     }
 }
 
+/// 3D atomic geometry representation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderStyle {
+    /// Solid architectural spheres at full van der Waals radii (`0.95 × vdW`) with cavity AO.
+    SpaceFilling = 0,
+    /// Classic ball-and-stick representation (`0.38 × vdW` + covalent bond cylinders).
+    BallAndStick = 1,
+    /// Minimalist covalent lattice wireframe (`0.20 Å` nodes + thick covalent bonds).
+    CovalentLattice = 2,
+}
+
+impl RenderStyle {
+    /// Ordered list of all representation styles for toolbar selectors.
+    pub const ALL: [Self; 3] = [
+        Self::SpaceFilling,
+        Self::BallAndStick,
+        Self::CovalentLattice,
+    ];
+
+    /// Plain-language display name for UI selectors.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::SpaceFilling => "Space-Filling (vdW)",
+            Self::BallAndStick => "Ball & Stick",
+            Self::CovalentLattice => "Covalent Lattice",
+        }
+    }
+
+    /// Converts a dropdown index into a [`RenderStyle`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::BallAndStick,
+            2 => Self::CovalentLattice,
+            _ => Self::SpaceFilling,
+        }
+    }
+}
+
 /// Per-frame viewport shading and cutaway configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewportSettings {
     /// Active diagnostic color lens.
     pub lens: ViewportLens,
+    /// Active atomic geometry representation style.
+    pub render_style: RenderStyle,
     /// Currently selected atom index for highlight halo.
     pub selected_atom: Option<usize>,
     /// Normalized X upper clip fraction `[0.05, 1.0]`.
@@ -78,9 +120,14 @@ pub struct ViewportSettings {
     pub slice_y: f32,
     /// Normalized Z upper clip fraction `[0.05, 1.0]`.
     pub slice_z: f32,
+    /// When `true`, cutaway planes slice only stationary housing parts (`part.frozen`),
+    /// leaving internal rotors, shafts, and telescoping pistons intact.
+    pub cut_housing_only: bool,
+    /// Hide surface hydrogen passivants to reveal underlying crystal facets and heteroatom skeletons.
+    pub hide_hydrogens: bool,
     /// Dark vs. light viewport backdrop.
     pub is_dark: bool,
-    /// Whether covalent bond cylinders are drawn (automatically disabled above 150k atoms for crisp speed).
+    /// Whether covalent bond cylinders are drawn (automatically disabled in Space-Filling or >150k atoms).
     pub show_bonds: bool,
 }
 
@@ -88,10 +135,13 @@ impl Default for ViewportSettings {
     fn default() -> Self {
         Self {
             lens: ViewportLens::ElementCpk,
+            render_style: RenderStyle::SpaceFilling,
             selected_atom: None,
             slice_x: 1.0,
             slice_y: 1.0,
             slice_z: 1.0,
+            cut_housing_only: false,
+            hide_hydrogens: false,
             is_dark: true,
             show_bonds: true,
         }
@@ -115,7 +165,8 @@ struct Uniforms {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuAtom {
     pos_radius: [f32; 4],
-    color_state: [f32; 4],
+    color_ao: [f32; 4],
+    flags: [u32; 4],
 }
 
 #[repr(C)]
@@ -391,11 +442,25 @@ impl AtomicRenderer {
         }
 
         let mut visible_parts = vec![true; assembly.parts.len().max(1)];
+        let mut frozen_parts = vec![false; assembly.parts.len().max(1)];
+        let mut any_frozen_part = false;
         for part in &assembly.parts {
             if let Some(slot) = visible_parts.get_mut(usize::from(part.id)) {
                 *slot = part.visible;
             }
+            if let Some(slot) = frozen_parts.get_mut(usize::from(part.id)) {
+                *slot = part.frozen;
+                any_frozen_part |= part.frozen;
+            }
         }
+
+        // Fast spatial-hash baked per-atom cavity Ambient Occlusion (zero GPU pass cost!).
+        let ao_values = compute_baked_cavity_ao(
+            assembly,
+            &positions,
+            &visible_parts,
+            settings.hide_hydrogens,
+        );
 
         let mut gpu_atoms = Vec::with_capacity(n);
         self.cached_positions.clear();
@@ -408,9 +473,14 @@ impl AtomicRenderer {
             let is_vis = visible_parts
                 .get(usize::from(atom.part_id))
                 .copied()
-                .unwrap_or(true);
+                .unwrap_or(true)
+                && !(settings.hide_hydrogens && atom.element == Element::H);
             let radius = if is_vis {
-                atom.element.display_radius_angstrom()
+                match settings.render_style {
+                    RenderStyle::SpaceFilling => (atom.element.vdw_radius_angstrom() as f32) * 0.94,
+                    RenderStyle::BallAndStick => atom.element.display_radius_angstrom(),
+                    RenderStyle::CovalentLattice => 0.21,
+                }
             } else {
                 0.0
             };
@@ -442,18 +512,30 @@ impl AtomicRenderer {
             };
 
             let state = if settings.selected_atom == Some(idx) {
-                1.0
+                1u32
             } else if settings.lens == ViewportLens::AtomicDrc && drc_lvl == 2 {
-                2.0
+                2u32
             } else if settings.lens == ViewportLens::AtomicDrc && drc_lvl == 1 {
-                3.0
+                3u32
             } else {
-                0.0
+                0u32
             };
+
+            let part_is_housing = if any_frozen_part {
+                frozen_parts
+                    .get(usize::from(atom.part_id))
+                    .copied()
+                    .unwrap_or(false)
+            } else {
+                atom.part_id == 0
+            };
+            let cut_exempt = u32::from(!part_is_housing);
+            let ao = ao_values.get(idx).copied().unwrap_or(1.0);
 
             gpu_atoms.push(GpuAtom {
                 pos_radius: [p3.x, p3.y, p3.z, radius],
-                color_state: [rgb[0], rgb[1], rgb[2], state],
+                color_ao: [rgb[0], rgb[1], rgb[2], ao],
+                flags: [state, cut_exempt, 0, 0],
             });
         }
 
@@ -474,9 +556,17 @@ impl AtomicRenderer {
         }
         self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
 
-        // Upload covalent bonds for scenes <= 150k atoms (above that, space-filling atoms dominate visually).
+        // Upload covalent bonds for Ball & Stick and Covalent Lattice (skipped in Space-Filling where vdW spheres enclose bonds).
         let mut gpu_bonds: Vec<GpuBond> = Vec::new();
-        if settings.show_bonds && n <= 150_000 {
+        let draw_bonds = settings.show_bonds
+            && settings.render_style != RenderStyle::SpaceFilling
+            && n <= 150_000;
+        if draw_bonds {
+            let bond_r = if settings.render_style == RenderStyle::CovalentLattice {
+                0.16
+            } else {
+                0.14
+            };
             for (i, atom) in assembly.atoms.iter().enumerate() {
                 let r_i = self.cached_radii.get(i).copied().unwrap_or(0.0);
                 if r_i <= 0.0 {
@@ -485,6 +575,16 @@ impl AtomicRenderer {
                 let Some(&pa) = self.cached_positions.get(i) else {
                     continue;
                 };
+                let part_is_housing = if any_frozen_part {
+                    frozen_parts
+                        .get(usize::from(atom.part_id))
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    atom.part_id == 0
+                };
+                let cut_exempt = if part_is_housing { 0.0 } else { 1.0 };
+                let ao_i = ao_values.get(i).copied().unwrap_or(1.0);
                 for bond in &atom.bonds {
                     let j = bond.target();
                     if j <= i {
@@ -497,15 +597,16 @@ impl AtomicRenderer {
                     let Some(&pb) = self.cached_positions.get(j) else {
                         continue;
                     };
+                    let ao_j = ao_values.get(j).copied().unwrap_or(1.0);
                     let dim = if settings.lens == ViewportLens::AtomicDrc {
                         0.45
                     } else {
-                        0.85
+                        0.85 * (0.5 * (ao_i + ao_j))
                     };
                     gpu_bonds.push(GpuBond {
-                        a_pos: [pa.x, pa.y, pa.z, 0.14],
+                        a_pos: [pa.x, pa.y, pa.z, bond_r],
                         b_pos: [pb.x, pb.y, pb.z, dim],
-                        color: [0.58, 0.59, 0.62, 1.0],
+                        color: [0.58, 0.59, 0.62, cut_exempt],
                     });
                 }
             }
@@ -579,9 +680,9 @@ impl AtomicRenderer {
             clip_max,
             light_dir: [0.55, 0.45, 0.70, 0.0],
             params: [
-                settings.lens as u32 as f32,
+                settings.render_style as u32 as f32,
                 if settings.is_dark { 1.0 } else { 0.0 },
-                0.0,
+                if settings.cut_housing_only { 1.0 } else { 0.0 },
                 0.14,
             ],
         };
@@ -695,6 +796,76 @@ fn part_palette(part_id: u16) -> [f32; 3] {
         4 => [0.58, 0.48, 0.78],
         _ => [0.66, 0.64, 0.58],
     }
+}
+
+/// Computes fast spatial-hash baked per-atom cavity Ambient Occlusion (`[0.24, 1.0]`).
+///
+/// Atoms inside deep bores, gear-tooth valleys, or internal channels receive neighbors from
+/// opposing directions (high solid-angle density, low net directional bias -> dark crevice AO),
+/// while exposed facets and crests stay bright (`ao ~ 0.90-1.0`).
+fn compute_baked_cavity_ao(
+    assembly: &Assembly,
+    positions: &[DVec3],
+    visible_parts: &[bool],
+    hide_h: bool,
+) -> Vec<f32> {
+    let n = assembly.atoms.len().min(positions.len());
+    if n == 0 || n > 150_000 {
+        return vec![1.0; n];
+    }
+    let ao_radius = 5.6_f64;
+    let ao_r2 = ao_radius * ao_radius;
+    let mut grid = SpatialHash::with_capacity(ao_radius, n / 4 + 1);
+    for (idx, (&p, atom)) in positions.iter().zip(assembly.atoms.iter()).enumerate() {
+        let vis = visible_parts
+            .get(usize::from(atom.part_id))
+            .copied()
+            .unwrap_or(true)
+            && !(hide_h && atom.element == Element::H);
+        if vis {
+            grid.insert(idx, p);
+        }
+    }
+
+    let mut ao = vec![1.0_f32; n];
+    for (i, (&pi, ai)) in positions.iter().zip(assembly.atoms.iter()).enumerate() {
+        let vis = visible_parts
+            .get(usize::from(ai.part_id))
+            .copied()
+            .unwrap_or(true)
+            && !(hide_h && ai.element == Element::H);
+        if !vis {
+            continue;
+        }
+        let mut occ_sum = 0.0_f64;
+        let mut occ_vec = DVec3::ZERO;
+        grid.for_each_in_radius(pi, ao_radius, |j| {
+            if j == i {
+                return;
+            }
+            let (Some(&pj), Some(aj)) = (positions.get(j), assembly.atoms.get(j)) else {
+                return;
+            };
+            let d = pj - pi;
+            let d2 = d.length_squared();
+            if d2 < 0.25 || d2 > ao_r2 {
+                return;
+            }
+            let dist = d2.sqrt();
+            let rj = aj.element.vdw_radius_angstrom();
+            let falloff = (1.0 - dist / ao_radius).max(0.0);
+            let w = (rj * rj * falloff) / (d2 + 1.4);
+            occ_sum += w;
+            occ_vec += (d / dist) * w;
+        });
+        // Cavity occlusion = isotropic density minus exposed-surface bias.
+        let cavity = (occ_sum - 0.58 * occ_vec.length()).max(0.0);
+        let val = (1.0 / (1.0 + 0.16 * cavity)).clamp(0.24, 1.0);
+        if let Some(slot) = ao.get_mut(i) {
+            *slot = val as f32;
+        }
+    }
+    ao
 }
 
 fn clearance_color(dist_angstrom: f32) -> [f32; 3] {

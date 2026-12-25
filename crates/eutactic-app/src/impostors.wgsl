@@ -1,4 +1,6 @@
 // Analytical ray-sphere & ray-cylinder impostor shader for eutactic-app (wgpu 31 / WebGPU).
+// Supports Space-Filling (vdW), Ball & Stick, and Covalent Lattice modes with baked per-atom
+// cavity Ambient Occlusion, subtle Goodsell/ChimeraX silhouette contour, and selective per-part cutaways.
 
 struct Uniforms {
     view: mat4x4<f32>,
@@ -8,21 +10,24 @@ struct Uniforms {
     clip_min: vec4<f32>,
     clip_max: vec4<f32>,
     light_dir: vec4<f32>,
-    // x = lens (0=CPK, 1=Part, 2=Clearance, 3=DRC), y = is_dark, z = selected_atom (bitcast u32 or -1), w = bond_radius
+    // x = style (0=SpaceFilling, 1=BallAndStick, 2=CovalentLattice), y = is_dark,
+    // z = cut_housing_only (1.0 = exempt mobile parts from cutaway), w = bond_radius
     params: vec4<f32>,
 }
 
 struct GpuAtom {
     // xyz = world position (Å), w = display radius (Å)
     pos_radius: vec4<f32>,
-    // xyz = base RGB color for active lens, w = highlight weight (0=normal, 1=selected, 2=drc_error, 3=drc_warn)
-    color_state: vec4<f32>,
+    // xyz = base RGB color for active lens, w = baked cavity ambient occlusion [0.24..1.0]
+    color_ao: vec4<f32>,
+    // x = highlight state (0=normal, 1=selected, 2=drc_error, 3=drc_warn), y = cut_exempt (0/1)
+    flags: vec4<u32>,
 }
 
 struct GpuBond {
     a_pos: vec4<f32>, // xyz = start, w = radius
-    b_pos: vec4<f32>, // xyz = end, w = dim factor
-    color: vec4<f32>, // rgb = tint, a = unused
+    b_pos: vec4<f32>, // xyz = end, w = dim factor * AO
+    color: vec4<f32>, // rgb = tint, a = cut_exempt (1.0 if exempt from housing-only cutaway)
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -35,7 +40,8 @@ struct AtomVsOut {
     @location(1) view_center: vec3<f32>,
     @location(2) radius: f32,
     @location(3) base_color: vec3<f32>,
-    @location(4) state: f32,
+    @location(4) ao: f32,
+    @location(5) state: f32,
 }
 
 @vertex
@@ -55,18 +61,21 @@ fn vs_atom(
     let atom = atoms[iid];
     let world_pos = atom.pos_radius.xyz;
     let r = atom.pos_radius.w;
+    let exempt = (u.params.z > 0.5) && (atom.flags.y != 0u);
 
     var out: AtomVsOut;
-    // Clip outside cutaway planes by collapsing quad offscreen.
-    if (r <= 0.0
-        || world_pos.x < u.clip_min.x || world_pos.x > u.clip_max.x
+    let clipped = !exempt && (
+        world_pos.x < u.clip_min.x || world_pos.x > u.clip_max.x
         || world_pos.y < u.clip_min.y || world_pos.y > u.clip_max.y
-        || world_pos.z < u.clip_min.z || world_pos.z > u.clip_max.z) {
+        || world_pos.z < u.clip_min.z || world_pos.z > u.clip_max.z
+    );
+    if (r <= 0.0 || clipped) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.local_uv = vec2<f32>(0.0);
         out.view_center = vec3<f32>(0.0);
         out.radius = 0.0;
         out.base_color = vec3<f32>(0.0);
+        out.ao = 1.0;
         out.state = 0.0;
         return out;
     }
@@ -79,8 +88,9 @@ fn vs_atom(
     out.local_uv = corner * 1.15;
     out.view_center = view_c;
     out.radius = r;
-    out.base_color = atom.color_state.xyz;
-    out.state = atom.color_state.w;
+    out.base_color = atom.color_ao.xyz;
+    out.ao = atom.color_ao.w;
+    out.state = f32(atom.flags.x);
     return out;
 }
 
@@ -103,17 +113,25 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
     let ndc_z = clip.z / clip.w;
 
     let key_l = normalize((u.view * vec4<f32>(u.light_dir.xyz, 0.0)).xyz);
-    let fill_l = normalize(vec3<f32>(-0.55, -0.35, 0.75));
+    let fill_l = normalize(vec3<f32>(-0.58, -0.32, 0.75));
     let view_dir = normalize(-hit_view);
 
     let ndl_key = max(dot(n_view, key_l), 0.0);
     let ndl_fill = max(dot(n_view, fill_l), 0.0);
     let half_v = normalize(key_l + view_dir);
-    let spec = pow(max(dot(n_view, half_v), 0.0), 40.0) * 0.32;
-    let rim = pow(1.0 - max(dot(n_view, view_dir), 0.0), 2.4);
+    let is_space_fill = u.params.x < 0.5;
+    let ao = clamp(in.ao, 0.22, 1.0);
 
-    let ambient = select(0.32, 0.24, u.params.y > 0.5);
-    var col = in.base_color * (ambient + 0.68 * ndl_key + 0.22 * ndl_fill) + vec3<f32>(spec);
+    // Matte-satin studio ceramic shading in Space-Filling mode (crisp readable facets & cavities),
+    // brighter specular bead shading in Ball-and-Stick mode.
+    let spec_pow = select(44.0, 26.0, is_space_fill);
+    let spec_str = select(0.32, 0.16, is_space_fill) * mix(0.25, 1.0, ao);
+    let spec = pow(max(dot(n_view, half_v), 0.0), spec_pow) * spec_str;
+    let rim = pow(1.0 - max(dot(n_view, view_dir), 0.0), 2.2);
+
+    let base_amb = select(0.34, 0.24, u.params.y > 0.5);
+    let shade = base_amb * ao + (0.64 * ndl_key + 0.24 * ndl_fill) * mix(0.42, 1.0, ao);
+    var col = in.base_color * shade + vec3<f32>(spec);
 
     // Selection blue rim or DRC alert glow.
     if (in.state > 0.5 && in.state < 1.5) {
@@ -123,8 +141,9 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
     } else if (in.state >= 2.5) {
         col = mix(col, vec3<f32>(0.95, 0.70, 0.15), clamp(rim * 0.75 + 0.15, 0.0, 1.0));
     } else {
-        // Subtle crisp silhouette occlusion for depth separation in dense crystals.
-        col *= mix(1.0, 0.82, rim * 0.65);
+        // Crisp Goodsell / ChimeraX silhouette contour for sculptural clarity on dense vdW assemblies.
+        let contour = select(0.22, 0.34, is_space_fill);
+        col *= mix(1.0, 1.0 - contour, rim);
     }
 
     var out: FragOut;
@@ -158,12 +177,15 @@ fn vs_bond(
     let pb = b.b_pos.xyz;
     let mid = (pa + pb) * 0.5;
     let radius = b.a_pos.w;
+    let exempt = (u.params.z > 0.5) && (b.color.w > 0.5);
 
     var out: BondVsOut;
-    if (radius <= 0.0
-        || mid.x < u.clip_min.x || mid.x > u.clip_max.x
+    let clipped = !exempt && (
+        mid.x < u.clip_min.x || mid.x > u.clip_max.x
         || mid.y < u.clip_min.y || mid.y > u.clip_max.y
-        || mid.z < u.clip_min.z || mid.z > u.clip_max.z) {
+        || mid.z < u.clip_min.z || mid.z > u.clip_max.z
+    );
+    if (radius <= 0.0 || clipped) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.normal_u = 0.0;
         out.base_color = vec3<f32>(0.0);
