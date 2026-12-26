@@ -36,16 +36,18 @@ impl Passivant {
         match self {
             Self::Hydrogen => {
                 let d = match host {
+                    Element::C => 1.09,
                     Element::Si => 1.48,
                     Element::Ge => 1.53,
-                    _ => 1.09,
+                    _ => host.covalent_radius_angstrom() + Element::H.covalent_radius_angstrom(),
                 };
                 Some((Element::H, d))
             }
             Self::Fluorine => {
                 let d = match host {
+                    Element::C => 1.35,
                     Element::Si => 1.58,
-                    _ => 1.35,
+                    _ => host.covalent_radius_angstrom() + Element::F.covalent_radius_angstrom(),
                 };
                 Some((Element::F, d))
             }
@@ -133,7 +135,8 @@ pub fn infer_part_bonds(atoms: &mut [Atom], part_id: u16) {
         let pi = ai.position();
         let ri = ai.element.covalent_radius_angstrom();
         let hyb_i = ai.hybridization;
-        let max_search = ri + 1.45;
+        // Max covalent radius in Element::ALL is Al (1.21 Å); 1.25 Å margin ensures Ge–Ge / Al–Al bonds are never clipped.
+        let max_search = 1.22 * (ri + 1.25);
 
         grid.for_each_in_radius(pi, max_search, |j| {
             if j <= i {
@@ -307,7 +310,10 @@ pub fn passivate_part(
         let Some(atom) = atoms.get(idx) else {
             continue;
         };
-        if atom.part_id != part_id || atom.flags.contains(AtomFlags::PASSIVANT) {
+        if atom.part_id != part_id
+            || atom.flags.contains(AtomFlags::PASSIVANT)
+            || atom.flags.contains(AtomFlags::ACTIVE_SITE)
+        {
             continue;
         }
         let missing = atom.target_valence().saturating_sub(atom.bond_count());
@@ -700,6 +706,10 @@ fn compute_missing_bond_dirs(hyb: Hybridization, existing: &[DVec3], missing: us
         return Vec::new();
     }
     match hyb {
+        Hybridization::Sp => match existing.first() {
+            Some(&d0) => vec![-d0],
+            None => [DVec3::X, -DVec3::X].into_iter().take(missing).collect(),
+        },
         Hybridization::Sp2 => match (existing.first(), existing.get(1)) {
             (Some(&d0), Some(&d1)) => {
                 // Bisect exterior of two sp2 bonds in their plane.
@@ -835,5 +845,35 @@ mod tests {
                 a.target_valence()
             );
         }
+    }
+
+    #[test]
+    fn passivation_skips_active_sites_and_uses_element_bond_lengths() {
+        let mut atoms = vec![
+            Atom::new([0.0, 0.0, 0.0], Element::C, Hybridization::Sp3, 0, 1),
+            Atom::new([1.43, 0.0, 0.0], Element::O, Hybridization::Sp3, 0, 2),
+        ];
+        atoms[0].flags = AtomFlags::ACTIVE_SITE;
+        infer_part_bonds(&mut atoms, 0);
+        let mut next_id = 10;
+        let stats = passivate_part(
+            &mut atoms,
+            0,
+            &PassivationOptions::default(),
+            &mut next_id,
+            &BuildBudget::default(),
+        )
+        .unwrap();
+        // Carbon active site remains bare (1 bond to O); Oxygen gets 1 H at O–H bond length (~0.97 Å).
+        assert_eq!(atoms[0].bond_count(), 1);
+        assert_eq!(atoms[1].bond_count(), 2);
+        assert_eq!(stats.passivants_added, 1);
+        let h_atom = &atoms[2];
+        assert_eq!(h_atom.element, Element::H);
+        let oh_len = h_atom.position().distance(atoms[1].position());
+        assert!(
+            (oh_len - 0.97).abs() < 0.05,
+            "unexpected O-H length {oh_len}"
+        );
     }
 }

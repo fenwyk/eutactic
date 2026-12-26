@@ -65,10 +65,11 @@ pub use reactive::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use reactive::{discover_lammps_potential_dir, discover_local_lammps_binary};
 pub use steric_bridge::{
-    AMU_TO_KG, EV_PER_ANGSTROM_TO_NEWTON, MacroFrictionFit, PhononDragFit,
+    AMU_TO_KG, AnharmonicPmfFit, EV_PER_ANGSTROM_TO_NEWTON, MacroFrictionFit, PhononDragFit,
     StericCalibratedMaterial, StericCalibrationConfig, StericCalibrationError,
     StericCalibrationReport, StericPmfFit, StericRegime, StericUnitScale, calibrate_steric_cell,
-    calibrate_steric_cell_with_delta, fit_steric_pmf, measure_phonon_drag_ringdown,
+    calibrate_steric_cell_with_delta, fit_steric_pmf, fit_steric_pmf_anharmonic,
+    measure_phonon_drag_ringdown,
 };
 pub use stewart_ik::{
     BOLTZMANN_J_PER_K, StewartGeometry, StewartMechanicsReport, StewartPose, StrutIkSolution,

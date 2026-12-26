@@ -12,6 +12,7 @@ use eutactic_core::{
 };
 use lumina::{AlignItems, Overflow, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     ButtonVariant, ControlSize, NumberInputState, button, number_input, scroll_view,
@@ -180,20 +181,24 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
         let caliper_mode = ui.caliper_mode.get();
         let make_caliper_toggle_btn = || {
-            button(if caliper_mode {
-                "Caliper On"
-            } else {
-                "Caliper"
-            })
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::CROSSHAIR)
-            .active(caliper_mode)
-            .on_click(clone!([ui], move || {
-                let next = !ui.caliper_mode.get_untracked();
-                ui.caliper_mode.set(next);
-                ui.bump_scene();
-            }))
-            .build()
+            Tooltip::new("Toggle click-to-measure 3D caliper mode (C)")
+                .trigger(
+                    button(if caliper_mode {
+                        "Caliper On"
+                    } else {
+                        "Caliper"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::RULER)
+                    .active(caliper_mode)
+                    .on_click(clone!([ui], move || {
+                        let next = !ui.caliper_mode.get_untracked();
+                        ui.caliper_mode.set(next);
+                        ui.bump_scene();
+                    }))
+                    .build(),
+                )
+                .build()
         };
 
         // Contextual Priority Section: whenever an atom/caliper is selected (or undo is available),
@@ -359,14 +364,12 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .key("caliper-measurement-card"),
                 );
             } else if caliper_ids.len() == 1 {
-                selection_views.push(
-                    label(
-                        "Shift+Click 1–3 more atoms to measure distance, bond angle, or dihedral.",
-                    )
-                    .caption()
-                    .secondary()
-                    .build(),
-                );
+                let prompt = if caliper_mode {
+                    "Click 1–3 more atoms to measure distance, bond angle, or dihedral."
+                } else {
+                    "Shift+Click 1–3 more atoms (or turn on Caliper) to measure distance, bond angle, or dihedral."
+                };
+                selection_views.push(label(prompt).caption().secondary().build());
             }
 
             // Direct Atomic Editing + Undo Card

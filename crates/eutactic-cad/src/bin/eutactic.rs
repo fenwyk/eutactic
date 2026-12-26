@@ -85,39 +85,39 @@ fn print_usage() {
         "  drc                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--json]"
     );
     println!(
-        "  dfm                (--preset <slug> | --recipe <file> | --input <file>) [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
+        "  dfm                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
     );
     println!(
-        "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
+        "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <relaxed.xyz>] [--json]"
     );
     println!(
-        "  md                 (--preset <slug> | --recipe <file> | --input <file>) [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
+        "  md                 (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <traj.xyz>] [--json]"
     );
     println!(
-        "  stiffness          (--preset <slug> | --recipe <file> | --input <file>) [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
+        "  stiffness          (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
     );
     println!(
-        "  pmf                (--preset <slug> | --recipe <file> | --input <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
+        "  pmf                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--mate <idx>] [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
     );
     println!(
-        "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--measure-drag] [--drag-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--csv <pmf.csv>]"
+        "  calibrate-steric   (--cell <slug> | --recipe <file>) [--set key=val ...] [--mate <idx>] --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--measure-drag] [--drag-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--csv <pmf.csv>]"
     );
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
     println!(
-        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
+        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--radius <Å>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--potential-dir <dir>] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
     );
     println!(
-        "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
+        "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
     );
     println!(
-        "  export-gromacs     (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--skip-drc] [--max-atoms <n>] [--json]"
+        "  export-gromacs     (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--skip-drc] [--max-atoms <n>] [--json]"
     );
     println!(
-        "  export-psf         (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--skip-drc] [--max-atoms <n>] [--json]"
+        "  export-psf         (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--skip-drc] [--max-atoms <n>] [--json]"
     );
     println!(
-        "  export-xyz         (--preset <slug> | --recipe <file> | --input <file>) --out <file.xyz>"
+        "  export-xyz         (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <file.xyz>"
     );
 }
 
@@ -129,6 +129,30 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
+}
+
+fn parse_usize_flag(args: &[String], name: &str, default: usize) -> Result<usize, String> {
+    let Some(idx) = args.iter().position(|a| a == name) else {
+        return Ok(default);
+    };
+    let Some(raw) = args.get(idx + 1) else {
+        return Err(format!("Missing integer value after {name}."));
+    };
+    raw.parse::<usize>()
+        .map_err(|_| format!("Invalid integer '{raw}' for {name}."))
+}
+
+fn parse_f64_flag(args: &[String], name: &str, default: f64) -> Result<f64, String> {
+    let Some(idx) = args.iter().position(|a| a == name) else {
+        return Ok(default);
+    };
+    let Some(raw) = args.get(idx + 1) else {
+        return Err(format!("Missing numeric value after {name}."));
+    };
+    raw.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("Invalid numeric value '{raw}' for {name}."))
 }
 
 fn parse_preset(args: &[String]) -> Result<PresetParams, String> {
@@ -162,9 +186,7 @@ fn parse_set_overrides(args: &[String]) -> Result<Vec<(String, f64)>, String> {
 }
 
 fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
-    let max_atoms = flag_value(args, "--max-atoms")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or_else(|| BuildBudget::default().max_atoms);
+    let max_atoms = parse_usize_flag(args, "--max-atoms", BuildBudget::default().max_atoms)?;
     let budget = BuildBudget {
         max_atoms,
         ..BuildBudget::default()
@@ -638,9 +660,13 @@ fn load_cli_delta_potential(spec: &str) -> Result<TwoScaleDeltaPotential, String
 }
 
 fn run_relax(args: &[String]) -> ExitCode {
-    let steps = flag_value(args, "--steps")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(180);
+    let steps = match parse_usize_flag(args, "--steps", 180) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
     let out = match build_from_cli_source(args) {
         Ok(o) => o,
         Err(err) => {
@@ -680,6 +706,18 @@ fn run_relax(args: &[String]) -> ExitCode {
     } else {
         relax_fire_cpu(&topo, &out.assembly.posed_positions(), &fire_cfg)
     };
+    if let Some(out_xyz) = flag_value(args, "--out") {
+        let mut relaxed = out.assembly.clone();
+        relaxed.mates.clear();
+        for (atom, &p) in relaxed.atoms.iter_mut().zip(res.positions.iter()) {
+            atom.pos = [p.x, p.y, p.z];
+        }
+        let content = export_extxyz(&relaxed, None);
+        if let Err(err) = std::fs::write(out_xyz, content) {
+            eprintln!("Failed to write relaxed XYZ '{out_xyz}': {err}");
+            return ExitCode::from(1);
+        }
+    }
     if has_flag(args, "--json") {
         let payload = serde_json::json!({
             "name": out.assembly.name,
@@ -713,12 +751,27 @@ fn run_relax(args: &[String]) -> ExitCode {
 }
 
 fn run_pmf(args: &[String]) -> ExitCode {
-    let samples = flag_value(args, "--samples")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(19);
-    let relax_steps = flag_value(args, "--relax-steps")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+    let samples = match parse_usize_flag(args, "--samples", 19) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let relax_steps = match parse_usize_flag(args, "--relax-steps", 0) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mate_idx = match parse_usize_flag(args, "--mate", 0) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
     let out = match build_from_cli_source(args) {
         Ok(o) => o,
         Err(err) => {
@@ -734,7 +787,7 @@ fn run_pmf(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        match compute_mate_pmf_with_delta(&out.assembly, 0, samples, relax_steps, &delta) {
+        match compute_mate_pmf_with_delta(&out.assembly, mate_idx, samples, relax_steps, &delta) {
             Ok(c) => c,
             Err(err) => {
                 eprintln!("Delta PMF sweep failed: {err}");
@@ -742,7 +795,7 @@ fn run_pmf(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        compute_mate_pmf(&out.assembly, 0, samples, relax_steps)
+        compute_mate_pmf(&out.assembly, mate_idx, samples, relax_steps)
     };
     let Some(curve) = curve_opt else {
         eprintln!(
@@ -772,20 +825,38 @@ fn run_pmf(args: &[String]) -> ExitCode {
 }
 
 fn run_calibrate_steric(args: &[String]) -> ExitCode {
-    let samples = flag_value(args, "--samples")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(25);
-    let relax_steps = flag_value(args, "--relax-steps")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(20);
-    let empirical_drag_steps = if has_flag(args, "--measure-drag") {
-        flag_value(args, "--drag-steps")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(300)
+    let samples = match parse_usize_flag(args, "--samples", 25) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let relax_steps = match parse_usize_flag(args, "--relax-steps", 20) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mate_idx = match parse_usize_flag(args, "--mate", 0) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let drag_default = if has_flag(args, "--measure-drag") {
+        300
     } else {
-        flag_value(args, "--drag-steps")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0)
+        0
+    };
+    let empirical_drag_steps = match parse_usize_flag(args, "--drag-steps", drag_default) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
     };
     let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("./calibrated.json"));
     let csv_path = flag_value(args, "--csv").map(PathBuf::from);
@@ -833,7 +904,7 @@ fn run_calibrate_steric(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        match calibrate_steric_cell_with_delta(&out.assembly, 0, &cfg, &delta) {
+        match calibrate_steric_cell_with_delta(&out.assembly, mate_idx, &cfg, &delta) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("Delta calibration failed: {err}");
@@ -841,7 +912,7 @@ fn run_calibrate_steric(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        match calibrate_steric_cell(&out.assembly, 0, &cfg) {
+        match calibrate_steric_cell(&out.assembly, mate_idx, &cfg) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("Calibration failed: {err}");
@@ -888,18 +959,34 @@ fn run_calibrate_steric(args: &[String]) -> ExitCode {
 }
 
 fn run_md(args: &[String]) -> ExitCode {
-    let temp_k = flag_value(args, "--temp")
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(300.0);
-    let steps = flag_value(args, "--steps")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(300);
-    let dt_fs = flag_value(args, "--dt")
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.5);
-    let damp_fs = flag_value(args, "--damp")
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(100.0);
+    let temp_k = match parse_f64_flag(args, "--temp", 300.0) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let steps = match parse_usize_flag(args, "--steps", 300) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let dt_fs = match parse_f64_flag(args, "--dt", 0.5) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let damp_fs = match parse_f64_flag(args, "--damp", 100.0) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
 
     let out = match build_from_cli_source(args) {
         Ok(o) => o,
@@ -944,6 +1031,35 @@ fn run_md(args: &[String]) -> ExitCode {
     } else {
         run_langevin_md_cpu(&topo, &out.assembly.posed_positions(), None, &md_cfg)
     };
+
+    if let Some(out_traj) = flag_value(args, "--out") {
+        use std::fmt::Write as _;
+        let mut buf = String::new();
+        for frame in &res.trajectory.frames {
+            let n = out.assembly.atoms.len().min(frame.positions.len());
+            let _ = writeln!(buf, "{n}");
+            let _ = writeln!(
+                buf,
+                "Properties=species:S:1:pos:R:3 Time={:.4} Step={}",
+                frame.step as f64 * dt_fs,
+                frame.step
+            );
+            for (atom, &p) in out.assembly.atoms.iter().zip(frame.positions.iter()) {
+                let _ = writeln!(
+                    buf,
+                    "{} {:.6} {:.6} {:.6}",
+                    atom.element.symbol(),
+                    p.x,
+                    p.y,
+                    p.z
+                );
+            }
+        }
+        if let Err(err) = std::fs::write(out_traj, buf) {
+            eprintln!("Failed to write MD trajectory '{out_traj}': {err}");
+            return ExitCode::from(1);
+        }
+    }
 
     if has_flag(args, "--json") {
         let payload = serde_json::json!({
@@ -1209,9 +1325,10 @@ fn run_reactive_subbox_cli(args: &[String]) -> ExitCode {
         .unwrap_or(1_000);
     let pot_dir = flag_value(args, "--potential-dir");
 
-    // Either carve from an arbitrary --recipe / --preset assembly or build a calibrated M5b scenario.
+    // Either carve from an arbitrary --recipe / --preset / --input assembly or build a calibrated scenario.
     let (subbox, calibration) = if flag_value(args, "--recipe").is_some()
         || flag_value(args, "--preset").is_some()
+        || flag_value(args, "--input").is_some()
     {
         let built = match build_from_cli_source(args) {
             Ok(b) => b,
@@ -1220,9 +1337,13 @@ fn run_reactive_subbox_cli(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let radius = flag_value(args, "--radius")
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(9.0);
+        let radius = match parse_f64_flag(args, "--radius", 9.0) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+        };
         let center = suggested_subbox_center(&built.assembly);
         let carved = carve_reactive_subbox(
             &built.assembly,
@@ -1306,7 +1427,7 @@ fn run_reactive_subbox_cli(args: &[String]) -> ExitCode {
                     subbox.cap_hydrogen_count
                 );
                 println!(
-                    "M4 Springs:   K_xyz = {:.1} / {:.1} / {:.1} N/m ({:.4} / {:.4} / {:.4} eV/Å² per atom)",
+                    "Arm Springs:  K_xyz = {:.1} / {:.1} / {:.1} N/m ({:.4} / {:.4} / {:.4} eV/Å² per atom)",
                     calibration.target_k_xyz_npm[0],
                     calibration.target_k_xyz_npm[1],
                     calibration.target_k_xyz_npm[2],

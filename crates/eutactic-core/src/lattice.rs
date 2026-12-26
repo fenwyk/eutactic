@@ -298,6 +298,15 @@ impl RigidTransform {
     pub fn transform_point(&self, p: DVec3) -> DVec3 {
         self.rotation * p + self.translation
     }
+
+    /// Composes `self` after `other` so `compose(other).transform_point(p) == self.transform_point(other.transform_point(p))`.
+    #[must_use]
+    pub fn compose(&self, other: Self) -> Self {
+        Self {
+            rotation: (self.rotation * other.rotation).normalize(),
+            translation: self.rotation * other.translation + self.translation,
+        }
+    }
 }
 
 /// Oriented crystal lattice frame in world space (`Å`).
@@ -343,9 +352,12 @@ pub fn materialize_crystal(
     start_stable_id: u32,
     budget: &BuildBudget,
 ) -> Result<Vec<Atom>, MaterializeError> {
-    let aabb = volume
-        .bounding_box()
-        .ok_or(MaterializeError::UnboundedVolume)?;
+    let Some(aabb) = volume.bounding_box() else {
+        if volume.is_bounded() {
+            return Ok(Vec::new());
+        }
+        return Err(MaterializeError::UnboundedVolume);
+    };
     let basis = frame.motif.cell.basis_matrix();
     let cell_vol = basis.determinant().abs();
     if cell_vol < 1e-9 || frame.motif.sites.is_empty() {

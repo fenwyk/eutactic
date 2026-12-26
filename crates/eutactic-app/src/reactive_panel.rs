@@ -272,7 +272,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         });
 
         let spring_card = vstack([
-            label("M4 6×6 STIFFNESS-TENSOR SPRINGS")
+            label("HEXAPOD 6×6 STIFFNESS-TENSOR SPRINGS")
                 .caption()
                 .secondary()
                 .build(),
@@ -450,7 +450,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             })
             .child(
                 label(
-                    "Click Carve Sub-Box to build a calibrated ~300–1,500 atom tool-tip + workpiece sub-box coupled to the M4 arm's 6×6 stiffness tensor, then run live in local LAMMPS AIREBO or a localhost MLIP server.",
+                    "Click Carve Sub-Box to build a calibrated ~300–1,500 atom tool-tip + workpiece sub-box coupled to the hexapod arm's 6×6 stiffness tensor, then run live in local LAMMPS AIREBO or a localhost MLIP server.",
                 )
                 .caption()
                 .secondary()

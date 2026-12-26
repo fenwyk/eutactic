@@ -227,7 +227,7 @@ impl MlipHttpClient {
         &self.config.endpoint_url
     }
 
-    /// Probes `GET /health` on the configured MLIP server.
+    /// Probes `GET /health` (preserving any base path prefix on `endpoint_url`) on the configured MLIP server.
     pub fn health_check(&self) -> Result<MlipHealthResponse, MlipError> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -235,7 +235,8 @@ impl MlipHttpClient {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let body = self.send_http("GET", "/health", None)?;
+            let health_path = derive_health_path(&self.parsed.path);
+            let body = self.send_http("GET", &health_path, None)?;
             serde_json::from_str::<MlipHealthResponse>(&body)
                 .map_err(|e| MlipError::InvalidJson(e.to_string()))
         }
@@ -248,7 +249,7 @@ impl MlipHttpClient {
         path: &str,
         json_body: Option<&str>,
     ) -> Result<String, MlipError> {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::{TcpStream, ToSocketAddrs};
         use std::time::Duration;
 
@@ -281,16 +282,11 @@ impl MlipHttpClient {
         let payload = json_body.unwrap_or("");
         let request = if json_body.is_some() {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                self.parsed.host,
-                self.parsed.port,
+                "{method} {path} HTTP/1.1\r\nHost: {addr_str}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                 payload.len()
             )
         } else {
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-                self.parsed.host, self.parsed.port
-            )
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr_str}\r\nConnection: close\r\n\r\n")
         };
 
         stream
@@ -301,15 +297,7 @@ impl MlipHttpClient {
             })?;
         let _ = stream.flush();
 
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| MlipError::Transport {
-                endpoint: self.config.endpoint_url.clone(),
-                reason: e.to_string(),
-            })?;
-
-        let (status, body) = parse_http_response(&raw)?;
+        let (status, body) = read_http_response(&mut stream, &self.config.endpoint_url)?;
         if !(200..300).contains(&status) {
             let snippet: String = body.chars().take(240).collect();
             return Err(MlipError::HttpStatus {
@@ -348,6 +336,118 @@ impl MlipEvaluator for MlipHttpClient {
             Ok(parsed)
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn derive_health_path(evaluate_path: &str) -> String {
+    let trimmed = evaluate_path.trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/evaluate") {
+        if prefix.is_empty() {
+            "/health".to_string()
+        } else {
+            format!("{prefix}/health")
+        }
+    } else if trimmed.is_empty() {
+        "/health".to_string()
+    } else if let Some(idx) = trimmed.rfind('/') {
+        let prefix = &trimmed[..idx];
+        if prefix.is_empty() {
+            "/health".to_string()
+        } else {
+            format!("{prefix}/health")
+        }
+    } else {
+        "/health".to_string()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_http_response(
+    stream: &mut impl std::io::Read,
+    endpoint: &str,
+) -> Result<(u16, String), MlipError> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
+    loop {
+        let n = stream.read(&mut buf).map_err(|e| MlipError::Transport {
+            endpoint: endpoint.to_string(),
+            reason: e.to_string(),
+        })?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+
+        // Advance past any interim `100 Continue` responses before framing the real headers.
+        while let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header_str = std::str::from_utf8(&raw[..sep])
+                .map_err(|e| MlipError::InvalidJson(format!("non-UTF8 HTTP header: {e}")))?;
+            let status_code = header_str
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok());
+            if status_code == Some(100) {
+                raw.drain(..sep + 4);
+                continue;
+            }
+            if header_end.is_none() {
+                header_end = Some(sep);
+                for line in header_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse::<usize>().ok();
+                        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        if let Some(sep) = header_end {
+            let body_len = raw.len().saturating_sub(sep + 4);
+            if let Some(expected) = content_length {
+                if body_len >= expected {
+                    raw.truncate(sep + 4 + expected);
+                    break;
+                }
+            } else if is_chunked && chunked_body_is_complete(&raw[sep + 4..]) {
+                break;
+            }
+        }
+    }
+
+    parse_http_response(&raw)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn chunked_body_is_complete(mut bytes: &[u8]) -> bool {
+    while let Some(crlf) = bytes.windows(2).position(|w| w == b"\r\n") {
+        let Ok(header) = std::str::from_utf8(&bytes[..crlf]) else {
+            return false;
+        };
+        let len_str = header.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(len_str, 16) else {
+            return false;
+        };
+        bytes = &bytes[crlf + 2..];
+        if chunk_len == 0 {
+            return bytes.starts_with(b"\r\n") || bytes.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if bytes.len() < chunk_len + 2 {
+            return false;
+        }
+        bytes = &bytes[chunk_len + 2..];
+    }
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -393,6 +493,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), MlipError> {
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_chunked_body(mut bytes: &[u8]) -> Result<Vec<u8>, MlipError> {
     let mut out = Vec::new();
+    let mut saw_terminator = false;
     while let Some(crlf) = bytes.windows(2).position(|w| w == b"\r\n") {
         let len_str = std::str::from_utf8(&bytes[..crlf])
             .map_err(|e| MlipError::InvalidJson(e.to_string()))?
@@ -404,6 +505,7 @@ fn decode_chunked_body(mut bytes: &[u8]) -> Result<Vec<u8>, MlipError> {
             .map_err(|e| MlipError::InvalidJson(format!("invalid chunk size '{len_str}': {e}")))?;
         bytes = &bytes[crlf + 2..];
         if chunk_len == 0 {
+            saw_terminator = true;
             break;
         }
         if bytes.len() < chunk_len {
@@ -414,6 +516,11 @@ fn decode_chunked_body(mut bytes: &[u8]) -> Result<Vec<u8>, MlipError> {
         if bytes.starts_with(b"\r\n") {
             bytes = &bytes[2..];
         }
+    }
+    if !saw_terminator {
+        return Err(MlipError::InvalidJson(
+            "chunked body missing terminating 0 chunk".to_string(),
+        ));
     }
     Ok(out)
 }
@@ -496,5 +603,49 @@ mod tests {
         })
         .expect_err("must block remote host");
         assert!(matches!(err, MlipError::RemoteHostBlocked(_)));
+    }
+
+    #[test]
+    fn handles_keep_alive_content_length_prefixed_health_and_chunked_responses() {
+        assert_eq!(derive_health_path("/evaluate"), "/health");
+        assert_eq!(derive_health_path("/v1/evaluate"), "/v1/health");
+        assert_eq!(
+            decode_chunked_body(b"4\r\n{\"a\"\r\n4\r\n: 1}\r\n0\r\n\r\n").expect("chunked"),
+            b"{\"a\": 1}"
+        );
+        assert!(decode_chunked_body(b"4\r\n{\"a\"\r\n").is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keepalive mock");
+        let port = listener.local_addr().expect("addr").port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).expect("read");
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req.starts_with("GET /api/v1/health HTTP/1.1"));
+            let body = r#"{"status":"ok","model_name":"keepalive-mock"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+            stream.flush().expect("flush");
+            // Deliberately hold socket open until client returns (proves Content-Length framing doesn't block).
+            let _ = done_rx.recv();
+        });
+
+        let client = MlipHttpClient::new(MlipClientConfig {
+            endpoint_url: format!("http://127.0.0.1:{port}/api/v1/evaluate"),
+            timeout_ms: 2_000,
+            allow_remote: false,
+        })
+        .expect("client");
+        let health = client.health_check().expect("keepalive health check");
+        assert_eq!(health.model_name.as_deref(), Some("keepalive-mock"));
+        let _ = done_tx.send(());
+        server.join().expect("server thread");
     }
 }

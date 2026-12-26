@@ -152,7 +152,15 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
     let positions = assembly.posed_positions();
     let mut findings: Vec<DrcFinding> = Vec::new();
     let mut rule_counts = [0usize; 10];
+    let mut error_count = 0usize;
+    let mut warning_count = 0usize;
+    let mut advisory_count = 0usize;
     let mut push_finding = |f: DrcFinding| {
+        match f.severity {
+            DrcSeverity::Error => error_count += 1,
+            DrcSeverity::Warning => warning_count += 1,
+            DrcSeverity::Advisory => advisory_count += 1,
+        }
         let slot = rule_slot(f.rule);
         if let Some(c) = rule_counts.get_mut(slot)
             && *c < config.max_findings_per_rule
@@ -252,7 +260,7 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
             && !atom.flags.contains(AtomFlags::RECONSTRUCTED)
             && bc >= 2
         {
-            for a_idx in 0..bc {
+            'angle_check: for a_idx in 0..bc {
                 let Some(ba) = atom.bonds.get(a_idx) else {
                     continue;
                 };
@@ -286,7 +294,7 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                                 "Relax geometry or relieve curvature with a topological defect."
                                     .to_string(),
                         });
-                        break;
+                        break 'angle_check;
                     }
                 }
             }
@@ -470,28 +478,59 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
         });
     }
 
-    // 6: Loose sliding clearance check when multiple parts are present
-    if assembly.parts.len() > 1
-        && let Some(min_gap) = min_inter_part
-        && min_gap > config.loose_clearance_angstrom
-    {
-        let center = assembly
-            .posed_bounds()
-            .map_or(DVec3::ZERO, |bb| bb.center());
-        push_finding(DrcFinding {
-            rule: DrcRule::SlidingClearanceLoose,
-            severity: DrcSeverity::Advisory,
-            primary_atom: 0,
-            secondary_atom: None,
-            focus_pos: [center.x, center.y, center.z],
-            summary: format!(
-                "Minimum inter-part gap is {:.2} nm (above {:.2} nm backlash threshold)",
-                min_gap * 0.1,
-                config.loose_clearance_angstrom * 0.1
-            ),
-            remediation: "Tighten clearance toward 0.32–0.38 nm for stiffer radial guidance."
-                .to_string(),
-        });
+    // 6: Loose sliding clearance check when multiple populated parts are present.
+    if assembly.parts.len() > 1 {
+        let populated_parts = assembly
+            .parts
+            .iter()
+            .filter(|p| assembly.atoms.iter().any(|a| a.part_id == p.id))
+            .count();
+        if populated_parts > 1 {
+            let center = assembly
+                .posed_bounds()
+                .map_or(DVec3::ZERO, |bb| bb.center());
+            match min_inter_part {
+                Some(min_gap) if min_gap > config.loose_clearance_angstrom => {
+                    push_finding(DrcFinding {
+                        rule: DrcRule::SlidingClearanceLoose,
+                        severity: DrcSeverity::Advisory,
+                        primary_atom: 0,
+                        secondary_atom: None,
+                        focus_pos: [center.x, center.y, center.z],
+                        summary: format!(
+                            "Minimum inter-part gap is {:.2} nm (above {:.2} nm backlash threshold)",
+                            min_gap * 0.1,
+                            config.loose_clearance_angstrom * 0.1
+                        ),
+                        remediation:
+                            "Tighten clearance toward 0.32–0.38 nm for stiffer radial guidance."
+                                .to_string(),
+                    });
+                }
+                None => {
+                    let scan_r = config
+                        .loose_clearance_angstrom
+                        .max(config.cold_weld_angstrom)
+                        .max(5.5);
+                    push_finding(DrcFinding {
+                        rule: DrcRule::SlidingClearanceLoose,
+                        severity: DrcSeverity::Advisory,
+                        primary_atom: 0,
+                        secondary_atom: None,
+                        focus_pos: [center.x, center.y, center.z],
+                        summary: format!(
+                            "Minimum inter-part gap exceeds {:.2} nm (above {:.2} nm backlash threshold)",
+                            scan_r * 0.1,
+                            config.loose_clearance_angstrom * 0.1
+                        ),
+                        remediation:
+                            "Tighten clearance toward 0.32–0.38 nm for stiffer radial guidance."
+                                .to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
     }
 
     findings.sort_by(|a, b| {
@@ -500,19 +539,6 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
             .then(rule_slot(a.rule).cmp(&rule_slot(b.rule)))
             .then(a.primary_atom.cmp(&b.primary_atom))
     });
-
-    let error_count = findings
-        .iter()
-        .filter(|f| f.severity == DrcSeverity::Error)
-        .count();
-    let warning_count = findings
-        .iter()
-        .filter(|f| f.severity == DrcSeverity::Warning)
-        .count();
-    let advisory_count = findings
-        .iter()
-        .filter(|f| f.severity == DrcSeverity::Advisory)
-        .count();
 
     DrcReport {
         findings,
@@ -594,5 +620,65 @@ mod tests {
                 .iter()
                 .any(|f| f.rule == DrcRule::ColdWeldHazard)
         );
+    }
+
+    #[test]
+    fn detects_loose_clearance_beyond_scan_radius_and_counts_untruncated_errors() {
+        let mut asm = Assembly::new("Wide gap test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Part A".to_string(),
+            material_summary: "Carbon".to_string(),
+            visible: true,
+            frozen: true,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Part B".to_string(),
+            material_summary: "Carbon".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        let mut a0 = Atom::new([0.0, 0.0, 0.0], Element::C, Hybridization::Sp3, 0, 1);
+        a0.flags = AtomFlags::ACTIVE_SITE;
+        let mut a1 = Atom::new([9.0, 0.0, 0.0], Element::C, Hybridization::Sp3, 1, 2);
+        a1.flags = AtomFlags::ACTIVE_SITE;
+        asm.atoms.push(a0);
+        asm.atoms.push(a1);
+
+        let report = run_drc(&asm, &DrcConfig::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == DrcRule::SlidingClearanceLoose),
+            "parts 9 Å apart must trigger SlidingClearanceLoose"
+        );
+
+        // Verify error_count reflects true count even when max_findings_per_rule truncates the list.
+        let mut many = Assembly::new("Truncated errors");
+        many.parts.push(PartMeta {
+            id: 0,
+            name: "P".to_string(),
+            material_summary: "C".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        for idx in 0..10u32 {
+            many.atoms.push(Atom::new(
+                [f64::from(idx) * 5.0, 0.0, 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                idx + 1,
+            ));
+        }
+        let cfg = DrcConfig {
+            max_findings_per_rule: 3,
+            ..DrcConfig::default()
+        };
+        let rep = run_drc(&many, &cfg);
+        assert_eq!(rep.findings.len(), 3);
+        assert_eq!(rep.error_count, 10);
     }
 }

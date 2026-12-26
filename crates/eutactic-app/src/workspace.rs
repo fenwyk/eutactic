@@ -237,9 +237,14 @@ pub fn build_3d_viewport(
                         if was_click && e.view_width > 0.0 && e.view_height > 0.0 {
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
-                            let picked = st.renderer.as_ref().and_then(|r| r.pick_atom_at_uv(u, v));
-                            let extend_caliper =
-                                e.modifiers.shift || ui.caliper_mode.get_untracked();
+                            let view_settings = st.view;
+                            let picked = st
+                                .renderer
+                                .as_ref()
+                                .and_then(|r| r.pick_atom_at_uv(u, v, view_settings));
+                            let extend_caliper = picked.is_some()
+                                && (e.modifiers.shift || ui.caliper_mode.get_untracked())
+                                || (picked.is_none() && e.modifiers.shift);
                             st.select_atom_for_caliper(picked, extend_caliper);
                             let picked_elem_idx = picked.and_then(|idx| {
                                 let el = st.assembly.atoms.get(idx)?.element;
@@ -1220,6 +1225,7 @@ mod headless_tests {
             translational_stiffness_npm: [45.2, 45.1, 138.4],
             rotational_stiffness_nm_per_rad: [1.2e-17, 1.2e-17, 0.0],
             free_dofs: [false, false, false, false, false, true],
+            unstable_dofs: [false; 6],
             constrained_dof_count: 5,
             rms_jitter_xyz_nm: [0.0096, 0.0096, 0.0055],
             rms_jitter_3d_nm: 0.0146,

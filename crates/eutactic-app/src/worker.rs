@@ -16,7 +16,8 @@ use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, GpuFireSolver, LammpsPotential,
     LangevinConfig, LangevinResult, MlipClientConfig, MlipHttpClient, PartStiffnessReport,
     PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult,
-    StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential, compute_mate_pmf,
+    StericCalibrationConfig, StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential,
+    calibrate_steric_cell, calibrate_steric_cell_with_delta, compute_mate_pmf,
     compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
     evaluate_forces, evaluate_forces_with_two_scale_delta, export_reactive_subbox_lammps_deck,
     relax_fire_cpu_recorded, relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox,
@@ -99,6 +100,19 @@ pub enum WorkerPayload {
         drc: DrcReport,
         /// Reactive trajectory, dynamic bond events, and tip forces.
         report: Box<ReactiveRunReport>,
+    },
+    /// Completed background `steric` PDK calibration ready to save to disk or browser download.
+    StericCalibrated {
+        /// Suggested output filename (`<slug>_calibrated.json`).
+        filename: String,
+        /// Pretty-printed drop-in `steric-sim` `CalibratedMaterial` JSON.
+        json: String,
+        /// Effective force-model label used during calibration.
+        model_label: String,
+        /// Fitted linear steric wall stiffness in `N/m`.
+        stiffness_npm: f64,
+        /// Fit `R^2` (anharmonic if available, otherwise linear).
+        r_squared: f64,
     },
 }
 
@@ -243,8 +257,11 @@ impl BuildWorker {
     ) -> u64 {
         #[cfg(target_arch = "wasm32")]
         let _ = gpu_solver;
-        let (job_id, _cancel) = self.alloc_job("Relaxing (FIRE)…");
+        let (job_id, cancel) = self.alloc_job("Relaxing (FIRE)…");
         self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
             if assembly.atoms.len() > 150_000 {
                 return Err(MaterializeError::AtomBudgetExceeded {
                     estimated: assembly.atoms.len(),
@@ -336,8 +353,11 @@ impl BuildWorker {
     ) -> u64 {
         #[cfg(target_arch = "wasm32")]
         let _ = gpu_solver;
-        let (job_id, _cancel) = self.alloc_job("Running 300 K MD…");
+        let (job_id, cancel) = self.alloc_job("Running 300 K MD…");
         self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
             if assembly.atoms.len() > 150_000 {
                 return Err(MaterializeError::AtomBudgetExceeded {
                     estimated: assembly.atoms.len(),
@@ -415,8 +435,11 @@ impl BuildWorker {
         config: StiffnessProbeConfig,
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
-        let (job_id, _cancel) = self.alloc_job("Measuring 6×6 Stiffness…");
+        let (job_id, cancel) = self.alloc_job("Measuring 6×6 Stiffness…");
         self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
             if assembly.atoms.len() > 100_000 {
                 return Err(MaterializeError::AtomBudgetExceeded {
                     estimated: assembly.atoms.len(),
@@ -464,8 +487,11 @@ impl BuildWorker {
         samples: usize,
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
-        let (job_id, _cancel) = self.alloc_job("Computing PMF…");
+        let (job_id, cancel) = self.alloc_job("Computing PMF…");
         self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
             if assembly.atoms.len() > 150_000 {
                 return Err(MaterializeError::AtomBudgetExceeded {
                     estimated: assembly.atoms.len(),
@@ -497,8 +523,11 @@ impl BuildWorker {
 
     /// Submits a background 5-axis mechanosynthetic Atomic DFM reachability audit.
     pub fn submit_dfm(&mut self, assembly: Assembly, config: DfmConfig) -> u64 {
-        let (job_id, _cancel) = self.alloc_job("Auditing DFM…");
+        let (job_id, cancel) = self.alloc_job("Auditing DFM…");
         self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
             if assembly.atoms.len() > 150_000 {
                 return Err(MaterializeError::AtomBudgetExceeded {
                     estimated: assembly.atoms.len(),
@@ -574,8 +603,11 @@ impl BuildWorker {
             ReactiveBackendKind::MlipHttp => "Querying MLIP Server…",
             ReactiveBackendKind::ExportOnly => "Preparing Deck…",
         };
-        let (job_id, _cancel) = self.alloc_job(lbl);
+        let (job_id, cancel) = self.alloc_job(lbl);
         self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
             let protocol = ReactiveDriveProtocol::default();
             let drc = run_drc(&subbox.assembly, &DrcConfig::default());
             match backend {
@@ -627,6 +659,51 @@ impl BuildWorker {
                     })
                 }
             }
+        });
+        job_id
+    }
+
+    /// Submits a background `steric` PDK cell calibration sweep so the UI thread never blocks.
+    pub fn submit_steric_calibration(
+        &mut self,
+        assembly: Assembly,
+        slug: String,
+        model_label: String,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Calibrating steric PDK…");
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let cfg = StericCalibrationConfig {
+                name: format!("eutactic-{slug}-300k"),
+                samples: 19,
+                relax_steps: 12,
+                ..StericCalibrationConfig::default()
+            };
+            let report = if let Some(ref d) = delta {
+                calibrate_steric_cell_with_delta(&assembly, 0, &cfg, d)
+            } else {
+                calibrate_steric_cell(&assembly, 0, &cfg)
+            }
+            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+            let json = report
+                .to_steric_json()
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+            let r_squared = report
+                .material
+                .anharmonic_pmf_fit
+                .map(|a| a.r_squared)
+                .or_else(|| report.material.pmf_fit.map(|f| f.r_squared))
+                .unwrap_or(0.0);
+            Ok(WorkerPayload::StericCalibrated {
+                filename: format!("{slug}_calibrated.json"),
+                json,
+                model_label,
+                stiffness_npm: report.material.steric_stiffness_npm,
+                r_squared,
+            })
         });
         job_id
     }

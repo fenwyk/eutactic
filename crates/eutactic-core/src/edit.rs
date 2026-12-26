@@ -182,7 +182,7 @@ pub fn apply_atomic_edit(assembly: &mut Assembly, op: &AtomicEditOp) -> AtomicEd
                 if let Some(a) = assembly.atoms.get_mut(idx) {
                     a.element = *target;
                     a.hybridization = match target {
-                        Element::H | Element::F => Hybridization::Terminal,
+                        Element::H | Element::F | Element::Cl => Hybridization::Terminal,
                         Element::C | Element::Si | Element::Ge if a.bond_count() == 3 => {
                             Hybridization::Sp2
                         }
@@ -313,7 +313,10 @@ pub fn apply_atomic_edit(assembly: &mut Assembly, op: &AtomicEditOp) -> AtomicEd
                 &mut next_uid,
                 &BuildBudget::default(),
             ) {
-                Ok(stats) => stats.passivants_added + stats.concave_bridges_inserted,
+                Ok(stats) => {
+                    assembly.next_stable_id = next_uid;
+                    stats.passivants_added + stats.concave_bridges_inserted
+                }
                 Err(_) => 0,
             };
             AtomicEditSummary {

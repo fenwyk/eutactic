@@ -19,6 +19,8 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Install Linux desktop GUI headers (rfd / winit)
         run: |
           sudo apt-get update
@@ -34,6 +36,8 @@ jobs:
         run: cargo check --target wasm32-unknown-unknown --workspace
       - name: Run workspace, WGSL naga & headless UI layout tests (release)
         run: cargo test --release --workspace --features eutactic-app/headless
+      - name: Verify eutactic-phys --no-default-features builds & passes tests
+        run: cargo test --release -p eutactic-phys --no-default-features
       - name: Validate shipped declarative recipes & CLI smoke checks
         run: |
           for recipe in examples/recipes/*.eutactic.toml; do
@@ -49,6 +53,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Verify WGSL UFF & Two-Scale Δ-NN GPU forces vs. f64 CPU oracle
         run: |
           cargo test --release -p eutactic-phys --features gpu gpu_forces_match_cpu_f64_oracle -- --nocapture

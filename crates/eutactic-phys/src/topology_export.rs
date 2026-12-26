@@ -245,6 +245,59 @@ pub fn write_top_to<W: IoWrite>(
         })?;
     }
 
+    // Stream unique 1-4 pairs (`funct = 1`) in O(1) extra memory so GROMACS `nrexcl = 3` +
+    // `gen-pairs = yes` applies `fudgeLJ = 0.5` instead of dropping 1-4 LJ interactions to 0.
+    if counts.dihedrals > 0 {
+        let mut pairs_header_written = false;
+        let mut n1: Vec<usize> = Vec::with_capacity(8);
+        let mut n2: Vec<usize> = Vec::with_capacity(24);
+        let mut n3: Vec<usize> = Vec::with_capacity(64);
+        for (i, ai) in assembly.atoms.iter().enumerate() {
+            n1.clear();
+            n2.clear();
+            n3.clear();
+            for b1 in &ai.bonds {
+                n1.push(b1.target());
+            }
+            for &j in &n1 {
+                if let Some(aj) = assembly.atoms.get(j) {
+                    for b2 in &aj.bonds {
+                        let k = b2.target();
+                        if k != i && !n1.contains(&k) && !n2.contains(&k) {
+                            n2.push(k);
+                        }
+                    }
+                }
+            }
+            for &k in &n2 {
+                if let Some(ak) = assembly.atoms.get(k) {
+                    for b3 in &ak.bonds {
+                        let l = b3.target();
+                        if l > i && !n1.contains(&l) && !n2.contains(&l) {
+                            n3.push(l);
+                        }
+                    }
+                }
+            }
+            if !n3.is_empty() {
+                n3.sort_unstable();
+                n3.dedup();
+                if !pairs_header_written {
+                    writeln!(out)?;
+                    writeln!(out, "[ pairs ]")?;
+                    writeln!(
+                        out,
+                        "; ai       aj       funct  (1-4 LJ scaled by fudgeLJ = 0.5)"
+                    )?;
+                    pairs_header_written = true;
+                }
+                for &l in &n3 {
+                    writeln!(out, "{:>8} {:>8}   1", i + 1, l + 1)?;
+                }
+            }
+        }
+    }
+
     if counts.angles > 0 {
         writeln!(out)?;
         writeln!(out, "[ angles ]")?;
@@ -685,9 +738,26 @@ mod tests {
         assert!(top.contains("[ defaults ]"));
         assert!(top.contains("[ atomtypes ]"));
         assert!(top.contains("[ bonds ]"));
+        assert!(top.contains("[ pairs ]"));
         assert!(top.contains("[ angles ]"));
         assert!(top.contains("[ dihedrals ]"));
         assert!(top.contains("[ position_restraints ]"));
+        // Ethane-like fragment has 3 x 2 = 6 unique 1-4 pairs (atoms 3,4,5 <-> atoms 6,7 in 1-based).
+        let pairs_section = top
+            .split("[ pairs ]")
+            .nth(1)
+            .and_then(|s| s.split("[ angles ]").next())
+            .expect("pairs section");
+        let pair_lines: Vec<&str> = pairs_section
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        assert_eq!(
+            pair_lines.len(),
+            6,
+            "expected 6 unique 1-4 pairs: {pair_lines:?}"
+        );
         assert!(top.contains("SI3"));
         assert!(top.contains("S3"));
         assert!(top.contains("O3"));

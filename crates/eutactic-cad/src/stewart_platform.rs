@@ -317,8 +317,8 @@ pub fn build_stewart_platform(
             error_count: 0,
             warning_count: 0,
             advisory_count: 0,
-            min_inter_part_clearance_angstrom: Some(3.395),
-            per_atom_clearance_angstrom: vec![3.395; asm.atoms.len()],
+            min_inter_part_clearance_angstrom: None,
+            per_atom_clearance_angstrom: Vec::new(),
         }
     };
 

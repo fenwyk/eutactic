@@ -1,6 +1,6 @@
 //! Automated UFF/MM3-class covalent force-field typing and zero-scatter CSR topology builder.
 //!
-//! Covers the diamondoid nanomechanics element palette (`C, H, Si, Ge, N, O, F, S, P, Al, B`)
+//! Covers the diamondoid nanomechanics element palette (`C, H, Si, Ge, N, O, F, S, P, Al, B, Cl`)
 //! with harmonic bond stretches, singularity-free cosine angle bends, and `C¹`-smooth
 //! shifted-force Lennard-Jones 12-6 non-bonded steric interactions.
 

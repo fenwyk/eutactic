@@ -502,7 +502,8 @@ pub fn carve_reactive_subbox(assembly: &Assembly, config: &SubboxConfig) -> Carv
 }
 
 fn is_terminal_passivant(atom: &Atom) -> bool {
-    atom.flags.contains(AtomFlags::PASSIVANT) || matches!(atom.element, Element::H | Element::F)
+    atom.flags.contains(AtomFlags::PASSIVANT)
+        || matches!(atom.element, Element::H | Element::F | Element::Cl)
 }
 
 const fn cap_hydrogen_length(host: Element) -> f64 {
@@ -512,6 +513,9 @@ const fn cap_hydrogen_length(host: Element) -> f64 {
         Element::N => 1.01,
         Element::O => 0.97,
         Element::S => 1.34,
+        Element::P => 1.38,
+        Element::B => 1.15,
+        Element::Al => 1.52,
         _ => 1.09,
     }
 }
@@ -620,7 +624,8 @@ pub fn infer_dynamic_bonds(
             continue;
         };
         let ri = elem_i.covalent_radius_angstrom();
-        grid.for_each_in_radius(pos_i, 3.2, |j| {
+        let max_search = ((ri + 1.25) * scale).max(1.0);
+        grid.for_each_in_radius(pos_i, max_search, |j| {
             if j <= i {
                 return;
             }

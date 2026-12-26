@@ -275,7 +275,7 @@ pub enum Hybridization {
     Sp2 = 1,
     /// Linear `sp` (carbyne, alkynes; ideal angle `180°`).
     Sp = 2,
-    /// Single-bond terminal atom (`H`, `F`).
+    /// Single-bond terminal atom (`H`, `F`, `Cl`).
     Terminal = 3,
     /// Not yet classified.
     Unassigned = 4,

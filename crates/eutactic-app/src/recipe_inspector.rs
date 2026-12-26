@@ -174,7 +174,7 @@ pub fn build_recipe_inspector_sections(
 
     if recipe.params.is_empty() {
         sections.push(
-            label("No [params.*] declared in this recipe.")
+            label("No tunable parameters declared in this recipe.")
                 .caption()
                 .secondary()
                 .build(),

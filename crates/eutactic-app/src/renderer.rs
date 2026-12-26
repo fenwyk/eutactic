@@ -285,6 +285,7 @@ pub struct AtomicRenderer {
     scene_bounds: Option<Aabb>,
     cached_positions: Vec<Vec3>,
     cached_radii: Vec<f32>,
+    cached_cut_exempt: Vec<bool>,
     cached_ao: Vec<f32>,
     cached_bulk_interior: Vec<bool>,
     cached_ao_key: Option<(usize, bool, Vec<bool>)>,
@@ -470,6 +471,7 @@ impl AtomicRenderer {
             scene_bounds: None,
             cached_positions: Vec::new(),
             cached_radii: Vec::new(),
+            cached_cut_exempt: Vec::new(),
             cached_ao: Vec::new(),
             cached_bulk_interior: Vec::new(),
             cached_ao_key: None,
@@ -579,6 +581,8 @@ impl AtomicRenderer {
         self.cached_positions.reserve(n);
         self.cached_radii.clear();
         self.cached_radii.reserve(n);
+        self.cached_cut_exempt.clear();
+        self.cached_cut_exempt.reserve(n);
 
         for (idx, (atom, pos)) in assembly.atoms.iter().zip(positions.iter()).enumerate() {
             let p3 = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
@@ -671,6 +675,7 @@ impl AtomicRenderer {
                 atom.part_id == 0
             };
             let cut_exempt = u32::from(!part_is_housing);
+            self.cached_cut_exempt.push(!part_is_housing);
             let ao = ao_values.get(idx).copied().unwrap_or(1.0);
             let is_interior = bulk_interior.get(idx).copied().unwrap_or(false) && state == 0;
 
@@ -991,13 +996,38 @@ impl AtomicRenderer {
         encoder.finish()
     }
 
-    /// Analytical ray–sphere picking against all visible atoms (works identically on native & WebGPU).
+    /// Analytical ray–sphere picking against all visible, non-clipped atoms (works identically on native & WebGPU).
     #[must_use]
-    pub fn pick_atom_at_uv(&self, u: f32, v: f32) -> Option<usize> {
+    pub fn pick_atom_at_uv(&self, u: f32, v: f32, settings: ViewportSettings) -> Option<usize> {
         let aspect = self.width as f32 / self.height.max(1) as f32;
         let (ray_o, ray_d) = self.camera.ray_from_uv(u, v, aspect);
         let mut best_t = f32::INFINITY;
         let mut best_idx = None;
+
+        let cutaway_active =
+            settings.slice_x < 0.999 || settings.slice_y < 0.999 || settings.slice_z < 0.999;
+        let clip_max = if cutaway_active {
+            self.scene_bounds.map(|bb| {
+                let min = Vec3::new(
+                    bb.min.x as f32 - 2.0,
+                    bb.min.y as f32 - 2.0,
+                    bb.min.z as f32 - 2.0,
+                );
+                let max_full = Vec3::new(
+                    bb.max.x as f32 + 2.0,
+                    bb.max.y as f32 + 2.0,
+                    bb.max.z as f32 + 2.0,
+                );
+                let span = max_full - min;
+                Vec3::new(
+                    min.x + span.x * settings.slice_x.clamp(0.05, 1.0),
+                    min.y + span.y * settings.slice_y.clamp(0.05, 1.0),
+                    min.z + span.z * settings.slice_z.clamp(0.05, 1.0),
+                )
+            })
+        } else {
+            None
+        };
 
         for (idx, (&center, &radius)) in self
             .cached_positions
@@ -1007,6 +1037,13 @@ impl AtomicRenderer {
         {
             if radius <= 0.0 {
                 continue;
+            }
+            if let Some(cmax) = clip_max {
+                let exempt = settings.cut_housing_only
+                    && self.cached_cut_exempt.get(idx).copied().unwrap_or(false);
+                if !exempt && (center.x > cmax.x || center.y > cmax.y || center.z > cmax.z) {
+                    continue;
+                }
             }
             let oc = center - ray_o;
             let b = oc.dot(ray_d);

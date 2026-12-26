@@ -147,7 +147,7 @@ Even before M2 adds live GPU relaxation, M1 models assemblies as a tree of named
 
 ### 4.2 Workbench Layout & Design System (`lumina-ui`)
 
-All UI chrome, layout contracts, input ergonomics, plain-language copy, and headless + MCP verification rules follow [UI_DESIGN_SYSTEM.md](UI_DESIGN_SYSTEM.md) (Studio Light / Studio Dark warm-stone theme with warm amber accent, zero hardcoded hex/font-size literals, Lucide-style vector SVGs, `.monospace().tabular_nums()` on all numeric readouts, `columns([...])` for multi-column splits, `StateStore` scoped by selection, `dialog_shell` for Export/Preferences modals, `web_time::Instant` for `wasm32`, and zero non-functional M2–M5 placeholder controls):
+All UI chrome, layout contracts, input ergonomics, plain-language copy, and headless + MCP verification rules follow [UI_DESIGN_SYSTEM.md](UI_DESIGN_SYSTEM.md) (unified **Lattice** Dark / Light / High Contrast theme with Optical Interferometer Teal accent, zero hardcoded hex/font-size literals, Lucide-style vector SVGs, `.monospace().tabular_nums()` on all numeric readouts, `columns([...])` for multi-column splits, `dialog_shell` for modals, `web_time::Instant` for `wasm32`, and zero non-functional placeholder controls):
 
 - **Menu Bar & Studio Toolbar:** Native macOS / drawn Linux & Windows menu bar + compact toolbar with built-in preset selector (`Select::in_toolbar()`), Lens selector, X/Y/Z cutaway toggle, Reset Camera button, DRC status pill (`0 Errors · 0 Warnings`), and primary `Export to LAMMPS…` button.
 - **Left Sidebar (`columns` + `split_view`):** Resizable assembly & part tree with visibility toggles and Up/Down keyboard navigation.

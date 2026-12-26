@@ -532,20 +532,23 @@ mod tests {
         );
         assert!(res.max_atom_jitter_angstrom > 0.01);
 
-        let delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
-            .expect("bundled two-scale delta potential");
-        let elements: Vec<Element> = asm.atoms.iter().map(|a| a.element).collect();
-        let part_ids: Vec<u16> = asm.atoms.iter().map(|a| a.part_id).collect();
-        let short_cfg = LangevinConfig {
-            steps: 60,
-            max_frames: 10,
-            ..cfg
-        };
-        let res_delta = run_langevin_md_cpu_with_delta(
-            &topo, &pos, None, &elements, &part_ids, &delta, &short_cfg,
-        )
-        .expect("delta Langevin MD");
-        assert_eq!(res_delta.steps_taken, 60);
-        assert!(res_delta.mean_temperature_k.is_finite());
+        #[cfg(feature = "bundled-airebo")]
+        {
+            let delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
+                .expect("bundled two-scale delta potential");
+            let elements: Vec<Element> = asm.atoms.iter().map(|a| a.element).collect();
+            let part_ids: Vec<u16> = asm.atoms.iter().map(|a| a.part_id).collect();
+            let short_cfg = LangevinConfig {
+                steps: 60,
+                max_frames: 10,
+                ..cfg
+            };
+            let res_delta = run_langevin_md_cpu_with_delta(
+                &topo, &pos, None, &elements, &part_ids, &delta, &short_cfg,
+            )
+            .expect("delta Langevin MD");
+            assert_eq!(res_delta.steps_taken, 60);
+            assert!(res_delta.mean_temperature_k.is_finite());
+        }
     }
 }

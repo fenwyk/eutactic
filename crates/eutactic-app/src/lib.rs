@@ -240,7 +240,11 @@ pub fn run() {
                     }
                     any
                 };
-                if had_sel {
+                let was_caliper = ui.caliper_mode.get_untracked();
+                if was_caliper {
+                    ui.caliper_mode.set(false);
+                }
+                if had_sel || was_caliper {
                     ui.bump_scene();
                     return;
                 }

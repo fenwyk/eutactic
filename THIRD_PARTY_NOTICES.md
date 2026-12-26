@@ -1,6 +1,6 @@
 # Third-Party Notices & Scientific Provenance
 
-`eutactic` itself (all Rust source code, WGSL shaders, declarative recipes, training scripts, and the bundled `training/models/twoscale_airebo_ch_v1.json` neural Δ-potential weights) is dual-licensed under the **MIT License** or **Apache License, Version 2.0**, at your option.
+`eutactic` itself (all Rust source code, WGSL shaders, declarative recipes, training scripts, and the bundled `training/models/twoscale_airebo_ch_v1.json` and `training/models/twoscale_orb3_d3_hetero8_v1.edelta` neural Δ-potential weights) is dual-licensed under the **MIT License** or **Apache License, Version 2.0**, at your option.
 
 This file documents third-party creative attributions and scientific provenance for components referenced or adapted in `eutactic`.
 
@@ -31,6 +31,11 @@ Several `24×24` stroked vector icon paths in `crates/eutactic-app/src/icons.rs`
   Trained from scratch by `eutactic`'s own MIT/Apache-2.0 MLX scripts (`training/train_two_scale_delta.py`) on numerical energy and force residuals `(E_teacher - E_UFF, F_teacher - F_UFF)` evaluated over synthetically generated diamondoid and carbon-nanotube geometries. The `v1` C/H teacher labels were computed locally using an external LAMMPS installation running the published AIREBO potential:
   - S. J. Stuart, A. B. Tutein, and J. A. Harrison, *"A reactive potential for hydrocarbons with intermolecular interactions,"* J. Chem. Phys. **112**, 6472–6486 (2000).
   - No LAMMPS source code or `CH.airebo` parameter files are distributed in this repository.
+- **Bundled 8-Element DFT-Class Two-Scale Δ-Potential (`training/models/twoscale_orb3_d3_hetero8_v1.edelta`):**
+  Trained from scratch by `eutactic`'s own MIT/Apache-2.0 PyTorch/CUDA scripts (`training/label_orb3_d3.py`, `training/train_two_scale_cuda.py`) on numerical energy and force residuals `(E_teacher - E_UFF, F_teacher - F_UFF)` across 8 nanomechanics elements (`C, H, Si, Ge, N, O, F, S`). Teacher labels were generated locally using:
+  - **`orb-v3-conservative-inf-omat`** (Orbital Materials, **Apache-2.0**, trained on Meta FAIR's **OMat24** dataset distributed under **CC-BY-4.0**), plus
+  - **Analytical PBE-D3(BJ) dispersion** via `AlchemiDFTD3` / `nvalchemiops` (**Apache-2.0**).
+  - No ORB-v3 checkpoint weights or OMat24 structures are redistributed in this repository.
 - **File Format Interoperability (`eutactic-core/src/import.rs`, `eutactic-phys/src/{lammps,extxyz,trajectory}.rs`):**
   Clean-room parsers and exporters for open community coordinate formats (Extended XYZ, PDB, NanoEngineer-1 `.mmp`, and LAMMPS data/dump text formats).
 

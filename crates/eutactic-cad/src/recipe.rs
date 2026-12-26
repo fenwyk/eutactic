@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 
 use eutactic_core::{
     Assembly, Atom, AtomFlags, BuildBudget, CntSpec, ConcavePolicy, CrystalFrame, DrcConfig,
-    Element, Hybridization, ImportOptions, InlineBond, KinematicMate, MaterializeError, Motif,
-    MotifSite, PartMeta, Passivant, PassivationOptions, PassivationRegion, RigidTransform,
-    StructureFormat, UnitCell, VolumeExpr, generate_cnt, import_structure_str, infer_part_bonds,
-    materialize_crystal, passivate_part, run_drc,
+    Element, Hybridization, ImportOptions, InlineBond, KinematicMate, MaterializeError,
+    MillerPlane, Motif, MotifSite, PartMeta, Passivant, PassivationOptions, PassivationRegion,
+    RigidTransform, StructureFormat, UnitCell, VolumeExpr, generate_cnt, import_structure_str,
+    infer_part_bonds, materialize_crystal, passivate_part, run_drc,
 };
 use glam::{DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
@@ -707,11 +707,12 @@ pub fn build_recipe(
             } => {
                 let (core_motif, mat_label) = build_motif(motif, &params)?;
                 let mut rot = DQuat::IDENTITY;
-                if let Some([h, k, l]) = *align_miller_to_z {
-                    let v = DVec3::new(f64::from(h), f64::from(k), f64::from(l));
-                    if v.length_squared() > 1e-9 {
-                        rot = DQuat::from_rotation_arc(v.normalize(), DVec3::Z);
-                    }
+                if let Some([h, k, l]) = *align_miller_to_z
+                    && let Some((normal, _)) = core_motif
+                        .cell
+                        .miller_plane_normal_and_d_spacing(MillerPlane { h, k, l })
+                {
+                    rot = DQuat::from_rotation_arc(normal, DVec3::Z);
                 }
                 if let Some(r_expr) = rotation_deg {
                     let r_deg = eval_vec3(r_expr, &params)?;

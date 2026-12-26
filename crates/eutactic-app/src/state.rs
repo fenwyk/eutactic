@@ -588,6 +588,44 @@ impl WorkbenchState {
         Ok(recipe)
     }
 
+    /// Returns a filesystem-safe export slug matching the active imported file, recipe, or preset.
+    #[must_use]
+    pub fn active_export_slug(&self) -> String {
+        let raw = if self.last_import_summary.is_some() {
+            self.last_import_filename
+                .as_deref()
+                .and_then(|f| std::path::Path::new(f).file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&self.assembly.name)
+        } else if let Some(ref path) = self.active_recipe_path {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.strip_suffix(".eutactic").unwrap_or(s))
+                .unwrap_or(&self.assembly.name)
+        } else if let Some(ref recipe) = self.active_recipe {
+            &recipe.name
+        } else {
+            return self.params.kind().cli_slug().to_string();
+        };
+        let mut slug = String::with_capacity(raw.len());
+        let mut prev_dash = false;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+        let slug = slug.trim_matches('-').to_string();
+        if slug.is_empty() {
+            self.params.kind().cli_slug().to_string()
+        } else {
+            slug
+        }
+    }
+
     /// Synchronizes `self.caliper_atoms` into `self.view` for 3D halo & strut rendering.
     pub fn sync_caliper_to_view(&mut self) {
         let mut arr = [None; 4];
@@ -1112,6 +1150,29 @@ impl WorkbenchState {
                     self.pending_refit = true;
                     state_changed = true;
                 }
+                Ok(WorkerPayload::StericCalibrated {
+                    filename,
+                    json,
+                    model_label,
+                    stiffness_npm,
+                    r_squared,
+                }) => {
+                    match crate::platform_io::save_json_file(&filename, &json) {
+                        Ok(Some(dest)) => {
+                            self.pending_toast = Some((
+                                false,
+                                format!(
+                                    "Exported steric PDK [{model_label}] ({stiffness_npm:.1} N/m, R² = {r_squared:.3}) to {dest}"
+                                ),
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.pending_toast = Some((true, err));
+                        }
+                    }
+                    state_changed = true;
+                }
                 Err(err) => {
                     if !matches!(err, eutactic_core::MaterializeError::Cancelled) {
                         let msg = err.to_string();
@@ -1219,7 +1280,7 @@ pub struct WorkbenchUi {
     pub drawer_open: Signal<bool>,
     /// Persistent height (in logical pixels) of the resizable bottom analysis drawer.
     pub drawer_height: Signal<f32>,
-    /// Active bottom drawer tab (`0` = Atomic DRC, `1` = Kinematic PMF).
+    /// Active bottom drawer tab (`0` = Atomic DRC, `1` = Kinematic PMF, `2` = Trajectory, `3` = Atomic DFM, `4` = Reactive Sub-Box).
     pub drawer_tab: Signal<usize>,
     /// Export to LAMMPS modal open state.
     pub export_open: Signal<bool>,
@@ -1313,7 +1374,7 @@ pub struct WorkbenchUi {
     pub si_shell_toggle: Signal<bool>,
     /// Passivation species selector (`0` = Hydrogen, `1` = Fluorine, `2` = Bare active site).
     pub passivant_select: SelectState,
-    /// Inspector force model selector (`0` = UFF Baseline, `1` = Two-Scale Δ-NN (AIREBO), `2` = Custom Δ-NN).
+    /// Inspector force model selector (`0` = UFF Baseline, `1` = Two-Scale Δ-NN (AIREBO), `2` = Two-Scale Δ-NN (DFT 8-Elem), `3` = Custom Δ-NN).
     pub force_model_select: SelectState,
     /// Direct atomic edit element transmutation selector (indexed by `Element::ALL`).
     pub transmute_select: SelectState,

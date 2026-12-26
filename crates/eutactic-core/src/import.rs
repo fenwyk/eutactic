@@ -100,7 +100,7 @@ pub struct ImportOptions {
     /// When the input has only one part, split disconnected covalent components (`>= 4` atoms each)
     /// into separate `PartMeta` subassemblies so DRC clearance & kinematic inspection work immediately.
     pub split_disconnected_parts: bool,
-    /// Covalent bond-inference scale factor used when explicit bonds are absent (`DEFAULT_DYNAMIC_BOND_SCALE = 1.20`).
+    /// Covalent bond-inference scale factor used when explicit bonds are absent (`DEFAULT_DYNAMIC_BOND_SCALE = 1.22`).
     pub bond_scale: f64,
 }
 
@@ -138,7 +138,7 @@ pub enum ImportError {
     /// File contained no valid atoms.
     #[error("No valid atoms found in {0} input.")]
     EmptyStructure(&'static str),
-    /// Encountered a chemical element outside `eutactic`'s 11-element nanomechanics palette.
+    /// Encountered a chemical element outside `eutactic`'s 12-element nanomechanics palette.
     #[error(
         "Unsupported element '{0}' on line {1} (supported: C, H, Si, Ge, N, O, F, S, P, Al, B, Cl)."
     )]
@@ -290,6 +290,7 @@ fn parse_xyz(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
             frozen: false,
         });
     }
+    asm.next_stable_id = next_uid;
     Ok((asm, false, 0))
 }
 
@@ -439,11 +440,12 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
     for (i, j) in explicit_bonds {
         add_undirected_bond(&mut asm.atoms, i, j, BondOrder::Single);
     }
+    asm.next_stable_id = next_uid;
     Ok((asm, has_explicit, 0))
 }
 
 /// Decodes a standard 5-column PDB decimal or Hybrid-36 atom serial (`1..=99_999`,
-/// `A0000..=ZZZZZ` for `100_000..=43_770_655`, `a0000..=zzzzz` for `43_770_656..=87_441_311`).
+/// `A0000..=ZZZZZ` for `100_000..=43_770_015`, `a0000..=zzzzz` for `43_770_016..=87_440_031`).
 fn parse_pdb_hybrid36(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -649,6 +651,7 @@ fn parse_mmp(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
             frozen: false,
         });
     }
+    asm.next_stable_id = next_uid;
     Ok((asm, explicit_bond_count > 0, skipped_bondpoints))
 }
 
@@ -717,18 +720,19 @@ fn parse_lammps_data(name: &str, content: &str) -> Result<(Assembly, bool, usize
             section = Section::Bonds;
             continue;
         }
+        let code_lower = code_part.to_ascii_lowercase();
         if matches!(
-            code_part,
-            "Angles"
-                | "Dihedrals"
-                | "Impropers"
-                | "Velocities"
-                | "Pair Coeffs"
-                | "Bond Coeffs"
-                | "Angle Coeffs"
-                | "Dihedral Coeffs"
-                | "Improper Coeffs"
-        ) {
+            code_lower.as_str(),
+            "angles"
+                | "dihedrals"
+                | "impropers"
+                | "velocities"
+                | "ellipsoids"
+                | "lines"
+                | "triangles"
+                | "bodies"
+        ) || code_lower.ends_with(" coeffs")
+        {
             section = Section::Other;
             continue;
         }
@@ -757,12 +761,38 @@ fn parse_lammps_data(name: &str, content: &str) -> Result<(Assembly, bool, usize
                     AtomStyle::Charge => (0, None, 1, 3),
                     AtomStyle::Atomic => (0, None, 1, 2),
                     AtomStyle::Auto => {
-                        if cols.len() >= 7 {
-                            (0, Some(1), 2, 4)
-                        } else if cols.len() == 6 {
-                            (0, Some(1), 2, 3)
-                        } else {
-                            (0, None, 1, 2)
+                        let col1_is_type = cols
+                            .get(1)
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .is_some_and(|t| type_to_el.contains_key(&t));
+                        let col2_is_type = cols
+                            .get(2)
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .is_some_and(|t| type_to_el.contains_key(&t));
+                        let tail3_are_ints = cols.len() >= 8
+                            && cols
+                                .get(cols.len() - 3..)
+                                .is_some_and(|tail| tail.iter().all(|s| s.parse::<i32>().is_ok()));
+                        match cols.len() {
+                            // `full` (7) or `full` + ix iy iz (10)
+                            7 | 10 => (0, Some(1), 2, 4),
+                            // 8 cols is `atomic` + ix iy iz unless col 2 is a known type (e.g. padded full)
+                            8 if col1_is_type && tail3_are_ints => (0, None, 1, 2),
+                            8 => (0, Some(1), 2, 4),
+                            // 6 or 9 cols: `charge` (`id type q x y z [ix iy iz]`) vs `molecular` (`id mol type x y z [ix iy iz]`)
+                            6 | 9 => {
+                                let col2_is_int =
+                                    cols.get(2).is_some_and(|s| s.parse::<u32>().is_ok());
+                                if col2_is_int && col2_is_type {
+                                    (0, Some(1), 2, 3)
+                                } else if col1_is_type {
+                                    (0, None, 1, 3)
+                                } else {
+                                    (0, Some(1), 2, 3)
+                                }
+                            }
+                            _ if cols.len() >= 7 => (0, Some(1), 2, 4),
+                            _ => (0, None, 1, 2),
                         }
                     }
                 };
@@ -848,6 +878,7 @@ fn parse_lammps_data(name: &str, content: &str) -> Result<(Assembly, bool, usize
             frozen: false,
         });
     }
+    asm.next_stable_id = next_uid;
     Ok((asm, explicit_bond_count > 0, 0))
 }
 
@@ -1188,5 +1219,63 @@ END
         let err = import_structure_str("Iron", Some("fe.pdb"), pdb_fe, &ImportOptions::default())
             .expect_err("explicit Fe must be rejected");
         assert!(matches!(err, ImportError::UnsupportedElement(ref s, 1) if s == "Fe"));
+    }
+
+    #[test]
+    fn lammps_auto_style_handles_image_flags_charge_and_class2_sections() {
+        let lmp_atomic_img = "\
+LAMMPS atomic with image flags
+
+2 atoms
+1 atom types
+
+Masses
+
+1 12.011 # C
+
+PairIJ Coeffs
+
+1 1 0.1 3.4
+
+Atoms
+
+1 1 0.0 0.0 0.0 0 0 0
+2 1 1.54 0.0 0.0 0 0 0
+";
+        let (asm, sum) = import_structure_str(
+            "Atomic Img",
+            Some("img.data"),
+            lmp_atomic_img,
+            &ImportOptions::default(),
+        )
+        .expect("atomic with image flags");
+        assert_eq!(sum.atom_count, 2);
+        assert_eq!(asm.next_stable_id, 3);
+        assert!((asm.atoms[1].pos[0] - 1.54).abs() < 1e-9);
+
+        let lmp_charge = "\
+LAMMPS charge style
+
+2 atoms
+1 atom types
+
+Masses
+
+1 12.011
+
+Atoms
+
+1 1 0.15 0.0 0.0 0.0
+2 1 -0.15 1.54 0.0 0.0
+";
+        let (asm_q, sum_q) = import_structure_str(
+            "Charge",
+            Some("q.data"),
+            lmp_charge,
+            &ImportOptions::default(),
+        )
+        .expect("charge style");
+        assert_eq!(sum_q.atom_count, 2);
+        assert!((asm_q.atoms[1].pos[0] - 1.54).abs() < 1e-9);
     }
 }

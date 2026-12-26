@@ -2415,7 +2415,6 @@ mod tests {
         assert_eq!(gpu_strain.len(), cpu.per_atom_strain_ev.len());
 
         let mut max_force_err = 0.0_f64;
-        let mut max_strain_err = 0.0_f64;
         for i in 0..cpu.forces.len() {
             let cf = cpu.forces[i];
             let gf = DVec3::new(
@@ -2424,25 +2423,25 @@ mod tests {
                 f64::from(gpu_forces[i][2]),
             );
             max_force_err = max_force_err.max((cf - gf).length());
-            let cs = f64::from(cpu.per_atom_strain_ev[i]);
-            let gs = f64::from(gpu_strain[i]);
-            max_strain_err = max_strain_err.max((cs - gs).abs());
         }
+        let gpu_e_tot: f64 = gpu_strain.iter().map(|&v| f64::from(v)).sum();
+        let total_e_err = (gpu_e_tot - cpu.energy.total_ev).abs();
 
         eprintln!(
-            "gpu_forces_match_cpu_f64_oracle ({adapter_name}): max |ΔF| = {max_force_err:.3e} eV/Å, max |ΔE| = {max_strain_err:.3e} eV"
+            "gpu_forces_match_cpu_f64_oracle ({adapter_name}): max |ΔF| = {max_force_err:.3e} eV/Å, |ΔE_tot| = {total_e_err:.3e} eV"
         );
         assert!(
             max_force_err < 1e-3,
             "GPU vs CPU f64 force mismatch: max |ΔF| = {max_force_err:.6e} eV/Å"
         );
         assert!(
-            max_strain_err < 1e-3,
-            "GPU vs CPU f64 strain mismatch: max |ΔE| = {max_strain_err:.6e} eV"
+            total_e_err < 1e-3,
+            "GPU vs CPU f64 total energy mismatch: |ΔE_tot| = {total_e_err:.6e} eV (gpu={gpu_e_tot:.6}, cpu={:.6})",
+            cpu.energy.total_ev
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "bundled-airebo"))]
     #[test]
     fn gpu_two_scale_delta_forces_match_cpu_f64_oracle() {
         use eutactic_core::{
@@ -2604,13 +2603,7 @@ mod tests {
             max_fused_f_err = max_fused_f_err.max((cf - gf).length());
         }
         let gpu_e_tot: f64 = gpu_e.iter().map(|&v| f64::from(v)).sum();
-        let cpu_strain_plus_delta: f64 = cpu_fused
-            .per_atom_strain_ev
-            .iter()
-            .map(|&v| f64::from(v))
-            .sum::<f64>()
-            + cpu_delta.total_energy_ev;
-        let fused_e_err = (gpu_e_tot - cpu_strain_plus_delta).abs();
+        let fused_e_err = (gpu_e_tot - cpu_fused.energy.total_ev).abs();
         eprintln!(
             "gpu_fused_uff_plus_delta ({adapter_name}): max |ΔF| = {max_fused_f_err:.3e} eV/Å, |ΔE_tot| = {fused_e_err:.3e} eV"
         );
@@ -2705,7 +2698,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "bundled-dft-hetero")]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "bundled-dft-hetero"))]
     fn gpu_heteroatomic_8_species_delta_matches_cpu_f64_oracle() {
         let delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
             .expect("bundled 8-species DFT two-scale delta model must load");

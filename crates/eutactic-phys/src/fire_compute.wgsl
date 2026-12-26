@@ -38,7 +38,7 @@ struct GpuCsrAngle {
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read_write> positions: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> velocities: array<vec4<f32>>;
-// xyz = force (eV/Å), w = per-atom strain energy (eV)
+// xyz = force (eV/Å), w = signed per-atom potential energy (eV)
 @group(0) @binding(3) var<storage, read_write> forces_strain: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> atom_params: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> bond_entries: array<GpuCsrBond>;
@@ -197,9 +197,7 @@ fn compute_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let eps = sqrt(eps_i * ap_j.y);
                     let lj = shifted_force_lj(r, sigma, eps, rc);
                     f_tot += (d / r) * lj.y;
-                    if (lj.x > 0.0) {
-                        strain_i += 0.5 * lj.x;
-                    }
+                    strain_i += 0.5 * lj.x;
                 }
             }
         }

@@ -532,7 +532,7 @@ pub fn export_reactive_subbox_lammps_deck(
     );
     let _ = writeln!(
         script,
-        "# Calibrated M4 Arm Stiffness: K_xyz = {:.2} / {:.2} / {:.2} N/m ({} coupled shank atoms)",
+        "# Calibrated Hexapod Arm Stiffness: K_xyz = {:.2} / {:.2} / {:.2} N/m ({} coupled shank atoms)",
         calibration.target_k_xyz_npm[0],
         calibration.target_k_xyz_npm[1],
         calibration.target_k_xyz_npm[2],
@@ -1014,7 +1014,7 @@ pub fn run_mlip_reactive_subbox<E: MlipEvaluator>(
                 }
             }
 
-            // Damped FIRE-style step with hard max displacement clamp (`0.08 Å`) for reactive stability.
+            // Damped FIRE-style step with hard max displacement clamp (`0.12 Å`) for reactive stability.
             let mut p_dot = 0.0_f64;
             let mut v_norm2 = 0.0_f64;
             let mut f_norm2 = 0.0_f64;

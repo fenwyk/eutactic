@@ -40,7 +40,7 @@ impl ReactiveScenario {
         match self {
             Self::HAbstraction => "H-Abstraction (Diamond 111)",
             Self::C2Deposition => "C2 Dimer Deposition",
-            Self::CarvedStewartTip => "Carved M4 Hexapod Tip",
+            Self::CarvedStewartTip => "Carved Hexapod Tip",
         }
     }
 
@@ -93,8 +93,8 @@ impl ReactiveArmScale {
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Interactive12nm => "M4 Interactive Arm (44/44/662 N/m)",
-            Self::Full20nm => "M4 Full 20 nm Arm (15/15/309 N/m)",
+            Self::Interactive12nm => "Hexapod 12 nm Arm (44/44/662 N/m)",
+            Self::Full20nm => "Hexapod 20 nm Arm (15/15/309 N/m)",
         }
     }
 
@@ -419,7 +419,7 @@ fn build_h_abstraction_subbox(
     asm.parts.push(PartMeta {
         id: 1,
         name: "Diamondoid Radical Pyramid Tip".to_string(),
-        material_summary: "3-facet diamondoid pyramid + C• apex (M4 spring-coupled)".to_string(),
+        material_summary: "3-facet diamondoid pyramid + C• apex (spring-coupled)".to_string(),
         visible: true,
         frozen: false,
     });
@@ -603,7 +603,7 @@ fn build_c2_deposition_subbox(
     asm.parts.push(PartMeta {
         id: 1,
         name: "C2 Dimer Tool Tip".to_string(),
-        material_summary: "Diamondoid shank + C2 dimer (M4 spring-coupled)".to_string(),
+        material_summary: "Diamondoid shank + C2 dimer (spring-coupled)".to_string(),
         visible: true,
         frozen: false,
     });
@@ -714,7 +714,7 @@ fn build_carved_stewart_tip_subbox(
     }
 
     // Build a diamond (111) workpiece patch beneath the carved Stewart Platform tip.
-    let mut asm = Assembly::new("Carved M4 Stewart Tip + Diamond Workpiece");
+    let mut asm = Assembly::new("Carved Stewart Tip + Diamond Workpiece");
     let (wp_atoms, stats) =
         build_diamond_111_workpiece(patch_r, 3.4, 0, &mut asm.next_stable_id, budget)?;
 
@@ -746,7 +746,7 @@ fn build_carved_stewart_tip_subbox(
     });
     asm.parts.push(PartMeta {
         id: 1,
-        name: "Carved M4 Hexapod Tip".to_string(),
+        name: "Carved Hexapod Tip".to_string(),
         material_summary: format!(
             "Carved Stewart spire ({} boundary H caps)",
             carved_tip.severed_bonds_capped

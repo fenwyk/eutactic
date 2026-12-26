@@ -3,10 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eutactic_phys::{
-    LammpsPotential, StericCalibrationConfig, calibrate_steric_cell,
-    calibrate_steric_cell_with_delta, export_extxyz,
-};
+use eutactic_phys::{LammpsPotential, export_extxyz};
 use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{hstack, label, vstack};
 use lumina_ui::overlay::Modal;
@@ -222,7 +219,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .on_click(clone!([state, ui], move || {
             let (content, default_name) = {
                 let st = state.borrow();
-                let slug = st.params.kind().cli_slug();
+                let slug = st.active_export_slug();
                 (
                     export_extxyz(&st.assembly, Some(&st.drc)),
                     format!("{slug}.xyz"),
@@ -247,52 +244,19 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .variant(ButtonVariant::Ghost)
         .disabled(!has_mate)
         .on_click(clone!([state, ui], move || {
-            let (asm, slug, active_delta, model_lbl) = {
-                let st = state.borrow();
+            {
+                let mut st = state.borrow_mut();
                 let (d, _) = st.active_delta_for_assembly(&st.assembly);
-                (
-                    st.assembly.clone(),
-                    st.params.kind().cli_slug(),
-                    d,
-                    st.effective_force_model_label(),
-                )
-            };
-            let cfg = StericCalibrationConfig {
-                name: format!("eutactic-{slug}-300k"),
-                samples: 19,
-                relax_steps: 12,
-                ..StericCalibrationConfig::default()
-            };
-            let cal_res = if let Some(ref delta) = active_delta {
-                calibrate_steric_cell_with_delta(&asm, 0, &cfg, delta)
-            } else {
-                calibrate_steric_cell(&asm, 0, &cfg)
-            };
-            match cal_res.and_then(|r| {
-                let json = r.to_steric_json()?;
-                Ok((r, json))
-            }) {
-                Ok((report, json)) => {
-                    let fname = format!("{slug}_calibrated.json");
-                    match platform_io::save_json_file(&fname, &json) {
-                        Ok(Some(dest)) => {
-                            let _ = ui.toasts.success(format!(
-                                "Exported steric PDK [{model_lbl}] ({:.1} N/m, R² = {:.3}) to {dest}",
-                                report.material.steric_stiffness_npm,
-                                report.material.pmf_fit.map_or(0.0, |f| f.r_squared)
-                            ));
-                            ui.export_open.set(false);
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            let _ = ui.toasts.error(err);
-                        }
-                    }
-                }
-                Err(err) => {
-                    let _ = ui.toasts.error(err.to_string());
-                }
+                let asm = st.assembly.clone();
+                let slug = st.active_export_slug();
+                let model_lbl = st.effective_force_model_label();
+                st.worker.submit_steric_calibration(asm, slug, model_lbl, d);
             }
+            ui.export_open.set(false);
+            let _ = ui
+                .toasts
+                .info("Running steric PDK calibration in background…");
+            ui.bump_scene();
         }))
         .build();
 

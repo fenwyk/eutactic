@@ -299,7 +299,8 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
     let mut clear_count = 0usize;
     let mut tight_count = 0usize;
     let mut blocked_count = 0usize;
-    let mut raw_findings: Vec<DfmFinding> = Vec::new();
+    let mut blocked_findings: Vec<DfmFinding> = Vec::new();
+    let mut tight_findings: Vec<DfmFinding> = Vec::new();
 
     let gather_r = env.shank_length_angstrom + 2.5;
     let mut candidate_neighbors: Vec<usize> = Vec::with_capacity(256);
@@ -461,9 +462,14 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
             *slot = frac;
         }
 
-        if matches!(status, DfmSiteStatus::Blocked | DfmSiteStatus::Tight)
-            && raw_findings.len() < config.max_findings.saturating_mul(8).max(256)
-        {
+        let collect = match status {
+            DfmSiteStatus::Blocked => blocked_findings.len() < config.max_findings,
+            DfmSiteStatus::Tight => {
+                tight_findings.len() < config.max_findings.saturating_mul(4).max(128)
+            }
+            _ => false,
+        };
+        if collect {
             let part_name = assembly.part_name(atom.part_id);
             let summary = match status {
                 DfmSiteStatus::Blocked => format!(
@@ -495,7 +501,7 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
                 _ => "Require 5-axis tilted indexing or widen pocket clearance to reduce tool-shank collision risk."
                     .to_string(),
             };
-            raw_findings.push(DfmFinding {
+            let finding = DfmFinding {
                 status,
                 atom_index: i,
                 focus_pos: [pi.x, pi.y, pi.z],
@@ -503,10 +509,17 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
                 best_approach_dir: best_dir.map(|d| [d.x, d.y, d.z]),
                 summary,
                 remediation,
-            });
+            };
+            if status == DfmSiteStatus::Blocked {
+                blocked_findings.push(finding);
+            } else {
+                tight_findings.push(finding);
+            }
         }
     }
 
+    let mut raw_findings = blocked_findings;
+    raw_findings.extend(tight_findings);
     raw_findings.sort_by(|a, b| {
         let rank = |s: DfmSiteStatus| match s {
             DfmSiteStatus::Blocked => 0u8,

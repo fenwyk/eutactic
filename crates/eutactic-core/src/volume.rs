@@ -302,7 +302,22 @@ impl VolumeExpr {
         self.signed_distance(p) <= 1e-6
     }
 
-    /// Returns a conservative finite bounding box, or `None` if the volume may be unbounded.
+    /// Returns `true` if the volume is guaranteed to have finite extent (even if empty).
+    #[must_use]
+    pub fn is_bounded(&self) -> bool {
+        match self {
+            Self::HalfSpace { .. } => false,
+            Self::Box { .. } | Self::Cylinder { .. } | Self::Tube { .. } | Self::Sphere { .. } => {
+                true
+            }
+            Self::Union(a, b) => a.is_bounded() && b.is_bounded(),
+            Self::Intersect(a, b) => a.is_bounded() || b.is_bounded(),
+            Self::Difference(a, _) => a.is_bounded(),
+            Self::Transform { inner, .. } => inner.is_bounded(),
+        }
+    }
+
+    /// Returns a conservative finite bounding box, or `None` if the volume is unbounded or empty.
     #[must_use]
     pub fn bounding_box(&self) -> Option<Aabb> {
         match self {

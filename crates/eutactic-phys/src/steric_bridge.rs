@@ -122,6 +122,27 @@ pub struct StericPmfFit {
     pub active_samples: usize,
 }
 
+/// Wire-compatible mirror of `steric_sim::calibrate::AnharmonicPmfFit` (`F(p) = k1 * p + k3 * p^3`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AnharmonicPmfFit {
+    /// Contact onset displacement in SI meters.
+    pub onset_m: f64,
+    /// Contact onset in stroke units (`onset_m / L0`).
+    pub onset_stroke: f64,
+    /// Linear wall stiffness `k1` in SI `N/m` (`>= 0`).
+    pub stiffness_npm: f64,
+    /// Cubic anharmonic wall stiffness `k3` in SI `N/m^3` (`>= 0`).
+    pub cubic_stiffness_npm3: f64,
+    /// Dimensionless cubic stiffness ratio `beta = (k3 * L0^2) / k1` (per `stroke^2`).
+    pub cubic_ratio_per_stroke2: f64,
+    /// Root-mean-square force residual across fitted samples in SI newtons.
+    pub rmse_n: f64,
+    /// Coefficient of determination `R^2` (`1.0` = exact fit).
+    pub r_squared: f64,
+    /// Number of active contact samples (`q > onset_m`).
+    pub active_samples: usize,
+}
+
 /// Wire-compatible mirror of `steric_sim::calibrate::PhononDragFit`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PhononDragFit {
@@ -163,8 +184,14 @@ pub struct StericCalibratedMaterial {
     pub steric_stiffness_npm: f64,
     /// Fitted steric contact onset in stroke units (`q_onset / L0`).
     pub steric_onset_stroke: f64,
+    /// Optional cubic anharmonic contact stiffness `k3` in SI `N/m^3` (`0.0` = linear wall).
+    #[serde(default)]
+    pub steric_cubic_stiffness_npm3: f64,
     /// Steric wall PMF fit metrics.
     pub pmf_fit: Option<StericPmfFit>,
+    /// Optional cubic anharmonic PMF fit metrics (`F(p) = k1*p + k3*p^3`).
+    #[serde(default)]
+    pub anharmonic_pmf_fit: Option<AnharmonicPmfFit>,
     /// Phonon drag estimate / fit metrics.
     pub drag_fit: Option<PhononDragFit>,
     /// Macro friction metrics (`None` for nanoscale diamondoid cells).
@@ -400,6 +427,8 @@ fn calibrate_steric_cell_inner(
         time_s: 1.0e-12,
     };
     let pmf_fit = fit_steric_pmf(&pmf_samples_m_n, scale)?;
+    let anharmonic_pmf_fit = fit_steric_pmf_anharmonic(&pmf_samples_m_n, scale).ok();
+    let steric_cubic_stiffness_npm3 = anharmonic_pmf_fit.map_or(0.0, |a| a.cubic_stiffness_npm3);
 
     let (drag_fit, drag_method) = if cfg.empirical_drag_steps > 0 {
         let fit = measure_phonon_drag_ringdown(
@@ -462,7 +491,9 @@ fn calibrate_steric_cell_inner(
         },
         steric_stiffness_npm: pmf_fit.stiffness_npm,
         steric_onset_stroke: pmf_fit.onset_stroke,
+        steric_cubic_stiffness_npm3,
         pmf_fit: Some(pmf_fit),
+        anharmonic_pmf_fit,
         drag_fit: Some(drag_fit),
         macro_fit: None,
     };
@@ -779,6 +810,180 @@ pub fn fit_steric_pmf(
     })
 }
 
+/// Fits a conservative cubic anharmonic steric wall `F(p) = k1 * p + k3 * p^3` (`k1 >= 0, k3 >= 0`)
+/// matching `steric-sim`'s exact 2-variable NNLS + coarse-to-fine golden-section onset search.
+pub fn fit_steric_pmf_anharmonic(
+    samples: &[(f64, f64)],
+    scale: StericUnitScale,
+) -> Result<AnharmonicPmfFit, StericCalibrationError> {
+    if samples.len() < 4 {
+        return Err(StericCalibrationError::InsufficientSamples {
+            got: samples.len(),
+            min: 4,
+        });
+    }
+    let mut q_min = f64::INFINITY;
+    let mut q_max = f64::NEG_INFINITY;
+    let mut f_max = 0.0_f64;
+    for &(q, f) in samples {
+        q_min = q_min.min(q);
+        q_max = q_max.max(q);
+        f_max = f_max.max(f);
+    }
+    if f_max <= 0.0 || (q_max - q_min).abs() < 1.0e-15 {
+        return Err(StericCalibrationError::NoStericContact);
+    }
+
+    let l0 = scale.length_m.max(1.0e-15);
+    let eval_onset = |q0: f64| -> (f64, f64, f64, usize) {
+        let mut a11 = 0.0;
+        let mut a13 = 0.0;
+        let mut a33 = 0.0;
+        let mut b1 = 0.0;
+        let mut b3 = 0.0;
+        let mut active = 0usize;
+        for &(q, f) in samples {
+            let x = ((q - q0) / l0).max(0.0);
+            if x > 0.0 {
+                let x2 = x * x;
+                let x3 = x2 * x;
+                let y = f.max(0.0) / f_max;
+                a11 += x2;
+                a13 += x2 * x2;
+                a33 += x3 * x3;
+                b1 += x * y;
+                b3 += x3 * y;
+                active += 1;
+            }
+        }
+        if active < 2 || a11 <= 0.0 {
+            return (0.0, 0.0, f64::INFINITY, active);
+        }
+
+        let eval_sse = |k1_h: f64, k3_h: f64| -> f64 {
+            let mut sse = 0.0;
+            for &(q, f) in samples {
+                let x = ((q - q0) / l0).max(0.0);
+                let pred = (k1_h * x + k3_h * x * x * x) * f_max;
+                let err = pred - f.max(0.0);
+                sse += err * err;
+            }
+            sse
+        };
+
+        let mut best_k1 = (b1 / a11).max(0.0);
+        let mut best_k3 = 0.0_f64;
+        let mut best_sse = eval_sse(best_k1, best_k3);
+
+        if a33 > 0.0 {
+            let k3_only = (b3 / a33).max(0.0);
+            let sse_c = eval_sse(0.0, k3_only);
+            if sse_c < best_sse {
+                best_sse = sse_c;
+                best_k1 = 0.0;
+                best_k3 = k3_only;
+            }
+        }
+
+        let det = a11 * a33 - a13 * a13;
+        if det > 1.0e-18 * (a11 * a33).max(1.0e-30) {
+            let k1_int = (a33 * b1 - a13 * b3) / det;
+            let k3_int = (a11 * b3 - a13 * b1) / det;
+            if k1_int >= 0.0 && k3_int >= 0.0 {
+                let sse_int = eval_sse(k1_int, k3_int);
+                if sse_int < best_sse {
+                    best_sse = sse_int;
+                    best_k1 = k1_int;
+                    best_k3 = k3_int;
+                }
+            }
+        }
+
+        (best_k1 * f_max, best_k3 * f_max, best_sse, active)
+    };
+
+    let mut best_q0 = q_min;
+    let mut best_k1_stroke = 0.0;
+    let mut best_k3_stroke = 0.0;
+    let mut best_sse = f64::INFINITY;
+    let mut best_active = 0usize;
+
+    let grid_n = 160usize;
+    let span = q_max - q_min;
+    for i in 0..grid_n {
+        let q0 = q_min + span * (i as f64) / (grid_n as f64);
+        let (k1_s, k3_s, sse, active) = eval_onset(q0);
+        if active >= 3 && sse < best_sse {
+            best_sse = sse;
+            best_q0 = q0;
+            best_k1_stroke = k1_s;
+            best_k3_stroke = k3_s;
+            best_active = active;
+        }
+    }
+
+    let step = span / (grid_n as f64);
+    let mut lo = (best_q0 - step).max(q_min);
+    let mut hi = (best_q0 + step).min(q_max);
+    let phi = 0.618_033_988_749_894_9_f64;
+    for _ in 0..44 {
+        let m1 = hi - phi * (hi - lo);
+        let m2 = lo + phi * (hi - lo);
+        let (_, _, sse1, a1) = eval_onset(m1);
+        let (_, _, sse2, a2) = eval_onset(m2);
+        let c1 = if a1 >= 3 { sse1 } else { f64::INFINITY };
+        let c2 = if a2 >= 3 { sse2 } else { f64::INFINITY };
+        if c1 < c2 {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let refined_q0 = 0.5 * (lo + hi);
+    let (rk1, rk3, rsse, ractive) = eval_onset(refined_q0);
+    if ractive >= 3 && rsse <= best_sse {
+        best_q0 = refined_q0;
+        best_k1_stroke = rk1;
+        best_k3_stroke = rk3;
+        best_sse = rsse;
+        best_active = ractive;
+    }
+
+    let stiffness_npm = best_k1_stroke / l0;
+    let cubic_stiffness_npm3 = best_k3_stroke / (l0 * l0 * l0);
+    let cubic_ratio_per_stroke2 = if best_k1_stroke > 1.0e-18 {
+        best_k3_stroke / best_k1_stroke
+    } else {
+        0.0
+    };
+
+    let n = samples.len() as f64;
+    let f_mean = samples.iter().map(|&(_, f)| f.max(0.0)).sum::<f64>() / n;
+    let ss_tot: f64 = samples
+        .iter()
+        .map(|&(_, f)| {
+            let d = f.max(0.0) - f_mean;
+            d * d
+        })
+        .sum();
+    let r_squared = if ss_tot > 0.0 {
+        1.0 - best_sse / ss_tot
+    } else {
+        1.0
+    };
+
+    Ok(AnharmonicPmfFit {
+        onset_m: best_q0,
+        onset_stroke: best_q0 / l0,
+        stiffness_npm,
+        cubic_stiffness_npm3,
+        cubic_ratio_per_stroke2,
+        rmse_n: (best_sse / n).sqrt(),
+        r_squared,
+        active_samples: best_active,
+    })
+}
+
 /// Tallies exact net non-bonded shifted-force LJ force (`eV/Å`) exerted BY all other parts ON `target_part`.
 fn inter_part_lj_force_on_part(
     assembly: &Assembly,
@@ -969,19 +1174,28 @@ mod tests {
             relax_steps: 0,
             ..StericCalibrationConfig::default()
         };
-        let delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
-            .expect("bundled two-scale delta potential must load");
         let rep_uff = calibrate_steric_cell(&asm, 0, &cfg).expect("UFF calibration");
-        let rep_delta =
-            calibrate_steric_cell_with_delta(&asm, 0, &cfg, &delta).expect("Delta calibration");
+        assert!(rep_uff.material.anharmonic_pmf_fit.is_some());
+        let json_uff = rep_uff.to_steric_json().expect("steric UFF JSON");
+        assert!(json_uff.contains("anharmonic_pmf_fit"));
+        assert!(json_uff.contains("steric_cubic_stiffness_npm3"));
 
-        assert!(rep_delta.material.source.contains(&delta.metadata.name));
-        assert!(rep_delta.peak_force_n > 0.0);
-        assert!(
-            (rep_delta.peak_force_n - rep_uff.peak_force_n).abs() > 1e-13,
-            "delta inter-part residual must measurably shift steric contact force"
-        );
-        let json = rep_delta.to_steric_json().expect("steric JSON");
-        assert!(json.contains("steric_stiffness_npm"));
+        #[cfg(feature = "bundled-airebo")]
+        {
+            let delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
+                .expect("bundled two-scale delta potential must load");
+            let rep_delta =
+                calibrate_steric_cell_with_delta(&asm, 0, &cfg, &delta).expect("Delta calibration");
+
+            assert!(rep_delta.material.source.contains(&delta.metadata.name));
+            assert!(rep_delta.peak_force_n > 0.0);
+            assert!(
+                (rep_delta.peak_force_n - rep_uff.peak_force_n).abs() > 1e-13,
+                "delta inter-part residual must measurably shift steric contact force"
+            );
+            let json = rep_delta.to_steric_json().expect("steric JSON");
+            assert!(json.contains("steric_stiffness_npm"));
+            assert!(json.contains("anharmonic_pmf_fit"));
+        }
     }
 }

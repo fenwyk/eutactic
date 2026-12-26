@@ -246,7 +246,7 @@ impl Assembly {
         let mut transforms = vec![RigidTransform::IDENTITY; max_part + 1];
         for mate in &self.mates {
             if let Some(slot) = transforms.get_mut(usize::from(mate.part_id())) {
-                *slot = mate.rigid_transform();
+                *slot = mate.rigid_transform().compose(*slot);
             }
         }
 

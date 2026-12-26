@@ -1,6 +1,6 @@
 # Declarative Assembly Recipes (`.eutactic.toml` / `.eutactic.json`)
 
-`eutactic` lets you author arbitrary multi-part crystal + chiral CNT + analytic CSG + heteroatomic substitution + passivation + kinematic mate assemblies in clean, git-diffable TOML or JSON files — with **live file-watch hot reload** in `eutactic-app` and full CLI/CI parity across `build`, `drc`, `dfm`, `relax`, `pmf`, `calibrate-steric`, `reactive-subbox`, `export-lammps`, and `export-xyz`.
+`eutactic` lets you author arbitrary multi-part crystal + chiral CNT + analytic CSG + heteroatomic substitution + passivation + kinematic mate assemblies in clean, git-diffable TOML or JSON files — with **live file-watch hot reload** in `eutactic-app` and full CLI/CI parity across `build`, `drc`, `dfm`, `relax`, `md`, `stiffness`, `pmf`, `calibrate-steric`, `reactive-subbox`, `export-lammps`, `export-gromacs`, `export-psf`, and `export-xyz`.
 
 ---
 

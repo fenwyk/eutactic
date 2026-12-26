@@ -88,6 +88,9 @@ pub struct PartStiffnessReport {
     pub rotational_stiffness_nm_per_rad: [f64; 3],
     /// Flags marking unconstrained kinematic free DOFs (e.g. a bearing's spin axis).
     pub free_dofs: [bool; 6],
+    /// Flags marking constrained DOFs with non-positive compliance diagonal (unstable/saddle mode).
+    #[serde(default)]
+    pub unstable_dofs: [bool; 6],
     /// Number of constrained elastic DOFs (`0..=6`).
     pub constrained_dof_count: usize,
     /// Per-axis 300 K equipartition positional RMS jitter `[σx, σy, σz]` in `nm` (`0.0` for free DOFs).
@@ -305,12 +308,17 @@ fn compute_part_stiffness_inner(
     let kbt = BOLTZMANN_J_PER_K * cfg.temp_k.max(0.0);
 
     let mut rms_jitter_xyz_nm = [0.0_f64; 3];
+    let mut unstable_dofs = [false; 6];
     let mut var_3d_m2 = 0.0_f64;
     for i in 0..3 {
-        if !free_dofs[i] && compliance_6x6[i][i] > 0.0 {
-            let var = kbt * compliance_6x6[i][i];
-            rms_jitter_xyz_nm[i] = var.sqrt() * 1.0e9;
-            var_3d_m2 += var;
+        if !free_dofs[i] {
+            if compliance_6x6[i][i] > 0.0 {
+                let var = kbt * compliance_6x6[i][i];
+                rms_jitter_xyz_nm[i] = var.sqrt() * 1.0e9;
+                var_3d_m2 += var;
+            } else {
+                unstable_dofs[i] = true;
+            }
         }
     }
     let rms_jitter_3d_nm = var_3d_m2.sqrt() * 1.0e9;
@@ -318,8 +326,12 @@ fn compute_part_stiffness_inner(
     let mut rms_angular_jitter_mrad = [0.0_f64; 3];
     for (i, slot) in rms_angular_jitter_mrad.iter_mut().enumerate() {
         let dof = i + 3;
-        if !free_dofs[dof] && compliance_6x6[dof][dof] > 0.0 {
-            *slot = (kbt * compliance_6x6[dof][dof]).sqrt() * 1.0e3;
+        if !free_dofs[dof] {
+            if compliance_6x6[dof][dof] > 0.0 {
+                *slot = (kbt * compliance_6x6[dof][dof]).sqrt() * 1.0e3;
+            } else {
+                unstable_dofs[dof] = true;
+            }
         }
     }
 
@@ -340,6 +352,7 @@ fn compute_part_stiffness_inner(
         translational_stiffness_npm: [k_sym[0][0], k_sym[1][1], k_sym[2][2]],
         rotational_stiffness_nm_per_rad: [k_sym[3][3], k_sym[4][4], k_sym[5][5]],
         free_dofs,
+        unstable_dofs,
         constrained_dof_count: constrained_indices.len(),
         rms_jitter_xyz_nm,
         rms_jitter_3d_nm,
@@ -513,14 +526,17 @@ mod tests {
         h0.add_bond(1, BondOrder::Single);
         asm.atoms = vec![c0, c1, c2, h0];
 
-        let delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1().expect("bundled delta");
-        let cfg = StiffnessProbeConfig {
-            relax_steps: 0,
-            ..StiffnessProbeConfig::default()
-        };
-        let rep = compute_part_stiffness_6x6_with_delta(&asm, 1, &cfg, &delta)
-            .expect("delta stiffness probe");
-        assert!(rep.translational_stiffness_npm[0] > 50.0);
-        assert!(rep.model_label.contains("Two-Scale"));
+        #[cfg(feature = "bundled-airebo")]
+        {
+            let delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1().expect("bundled delta");
+            let cfg = StiffnessProbeConfig {
+                relax_steps: 0,
+                ..StiffnessProbeConfig::default()
+            };
+            let rep = compute_part_stiffness_6x6_with_delta(&asm, 1, &cfg, &delta)
+                .expect("delta stiffness probe");
+            assert!(rep.translational_stiffness_npm[0] > 50.0);
+            assert!(rep.model_label.contains("Two-Scale"));
+        }
     }
 }

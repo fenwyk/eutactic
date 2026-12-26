@@ -209,8 +209,7 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                         .label(spoken)
                         .on_click(clone!([state, ui], move || {
                             let mut st = state.borrow_mut();
-                            st.view.selected_atom = Some(atom_idx);
-                            st.gpu_dirty = true;
+                            st.select_atom_for_caliper(Some(atom_idx), false);
                             if let Some(r) = st.renderer.as_mut() {
                                 r.camera.focus_point(focus_pos, 18.0);
                             }
