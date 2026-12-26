@@ -56,7 +56,7 @@ label = "Outer radius"
 
 ### 2. Parts (`[[parts]]`)
 
-Each part declares `id` (unique slug referenced by mates), `name` (plain-language UI title), optional `visible` / `frozen`, and either `kind = "crystal"` or `kind = "cnt"`:
+Each part declares `id` (unique slug referenced by mates), `name` (plain-language UI title), optional `visible` / `frozen`, and one of `kind = "crystal"`, `kind = "cnt"`, or `kind = "import"`:
 
 - **Crystal motifs (`motif.type`):**
   - `cubic_diamond` (optional `a`, default `3.567 Å`)
@@ -74,6 +74,7 @@ Each part declares `id` (unique slug referenced by mates), `name` (plain-languag
   - `union { items = [...] }`, `intersect { items = [...] }`, `subtract { base, cut }`
   - `transform { inner, translation, rotation_deg }`
 - **Chiral nanotubes (`kind = "cnt"`):** `n`, `m`, `length`, optional `element` (default `"C"`), `translation`, `rotation_deg`.
+- **Imported structures (`kind = "import"`):** `path` (resolved relative to the recipe file; supports `.xyz`/`.extxyz`, `.pdb`/`.ent`, NanoEngineer-1 `.mmp`, and LAMMPS `.data`), optional `format = "xyz" | "pdb" | "mmp" | "lammps"` (auto-detected if omitted), `center_at_origin = true|false`, `rotation_deg`, and `translation`. Imported parts skip auto-passivation unless `[parts.passivation]` is explicitly supplied.
 - **Heteroatomic substitutions (`[[parts.substitutions]]`):** `{ volume, from?, to, only_bond_count? }` applied prior to passivation so valence and passivants adapt automatically.
 - **Boundary & active-site regions:** `[[parts.freeze_regions]]` (`AtomFlags::FROZEN`) and `[[parts.active_site_regions]]` (`AtomFlags::ACTIVE_SITE`).
 - **Passivation (`[parts.passivation]`):** `default = "hydrogen" | "fluorine" | "bare"`, `reconstruct_100_dimers`, `concave_policy = "fill_carbon" | "fill_oxygen" | "fill_nitrogen" | "flag_only"`, and ordered `[[parts.passivation.regions]]` overrides.

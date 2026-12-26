@@ -146,6 +146,8 @@ pub struct ViewportSettings {
     pub render_style: RenderStyle,
     /// Currently selected atom index for highlight halo.
     pub selected_atom: Option<usize>,
+    /// Up to 4 ordered atom indices highlighted for the 3D distance/angle/dihedral caliper.
+    pub caliper_atoms: [Option<usize>; 4],
     /// Normalized X upper clip fraction `[0.05, 1.0]`.
     pub slice_x: f32,
     /// Normalized Y upper clip fraction `[0.05, 1.0]`.
@@ -169,6 +171,7 @@ impl Default for ViewportSettings {
             lens: ViewportLens::ElementCpk,
             render_style: RenderStyle::SpaceFilling,
             selected_atom: None,
+            caliper_atoms: [None; 4],
             slice_x: 1.0,
             slice_y: 1.0,
             slice_z: 1.0,
@@ -568,7 +571,8 @@ impl AtomicRenderer {
                 }
             };
 
-            let state = if settings.selected_atom == Some(idx) {
+            let is_caliper = settings.caliper_atoms.contains(&Some(idx));
+            let state = if settings.selected_atom == Some(idx) || is_caliper {
                 1u32
             } else if (settings.lens == ViewportLens::AtomicDrc && drc_lvl == 2)
                 || (settings.lens == ViewportLens::AtomicDfm
@@ -721,6 +725,21 @@ impl AtomicRenderer {
                         });
                     }
                 }
+            }
+        }
+
+        // Always render bright warm-gold 3D caliper measurement struts between selected caliper atoms.
+        let caliper_chain: Vec<usize> = settings.caliper_atoms.iter().flatten().copied().collect();
+        for pair in caliper_chain.windows(2) {
+            if let [a, b] = *pair
+                && let (Some(&pa), Some(&pb)) =
+                    (self.cached_positions.get(a), self.cached_positions.get(b))
+            {
+                gpu_bonds.push(GpuBond {
+                    a_pos: [pa.x, pa.y, pa.z, 0.19],
+                    b_pos: [pb.x, pb.y, pb.z, 1.0],
+                    color: [0.98, 0.78, 0.22, 1.0],
+                });
             }
         }
 

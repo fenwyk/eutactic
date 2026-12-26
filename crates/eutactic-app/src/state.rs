@@ -11,9 +11,10 @@ use eutactic_cad::{
     RecipeFormat, build_preset,
 };
 use eutactic_core::{
-    Assembly, BondDiff, BuildBudget, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmConfig,
-    DfmReport, DrcConfig, DrcReport, DynamicBond, Element, PassivationStats, diff_dynamic_bonds,
-    infer_dynamic_bonds, run_drc,
+    Assembly, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget, CarvedSubbox,
+    DEFAULT_DYNAMIC_BOND_SCALE, DfmConfig, DfmReport, DrcConfig, DrcReport, DynamicBond, Element,
+    ImportOptions, ImportSummary, PassivationStats, apply_atomic_edit, diff_dynamic_bonds,
+    import_structure_str, infer_dynamic_bonds, run_drc,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, EnergyBreakdown, FireConfig, ForceFieldTopology, GpuFireSolver,
@@ -236,6 +237,12 @@ pub struct WorkbenchState {
     pub build_error: Option<String>,
     /// Active viewport rendering settings (lens, cutaways, selection).
     pub view: ViewportSettings,
+    /// Ordered 3D caliper atom selection (up to 4 atoms for Distance / Angle / Dihedral).
+    pub caliper_atoms: Vec<usize>,
+    /// Bounded undo stack of pre-edit assembly snapshots for direct atomic editing.
+    pub undo_stack: Vec<Assembly>,
+    /// Metadata for the currently imported external structure file, if loaded via Import / `--input`.
+    pub last_import_summary: Option<ImportSummary>,
     /// Selected part index in the left assembly tree.
     pub selected_part: Option<u16>,
     /// Active display length unit (`nm` or `Å`).
@@ -349,6 +356,9 @@ impl WorkbenchState {
             pending_toast: None,
             build_error: None,
             view: ViewportSettings::default(),
+            caliper_atoms: Vec::new(),
+            undo_stack: Vec::new(),
+            last_import_summary: None,
             selected_part: Some(0),
             length_unit: LengthUnit::Nanometers,
             renderer: None,
@@ -507,6 +517,9 @@ impl WorkbenchState {
         self.trajectory = None;
         self.traj_frame = 0;
         self.traj_playing = false;
+        self.last_import_summary = None;
+        self.undo_stack.clear();
+        self.clear_caliper();
         let delta = self.selected_delta();
         if let Some(ref recipe) = self.active_recipe {
             self.worker
@@ -524,13 +537,154 @@ impl WorkbenchState {
         refit: bool,
     ) -> Result<AssemblyRecipe, String> {
         let fmt = path.as_deref().map(RecipeFormat::from_path);
-        let recipe = AssemblyRecipe::parse_str(text, fmt).map_err(|e| e.to_string())?;
+        let mut recipe = AssemblyRecipe::parse_str(text, fmt).map_err(|e| e.to_string())?;
+        recipe.base_dir = path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf);
         self.last_recipe_fingerprint = Some(recipe_fingerprint(text));
         self.active_recipe = Some(recipe.clone());
         self.active_recipe_path = path;
         self.recipe_error = None;
+        self.last_import_summary = None;
+        self.undo_stack.clear();
+        self.clear_caliper();
         self.request_rebuild(refit);
         Ok(recipe)
+    }
+
+    /// Synchronizes `self.caliper_atoms` into `self.view` for 3D halo & strut rendering.
+    pub fn sync_caliper_to_view(&mut self) {
+        let mut arr = [None; 4];
+        for (slot, &idx) in arr.iter_mut().zip(self.caliper_atoms.iter()) {
+            *slot = Some(idx);
+        }
+        self.view.caliper_atoms = arr;
+        self.view.selected_atom = self.caliper_atoms.last().copied();
+        self.gpu_dirty = true;
+    }
+
+    /// Updates the 3D caliper / atom selection from a viewport click (`append = true` on `Shift+Click`).
+    pub fn select_atom_for_caliper(&mut self, picked: Option<usize>, append: bool) {
+        match picked {
+            None => {
+                if !append {
+                    self.caliper_atoms.clear();
+                }
+            }
+            Some(idx) => {
+                if !append {
+                    self.caliper_atoms.clear();
+                    self.caliper_atoms.push(idx);
+                } else if let Some(pos) = self.caliper_atoms.iter().position(|&a| a == idx) {
+                    self.caliper_atoms.remove(pos);
+                } else {
+                    if self.caliper_atoms.len() >= 4 {
+                        self.caliper_atoms.remove(0);
+                    }
+                    self.caliper_atoms.push(idx);
+                }
+            }
+        }
+        self.sync_caliper_to_view();
+    }
+
+    /// Clears all selected atoms and 3D caliper highlights.
+    pub fn clear_caliper(&mut self) {
+        self.caliper_atoms.clear();
+        self.sync_caliper_to_view();
+    }
+
+    /// Imports an external atomic structure (`.xyz`, `.pdb`, `.mmp`, or LAMMPS `.data`) directly
+    /// into the workbench, running Atomic DRC and force evaluation immediately.
+    pub fn import_structure_text(
+        &mut self,
+        filename: &str,
+        content: &str,
+    ) -> Result<ImportSummary, String> {
+        let stem = std::path::Path::new(filename)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Imported Structure".to_string());
+        let start = Instant::now();
+        let (asm, summary) =
+            import_structure_str(&stem, Some(filename), content, &ImportOptions::default())
+                .map_err(|e| e.to_string())?;
+        self.active_recipe = None;
+        self.active_recipe_path = None;
+        self.recipe_error = None;
+        self.build_error = None;
+        self.is_relaxed = false;
+        self.dfm = None;
+        self.active_subbox = None;
+        self.subbox_calibration = None;
+        self.reactive_report = None;
+        self.ref_dynamic_bonds.clear();
+        self.frame_dynamic_bonds.clear();
+        self.frame_bond_diff = None;
+        self.pmf_curve = None;
+        self.stiffness_report = None;
+        self.last_md_temp_k = None;
+        self.trajectory = None;
+        self.traj_frame = 0;
+        self.traj_playing = false;
+        self.undo_stack.clear();
+        self.caliper_atoms.clear();
+        self.assembly = asm;
+        self.passivation = PassivationStats::default();
+        self.last_import_summary = Some(summary.clone());
+        self.selected_part = self.assembly.parts.first().map(|p| p.id);
+        self.refresh_pose_and_drc();
+        self.sync_caliper_to_view();
+        self.last_build_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        self.pending_refit = true;
+        self.gpu_dirty = true;
+        Ok(summary)
+    }
+
+    /// Applies a direct atomic edit with bounded undo snapshot capture and live DRC/force refresh.
+    pub fn apply_direct_edit(&mut self, op: &AtomicEditOp) -> AtomicEditSummary {
+        if self.undo_stack.len() >= 20 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.assembly.clone());
+        let summary = apply_atomic_edit(&mut self.assembly, op);
+        if matches!(op, AtomicEditOp::DeleteAtoms { .. }) {
+            self.caliper_atoms.clear();
+        } else {
+            let n = self.assembly.atoms.len();
+            self.caliper_atoms.retain(|&idx| idx < n);
+        }
+        self.is_relaxed = false;
+        self.dfm = None;
+        self.pmf_curve = None;
+        self.stiffness_report = None;
+        self.trajectory = None;
+        self.traj_frame = 0;
+        self.traj_playing = false;
+        self.refresh_pose_and_drc();
+        self.sync_caliper_to_view();
+        summary
+    }
+
+    /// Reverts the most recent direct atomic edit snapshot, returning `true` if restored.
+    pub fn undo_direct_edit(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.assembly = prev;
+        self.caliper_atoms.clear();
+        self.is_relaxed = false;
+        self.dfm = None;
+        self.pmf_curve = None;
+        self.stiffness_report = None;
+        self.trajectory = None;
+        self.traj_frame = 0;
+        self.traj_playing = false;
+        self.refresh_pose_and_drc();
+        self.sync_caliper_to_view();
+        true
     }
 
     /// Reads and loads a declarative recipe from disk, enabling live file watching.
@@ -715,6 +869,8 @@ impl WorkbenchState {
                     self.last_build_ms = res.elapsed_ms;
                     self.build_error = None;
                     self.view.selected_atom = None;
+                    self.caliper_atoms.clear();
+                    self.view.caliper_atoms = [None; 4];
                     self.selected_part = self.assembly.parts.first().map(|p| p.id);
                     self.gpu_dirty = true;
                     state_changed = true;
@@ -865,6 +1021,8 @@ impl WorkbenchState {
                     self.subbox_calibration = Some(*calibration);
                     self.reactive_report = None;
                     self.view.selected_atom = None;
+                    self.caliper_atoms.clear();
+                    self.view.caliper_atoms = [None; 4];
                     self.selected_part = self.assembly.parts.first().map(|p| p.id);
                     self.last_build_ms = res.elapsed_ms;
                     self.pending_toast = Some((
@@ -1104,6 +1262,8 @@ pub struct WorkbenchUi {
     pub passivant_select: SelectState,
     /// Inspector force model selector (`0` = UFF Baseline, `1` = Two-Scale Δ-NN (AIREBO), `2` = Custom Δ-NN).
     pub force_model_select: SelectState,
+    /// Direct atomic edit element transmutation selector (indexed by `Element::ALL`).
+    pub transmute_select: SelectState,
     /// Toast notification host.
     pub toasts: ToastHost,
 }
@@ -1160,6 +1320,7 @@ impl WorkbenchUi {
             si_shell_toggle: Signal::new(hetero.silicon_shell),
             passivant_select: SelectState::new(Some(0)),
             force_model_select: SelectState::new(Some(0)),
+            transmute_select: SelectState::new(Some(0)),
             toasts: ToastHost::new(),
         }
     }

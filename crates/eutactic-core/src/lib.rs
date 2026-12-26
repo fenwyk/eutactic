@@ -4,7 +4,9 @@
 pub mod assembly;
 pub mod dfm;
 pub mod drc;
+pub mod edit;
 pub mod element;
+pub mod import;
 pub mod lattice;
 pub mod passivation;
 pub mod spatial;
@@ -17,7 +19,13 @@ pub use dfm::{
     run_atomic_dfm,
 };
 pub use drc::{DrcConfig, DrcFinding, DrcReport, DrcRule, DrcSeverity, run_drc};
+pub use edit::{
+    AtomicEditOp, AtomicEditSummary, CaliperMeasurement, apply_atomic_edit, measure_caliper,
+};
 pub use element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond, MAX_ATOM_INDEX};
+pub use import::{
+    ImportError, ImportOptions, ImportSummary, StructureFormat, import_structure_str,
+};
 pub use lattice::{
     BuildBudget, CntSpec, CrystalFrame, MillerPlane, Motif, MotifSite, RigidTransform, UnitCell,
     generate_cnt, materialize_crystal,

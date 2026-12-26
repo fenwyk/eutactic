@@ -204,6 +204,57 @@ pub fn open_delta_weights_file() -> Result<Option<(String, String)>, String> {
     )
 }
 
+/// Opens an external atomic structure file (`.xyz`, `.pdb`, NanoEngineer-1 `.mmp`, or LAMMPS `.data`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_structure_file() -> Result<Option<(String, String)>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Import Atomic Structure (.xyz, .pdb, .mmp, .data)")
+        .add_filter(
+            "Atomic Structures",
+            &["xyz", "extxyz", "pdb", "ent", "mmp", "data", "lmpdata"],
+        )
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "imported_structure.xyz".to_string());
+    Ok(Some((name, text)))
+}
+
+/// Loads an embedded NanoEngineer-1 `.mmp` adamantane sample on `wasm32` where local disk dialogs are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub fn open_structure_file() -> Result<Option<(String, String)>, String> {
+    const SAMPLE_MMP: &str = "\
+mmpformat 050920 required; 051103 preferred
+mol (Adamantane Diamondoid) def
+atom 1 (6) (892, 892, 892) def
+atom 2 (6) (-892, -892, 892) def
+atom 3 (6) (-892, 892, -892) def
+atom 4 (6) (892, -892, -892) def
+atom 5 (6) (0, 0, 1784) def
+bond1 1 2
+atom 6 (6) (0, 1784, 0) def
+bond1 1 3
+atom 7 (6) (1784, 0, 0) def
+bond1 1 4
+atom 8 (6) (-1784, 0, 0) def
+bond1 2 3
+atom 9 (6) (0, -1784, 0) def
+bond1 2 4
+atom 10 (6) (0, 0, -1784) def
+bond1 3 4
+end
+";
+    Ok(Some((
+        "adamantane_sample.mmp".to_string(),
+        SAMPLE_MMP.to_string(),
+    )))
+}
+
 #[cfg(target_arch = "wasm32")]
 fn download_text(filename: &str, content: &str) -> Result<(), String> {
     use wasm_bindgen::JsCast;

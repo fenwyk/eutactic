@@ -5,13 +5,14 @@
 //! `.eutactic.toml` or `.eutactic.json` files without editing Rust source.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eutactic_core::{
     Assembly, Atom, AtomFlags, BuildBudget, CntSpec, ConcavePolicy, CrystalFrame, DrcConfig,
-    Element, Hybridization, InlineBond, KinematicMate, MaterializeError, Motif, MotifSite,
-    PartMeta, Passivant, PassivationOptions, PassivationRegion, RigidTransform, UnitCell,
-    VolumeExpr, generate_cnt, infer_part_bonds, materialize_crystal, passivate_part, run_drc,
+    Element, Hybridization, ImportOptions, InlineBond, KinematicMate, MaterializeError, Motif,
+    MotifSite, PartMeta, Passivant, PassivationOptions, PassivationRegion, RigidTransform,
+    StructureFormat, UnitCell, VolumeExpr, generate_cnt, import_structure_str, infer_part_bonds,
+    materialize_crystal, passivate_part, run_drc,
 };
 use glam::{DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
@@ -91,6 +92,9 @@ pub struct AssemblyRecipe {
     /// Optional kinematic degree-of-freedom mates referencing parts by `id`.
     #[serde(default)]
     pub mates: Vec<RecipeMate>,
+    /// Optional base directory used to resolve relative `kind = "import"` structure paths.
+    #[serde(skip)]
+    pub base_dir: Option<PathBuf>,
 }
 
 const fn default_schema_version() -> u32 {
@@ -227,6 +231,23 @@ pub enum RecipeGeometry {
         /// Optional intrinsic XYZ Euler rotation in degrees.
         #[serde(default)]
         rotation_deg: Option<Vec3Expr>,
+    },
+    /// External atomic structure imported from `.xyz`, `.pdb`, NanoEngineer-1 `.mmp`, or LAMMPS `.data`.
+    Import {
+        /// Path to the structure file (resolved relative to the recipe file when non-absolute).
+        path: String,
+        /// Optional format override (`"xyz"`, `"pdb"`, `"mmp"`, or `"lammps"`). Auto-detected when omitted.
+        #[serde(default)]
+        format: Option<String>,
+        /// Center the imported structure's bounding box at the origin before rotation/translation.
+        #[serde(default)]
+        center_at_origin: bool,
+        /// Optional intrinsic XYZ Euler rotation in degrees.
+        #[serde(default)]
+        rotation_deg: Option<Vec3Expr>,
+        /// Optional world translation in Ångströms.
+        #[serde(default)]
+        translation: Option<Vec3Expr>,
     },
 }
 
@@ -543,7 +564,9 @@ impl AssemblyRecipe {
     /// Loads and parses a declarative recipe file from disk.
     pub fn from_file(path: &Path) -> Result<Self, RecipeError> {
         let text = std::fs::read_to_string(path)?;
-        Self::parse_str(&text, Some(RecipeFormat::from_path(path)))
+        let mut recipe = Self::parse_str(&text, Some(RecipeFormat::from_path(path)))?;
+        recipe.base_dir = path.parent().map(Path::to_path_buf);
+        Ok(recipe)
     }
 
     /// Serializes this recipe to formatted TOML text.
@@ -671,7 +694,9 @@ pub fn build_recipe(
         })?;
         part_id_lookup.insert(part.id.clone(), pid);
 
-        let (mut part_atoms, material_summary, is_cnt) = match &part.geometry {
+        let (mut part_atoms, material_summary, is_cnt, skip_default_passivation) = match &part
+            .geometry
+        {
             RecipeGeometry::Crystal {
                 motif,
                 align_miller_to_z,
@@ -720,7 +745,7 @@ pub fn build_recipe(
                     prune_undercoordinated_stubs(&mut atoms, pid, min_bonds);
                 }
                 infer_part_bonds(&mut atoms, pid);
-                (atoms, mat_label, false)
+                (atoms, mat_label, false, false)
             }
             RecipeGeometry::Cnt {
                 n,
@@ -786,7 +811,131 @@ pub fn build_recipe(
                         spec.element.display_name()
                     ),
                     true,
+                    false,
                 )
+            }
+            RecipeGeometry::Import {
+                path,
+                format,
+                center_at_origin,
+                rotation_deg,
+                translation,
+            } => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (
+                        path,
+                        format,
+                        center_at_origin,
+                        rotation_deg,
+                        translation,
+                        import_structure_str,
+                        ImportOptions::default(),
+                        StructureFormat::Xyz,
+                    );
+                    return Err(RecipeError::Validation(
+                            "File-based 'import' parts require the desktop CLI or app (filesystem access is unavailable in WebAssembly)."
+                                .to_string(),
+                        ));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let raw_path = PathBuf::from(path);
+                    let resolved = if raw_path.is_absolute() {
+                        raw_path
+                    } else if let Some(ref base) = recipe.base_dir {
+                        base.join(raw_path)
+                    } else {
+                        raw_path
+                    };
+                    let text = std::fs::read_to_string(&resolved).map_err(|e| {
+                        RecipeError::Validation(format!(
+                            "Part '{}': could not read import file '{}': {e}",
+                            part.id,
+                            resolved.display()
+                        ))
+                    })?;
+                    let format_override = match format.as_deref() {
+                        None => None,
+                        Some(s)
+                            if s.eq_ignore_ascii_case("xyz")
+                                || s.eq_ignore_ascii_case("extxyz") =>
+                        {
+                            Some(StructureFormat::Xyz)
+                        }
+                        Some(s)
+                            if s.eq_ignore_ascii_case("pdb") || s.eq_ignore_ascii_case("ent") =>
+                        {
+                            Some(StructureFormat::Pdb)
+                        }
+                        Some(s) if s.eq_ignore_ascii_case("mmp") => {
+                            Some(StructureFormat::NanoEngineerMmp)
+                        }
+                        Some(s)
+                            if s.eq_ignore_ascii_case("lammps")
+                                || s.eq_ignore_ascii_case("data")
+                                || s.eq_ignore_ascii_case("lmpdata") =>
+                        {
+                            Some(StructureFormat::LammpsData)
+                        }
+                        Some(other) => {
+                            return Err(RecipeError::Validation(format!(
+                                "Part '{}': unknown import format '{other}' (expected xyz, pdb, mmp, or lammps).",
+                                part.id
+                            )));
+                        }
+                    };
+                    let opts = ImportOptions {
+                        format: format_override,
+                        split_disconnected_parts: false,
+                        center_at_origin: *center_at_origin,
+                        ..ImportOptions::default()
+                    };
+                    let filename = resolved
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string());
+                    let (imported, summary) =
+                        import_structure_str(&part.name, filename.as_deref(), &text, &opts)
+                            .map_err(|e| {
+                                RecipeError::Validation(format!(
+                                    "Part '{}': failed to import '{}': {e}",
+                                    part.id,
+                                    resolved.display()
+                                ))
+                            })?;
+                    let rot = match rotation_deg {
+                        Some(r_expr) => {
+                            let r_deg = eval_vec3(r_expr, &params)?;
+                            DQuat::from_euler(
+                                EulerRot::XYZ,
+                                r_deg.x.to_radians(),
+                                r_deg.y.to_radians(),
+                                r_deg.z.to_radians(),
+                            )
+                        }
+                        None => DQuat::IDENTITY,
+                    };
+                    let trans = match translation {
+                        Some(t) => eval_vec3(t, &params)?,
+                        None => DVec3::ZERO,
+                    };
+                    let mut atoms = imported.atoms;
+                    for a in &mut atoms {
+                        a.part_id = pid;
+                        a.stable_id = asm.next_stable_id;
+                        asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
+                        if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                            let p = rot * a.position() + trans;
+                            a.pos = [p.x, p.y, p.z];
+                        }
+                    }
+                    (
+                        atoms,
+                        format!("Imported {}", summary.format.display_name()),
+                        false,
+                        part.passivation.is_none(),
+                    )
+                }
             }
         };
 
@@ -837,19 +986,21 @@ pub fn build_recipe(
             }
         }
 
-        // Passivate surface dangling bonds according to recipe options.
+        // Passivate surface dangling bonds according to recipe options (skipped by default for imported files).
         let pass_opts = build_passivation_options(part.passivation.as_ref(), is_cnt, &params)?;
-        let st = passivate_part(
-            &mut part_atoms,
-            pid,
-            &pass_opts,
-            &mut asm.next_stable_id,
-            &budget,
-        )?;
-        combined_stats.dimers_formed += st.dimers_formed;
-        combined_stats.concave_clashes_detected += st.concave_clashes_detected;
-        combined_stats.concave_bridges_inserted += st.concave_bridges_inserted;
-        combined_stats.passivants_added += st.passivants_added;
+        if !skip_default_passivation {
+            let st = passivate_part(
+                &mut part_atoms,
+                pid,
+                &pass_opts,
+                &mut asm.next_stable_id,
+                &budget,
+            )?;
+            combined_stats.dimers_formed += st.dimers_formed;
+            combined_stats.concave_clashes_detected += st.concave_clashes_detected;
+            combined_stats.concave_bridges_inserted += st.concave_bridges_inserted;
+            combined_stats.passivants_added += st.passivants_added;
+        }
 
         // Propagate FROZEN flag to passivants bonded exclusively to frozen hosts.
         let mut frozen_flags = vec![false; part_atoms.len()];
@@ -872,10 +1023,14 @@ pub fn build_recipe(
         asm.parts.push(PartMeta {
             id: pid,
             name: part.name.clone(),
-            material_summary: format!(
-                "{material_summary} ({})",
-                pass_opts.default_passivant.display_name()
-            ),
+            material_summary: if skip_default_passivation {
+                material_summary
+            } else {
+                format!(
+                    "{material_summary} ({})",
+                    pass_opts.default_passivant.display_name()
+                )
+            },
             visible: part.visible,
             frozen: part.frozen,
         });
@@ -1533,5 +1688,52 @@ name = "Pin"
 part = "nonexistent"
 "#;
         assert!(AssemblyRecipe::parse_str(bad_mate, Some(RecipeFormat::Toml)).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn imports_external_mmp_structure_part_in_recipe() {
+        let dir = std::env::temp_dir().join("eutactic_m8_recipe_import_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let mmp_path = dir.join("methane.mmp");
+        let mmp = r#"mmpformat 050920 required; 051103 preferred
+mol (Methane) def
+atom 1 (6) (0, 0, 0) def
+atom 2 (1) (629, 629, 629) def
+bond1 1
+atom 3 (1) (-629, -629, 629) def
+bond1 1
+atom 4 (1) (-629, 629, -629) def
+bond1 1
+atom 5 (1) (629, -629, -629) def
+bond1 1
+end
+"#;
+        std::fs::write(&mmp_path, mmp).expect("write mmp");
+
+        let recipe_path = dir.join("imported_methane.eutactic.toml");
+        let recipe_toml = r#"
+schema_version = 1
+name = "Imported Methane Assembly"
+
+[params]
+z_shift = { value = 5.0, min = -20.0, max = 20.0, step = 1.0, unit = "Å" }
+
+[[parts]]
+id = "ch4"
+name = "Methane Molecule"
+kind = "import"
+path = "methane.mmp"
+center_at_origin = true
+translation = [0.0, 0.0, "z_shift"]
+"#;
+        std::fs::write(&recipe_path, recipe_toml).expect("write recipe");
+
+        let recipe = AssemblyRecipe::from_file(&recipe_path).expect("load recipe");
+        let out = build_recipe(&recipe, &BuildBudget::default()).expect("build imported recipe");
+        assert_eq!(out.assembly.atoms.len(), 5);
+        assert_eq!(out.drc.error_count, 0);
+        assert!((out.assembly.atoms[0].pos[2] - 5.0).abs() < 1e-3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

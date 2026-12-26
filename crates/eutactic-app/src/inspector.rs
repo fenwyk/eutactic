@@ -7,7 +7,9 @@ use eutactic_cad::{
     PresetParams, ReactiveArmScale, StewartPlatformParams,
     generate_stewart_pick_and_place_trajectory,
 };
-use eutactic_core::AtomFlags;
+use eutactic_core::{
+    AtomFlags, AtomicEditOp, CaliperMeasurement, Element, Passivant, measure_caliper,
+};
 use lumina::{AlignItems, Overflow, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::theme::ThemeContext;
@@ -28,6 +30,19 @@ const FORCE_MODEL_CUSTOM_OPTIONS: &[&str] = &[
     "Two-Scale Δ-NN (AIREBO)",
     "Custom Δ-NN Weights",
 ];
+const TRANSMUTE_ELEMENT_OPTIONS: &[&str] = &[
+    "Carbon (C)",
+    "Hydrogen (H)",
+    "Silicon (Si)",
+    "Germanium (Ge)",
+    "Nitrogen (N)",
+    "Oxygen (O)",
+    "Fluorine (F)",
+    "Sulfur (S)",
+    "Phosphorus (P)",
+    "Aluminum (Al)",
+    "Boron (B)",
+];
 
 /// Builds the right-hand parametric inspector, cutaway controls, kinematic mate scrubber,
 /// and selected-atom properties card.
@@ -45,9 +60,12 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         let (
             params,
             active_recipe,
+            import_summary,
             unit,
             mate_info,
             selected_atom_info,
+            caliper_info,
+            edit_context,
             error_msg,
             energy,
             is_relaxed,
@@ -74,6 +92,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 let fmag = st.per_atom_force_mag.get(idx).copied().unwrap_or(0.0);
                 Some((
                     idx,
+                    a.part_id,
                     a.element,
                     a.hybridization,
                     a.bond_count(),
@@ -86,6 +105,15 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     fmag,
                 ))
             });
+            let caliper_meas = measure_caliper(&st.assembly, &st.caliper_atoms);
+            let caliper_ids = st.caliper_atoms.clone();
+            let any_frozen = caliper_ids.iter().any(|&i| {
+                st.assembly
+                    .atoms
+                    .get(i)
+                    .is_some_and(|a| a.flags.contains(AtomFlags::FROZEN))
+            });
+            let edit_ctx = (caliper_ids.clone(), any_frozen, st.undo_stack.len());
             let fm_meta = match st.force_model {
                 ForceModelKind::UffBaseline => None,
                 ForceModelKind::BundledAireboDelta => st.bundled_delta.as_ref().map(|d| {
@@ -107,9 +135,12 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             (
                 st.params,
                 st.active_recipe.clone(),
+                st.last_import_summary.clone(),
                 st.length_unit,
                 mate,
                 sel,
+                (caliper_ids, caliper_meas),
+                edit_ctx,
                 st.build_error.clone(),
                 st.energy,
                 st.is_relaxed,
@@ -131,9 +162,342 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             );
         }
 
-        // Section 1: Declarative Recipe Parameters OR Built-In Preset Parameters
+        // Contextual Priority Section: whenever an atom/caliper is selected (or undo is available),
+        // surface Selected Atom + 3D Caliper + Direct Atomic Edit immediately at the top of the Inspector!
+        let has_active_atom_selection =
+            selected_atom_info.is_some() || !edit_context.0.is_empty() || edit_context.2 > 0;
+        let mut selection_views: Vec<View> = Vec::new();
+        {
+            let mut selected_part_for_passivate: Option<u16> = None;
+            if has_active_atom_selection {
+                selection_views.push(section_heading("SELECTED ATOM"));
+            }
+            if let Some((
+                idx,
+                part_id,
+                elem,
+                hyb,
+                bonds,
+                target,
+                flags,
+                part_name,
+                pos,
+                clearance,
+                strain_ev,
+                fmag,
+            )) = selected_atom_info
+            {
+                selected_part_for_passivate = Some(part_id);
+                selection_views.push(kv_row("Atom", format!("#{idx} · {}", elem.display_name())));
+                selection_views.push(kv_row("Subassembly", part_name));
+                selection_views.push(kv_row("Hybridization", hyb.display_name().to_string()));
+                selection_views.push(kv_row("Valence", format!("{bonds} / {target} bonds")));
+                selection_views.push(kv_row(
+                    "Strain energy",
+                    format!("{:.1} meV", strain_ev * 1_000.0),
+                ));
+                selection_views.push(kv_row("Residual force", format!("{:.3} eV/Å", fmag)));
+                selection_views.push(kv_row(
+                    "Position",
+                    format!(
+                        "({}, {}, {})",
+                        unit.format_angstrom(pos.x),
+                        unit.format_angstrom(pos.y),
+                        unit.format_angstrom(pos.z)
+                    ),
+                ));
+                if let Some(gap) = clearance {
+                    selection_views.push(kv_row(
+                        "Nearest part gap",
+                        unit.format_angstrom(f64::from(gap)),
+                    ));
+                }
+                let mut tags: Vec<&str> = Vec::new();
+                if flags.contains(AtomFlags::FROZEN) {
+                    tags.push("Frozen");
+                }
+                if flags.contains(AtomFlags::PASSIVANT) {
+                    tags.push("Passivant");
+                }
+                if flags.contains(AtomFlags::RECONSTRUCTED) {
+                    tags.push("Dimer row");
+                }
+                if flags.contains(AtomFlags::ACTIVE_SITE) {
+                    tags.push("Active site");
+                }
+                if flags.contains(AtomFlags::CONCAVE_BRIDGE) {
+                    tags.push("Concave bridge");
+                }
+                if !tags.is_empty() {
+                    selection_views.push(kv_row("Role", tags.join(", ")));
+                }
+            }
+
+            // 3D Geometric Caliper Card (Distance / Angle / Dihedral)
+            let (caliper_ids, caliper_meas) = caliper_info;
+            if let Some(meas) = caliper_meas {
+                let mut cal_rows: Vec<View> = Vec::new();
+                cal_rows.push(
+                    hstack([
+                        section_heading("3D CALIPER"),
+                        spacer().build(),
+                        button("Clear")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::CLOSE)
+                            .on_click(clone!([state, ui], move || {
+                                state.borrow_mut().clear_caliper();
+                                ui.bump_scene();
+                            }))
+                            .build(),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                );
+                match meas {
+                    CaliperMeasurement::Distance {
+                        atoms: [a, b],
+                        distance_angstrom,
+                        vdw_gap_angstrom,
+                        bonded,
+                    } => {
+                        cal_rows.push(kv_row("Chain", format!("#{a} ↔ #{b}")));
+                        cal_rows.push(kv_row("Distance", unit.format_angstrom(distance_angstrom)));
+                        cal_rows.push(kv_row(
+                            "vdW clearance",
+                            unit.format_angstrom(vdw_gap_angstrom),
+                        ));
+                        cal_rows.push(kv_row(
+                            "Bonding",
+                            if bonded {
+                                "Covalently bonded".to_string()
+                            } else {
+                                "Non-bonded pair".to_string()
+                            },
+                        ));
+                    }
+                    CaliperMeasurement::Angle {
+                        atoms: [a, b, c],
+                        angle_deg,
+                        leg_ab_angstrom,
+                        leg_bc_angstrom,
+                    } => {
+                        cal_rows.push(kv_row("Chain", format!("#{a} — #{b} — #{c}")));
+                        cal_rows.push(kv_row("Angle", format!("{angle_deg:.2}°")));
+                        cal_rows.push(kv_row(
+                            "Legs |AB| / |BC|",
+                            format!(
+                                "{} / {}",
+                                unit.format_angstrom(leg_ab_angstrom),
+                                unit.format_angstrom(leg_bc_angstrom)
+                            ),
+                        ));
+                    }
+                    CaliperMeasurement::Dihedral {
+                        atoms: [a, b, c, d],
+                        dihedral_deg,
+                        central_length_angstrom,
+                    } => {
+                        cal_rows.push(kv_row("Chain", format!("#{a}–#{b}–#{c}–#{d}")));
+                        cal_rows.push(kv_row("Dihedral torsion", format!("{dihedral_deg:+.2}°")));
+                        cal_rows.push(kv_row(
+                            "Central bond |BC|",
+                            unit.format_angstrom(central_length_angstrom),
+                        ));
+                    }
+                }
+                selection_views.push(
+                    vstack(cal_rows)
+                        .gap(Space::Xs)
+                        .align(AlignItems::Stretch)
+                        .build()
+                        .fill_width()
+                        .key("caliper-measurement-card"),
+                );
+            } else if caliper_ids.len() == 1 {
+                selection_views.push(
+                    label(
+                        "Shift+Click 1–3 more atoms to measure distance, bond angle, or dihedral.",
+                    )
+                    .caption()
+                    .secondary()
+                    .build(),
+                );
+            }
+
+            // Direct Atomic Editing + Undo Card
+            let (selected_ids, any_frozen, undo_depth) = edit_context;
+            if !selected_ids.is_empty() || undo_depth > 0 {
+                let mut edit_rows: Vec<View> = Vec::new();
+                edit_rows.push(section_heading("DIRECT ATOMIC EDIT"));
+                if !selected_ids.is_empty() {
+                    let target_ids_tr = selected_ids.clone();
+                    edit_rows.push(
+                        hstack([
+                            select_with_state(TRANSMUTE_ELEMENT_OPTIONS, &ui.transmute_select)
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                            button("Transmute")
+                                .variant(ButtonVariant::Secondary)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui, target_ids_tr], move || {
+                                    let el_idx = ui
+                                        .transmute_select
+                                        .selected_signal()
+                                        .get_untracked()
+                                        .unwrap_or(0);
+                                    let target =
+                                        Element::ALL.get(el_idx).copied().unwrap_or(Element::C);
+                                    let sum = state.borrow_mut().apply_direct_edit(
+                                        &AtomicEditOp::TransmuteElement {
+                                            atom_indices: target_ids_tr.clone(),
+                                            target,
+                                        },
+                                    );
+                                    let _ = ui.toasts.success(sum.description);
+                                    ui.bump_scene();
+                                }))
+                                .build(),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+
+                    let target_ids_pin = selected_ids.clone();
+                    let target_ids_del = selected_ids.clone();
+                    let next_freeze = !any_frozen;
+                    edit_rows.push(
+                        hstack([
+                            button(if any_frozen { "Unpin" } else { "Pin Frozen" })
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::PIN)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui, target_ids_pin], move || {
+                                    let sum = state.borrow_mut().apply_direct_edit(
+                                        &AtomicEditOp::SetFrozen {
+                                            atom_indices: target_ids_pin.clone(),
+                                            frozen: next_freeze,
+                                        },
+                                    );
+                                    let _ = ui.toasts.success(sum.description);
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0)),
+                            button("Delete")
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::TRASH)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui, target_ids_del], move || {
+                                    let sum = state.borrow_mut().apply_direct_edit(
+                                        &AtomicEditOp::DeleteAtoms {
+                                            atom_indices: target_ids_del.clone(),
+                                        },
+                                    );
+                                    let _ = ui.toasts.success(sum.description);
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0)),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+                }
+
+                let mut bottom_actions: Vec<View> = Vec::new();
+                if let Some(pid) = selected_part_for_passivate {
+                    bottom_actions.push(
+                        button("Passivate Part")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::RELAX)
+                            .disabled(is_busy)
+                            .on_click(clone!([state, ui], move || {
+                                let sum = state.borrow_mut().apply_direct_edit(
+                                    &AtomicEditOp::RePassivatePart {
+                                        part_id: pid,
+                                        passivant: Passivant::Hydrogen,
+                                    },
+                                );
+                                let _ = ui.toasts.success(sum.description);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0)),
+                    );
+                }
+                bottom_actions.push(
+                    button(if undo_depth > 0 {
+                        format!("Undo ({undo_depth})")
+                    } else {
+                        "Undo".to_string()
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::UNDO)
+                    .disabled(is_busy || undo_depth == 0)
+                    .on_click(clone!([state, ui], move || {
+                        if state.borrow_mut().undo_direct_edit() {
+                            let _ = ui.toasts.info("Reverted last atomic edit.");
+                            ui.bump_scene();
+                        }
+                    }))
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0)),
+                );
+                edit_rows.push(
+                    hstack(bottom_actions)
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                );
+
+                selection_views.push(
+                    vstack(edit_rows)
+                        .gap(Space::Xs)
+                        .align(AlignItems::Stretch)
+                        .build()
+                        .fill_width()
+                        .key("direct-edit-card"),
+                );
+            }
+        }
+        if has_active_atom_selection {
+            sections.extend(selection_views);
+            sections.push(divider().build());
+        }
+
+        // Section 1: Declarative Recipe Parameters OR Imported Structure Card OR Built-In Preset Parameters
         if let Some(ref recipe) = active_recipe {
             sections.extend(build_recipe_inspector_sections(recipe, state, ui));
+        } else if let Some(ref imp) = import_summary {
+            sections.push(section_heading("IMPORTED STRUCTURE"));
+            sections.push(kv_row("Format", imp.format.display_name().to_string()));
+            sections.push(kv_row("Atoms", format_count(imp.atom_count)));
+            sections.push(kv_row(
+                "Covalent bonds",
+                format!(
+                    "{} ({})",
+                    format_count(imp.bond_count),
+                    if imp.bonds_inferred {
+                        "inferred"
+                    } else {
+                        "explicit"
+                    }
+                ),
+            ));
+            sections.push(kv_row("Subassemblies", format!("{}", imp.part_count)));
+            if imp.skipped_bondpoints > 0 {
+                sections.push(kv_row(
+                    "Open bondpoints skipped",
+                    format!("{}", imp.skipped_bondpoints),
+                ));
+            }
         } else {
             sections.push(section_heading("PARAMETERS"));
             match params {
@@ -1271,69 +1635,17 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             );
         }
 
-        // Section 5: Selected Atom Readout
-        sections.push(divider().build());
-        sections.push(section_heading("SELECTED ATOM"));
-        if let Some((
-            idx,
-            elem,
-            hyb,
-            bonds,
-            target,
-            flags,
-            part_name,
-            pos,
-            clearance,
-            strain_ev,
-            fmag,
-        )) = selected_atom_info
-        {
-            sections.push(kv_row("Atom", format!("#{idx} · {}", elem.display_name())));
-            sections.push(kv_row("Subassembly", part_name));
-            sections.push(kv_row("Hybridization", hyb.display_name().to_string()));
-            sections.push(kv_row("Valence", format!("{bonds} / {target} bonds")));
-            sections.push(kv_row(
-                "Strain energy",
-                format!("{:.1} meV", strain_ev * 1_000.0),
-            ));
-            sections.push(kv_row("Residual force", format!("{:.3} eV/Å", fmag)));
-            sections.push(kv_row(
-                "Position",
-                format!(
-                    "({}, {}, {})",
-                    unit.format_angstrom(pos.x),
-                    unit.format_angstrom(pos.y),
-                    unit.format_angstrom(pos.z)
-                ),
-            ));
-            if let Some(gap) = clearance {
-                sections.push(kv_row(
-                    "Nearest part gap",
-                    unit.format_angstrom(f64::from(gap)),
-                ));
-            }
-            let mut tags: Vec<&str> = Vec::new();
-            if flags.contains(AtomFlags::FROZEN) {
-                tags.push("Frozen");
-            }
-            if flags.contains(AtomFlags::PASSIVANT) {
-                tags.push("Passivant");
-            }
-            if flags.contains(AtomFlags::RECONSTRUCTED) {
-                tags.push("Dimer row");
-            }
-            if flags.contains(AtomFlags::CONCAVE_BRIDGE) {
-                tags.push("Concave bridge");
-            }
-            if !tags.is_empty() {
-                sections.push(kv_row("Role", tags.join(", ")));
-            }
-        } else {
+        // Section 5: Resting Selected-Atom Hint (active selections are surfaced at the top)
+        if !has_active_atom_selection {
+            sections.push(divider().build());
+            sections.push(section_heading("SELECTED ATOM"));
             sections.push(
-                label("Click any atom in the 3D viewport to inspect its chemistry and clearance.")
-                    .caption()
-                    .secondary()
-                    .build(),
+                label(
+                    "Click any atom to inspect or edit it. Shift+Click 2–4 atoms for 3D calipers.",
+                )
+                .caption()
+                .secondary()
+                .build(),
             );
         }
 

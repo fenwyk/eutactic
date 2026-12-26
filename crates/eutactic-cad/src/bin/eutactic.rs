@@ -10,8 +10,9 @@ use eutactic_cad::{
     generate_stewart_pick_and_place_trajectory,
 };
 use eutactic_core::{
-    BuildBudget, DfmBuildMode, DfmConfig, SubboxConfig, SubboxShape, TooltipKind,
-    carve_reactive_subbox, run_atomic_dfm, suggested_subbox_center,
+    BuildBudget, DfmBuildMode, DfmConfig, DrcConfig, ImportOptions, PassivationStats, SubboxConfig,
+    SubboxShape, TooltipKind, carve_reactive_subbox, import_structure_str, run_atomic_dfm, run_drc,
+    suggested_subbox_center,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsExportOptions,
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "build" | "drc" => run_build_or_drc(&args[1..]),
+        "import-info" => run_import_info(&args[1..]),
         "init-recipe" => run_init_recipe(&args[1..]),
         "validate-recipe" => run_validate_recipe(&args[1..]),
         "dfm" => run_dfm_cli(&args[1..]),
@@ -73,26 +75,27 @@ fn print_usage() {
         "  init-recipe        [--template bearing|flexure|workpiece] --out <file.eutactic.toml> [--format toml|json]"
     );
     println!("  validate-recipe    --recipe <file.toml|json> [--set key=val ...] [--json]");
+    println!("  import-info        --input <file.xyz|pdb|mmp|data> [--json]");
     println!(
-        "  build              (--preset <slug> | --recipe <file>) [--set key=val ...] [--json]"
+        "  build              (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--json]"
     );
     println!(
-        "  drc                (--preset <slug> | --recipe <file>) [--set key=val ...] [--json]"
+        "  drc                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--json]"
     );
     println!(
-        "  dfm                (--preset <slug> | --recipe <file>) [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
+        "  dfm                (--preset <slug> | --recipe <file> | --input <file>) [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
     );
     println!(
-        "  relax              (--preset <slug> | --recipe <file>) [--steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
+        "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
     );
     println!(
-        "  md                 (--preset <slug> | --recipe <file>) [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--delta-potential <weights.json|bundled>] [--json]"
+        "  md                 (--preset <slug> | --recipe <file> | --input <file>) [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--delta-potential <weights.json|bundled>] [--json]"
     );
     println!(
-        "  stiffness          (--preset <slug> | --recipe <file>) [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.json|bundled>] [--json]"
+        "  stiffness          (--preset <slug> | --recipe <file> | --input <file>) [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.json|bundled>] [--json]"
     );
     println!(
-        "  pmf                (--preset <slug> | --recipe <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
+        "  pmf                (--preset <slug> | --recipe <file> | --input <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
     );
     println!(
         "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--measure-drag] [--drag-steps <n>] [--delta-potential <weights.json|bundled>] [--csv <pmf.csv>]"
@@ -100,12 +103,14 @@ fn print_usage() {
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
     println!(
-        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
+        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
     );
     println!(
-        "  export-lammps      (--preset <slug> | --recipe <file>) --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>]"
+        "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>]"
     );
-    println!("  export-xyz         (--preset <slug> | --recipe <file>) --out <file.xyz>");
+    println!(
+        "  export-xyz         (--preset <slug> | --recipe <file> | --input <file>) --out <file.xyz>"
+    );
 }
 
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -149,6 +154,25 @@ fn parse_set_overrides(args: &[String]) -> Result<Vec<(String, f64)>, String> {
 }
 
 fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
+    if let Some(input_path) = flag_value(args, "--input") {
+        let path = PathBuf::from(input_path);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+        let filename = path.file_name().map(|f| f.to_string_lossy().to_string());
+        let stem = path
+            .file_stem()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Imported Structure".to_string());
+        let (assembly, _summary) =
+            import_structure_str(&stem, filename.as_deref(), &text, &ImportOptions::default())
+                .map_err(|e| e.to_string())?;
+        let drc = run_drc(&assembly, &DrcConfig::default());
+        return Ok(BuildOutput {
+            assembly,
+            drc,
+            passivation: PassivationStats::default(),
+        });
+    }
     if let Some(recipe_path) = flag_value(args, "--recipe") {
         let mut recipe =
             AssemblyRecipe::from_file(&PathBuf::from(recipe_path)).map_err(|e| e.to_string())?;
@@ -160,6 +184,88 @@ fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
     }
     let params = parse_preset(args)?;
     build_preset(&params, &BuildBudget::default()).map_err(|e| e.to_string())
+}
+
+fn run_import_info(args: &[String]) -> ExitCode {
+    let Some(input_path) = flag_value(args, "--input") else {
+        eprintln!("Missing --input <file.xyz|pdb|mmp|data>.");
+        return ExitCode::from(2);
+    };
+    let path = PathBuf::from(input_path);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("Failed to read '{}': {err}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let filename = path.file_name().map(|f| f.to_string_lossy().to_string());
+    let stem = path
+        .file_stem()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Imported Structure".to_string());
+    let (asm, summary) =
+        match import_structure_str(&stem, filename.as_deref(), &text, &ImportOptions::default()) {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        };
+    let drc = run_drc(&asm, &DrcConfig::default());
+    let bounds = asm.posed_bounds();
+
+    if has_flag(args, "--json") {
+        let payload = serde_json::json!({
+            "name": asm.name,
+            "format": summary.format.display_name(),
+            "atoms": summary.atom_count,
+            "bonds": summary.bond_count,
+            "parts": summary.part_count,
+            "bonds_inferred": summary.bonds_inferred,
+            "skipped_bondpoints": summary.skipped_bondpoints,
+            "drc_errors": drc.error_count,
+            "drc_warnings": drc.warning_count,
+            "bounds_angstrom": bounds.map(|b| {
+                serde_json::json!({
+                    "min": [b.min.x, b.min.y, b.min.z],
+                    "max": [b.max.x, b.max.y, b.max.z],
+                })
+            }),
+        });
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            println!("{json}");
+        }
+    } else {
+        println!("Assembly:  {}", asm.name);
+        println!("Format:    {}", summary.format.display_name());
+        println!(
+            "Structure: {} atoms · {} bonds ({}) · {} part(s)",
+            summary.atom_count,
+            summary.bond_count,
+            if summary.bonds_inferred {
+                "inferred"
+            } else {
+                "explicit"
+            },
+            summary.part_count
+        );
+        if summary.skipped_bondpoints > 0 {
+            println!(
+                "Skipped:   {} open bondpoints (Z=0)",
+                summary.skipped_bondpoints
+            );
+        }
+        if let Some(b) = bounds {
+            let ext = b.max - b.min;
+            println!("Span:      {:.2} × {:.2} × {:.2} Å", ext.x, ext.y, ext.z);
+        }
+        println!(
+            "DRC:       {} errors, {} warnings, {} advisories",
+            drc.error_count, drc.warning_count, drc.advisory_count
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_init_recipe(args: &[String]) -> ExitCode {

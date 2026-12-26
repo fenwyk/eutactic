@@ -73,7 +73,39 @@ pub fn run() {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(startup_recipe) = parse_startup_recipe_arg() {
+    if let Some(startup_input) = parse_startup_input_arg() {
+        match std::fs::read_to_string(&startup_input) {
+            Ok(text) => {
+                let fname = startup_input
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "imported_structure.xyz".to_string());
+                let mut st = state.borrow_mut();
+                match st.import_structure_text(&fname, &text) {
+                    Ok(sum) => {
+                        st.pending_toast = Some((
+                            false,
+                            format!(
+                                "Imported {} ({} atoms · {} bonds).",
+                                sum.format.display_name(),
+                                sum.atom_count,
+                                sum.bond_count
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        st.pending_toast = Some((true, err));
+                    }
+                }
+            }
+            Err(err) => {
+                state.borrow_mut().pending_toast = Some((
+                    true,
+                    format!("Failed to read '{}': {err}", startup_input.display()),
+                ));
+            }
+        }
+    } else if let Some(startup_recipe) = parse_startup_recipe_arg() {
         match state
             .borrow_mut()
             .load_recipe_from_path(startup_recipe, true)
@@ -158,6 +190,20 @@ pub fn run() {
                 }
             }),
         )
+        .shortcut(
+            Shortcut::key_only(Key::Z),
+            "Undo Last Direct Atomic Edit",
+            clone!([state, ui], move || {
+                if ui.export_open.get_untracked() {
+                    return;
+                }
+                let undone = state.borrow_mut().undo_direct_edit();
+                if undone {
+                    let _ = ui.toasts.info("Reverted last atomic edit.");
+                    ui.bump_scene();
+                }
+            }),
+        )
         .global_shortcut(
             Shortcut::key_only(Key::Escape),
             "Dismiss Modal / Clear Selection",
@@ -166,9 +212,15 @@ pub fn run() {
                     ui.cancel_export_dialog(&state);
                     return;
                 }
-                let had_sel = state.borrow_mut().view.selected_atom.take().is_some();
+                let had_sel = {
+                    let mut st = state.borrow_mut();
+                    let any = !st.caliper_atoms.is_empty() || st.view.selected_atom.is_some();
+                    if any {
+                        st.clear_caliper();
+                    }
+                    any
+                };
                 if had_sel {
-                    state.borrow_mut().gpu_dirty = true;
                     ui.bump_scene();
                     return;
                 }
@@ -269,6 +321,40 @@ fn parse_startup_delta_arg() -> Option<String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_startup_input_arg() -> Option<std::path::PathBuf> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(val) = args
+        .windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--input"))
+        .and_then(|w| w.get(1))
+    {
+        return Some(std::path::PathBuf::from(val));
+    }
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--delta-potential" || a == "--recipe" || a == "--input" {
+            i += 2;
+            continue;
+        }
+        let lower = a.to_ascii_lowercase();
+        if !a.starts_with('-')
+            && (lower.ends_with(".xyz")
+                || lower.ends_with(".extxyz")
+                || lower.ends_with(".pdb")
+                || lower.ends_with(".ent")
+                || lower.ends_with(".mmp")
+                || lower.ends_with(".data")
+                || lower.ends_with(".lmpdata"))
+        {
+            return Some(std::path::PathBuf::from(a));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(val) = args
@@ -281,7 +367,7 @@ fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if a == "--delta-potential" || a == "--recipe" {
+        if a == "--delta-potential" || a == "--recipe" || a == "--input" {
             i += 2;
             continue;
         }

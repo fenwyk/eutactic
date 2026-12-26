@@ -1,0 +1,1113 @@
+//! Pure-Rust external atomic structure importers for `eutactic` (`wasm32`-ready, zero deps).
+//!
+//! Supports four standard nanomechanics & molecular formats with automatic format detection:
+//! - **Extended XYZ (`.xyz` / `.extxyz`)**: round-trips `eutactic export-xyz` (`part_id`, `frozen`).
+//! - **Protein Data Bank (`.pdb` / `.ent`)**: `ATOM`/`HETATM` records, chain-to-part grouping, and `CONECT` bonds.
+//! - **NanoEngineer-1 (`.mmp`)**: `mol (Name) def` groups, integer `0.001 Å` (`0.1 pm`) atom coordinates, explicit `bond1`/`bond2`/`bond3`/`bonda` records, and clean open-bondpoint (`Z = 0`) skipping.
+//! - **LAMMPS Data (`.data` / `.lmpdata`)**: `Masses`, `Atoms` (`atomic`/`charge`/`molecular`/`full`), and optional `Bonds` (round-trips `eutactic export-lammps`).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::assembly::{Assembly, PartMeta};
+use crate::element::{Atom, AtomFlags, BondOrder, Element, Hybridization};
+use crate::subbox::{DEFAULT_DYNAMIC_BOND_SCALE, apply_dynamic_bonds, infer_dynamic_bonds};
+
+/// Supported external atomic structure file formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructureFormat {
+    /// Extended XYZ (`.xyz`, `.extxyz`).
+    Xyz,
+    /// Protein Data Bank (`.pdb`, `.ent`).
+    Pdb,
+    /// NanoEngineer-1 molecular machine part (`.mmp`).
+    NanoEngineerMmp,
+    /// LAMMPS data file (`.data`, `.lmpdata`).
+    LammpsData,
+}
+
+impl StructureFormat {
+    /// Plain-language format label for UI toasts and CLI reports.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Xyz => "Extended XYZ",
+            Self::Pdb => "PDB",
+            Self::NanoEngineerMmp => "NanoEngineer-1 (MMP)",
+            Self::LammpsData => "LAMMPS Data",
+        }
+    }
+
+    /// Parses a format hint string (`"xyz"`, `"pdb"`, `"mmp"`, `"lammps"`).
+    #[must_use]
+    pub fn from_hint(hint: &str) -> Option<Self> {
+        match hint.trim().to_ascii_lowercase().as_str() {
+            "xyz" | "extxyz" => Some(Self::Xyz),
+            "pdb" | "ent" => Some(Self::Pdb),
+            "mmp" | "nanoengineer" => Some(Self::NanoEngineerMmp),
+            "data" | "lammps" | "lmp" | "lmpdata" => Some(Self::LammpsData),
+            _ => None,
+        }
+    }
+
+    /// Infers format from a file path extension or content header.
+    #[must_use]
+    pub fn detect(path_hint: Option<&str>, content: &str) -> Self {
+        if let Some(p) = path_hint {
+            let lower = p.to_ascii_lowercase();
+            if lower.ends_with(".mmp") {
+                return Self::NanoEngineerMmp;
+            }
+            if lower.ends_with(".pdb") || lower.ends_with(".ent") {
+                return Self::Pdb;
+            }
+            if lower.ends_with(".data") || lower.ends_with(".lmpdata") {
+                return Self::LammpsData;
+            }
+            if lower.ends_with(".xyz") || lower.ends_with(".extxyz") {
+                return Self::Xyz;
+            }
+        }
+        for line in content.lines().take(64) {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("mmpformat") || t.starts_with("mol (") {
+                return Self::NanoEngineerMmp;
+            }
+            if t.starts_with("ATOM  ") || t.starts_with("HETATM") || t.starts_with("HEADER") {
+                return Self::Pdb;
+            }
+            if t.ends_with(" atoms") || t == "Atoms" || t.starts_with("Atoms #") || t == "Masses" {
+                return Self::LammpsData;
+            }
+        }
+        Self::Xyz
+    }
+}
+
+/// Options controlling external atomic structure import and post-processing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImportOptions {
+    /// Explicit format override (`None` = auto-detect from filename & content).
+    pub format: Option<StructureFormat>,
+    /// Translate imported coordinates so the bounding-box centroid sits at `(0, 0, 0)`.
+    pub center_at_origin: bool,
+    /// When the input has only one part, split disconnected covalent components (`>= 4` atoms each)
+    /// into separate `PartMeta` subassemblies so DRC clearance & kinematic inspection work immediately.
+    pub split_disconnected_parts: bool,
+    /// Covalent bond-inference scale factor used when explicit bonds are absent (`DEFAULT_DYNAMIC_BOND_SCALE = 1.20`).
+    pub bond_scale: f64,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            format: None,
+            center_at_origin: false,
+            split_disconnected_parts: true,
+            bond_scale: DEFAULT_DYNAMIC_BOND_SCALE,
+        }
+    }
+}
+
+/// Diagnostic metadata returned alongside an imported [`Assembly`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    /// Detected or explicitly selected file format.
+    pub format: StructureFormat,
+    /// Number of imported atoms.
+    pub atom_count: usize,
+    /// Number of covalent bonds (explicit or inferred).
+    pub bond_count: usize,
+    /// Number of subassembly parts.
+    pub part_count: usize,
+    /// True if covalent bonds were inferred spatially rather than read from explicit records.
+    pub bonds_inferred: bool,
+    /// Number of non-physical open bondpoints (e.g. NanoEngineer-1 `Z = 0` singlets) skipped.
+    pub skipped_bondpoints: usize,
+}
+
+/// Errors arising while parsing an external atomic structure file.
+#[derive(Debug, Error)]
+pub enum ImportError {
+    /// File contained no valid atoms.
+    #[error("No valid atoms found in {0} input.")]
+    EmptyStructure(&'static str),
+    /// Encountered a chemical element outside `eutactic`'s 11-element nanomechanics palette.
+    #[error(
+        "Unsupported element '{0}' on line {1} (supported: C, H, Si, Ge, N, O, F, S, P, Al, B)."
+    )]
+    UnsupportedElement(String, usize),
+    /// Malformed numeric or structural record.
+    #[error("Malformed {format} record on line {line}: {detail}")]
+    ParseLine {
+        /// Format name.
+        format: &'static str,
+        /// 1-based line number.
+        line: usize,
+        /// Human-readable parse failure detail.
+        detail: String,
+    },
+}
+
+/// Imports an atomic [`Assembly`] from text in `.xyz`, `.pdb`, `.mmp`, or LAMMPS `.data` format.
+pub fn import_structure_str(
+    name: &str,
+    path_hint: Option<&str>,
+    content: &str,
+    opts: &ImportOptions,
+) -> Result<(Assembly, ImportSummary), ImportError> {
+    let format = opts
+        .format
+        .unwrap_or_else(|| StructureFormat::detect(path_hint, content));
+    let clean_name = if name.trim().is_empty() {
+        "Imported Structure"
+    } else {
+        name.trim()
+    };
+
+    let (mut asm, explicit_bonds, skipped_bondpoints) = match format {
+        StructureFormat::Xyz => parse_xyz(clean_name, content)?,
+        StructureFormat::Pdb => parse_pdb(clean_name, content)?,
+        StructureFormat::NanoEngineerMmp => parse_mmp(clean_name, content)?,
+        StructureFormat::LammpsData => parse_lammps_data(clean_name, content)?,
+    };
+
+    if asm.atoms.is_empty() {
+        return Err(ImportError::EmptyStructure(format.display_name()));
+    }
+
+    if opts.center_at_origin {
+        center_assembly_at_origin(&mut asm);
+    }
+
+    let bonds_inferred = !explicit_bonds;
+    if !explicit_bonds {
+        let elements: Vec<Element> = asm.atoms.iter().map(|a| a.element).collect();
+        let positions: Vec<DVec3> = asm.atoms.iter().map(Atom::position).collect();
+        let dyn_bonds = infer_dynamic_bonds(&elements, &positions, opts.bond_scale);
+        apply_dynamic_bonds(&mut asm.atoms, &dyn_bonds);
+    }
+
+    assign_inferred_hybridizations(&mut asm.atoms);
+
+    if opts.split_disconnected_parts && asm.parts.len() <= 1 {
+        split_disconnected_components(&mut asm);
+    }
+
+    refresh_part_summaries(&mut asm);
+
+    let bond_count = asm.atoms.iter().map(Atom::bond_count).sum::<usize>() / 2;
+    let summary = ImportSummary {
+        format,
+        atom_count: asm.atoms.len(),
+        bond_count,
+        part_count: asm.parts.len(),
+        bonds_inferred,
+        skipped_bondpoints,
+    };
+    Ok((asm, summary))
+}
+
+fn parse_xyz(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
+    let mut lines = content.lines().enumerate();
+    let Some((_, first_line)) = lines.find(|(_, l)| !l.trim().is_empty()) else {
+        return Err(ImportError::EmptyStructure("Extended XYZ"));
+    };
+    let expected_n: usize = first_line
+        .trim()
+        .parse()
+        .map_err(|_| ImportError::ParseLine {
+            format: "Extended XYZ",
+            line: 1,
+            detail: format!("expected integer atom count, found '{}'", first_line.trim()),
+        })?;
+
+    let comment = lines.next().map_or("", |(_, l)| l);
+    let (part_col, frozen_col) = detect_extxyz_extra_columns(comment);
+
+    let mut asm = Assembly::new(name);
+    let mut part_ids_seen: BTreeMap<u16, String> = BTreeMap::new();
+    let mut next_uid = 1u32;
+
+    for (line_idx, raw) in lines {
+        if asm.atoms.len() >= expected_n {
+            break;
+        }
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = t.split_whitespace().collect();
+        if cols.len() < 4 {
+            return Err(ImportError::ParseLine {
+                format: "Extended XYZ",
+                line: line_idx + 1,
+                detail: "expected at least 4 columns (Symbol X Y Z)".to_string(),
+            });
+        }
+        let sym = cols.first().copied().unwrap_or("");
+        let el = Element::from_symbol(sym)
+            .or_else(|| sym.parse::<u8>().ok().and_then(Element::from_atomic_number))
+            .ok_or_else(|| ImportError::UnsupportedElement(sym.to_string(), line_idx + 1))?;
+
+        let x = parse_f64_col(&cols, 1, "Extended XYZ", line_idx + 1)?;
+        let y = parse_f64_col(&cols, 2, "Extended XYZ", line_idx + 1)?;
+        let z = parse_f64_col(&cols, 3, "Extended XYZ", line_idx + 1)?;
+
+        let part_id = part_col
+            .and_then(|c| cols.get(c))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        part_ids_seen
+            .entry(part_id)
+            .or_insert_with(|| format!("Part {}", part_id + 1));
+
+        let mut atom = Atom::new([x, y, z], el, Hybridization::Unassigned, part_id, next_uid);
+        next_uid = next_uid.saturating_add(1);
+        if frozen_col.and_then(|c| cols.get(c)).is_some_and(|v| {
+            *v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("T")
+        }) {
+            atom.flags = AtomFlags::FROZEN;
+        }
+        asm.atoms.push(atom);
+    }
+
+    if part_ids_seen.is_empty() {
+        part_ids_seen.insert(0, name.to_string());
+    }
+    for (id, pname) in part_ids_seen {
+        asm.parts.push(PartMeta {
+            id,
+            name: pname,
+            material_summary: String::new(),
+            visible: true,
+            frozen: false,
+        });
+    }
+    Ok((asm, false, 0))
+}
+
+/// Scans an Extended XYZ `Properties=...` header to find 0-based token columns for `part_id` / `frozen`.
+fn detect_extxyz_extra_columns(comment: &str) -> (Option<usize>, Option<usize>) {
+    let Some(start) = comment.find("Properties=") else {
+        return (None, None);
+    };
+    let rest = comment.get(start + "Properties=".len()..).unwrap_or("");
+    let spec = rest.split_whitespace().next().unwrap_or("");
+    let tokens: Vec<&str> = spec.split(':').collect();
+    let mut col = 0usize;
+    let mut part_col = None;
+    let mut frozen_col = None;
+    let mut i = 0usize;
+    while i + 2 < tokens.len() {
+        let field = tokens.get(i).copied().unwrap_or("");
+        let width: usize = tokens.get(i + 2).and_then(|w| w.parse().ok()).unwrap_or(1);
+        if field.eq_ignore_ascii_case("part_id") || field.eq_ignore_ascii_case("mol") {
+            part_col = Some(col);
+        } else if field.eq_ignore_ascii_case("frozen") {
+            frozen_col = Some(col);
+        }
+        col += width;
+        i += 3;
+    }
+    (part_col, frozen_col)
+}
+
+fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
+    let mut asm = Assembly::new(name);
+    let mut serial_to_idx: HashMap<i32, usize> = HashMap::new();
+    let mut chain_to_part: BTreeMap<char, u16> = BTreeMap::new();
+    let mut explicit_bonds: Vec<(usize, usize)> = Vec::new();
+    let mut next_uid = 1u32;
+
+    for (line_idx, line) in content.lines().enumerate() {
+        if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+            if line.len() < 54 {
+                return Err(ImportError::ParseLine {
+                    format: "PDB",
+                    line: line_idx + 1,
+                    detail: "ATOM/HETATM record shorter than 54 columns".to_string(),
+                });
+            }
+            let serial: i32 = line
+                .get(6..11)
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or_else(|| i32::try_from(asm.atoms.len() + 1).unwrap_or(i32::MAX));
+            let atom_name = line.get(12..16).unwrap_or("").trim();
+            let chain_ch = line
+                .as_bytes()
+                .get(21)
+                .map(|&b| b as char)
+                .filter(|c| !c.is_whitespace())
+                .unwrap_or('A');
+            let x: f64 = line
+                .get(30..38)
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| ImportError::ParseLine {
+                    format: "PDB",
+                    line: line_idx + 1,
+                    detail: "invalid X coordinate".to_string(),
+                })?;
+            let y: f64 = line
+                .get(38..46)
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| ImportError::ParseLine {
+                    format: "PDB",
+                    line: line_idx + 1,
+                    detail: "invalid Y coordinate".to_string(),
+                })?;
+            let z: f64 = line
+                .get(46..54)
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| ImportError::ParseLine {
+                    format: "PDB",
+                    line: line_idx + 1,
+                    detail: "invalid Z coordinate".to_string(),
+                })?;
+
+            let elem_field = line.get(76..78).unwrap_or("").trim();
+            let el = infer_pdb_element(elem_field, atom_name).ok_or_else(|| {
+                let raw = if elem_field.is_empty() {
+                    atom_name
+                } else {
+                    elem_field
+                };
+                ImportError::UnsupportedElement(raw.to_string(), line_idx + 1)
+            })?;
+
+            let next_part_id = u16::try_from(chain_to_part.len()).unwrap_or(u16::MAX);
+            let part_id = *chain_to_part.entry(chain_ch).or_insert(next_part_id);
+            let idx = asm.atoms.len();
+            serial_to_idx.insert(serial, idx);
+            asm.atoms.push(Atom::new(
+                [x, y, z],
+                el,
+                Hybridization::Unassigned,
+                part_id,
+                next_uid,
+            ));
+            next_uid = next_uid.saturating_add(1);
+        } else if line.starts_with("CONECT") {
+            let mut serials = Vec::new();
+            let mut pos = 6usize;
+            while pos + 5 <= line.len() {
+                if let Some(tok) = line.get(pos..pos + 5)
+                    && let Ok(s) = tok.trim().parse::<i32>()
+                {
+                    serials.push(s);
+                }
+                pos += 5;
+            }
+            if serials.is_empty() {
+                for tok in line.get(6..).unwrap_or("").split_whitespace() {
+                    if let Ok(s) = tok.parse::<i32>() {
+                        serials.push(s);
+                    }
+                }
+            }
+            if let Some(&src_ser) = serials.first()
+                && let Some(&i) = serial_to_idx.get(&src_ser)
+            {
+                for &dst_ser in serials.iter().skip(1) {
+                    if let Some(&j) = serial_to_idx.get(&dst_ser)
+                        && i != j
+                    {
+                        explicit_bonds.push((i, j));
+                    }
+                }
+            }
+        }
+    }
+
+    for (&ch, &pid) in &chain_to_part {
+        asm.parts.push(PartMeta {
+            id: pid,
+            name: format!("Chain {ch}"),
+            material_summary: String::new(),
+            visible: true,
+            frozen: false,
+        });
+    }
+
+    let has_explicit = !explicit_bonds.is_empty();
+    for (i, j) in explicit_bonds {
+        add_undirected_bond(&mut asm.atoms, i, j, BondOrder::Single);
+    }
+    Ok((asm, has_explicit, 0))
+}
+
+fn infer_pdb_element(elem_field: &str, atom_name: &str) -> Option<Element> {
+    if !elem_field.is_empty()
+        && let Some(el) = Element::from_symbol(elem_field)
+    {
+        return Some(el);
+    }
+    let letters: String = atom_name
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    if letters.len() >= 2
+        && let Some(first2) = letters.get(0..2)
+        && let Some(el) = Element::from_symbol(first2)
+    {
+        return Some(el);
+    }
+    letters.get(0..1).and_then(Element::from_symbol)
+}
+
+/// Parses NanoEngineer-1 `.mmp` molecular machine part files (`0.001 Å` integer coordinates).
+fn parse_mmp(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
+    let mut asm = Assembly::new(name);
+    let mut id_to_idx: HashMap<u32, usize> = HashMap::new();
+    let mut active_part: u16 = 0;
+    let mut last_atom_idx: Option<usize> = None;
+    let mut explicit_bond_count = 0usize;
+    let mut skipped_bondpoints = 0usize;
+    let mut next_uid = 1u32;
+
+    for (line_idx, raw) in content.lines().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with("mol (") {
+            let pname = extract_parens_inner(t)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Part")
+                .to_string();
+            let pid = u16::try_from(asm.parts.len()).unwrap_or(u16::MAX);
+            asm.parts.push(PartMeta {
+                id: pid,
+                name: pname,
+                material_summary: String::new(),
+                visible: true,
+                frozen: false,
+            });
+            active_part = pid;
+            last_atom_idx = None;
+        } else if t.starts_with("atom ") {
+            if asm.parts.is_empty() {
+                asm.parts.push(PartMeta {
+                    id: 0,
+                    name: name.to_string(),
+                    material_summary: String::new(),
+                    visible: true,
+                    frozen: false,
+                });
+                active_part = 0;
+            }
+            // Format: `atom <id> (<Z>) (<x>, <y>, <z>) <style>`
+            let after_kw = t.get(5..).unwrap_or("").trim();
+            let id_str = after_kw.split_whitespace().next().unwrap_or("");
+            let mmp_id: u32 = id_str.parse().map_err(|_| ImportError::ParseLine {
+                format: "NanoEngineer-1 (MMP)",
+                line: line_idx + 1,
+                detail: format!("invalid atom ID '{id_str}'"),
+            })?;
+
+            let mut groups = extract_all_parens(after_kw);
+            let z_str = groups.first().copied().unwrap_or("").trim();
+            let coords_str = groups.get(1).copied().unwrap_or("");
+            let z_num: u8 = z_str.parse().map_err(|_| ImportError::ParseLine {
+                format: "NanoEngineer-1 (MMP)",
+                line: line_idx + 1,
+                detail: format!("invalid atomic number '({z_str})'"),
+            })?;
+
+            if z_num == 0 {
+                // NanoEngineer-1 `X` (atomic number 0) denotes an open bondpoint singlet.
+                skipped_bondpoints += 1;
+                last_atom_idx = None;
+                continue;
+            }
+
+            let el = Element::from_atomic_number(z_num).ok_or_else(|| {
+                ImportError::UnsupportedElement(format!("Z={z_num}"), line_idx + 1)
+            })?;
+
+            let xyz: Vec<f64> = coords_str
+                .split(',')
+                .filter_map(|s| s.trim().parse::<f64>().ok())
+                .collect();
+            if xyz.len() != 3 {
+                return Err(ImportError::ParseLine {
+                    format: "NanoEngineer-1 (MMP)",
+                    line: line_idx + 1,
+                    detail: format!("expected 3 coordinates in '({coords_str})'"),
+                });
+            }
+            // MMP stores coordinates in 0.001 Å (tenths of picometers).
+            let pos = [
+                xyz.first().copied().unwrap_or(0.0) * 0.001,
+                xyz.get(1).copied().unwrap_or(0.0) * 0.001,
+                xyz.get(2).copied().unwrap_or(0.0) * 0.001,
+            ];
+            let idx = asm.atoms.len();
+            id_to_idx.insert(mmp_id, idx);
+            asm.atoms.push(Atom::new(
+                pos,
+                el,
+                Hybridization::Unassigned,
+                active_part,
+                next_uid,
+            ));
+            next_uid = next_uid.saturating_add(1);
+            last_atom_idx = Some(idx);
+            groups.clear();
+        } else if t.starts_with("bond") {
+            let mut parts = t.split_whitespace();
+            let kw = parts.next().unwrap_or("");
+            let order = match kw {
+                "bond1" => Some(BondOrder::Single),
+                "bond2" => Some(BondOrder::Double),
+                "bond3" => Some(BondOrder::Triple),
+                "bonda" | "bondg" => Some(BondOrder::Aromatic),
+                _ => None,
+            };
+            if let (Some(ord), Some(src_idx)) = (order, last_atom_idx) {
+                for tok in parts {
+                    if let Ok(other_id) = tok.parse::<u32>()
+                        && let Some(&dst_idx) = id_to_idx.get(&other_id)
+                        && src_idx != dst_idx
+                    {
+                        add_undirected_bond(&mut asm.atoms, src_idx, dst_idx, ord);
+                        explicit_bond_count += 1;
+                    }
+                }
+            }
+        } else if t.starts_with("info atom atomtype")
+            && let Some(idx) = last_atom_idx
+            && let Some(atom) = asm.atoms.get_mut(idx)
+        {
+            if t.ends_with("sp3") {
+                atom.hybridization = Hybridization::Sp3;
+            } else if t.ends_with("sp2") {
+                atom.hybridization = Hybridization::Sp2;
+            } else if t.ends_with("sp") {
+                atom.hybridization = Hybridization::Sp;
+            }
+        }
+    }
+
+    if asm.parts.is_empty() {
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: name.to_string(),
+            material_summary: String::new(),
+            visible: true,
+            frozen: false,
+        });
+    }
+    Ok((asm, explicit_bond_count > 0, skipped_bondpoints))
+}
+
+fn parse_lammps_data(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Header,
+        Masses,
+        Atoms,
+        Bonds,
+        Other,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AtomStyle {
+        Auto,
+        Atomic,
+        Charge,
+        Molecular,
+        Full,
+    }
+
+    let mut section = Section::Header;
+    let mut atom_style = AtomStyle::Auto;
+    let mut type_to_el: HashMap<u32, Element> = HashMap::new();
+    let mut id_to_idx: HashMap<u32, usize> = HashMap::new();
+    let mut part_ids: BTreeMap<u16, String> = BTreeMap::new();
+    let mut asm = Assembly::new(name);
+    let mut explicit_bond_count = 0usize;
+    let mut next_uid = 1u32;
+
+    for (line_idx, raw) in content.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (code_part, comment_part) = match trimmed.split_once('#') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (trimmed, ""),
+        };
+        if code_part.is_empty() {
+            continue;
+        }
+
+        // Section headers
+        if code_part.eq_ignore_ascii_case("Masses") {
+            section = Section::Masses;
+            continue;
+        }
+        if code_part.eq_ignore_ascii_case("Atoms") {
+            section = Section::Atoms;
+            let c_low = comment_part.to_ascii_lowercase();
+            atom_style = if c_low.contains("full") {
+                AtomStyle::Full
+            } else if c_low.contains("molecular") {
+                AtomStyle::Molecular
+            } else if c_low.contains("charge") {
+                AtomStyle::Charge
+            } else if c_low.contains("atomic") {
+                AtomStyle::Atomic
+            } else {
+                AtomStyle::Auto
+            };
+            continue;
+        }
+        if code_part.eq_ignore_ascii_case("Bonds") {
+            section = Section::Bonds;
+            continue;
+        }
+        if matches!(
+            code_part,
+            "Angles"
+                | "Dihedrals"
+                | "Impropers"
+                | "Velocities"
+                | "Pair Coeffs"
+                | "Bond Coeffs"
+                | "Angle Coeffs"
+                | "Dihedral Coeffs"
+                | "Improper Coeffs"
+        ) {
+            section = Section::Other;
+            continue;
+        }
+
+        match section {
+            Section::Masses => {
+                let cols: Vec<&str> = code_part.split_whitespace().collect();
+                if cols.len() >= 2
+                    && let Ok(t_id) = cols.first().copied().unwrap_or("").parse::<u32>()
+                    && let Ok(mass) = cols.get(1).copied().unwrap_or("").parse::<f64>()
+                {
+                    let sym_hint = comment_part.split_whitespace().next().unwrap_or("");
+                    let el = Element::from_symbol(sym_hint)
+                        .or_else(|| Element::from_mass_amu(mass))
+                        .ok_or_else(|| {
+                            ImportError::UnsupportedElement(format!("mass {mass:.2}"), line_idx + 1)
+                        })?;
+                    type_to_el.insert(t_id, el);
+                }
+            }
+            Section::Atoms => {
+                let cols: Vec<&str> = code_part.split_whitespace().collect();
+                let (id_c, mol_c, type_c, x_c) = match atom_style {
+                    AtomStyle::Full => (0, Some(1), 2, 4),
+                    AtomStyle::Molecular => (0, Some(1), 2, 3),
+                    AtomStyle::Charge => (0, None, 1, 3),
+                    AtomStyle::Atomic => (0, None, 1, 2),
+                    AtomStyle::Auto => {
+                        if cols.len() >= 7 {
+                            (0, Some(1), 2, 4)
+                        } else if cols.len() == 6 {
+                            (0, Some(1), 2, 3)
+                        } else {
+                            (0, None, 1, 2)
+                        }
+                    }
+                };
+                if cols.len() < x_c + 3 {
+                    return Err(ImportError::ParseLine {
+                        format: "LAMMPS Data",
+                        line: line_idx + 1,
+                        detail: format!("too few columns in Atoms row ({})", cols.len()),
+                    });
+                }
+                let atom_id: u32 = cols
+                    .get(id_c)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| u32::try_from(asm.atoms.len() + 1).unwrap_or(u32::MAX));
+                let type_id: u32 =
+                    cols.get(type_c)
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| ImportError::ParseLine {
+                            format: "LAMMPS Data",
+                            line: line_idx + 1,
+                            detail: "invalid atom type".to_string(),
+                        })?;
+                let el =
+                    type_to_el
+                        .get(&type_id)
+                        .copied()
+                        .ok_or_else(|| ImportError::ParseLine {
+                            format: "LAMMPS Data",
+                            line: line_idx + 1,
+                            detail: format!("atom type {type_id} missing from Masses section"),
+                        })?;
+                let x = parse_f64_col(&cols, x_c, "LAMMPS Data", line_idx + 1)?;
+                let y = parse_f64_col(&cols, x_c + 1, "LAMMPS Data", line_idx + 1)?;
+                let z = parse_f64_col(&cols, x_c + 2, "LAMMPS Data", line_idx + 1)?;
+
+                let raw_mol = mol_c
+                    .and_then(|c| cols.get(c))
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(1);
+                let part_id = raw_mol.saturating_sub(1);
+                part_ids
+                    .entry(part_id)
+                    .or_insert_with(|| format!("Part {}", part_id + 1));
+
+                let idx = asm.atoms.len();
+                id_to_idx.insert(atom_id, idx);
+                asm.atoms.push(Atom::new(
+                    [x, y, z],
+                    el,
+                    Hybridization::Unassigned,
+                    part_id,
+                    next_uid,
+                ));
+                next_uid = next_uid.saturating_add(1);
+            }
+            Section::Bonds => {
+                let cols: Vec<&str> = code_part.split_whitespace().collect();
+                if cols.len() >= 4
+                    && let (Ok(id_a), Ok(id_b)) = (
+                        cols.get(2).copied().unwrap_or("").parse::<u32>(),
+                        cols.get(3).copied().unwrap_or("").parse::<u32>(),
+                    )
+                    && let (Some(&ia), Some(&ib)) = (id_to_idx.get(&id_a), id_to_idx.get(&id_b))
+                    && ia != ib
+                {
+                    add_undirected_bond(&mut asm.atoms, ia, ib, BondOrder::Single);
+                    explicit_bond_count += 1;
+                }
+            }
+            Section::Header | Section::Other => {}
+        }
+    }
+
+    if part_ids.is_empty() {
+        part_ids.insert(0, name.to_string());
+    }
+    for (id, pname) in part_ids {
+        asm.parts.push(PartMeta {
+            id,
+            name: pname,
+            material_summary: String::new(),
+            visible: true,
+            frozen: false,
+        });
+    }
+    Ok((asm, explicit_bond_count > 0, 0))
+}
+
+fn parse_f64_col(
+    cols: &[&str],
+    idx: usize,
+    format: &'static str,
+    line: usize,
+) -> Result<f64, ImportError> {
+    cols.get(idx)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| ImportError::ParseLine {
+            format,
+            line,
+            detail: format!("invalid floating-point coordinate at column {}", idx + 1),
+        })
+}
+
+fn extract_parens_inner(s: &str) -> Option<&str> {
+    let open = s.find('(')?;
+    let rest = s.get(open + 1..)?;
+    let close = rest.find(')')?;
+    rest.get(..close)
+}
+
+fn extract_all_parens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut cur = s;
+    while let Some(open) = cur.find('(') {
+        let Some(after) = cur.get(open + 1..) else {
+            break;
+        };
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        if let Some(inner) = after.get(..close) {
+            out.push(inner);
+        }
+        cur = after.get(close + 1..).unwrap_or("");
+    }
+    out
+}
+
+fn add_undirected_bond(atoms: &mut [Atom], i: usize, j: usize, order: BondOrder) {
+    let already = atoms
+        .get(i)
+        .is_some_and(|a| a.bonds.iter().any(|b| b.target() == j));
+    if already {
+        return;
+    }
+    if let Some(ai) = atoms.get_mut(i) {
+        let _ = ai.add_bond(j, order);
+    }
+    if let Some(aj) = atoms.get_mut(j) {
+        let _ = aj.add_bond(i, order);
+    }
+}
+
+fn center_assembly_at_origin(asm: &mut Assembly) {
+    if asm.atoms.is_empty() {
+        return;
+    }
+    let mut min_p = DVec3::splat(f64::INFINITY);
+    let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+    for a in &asm.atoms {
+        let p = a.position();
+        min_p = min_p.min(p);
+        max_p = max_p.max(p);
+    }
+    let center = 0.5 * (min_p + max_p);
+    for a in &mut asm.atoms {
+        a.pos[0] -= center.x;
+        a.pos[1] -= center.y;
+        a.pos[2] -= center.z;
+    }
+}
+
+fn assign_inferred_hybridizations(atoms: &mut [Atom]) {
+    for a in atoms.iter_mut() {
+        if a.hybridization != Hybridization::Unassigned {
+            continue;
+        }
+        a.hybridization = match a.element {
+            Element::H | Element::F => Hybridization::Terminal,
+            Element::C | Element::Si | Element::Ge => {
+                let has_double_or_arom = a
+                    .bonds
+                    .iter()
+                    .any(|b| matches!(b.order(), BondOrder::Double | BondOrder::Aromatic));
+                let has_triple = a.bonds.iter().any(|b| b.order() == BondOrder::Triple);
+                if has_triple {
+                    Hybridization::Sp
+                } else if has_double_or_arom || a.bond_count() == 3 {
+                    Hybridization::Sp2
+                } else {
+                    Hybridization::Sp3
+                }
+            }
+            _ => Hybridization::Sp3,
+        };
+    }
+}
+
+/// Splits a single-part imported structure into distinct subassemblies when multiple substantial
+/// (`>= 4`-atom) disconnected covalent graphs exist (e.g. an imported housing + shaft `.xyz`).
+fn split_disconnected_components(asm: &mut Assembly) {
+    let n = asm.atoms.len();
+    if n < 8 {
+        return;
+    }
+    let mut visited = vec![false; n];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut queue = VecDeque::new();
+
+    for start in 0..n {
+        if visited.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        if let Some(v) = visited.get_mut(start) {
+            *v = true;
+        }
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            if let Some(atom) = asm.atoms.get(u) {
+                for b in &atom.bonds {
+                    let nb = b.target();
+                    if let Some(v) = visited.get_mut(nb)
+                        && !*v
+                    {
+                        *v = true;
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+        components.push(comp);
+    }
+
+    let substantial = components.iter().filter(|c| c.len() >= 4).count();
+    if substantial <= 1 || substantial > 32 {
+        return;
+    }
+
+    // Sort largest-first so Part 0 is the primary housing/frame.
+    components.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    asm.parts.clear();
+    let mut next_pid = 0u16;
+    for comp in components {
+        let pid = if comp.len() >= 4 {
+            let p = next_pid;
+            asm.parts.push(PartMeta {
+                id: p,
+                name: format!("Component {}", p + 1),
+                material_summary: String::new(),
+                visible: true,
+                frozen: false,
+            });
+            next_pid = next_pid.saturating_add(1);
+            p
+        } else {
+            0
+        };
+        for idx in comp {
+            if let Some(a) = asm.atoms.get_mut(idx) {
+                a.part_id = pid;
+            }
+        }
+    }
+}
+
+fn refresh_part_summaries(asm: &mut Assembly) {
+    for part in &mut asm.parts {
+        let mut counts: BTreeMap<Element, usize> = BTreeMap::new();
+        for a in &asm.atoms {
+            if a.part_id == part.id {
+                *counts.entry(a.element).or_insert(0) += 1;
+            }
+        }
+        part.material_summary = counts
+            .into_iter()
+            .map(|(el, c)| format!("{}{c}", el.symbol()))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nanoengineer_mmp_coordinates_groups_bonds_and_skips_bondpoints() {
+        let mmp = r#"
+mmpformat 050920 required; 051103 preferred
+mol (Ethane Tip) def
+atom 1 (6) (0, 0, 0) def
+info atom atomtype = sp3
+atom 2 (6) (1544, 0, 0) def
+bond1 1
+atom 3 (1) (-515, 892, 0) def
+bond1 1
+atom 4 (0) (2059, 892, 0) def
+bond1 2
+mol (Workpiece) def
+atom 5 (14) (5000, 0, 0) def
+"#;
+        let (asm, summary) =
+            import_structure_str("Test MMP", Some("tip.mmp"), mmp, &ImportOptions::default())
+                .expect("mmp import");
+        assert_eq!(summary.format, StructureFormat::NanoEngineerMmp);
+        assert_eq!(summary.atom_count, 4);
+        assert_eq!(summary.skipped_bondpoints, 1);
+        assert_eq!(summary.part_count, 2);
+        assert!(!summary.bonds_inferred);
+        assert_eq!(summary.bond_count, 2);
+        assert!((asm.atoms[1].pos[0] - 1.544).abs() < 1e-6);
+        assert_eq!(asm.atoms[3].element, Element::Si);
+        assert_eq!(asm.parts[0].name, "Ethane Tip");
+        assert_eq!(asm.parts[1].name, "Workpiece");
+    }
+
+    #[test]
+    fn parses_extxyz_and_splits_disconnected_components() {
+        let xyz = r#"10
+Properties=species:S:1:pos:R:3
+C 0.00 0.00 0.00
+H 0.63 0.63 0.63
+H -0.63 -0.63 0.63
+H -0.63 0.63 -0.63
+H 0.63 -0.63 -0.63
+C 6.00 0.00 0.00
+H 6.63 0.63 0.63
+H 5.37 -0.63 0.63
+H 5.37 0.63 -0.63
+H 6.63 -0.63 -0.63
+"#;
+        let (asm, summary) =
+            import_structure_str("Two CH4", Some("pair.xyz"), xyz, &ImportOptions::default())
+                .expect("xyz import");
+        assert_eq!(summary.format, StructureFormat::Xyz);
+        assert_eq!(summary.atom_count, 10);
+        assert_eq!(summary.part_count, 2);
+        assert!(summary.bonds_inferred);
+        assert_eq!(summary.bond_count, 8);
+        assert_eq!(asm.atoms[0].part_id, 0);
+        assert_eq!(asm.atoms[5].part_id, 1);
+    }
+
+    #[test]
+    fn parses_pdb_with_conect_and_lammps_molecular_data() {
+        let pdb = "\
+ATOM      1  C1  DIA A   1       0.000   0.000   0.000  1.00  0.00           C
+ATOM      2  C2  DIA A   1       1.540   0.000   0.000  1.00  0.00           C
+ATOM      3  O1  DIA B   1       4.500   0.000   0.000  1.00  0.00           O
+CONECT    1    2
+END
+";
+        let (asm_pdb, sum_pdb) =
+            import_structure_str("PDB Test", Some("test.pdb"), pdb, &ImportOptions::default())
+                .expect("pdb import");
+        assert_eq!(sum_pdb.format, StructureFormat::Pdb);
+        assert_eq!(sum_pdb.atom_count, 3);
+        assert_eq!(sum_pdb.part_count, 2);
+        assert!(!sum_pdb.bonds_inferred);
+        assert_eq!(sum_pdb.bond_count, 1);
+        assert_eq!(asm_pdb.atoms[2].element, Element::O);
+
+        let lmp = "\
+LAMMPS data file
+
+2 atoms
+1 bonds
+2 atom types
+1 bond types
+
+Masses
+
+1 12.011 # C
+2 1.00794 # H
+
+Atoms # molecular
+
+1 1 1 0.0 0.0 0.0
+2 1 2 1.09 0.0 0.0
+
+Bonds
+
+1 1 1 2
+";
+        let (asm_lmp, sum_lmp) = import_structure_str(
+            "LAMMPS Test",
+            Some("atoms.data"),
+            lmp,
+            &ImportOptions::default(),
+        )
+        .expect("lammps import");
+        assert_eq!(sum_lmp.format, StructureFormat::LammpsData);
+        assert_eq!(sum_lmp.atom_count, 2);
+        assert_eq!(sum_lmp.bond_count, 1);
+        assert!(!sum_lmp.bonds_inferred);
+        assert_eq!(asm_lmp.atoms[0].element, Element::C);
+        assert_eq!(asm_lmp.atoms[1].element, Element::H);
+    }
+}

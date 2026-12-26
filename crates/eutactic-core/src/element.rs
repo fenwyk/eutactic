@@ -35,6 +35,84 @@ pub enum Element {
 }
 
 impl Element {
+    /// Complete ordered nanomechanics element palette.
+    pub const ALL: [Self; 11] = [
+        Self::C,
+        Self::H,
+        Self::Si,
+        Self::Ge,
+        Self::N,
+        Self::O,
+        Self::F,
+        Self::S,
+        Self::P,
+        Self::Al,
+        Self::B,
+    ];
+
+    /// Parses a chemical element symbol (case-insensitive, e.g. `"C"`, `"Si"`, `"ge"`).
+    #[must_use]
+    pub fn from_symbol(sym: &str) -> Option<Self> {
+        let s = sym.trim();
+        if s.eq_ignore_ascii_case("c") {
+            Some(Self::C)
+        } else if s.eq_ignore_ascii_case("h") {
+            Some(Self::H)
+        } else if s.eq_ignore_ascii_case("si") {
+            Some(Self::Si)
+        } else if s.eq_ignore_ascii_case("ge") {
+            Some(Self::Ge)
+        } else if s.eq_ignore_ascii_case("n") {
+            Some(Self::N)
+        } else if s.eq_ignore_ascii_case("o") {
+            Some(Self::O)
+        } else if s.eq_ignore_ascii_case("f") {
+            Some(Self::F)
+        } else if s.eq_ignore_ascii_case("s") {
+            Some(Self::S)
+        } else if s.eq_ignore_ascii_case("p") {
+            Some(Self::P)
+        } else if s.eq_ignore_ascii_case("al") {
+            Some(Self::Al)
+        } else if s.eq_ignore_ascii_case("b") {
+            Some(Self::B)
+        } else {
+            None
+        }
+    }
+
+    /// Maps an atomic number `Z` to a supported [`Element`].
+    #[must_use]
+    pub const fn from_atomic_number(z: u8) -> Option<Self> {
+        match z {
+            6 => Some(Self::C),
+            1 => Some(Self::H),
+            14 => Some(Self::Si),
+            32 => Some(Self::Ge),
+            7 => Some(Self::N),
+            8 => Some(Self::O),
+            9 => Some(Self::F),
+            16 => Some(Self::S),
+            15 => Some(Self::P),
+            13 => Some(Self::Al),
+            5 => Some(Self::B),
+            _ => None,
+        }
+    }
+
+    /// Matches an atomic mass in `amu` to the nearest supported [`Element`] within `±1.2 amu`.
+    #[must_use]
+    pub fn from_mass_amu(mass: f64) -> Option<Self> {
+        let mut best: Option<(Self, f64)> = None;
+        for el in Self::ALL {
+            let err = (el.mass_amu() - mass).abs();
+            if err <= 1.2 && best.is_none_or(|(_, b_err)| err < b_err) {
+                best = Some((el, err));
+            }
+        }
+        best.map(|(el, _)| el)
+    }
+
     /// Standard IUPAC element symbol.
     #[must_use]
     pub const fn symbol(self) -> &'static str {

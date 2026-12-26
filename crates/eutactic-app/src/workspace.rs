@@ -200,9 +200,17 @@ pub fn build_3d_viewport(
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
                             let picked = st.renderer.as_ref().and_then(|r| r.pick_atom_at_uv(u, v));
-                            st.view.selected_atom = picked;
-                            st.gpu_dirty = true;
+                            st.select_atom_for_caliper(picked, e.modifiers.shift);
+                            let picked_elem_idx = picked.and_then(|idx| {
+                                let el = st.assembly.atoms.get(idx)?.element;
+                                eutactic_core::Element::ALL
+                                    .iter()
+                                    .position(|&cand| cand == el)
+                            });
                             drop(st);
+                            if let Some(el_idx) = picked_elem_idx {
+                                ui.transmute_select.selected_signal().set(Some(el_idx));
+                            }
                             ui.bump_scene();
                         }
                         EventResult::Consume
@@ -298,6 +306,45 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .build(),
             )
             .build();
+
+        let import_btn =
+            Tooltip::new("Import atomic structure (.xyz, .pdb, NanoEngineer-1 .mmp, LAMMPS .data)")
+                .trigger(
+                    button("Import…")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::UPLOAD)
+                        .active(state.borrow().last_import_summary.is_some())
+                        .on_click(clone!([state, ui], move || {
+                            match platform_io::open_structure_file() {
+                                Ok(Some((name, text))) => {
+                                    let res =
+                                        state.borrow_mut().import_structure_text(&name, &text);
+                                    match res {
+                                        Ok(sum) => {
+                                            let _ = ui.toasts.success(format!(
+                                                "Imported {} ({} atoms · {} bonds · {} part(s)).",
+                                                sum.format.display_name(),
+                                                format_count(sum.atom_count),
+                                                format_count(sum.bond_count),
+                                                sum.part_count,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            let _ = ui.toasts.error(err);
+                                        }
+                                    }
+                                    ui.bump_scene();
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
+                            }
+                        }))
+                        .build()
+                        .key("toolbar-import-btn"),
+                )
+                .build();
 
         let style_picker = select_with_state(STYLE_LABELS, &ui.style_select)
             .in_toolbar()
@@ -419,6 +466,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ToolbarItem::Separator,
             ToolbarItem::custom(preset_picker),
             ToolbarItem::custom(open_recipe_btn),
+            ToolbarItem::custom(import_btn),
             ToolbarItem::custom(style_picker),
             ToolbarItem::custom(lens_picker),
             ToolbarItem::Separator,
@@ -1083,6 +1131,57 @@ mod headless_tests {
             assert!(
                 st_sec.width >= 160.0 && st_sec.height >= 32.0,
                 "stiffness probe section collapsed at {w}x{h}: {st_sec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn caliper_and_direct_edit_inspector_cards_lay_out_cleanly() {
+        ThemeContext::set_current(ThemeContext::new(
+            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
+            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
+        ));
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        {
+            let mut st = state.borrow_mut();
+            st.select_atom_for_caliper(Some(0), false);
+            st.select_atom_for_caliper(Some(1), true);
+            st.select_atom_for_caliper(Some(2), true);
+            assert_eq!(st.caliper_atoms, vec![0, 1, 2]);
+        }
+        let ui = WorkbenchUi::new();
+
+        for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("m8 view tree");
+            tree.compute_layout(w, h).expect("m8 layout");
+
+            let imp_btn = tree
+                .find_view_by_key("toolbar-import-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar Import button must have layout");
+            assert!(
+                imp_btn.width >= 32.0 && imp_btn.height >= 24.0,
+                "Import toolbar button collapsed at {w}x{h}: {imp_btn:?}"
+            );
+            let cal_card = tree
+                .find_view_by_key("caliper-measurement-card")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("caliper measurement card must have layout");
+            assert!(
+                cal_card.width >= 160.0 && cal_card.height >= 30.0,
+                "caliper card collapsed at {w}x{h}: {cal_card:?}"
+            );
+            let edit_card = tree
+                .find_view_by_key("direct-edit-card")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("direct edit card must have layout");
+            assert!(
+                edit_card.width >= 160.0 && edit_card.height >= 64.0,
+                "direct edit card collapsed at {w}x{h}: {edit_card:?}"
             );
         }
     }
