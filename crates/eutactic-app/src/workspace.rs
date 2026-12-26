@@ -290,23 +290,58 @@ pub fn build_3d_viewport(
     }
 }
 
+fn truncate_toolbar_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed = head.trim_end();
+        format!("{trimmed}…")
+    } else {
+        head
+    }
+}
+
 fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let is_dark = ui.dark_mode.get_untracked();
     let is_drawer = ui.drawer_open.get_untracked();
-    let (errors, warnings, busy_label, is_relaxed) = {
+    let (errors, warnings, busy_label, is_relaxed, external_label) = {
         let st = state.borrow();
+        let ext_lbl = if st.last_import_summary.is_some() {
+            Some(
+                st.last_import_filename
+                    .clone()
+                    .unwrap_or_else(|| st.assembly.name.clone()),
+            )
+        } else if let Some(ref rec) = st.active_recipe {
+            Some(
+                st.active_recipe_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| rec.name.clone()),
+            )
+        } else {
+            None
+        };
         (
             st.drc.error_count,
             st.drc.warning_count,
             st.worker.busy_label(),
             st.is_relaxed,
+            ext_lbl,
         )
     };
     let is_busy = busy_label.is_some();
 
     with_control_size(ControlSize::Small, || {
+        let placeholder_txt = external_label
+            .as_deref()
+            .map(|lbl| truncate_toolbar_label(lbl, 28))
+            .unwrap_or_else(|| "Select preset…".to_string());
         let preset_picker = select_with_state(PRESET_LABELS, &ui.preset_select)
             .in_toolbar()
+            .placeholder(placeholder_txt)
             .on_change(clone!([state, ui], move |idx, _| {
                 if let Some(&kind) = PresetKind::ALL.get(idx) {
                     ui.select_preset(kind, &state);
@@ -330,6 +365,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                                 );
                                 match res {
                                     Ok(rec) => {
+                                        ui.preset_select.selected_signal().set(None);
                                         ui.sync_recipe_param_inputs(&rec);
                                         let _ = ui.toasts.success(format!(
                                             "Opened recipe '{}' (live reload enabled).",
@@ -366,6 +402,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                                         state.borrow_mut().import_structure_text(&name, &text);
                                     match res {
                                         Ok(sum) => {
+                                            ui.preset_select.selected_signal().set(None);
                                             let _ = ui.toasts.success(format!(
                                                 "Imported {} ({} atoms · {} bonds · {} part(s)).",
                                                 sum.format.display_name(),

@@ -92,6 +92,7 @@ pub fn run() {
                 let mut st = state.borrow_mut();
                 match st.import_structure_text(&fname, &text) {
                     Ok(sum) => {
+                        ui.preset_select.selected_signal().set(None);
                         st.pending_toast = Some((
                             false,
                             format!(
@@ -120,6 +121,7 @@ pub fn run() {
             .load_recipe_from_path(startup_recipe, true)
         {
             Ok(rec) => {
+                ui.preset_select.selected_signal().set(None);
                 ui.sync_recipe_param_inputs(&rec);
             }
             Err(err) => {

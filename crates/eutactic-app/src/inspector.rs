@@ -148,7 +148,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             (
                 st.params,
                 st.active_recipe.clone(),
-                st.last_import_summary.clone(),
+                (
+                    st.last_import_summary.clone(),
+                    st.last_import_filename.clone(),
+                ),
                 st.length_unit,
                 mate,
                 sel,
@@ -488,8 +491,11 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         // Section 1: Declarative Recipe Parameters OR Imported Structure Card OR Built-In Preset Parameters
         if let Some(ref recipe) = active_recipe {
             sections.extend(build_recipe_inspector_sections(recipe, state, ui));
-        } else if let Some(ref imp) = import_summary {
+        } else if let (Some(imp), import_filename) = import_summary {
             sections.push(section_heading("IMPORTED STRUCTURE"));
+            if let Some(ref fname) = import_filename {
+                sections.push(kv_row("File", fname.clone()));
+            }
             sections.push(kv_row("Format", imp.format.display_name().to_string()));
             sections.push(kv_row("Atoms", format_count(imp.atom_count)));
             sections.push(kv_row(

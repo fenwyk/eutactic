@@ -253,6 +253,8 @@ pub struct WorkbenchState {
     pub undo_stack: Vec<Assembly>,
     /// Metadata for the currently imported external structure file, if loaded via Import / `--input`.
     pub last_import_summary: Option<ImportSummary>,
+    /// Original filename of the currently imported external structure (for toolbar & Inspector).
+    pub last_import_filename: Option<String>,
     /// Selected part index in the left assembly tree.
     pub selected_part: Option<u16>,
     /// Active display length unit (`nm` or `Å`).
@@ -373,6 +375,7 @@ impl WorkbenchState {
             caliper_atoms: Vec::new(),
             undo_stack: Vec::new(),
             last_import_summary: None,
+            last_import_filename: None,
             selected_part: Some(0),
             length_unit: LengthUnit::Nanometers,
             renderer: None,
@@ -548,6 +551,7 @@ impl WorkbenchState {
         self.traj_frame = 0;
         self.traj_playing = false;
         self.last_import_summary = None;
+        self.last_import_filename = None;
         self.undo_stack.clear();
         self.clear_caliper();
         let delta = self.selected_delta();
@@ -577,6 +581,7 @@ impl WorkbenchState {
         self.active_recipe_path = path;
         self.recipe_error = None;
         self.last_import_summary = None;
+        self.last_import_filename = None;
         self.undo_stack.clear();
         self.clear_caliper();
         self.request_rebuild(refit);
@@ -664,6 +669,7 @@ impl WorkbenchState {
         self.assembly = asm;
         self.passivation = PassivationStats::default();
         self.last_import_summary = Some(summary.clone());
+        self.last_import_filename = Some(filename.to_string());
         self.selected_part = self.assembly.parts.first().map(|p| p.id);
         self.refresh_pose_and_drc();
         self.sync_caliper_to_view();
