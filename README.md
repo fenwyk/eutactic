@@ -22,14 +22,25 @@ Pure Rust (`edition = "2024"`, `unsafe_code = "forbid"`), compiling cleanly to n
 
 ## Two-Scale Conservative Neural Δ-Solver
 
-`eutactic` ships a pure-Rust + WebGPU **two-scale conservative neural Δ-potential** (`TwoScaleDeltaPotential`) that learns the energy and force residual on top of the classical UFF/MM3 baseline (`E_total = E_UFF + ΔE_intra + ΔE_inter`) rather than replacing covalent physics from scratch:
+Historically, atomic CAD has been trapped in a three-way tradeoff:
 
-- **Decoupled two-scale architecture:** A strictly local intra-part $E(3)$-equivariant Cartesian $L = 0, 1, 2$ ACE-MLP (`r_cut = 3.2 Å`, `40.1 KB` in `f32`) handles covalent bonding, bending, and surface reconstruction, while a dedicated inter-part dispersion/sterics residual (`r_cut = 10.5 Å`, `288 bytes`, with optional zero-anchored many-body coupling) handles non-bonded sliding interfaces. Because the two scales never cross-talk, rigid-part translation and rotation exhibit **`0.000 meV` energy leak**.
-- **Verified accuracy & performance:**
-  - **`0.01 meV` PMF curve RMSE** against live LAMMPS `CH.airebo` across both sliding diamondoid slabs and unseen curved coaxial CNT interfaces.
-  - **`9.61 µs/atom`** single-threaded pure-Rust `f64` evaluation (verified to `< 1e-7 eV/Å` vs. central finite differences; exact Newton's third law).
-  - **Fused WGSL GPU compute** (`delta_compute.wgsl` + `fire_compute.wgsl`, zero-scatter two-pass adjoint within `<= 7` WebGPU storage buffers) verified to **`5.74e-6 eV/Å`** against the `f64` CPU oracle on Apple M4 Metal, driving multi-step GPU FIRE relaxation and 300 K BAOAB Langevin MD via a persistent Verlet-skin `GpuEvalSession`.
-- **Zero-config bundled weights + drop-in extensibility:** The `40.4 KB` `C/H` AIREBO weight pack is embedded directly for desktop and `wasm32` WebGPU use (`--delta-potential bundled` or the Inspector **Force model** selector). Custom or retrained `schema_version = 1` weight packs (such as heteroatomic `MACE-OMAT` / `ORB-v3` models distilled with the scripts in [`training/`](training/)) drop straight in via `--delta-potential <weights.json>` or **Load Weights…** — automatically falling back to UFF with a plain-language alert if an assembly contains elements outside the loaded pack's species set.
+- **Classical CAD force fields (`UFF`, `MM3`)** run interactively on `10,000+` atoms, but miss covalent bond-order coupling by `700–2,600 meV/Å` and mispredict nanomechanical sliding barriers by `2–5×`.
+- **Empirical reactive engines (`LAMMPS AIREBO`, `ReaxFF`)** get hydrocarbon mechanics right, but live in offline GPL batch pipelines with no interactive CAD feedback or browser WebGPU path.
+- **Foundation ML interatomic potentials (`MACE`, `ORB`, `UMA`)** reach DFT accuracy, but require multi-GB Python/PyTorch/CUDA runtimes, suffer neighbor-count explosion in dense diamond (`3.57 g/cm³`), and drown out `meV`-scale sliding barriers — even a "world-class" `0.5 meV/atom` covalent error across a 10,000-atom bearing creates `5,000 meV` of total energy noise, swamping a `14 meV` bearing barrier.
+
+`eutactic` breaks this tradeoff with a pure-Rust + WebGPU **two-scale conservative neural Δ-potential** (`TwoScaleDeltaPotential`, `E_total = E_UFF + ΔE_intra + ΔE_inter`, exact analytical `F = −∇E`) that fits in **`40.4 KB`** (`f32`) with **zero Python, PyTorch, or CUDA runtime dependencies**:
+
+- **Zero covalent leakage across sliding interfaces:** A strictly local intra-part $E(3)$-equivariant Cartesian $L = 0, 1, 2$ ACE-MLP (`r_cut = 3.2 Å`, `40.1 KB`, filtered to `part_id[j] == part_id[i]`) corrects covalent bonding, bending, and surface strain, while a dedicated inter-part dispersion/sterics channel (`r_cut = 10.5 Å`, `288 bytes` + optional zero-anchored `inter_manybody`) is fitted directly to isolated interaction residuals `ΔE_int`. Rigid part translation and rotation exhibit **mathematically `0.000 meV` covalent noise**.
+- **In-viewport & browser WebGPU neural physics at `10,000+` atoms:** Compiled directly into a zero-scatter two-pass **WGSL compute shader** (`delta_compute.wgsl` + `fire_compute.wgsl`, `<= 7` WebGPU storage buffers) backed by a persistent Verlet-skin `GpuEvalSession`. Runs live FIRE relaxation, `6×6` stiffness/jitter probing, kinematic PMF sweeps, and **240 steps of 300 K Langevin MD on a 10,244-atom sleeve bearing in ~6.4 s on Apple M4 Metal** — and compiles cleanly to `wasm32` WebGPU.
+- **Drop-in upgrade path to DFT-grade heteroatomic chemistry:** The bundled `C/H` `AIREBO` pack works zero-config on desktop and browser (`--delta-potential bundled` or Inspector **Force model**). Retraining the teacher on a foundation model (`MACE-OMAT` / `ORB-v3` or DFT over `C, H, Si, Ge, O, N, S, F` via [`training/`](training/)) emits a drop-in `schema_version = 1` weight pack (`--delta-potential <weights.json>` or **Load Weights…**) with zero Rust or WGSL changes and automatic per-element fallback safety.
+
+| Benchmark (vs. live LAMMPS `CH.airebo`) | Classical `UFF` | `eutactic` Two-Scale Δ-NN (`40.4 KB`) | Ground Truth (`AIREBO`) |
+| --- | ---: | ---: | ---: |
+| Diamondoid sliding slabs PMF barrier (`2.65 Å`) | `20.1 meV` | **`47.7 meV`** (`0.01 meV` curve RMSE) | `47.7 meV` |
+| Unseen coaxial CNT axial PMF barrier (`2.65 Å`) | `4.7 meV` | **`14.0 meV`** (`0.01 meV` curve RMSE) | `14.0 meV` |
+| Unseen coaxial CNT interaction residual `ΔE_int` RMSE | `106.40 meV` | **`0.03 meV`** (`3,508×` reduction) | — |
+| Single-threaded CPU `f64` inference throughput | — | **`9.61 µs/atom`** (`104 atoms/ms`) | — |
+| WGSL WebGPU compute parity vs. `f64` CPU oracle | — | **`5.74e-6 eV/Å`** (Apple M4 Metal) | — |
 
 ## Quick Start
 
