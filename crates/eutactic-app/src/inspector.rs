@@ -24,10 +24,15 @@ use crate::recipe_inspector::build_recipe_inspector_sections;
 use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi, format_count, idx_to_passivant};
 
 const PASSIVANT_OPTIONS: &[&str] = &["Hydrogen (H)", "Fluorine (F)", "Bare active site"];
-const FORCE_MODEL_BASE_OPTIONS: &[&str] = &["UFF Baseline", "Two-Scale Δ-NN (AIREBO)"];
+const FORCE_MODEL_BASE_OPTIONS: &[&str] = &[
+    "UFF Baseline",
+    "Two-Scale Δ-NN (AIREBO C/H)",
+    "Two-Scale Δ-NN (DFT 8-Elem)",
+];
 const FORCE_MODEL_CUSTOM_OPTIONS: &[&str] = &[
     "UFF Baseline",
-    "Two-Scale Δ-NN (AIREBO)",
+    "Two-Scale Δ-NN (AIREBO C/H)",
+    "Two-Scale Δ-NN (DFT 8-Elem)",
     "Custom Δ-NN Weights",
 ];
 const TRANSMUTE_ELEMENT_OPTIONS: &[&str] = &[
@@ -119,6 +124,13 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 ForceModelKind::BundledAireboDelta => st.bundled_delta.as_ref().map(|d| {
                     format!(
                         "{} · {} params",
+                        d.supported_species_label(),
+                        format_count(d.parameter_count())
+                    )
+                }),
+                ForceModelKind::BundledDftHeteroDelta => st.bundled_dft_delta.as_ref().map(|d| {
+                    format!(
+                        "{} · {} params (ORB-v3 + PBE-D3)",
                         d.supported_species_label(),
                         format_count(d.parameter_count())
                     )
@@ -1489,9 +1501,9 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .icon(icons::FOLDER_OPEN)
                         .on_click(clone!([state, ui], move || {
                             match platform_io::open_delta_weights_file() {
-                                Ok(Some((name, text))) => {
+                                Ok(Some((name, bytes))) => {
                                     let res =
-                                        state.borrow_mut().load_custom_delta_json(name, &text);
+                                        state.borrow_mut().load_custom_delta_bytes(name, &bytes);
                                     match res {
                                         Ok(summary) => {
                                             ui.force_model_select

@@ -286,29 +286,29 @@ pub fn save_recipe_file(
     Ok(Some(std::path::PathBuf::from(default_name)))
 }
 
-/// Opens a serialized two-scale Δ-potential JSON weight pack from disk.
+/// Opens a serialized two-scale Δ-potential `.edelta` binary or JSON weight pack from disk.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_delta_weights_file() -> Result<Option<(String, String)>, String> {
+pub fn open_delta_weights_file() -> Result<Option<(String, Vec<u8>)>, String> {
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Load Two-Scale Δ-NN Weight Pack (JSON)")
-        .add_filter("Delta Potential JSON", &["json"])
+        .set_title("Load Two-Scale Δ-NN Weight Pack (.edelta / JSON)")
+        .add_filter("Delta Potential (.edelta / JSON)", &["edelta", "json"])
         .pick_file()
     else {
         return Ok(None);
     };
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "delta_weights.json".to_string());
-    Ok(Some((name, text)))
+        .unwrap_or_else(|| "delta_weights.edelta".to_string());
+    Ok(Some((name, bytes)))
 }
 
-/// Browser weight-pack picker placeholder (the bundled AIREBO C/H pack is already embedded).
+/// Browser weight-pack picker placeholder (bundled AIREBO C/H and DFT 8-element packs are embedded).
 #[cfg(target_arch = "wasm32")]
-pub fn open_delta_weights_file() -> Result<Option<(String, String)>, String> {
+pub fn open_delta_weights_file() -> Result<Option<(String, Vec<u8>)>, String> {
     Err(
-        "The bundled AIREBO C/H Δ-NN weights are embedded directly in browser builds; use desktop to load custom JSON packs."
+        "The bundled AIREBO C/H and DFT 8-element Δ-NN weight packs are embedded directly in browser builds; use desktop to load custom .edelta or JSON packs."
             .to_string(),
     )
 }

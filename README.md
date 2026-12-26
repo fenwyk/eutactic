@@ -32,15 +32,16 @@ Historically, atomic CAD has been trapped in a three-way tradeoff:
 
 - **Zero covalent leakage across sliding interfaces:** A strictly local intra-part $E(3)$-equivariant Cartesian $L = 0, 1, 2$ ACE-MLP (`r_cut = 3.2 Å`, `40.1 KB`, filtered to `part_id[j] == part_id[i]`) corrects covalent bonding, bending, and surface strain, while a dedicated inter-part dispersion/sterics channel (`r_cut = 10.5 Å`, `288 bytes` + optional zero-anchored `inter_manybody`) is fitted directly to isolated interaction residuals `ΔE_int`. Rigid part translation and rotation exhibit **mathematically `0.000 meV` covalent noise**.
 - **In-viewport & browser WebGPU neural physics at `10,000+` atoms:** Compiled directly into a zero-scatter two-pass **WGSL compute shader** (`delta_compute.wgsl` + `fire_compute.wgsl`, `<= 7` WebGPU storage buffers) backed by a persistent Verlet-skin `GpuEvalSession`. Runs live FIRE relaxation, `6×6` stiffness/jitter probing, kinematic PMF sweeps, and **240 steps of 300 K Langevin MD on a 10,244-atom sleeve bearing in ~6.4 s on Apple M4 Metal** — and compiles cleanly to `wasm32` WebGPU.
-- **Drop-in upgrade path to DFT-grade heteroatomic chemistry:** The bundled `C/H` `AIREBO` pack works zero-config on desktop and browser (`--delta-potential bundled` or Inspector **Force model**). Retraining the teacher on a foundation model (`MACE-OMAT` / `ORB-v3` or DFT over `C, H, Si, Ge, O, N, S, F` via [`training/`](training/)) emits a drop-in `schema_version = 1` weight pack (`--delta-potential <weights.json>` or **Load Weights…**) with zero Rust or WGSL changes and automatic per-element fallback safety.
+- **Bundled `C/H` `AIREBO` + 8-Element DFT-Class Heteroatomic Chemistry (`C, H, Si, Ge, N, O, F, S`):** Both the `40.4 KB` `C/H` `AIREBO` pack (`--delta-potential bundled`) and a **`213.5 KB` compact `.edelta` mixed-`f16`/`f32` 8-element DFT-class pack** distilled from conservative **`orb-v3-conservative-inf-omat` + analytical PBE-D3(BJ)** (`Apache-2.0` teacher / `CC-BY-4.0` OMat24, `--delta-potential bundled-dft`, `15.30 µs/atom` single-threaded CPU, `4.61e-6 eV/Å` RTX 5090 WGSL parity) work zero-config on desktop and browser WebGPU behind opt-out Cargo features (`bundled-airebo`, `bundled-dft-hetero`). Custom `.edelta` or `.json` packs trained via [`training/`](training/) drop straight into `--delta-potential <file>` or **Load Weights…** with automatic per-element fallback safety.
 
-| Benchmark (vs. live LAMMPS `CH.airebo`) | Classical `UFF` | `eutactic` Two-Scale Δ-NN (`40.4 KB`) | Ground Truth (`AIREBO`) |
+| Benchmark (vs. live LAMMPS `CH.airebo` / `ORB-v3 + PBE-D3(BJ)`) | Classical `UFF` | `eutactic` Two-Scale Δ-NN | Reference |
 | --- | ---: | ---: | ---: |
-| Diamondoid sliding slabs PMF barrier (`2.65 Å`) | `20.1 meV` | **`47.7 meV`** (`0.01 meV` curve RMSE) | `47.7 meV` |
-| Unseen coaxial CNT axial PMF barrier (`2.65 Å`) | `4.7 meV` | **`14.0 meV`** (`0.01 meV` curve RMSE) | `14.0 meV` |
-| Unseen coaxial CNT interaction residual `ΔE_int` RMSE | `106.40 meV` | **`0.03 meV`** (`3,508×` reduction) | — |
-| Single-threaded CPU `f64` inference throughput | — | **`9.61 µs/atom`** (`104 atoms/ms`) | — |
-| WGSL WebGPU compute parity vs. `f64` CPU oracle | — | **`5.74e-6 eV/Å`** (Apple M4 Metal) | — |
+| Diamondoid sliding slabs PMF barrier (`2.65 Å`, `C/H` `40.4 KB`) | `20.1 meV` | **`47.7 meV`** (`0.01 meV` curve RMSE) | `47.7 meV` (`AIREBO`) |
+| Unseen coaxial CNT axial PMF barrier (`2.65 Å`, `C/H` `40.4 KB`) | `4.7 meV` | **`14.0 meV`** (`0.01 meV` curve RMSE) | `14.0 meV` (`AIREBO`) |
+| 8-element DFT-class (`213.5 KB` `.edelta`) median `\|ΔF\|` on `sliding_slabs_ch` / `sliding_oh_sh` / `Si` / `Ge` | `1,209` / `1,218` / `507` / `969 meV/Å` | **`70` / `128` / `88` / `95 meV/Å`** (`5.8–17.3×`) | `ORB-v3 + PBE-D3(BJ)` |
+| 8-element DFT-class unseen `heldout_cyl_cnt` / 7-elem `heldout_hetero_bearing` median `\|ΔF\|` | `1,086` / `1,261 meV/Å` | **`187` / `637 meV/Å`** (`5.8×` / `2.0×`) | `ORB-v3 + PBE-D3(BJ)` |
+| Single-threaded CPU `f64` inference throughput (`C/H` / 8-elem DFT) | — | **`9.61` / `15.30 µs/atom`** (`104` / `65 atoms/ms`) | — |
+| WGSL WebGPU compute parity vs. `f64` CPU oracle (`C/H` M4 / 8-elem RTX 5090) | — | **`5.74e-6` / `4.61e-6 eV/Å`** | — |
 
 ## Quick Start
 
@@ -53,8 +54,8 @@ cargo run --release -p eutactic-cad --bin eutactic -- list-presets
 cargo run --release -p eutactic-cad --bin eutactic -- build --preset sleeve-bearing
 cargo run --release -p eutactic-cad --bin eutactic -- relax --preset sleeve-bearing --steps 150
 cargo run --release -p eutactic-cad --bin eutactic -- md --preset telescoping-strut --steps 300 --temp 300 --delta-potential bundled
-cargo run --release -p eutactic-cad --bin eutactic -- stiffness --preset telescoping-strut --delta-potential bundled
-cargo run --release -p eutactic-cad --bin eutactic -- pmf --preset sleeve-bearing --samples 19 --delta-potential bundled
+cargo run --release -p eutactic-cad --bin eutactic -- stiffness --preset telescoping-strut --delta-potential bundled-dft
+cargo run --release -p eutactic-cad --bin eutactic -- pmf --preset heteroatomic-bearing --samples 19 --delta-potential bundled-dft
 cargo run --release -p eutactic-cad --bin eutactic -- calibrate-steric --cell pdk0-interlock --measure-drag --delta-potential bundled --out ./pdk0_calibrated.json
 cargo run --release -p eutactic-cad --bin eutactic -- stewart-report --full-20nm
 cargo run --release -p eutactic-cad --bin eutactic -- dfm --preset heteroatomic-bearing --tooltip dcb6ge --mode layer-z

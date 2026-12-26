@@ -69,7 +69,10 @@ pub enum ForceModelKind {
     UffBaseline,
     /// UFF baseline plus the bundled two-scale AIREBO `C/H` Δ-NN residual (`0.01 meV` PMF RMSE).
     BundledAireboDelta,
-    /// UFF baseline plus a user-loaded two-scale Δ-NN JSON weight pack.
+    /// UFF baseline plus the bundled 8-element (`C, H, Si, Ge, N, O, F, S`) DFT-class Δ-NN residual
+    /// (`orb-v3-conservative-inf-omat` + PBE-D3(BJ), compact `213.5 KB` `.edelta` pack).
+    BundledDftHeteroDelta,
+    /// UFF baseline plus a user-loaded two-scale Δ-NN `.edelta` or `.json` weight pack.
     CustomDelta,
 }
 
@@ -79,7 +82,8 @@ impl ForceModelKind {
     pub const fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::BundledAireboDelta,
-            2 => Self::CustomDelta,
+            2 => Self::BundledDftHeteroDelta,
+            3 => Self::CustomDelta,
             _ => Self::UffBaseline,
         }
     }
@@ -90,7 +94,8 @@ impl ForceModelKind {
         match self {
             Self::UffBaseline => 0,
             Self::BundledAireboDelta => 1,
-            Self::CustomDelta => 2,
+            Self::BundledDftHeteroDelta => 2,
+            Self::CustomDelta => 3,
         }
     }
 
@@ -99,7 +104,8 @@ impl ForceModelKind {
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::UffBaseline => "UFF Baseline",
-            Self::BundledAireboDelta => "Two-Scale Δ-NN (AIREBO)",
+            Self::BundledAireboDelta => "Two-Scale Δ-NN (AIREBO C/H)",
+            Self::BundledDftHeteroDelta => "Two-Scale Δ-NN (DFT 8-Elem)",
             Self::CustomDelta => "Custom Δ-NN Weights",
         }
     }
@@ -201,11 +207,13 @@ pub struct WorkbenchState {
     pub per_atom_force_mag: Vec<f32>,
     /// Latest total/bond/angle/vdW energy and convergence breakdown.
     pub energy: EnergyBreakdown,
-    /// Active interatomic force model (`UFF Baseline`, `Two-Scale Δ-NN (AIREBO)`, or custom pack).
+    /// Active interatomic force model (`UFF Baseline`, bundled AIREBO/DFT Δ-NN, or custom pack).
     pub force_model: ForceModelKind,
     /// Bundled `C/H` two-scale AIREBO Δ-potential (embedded at compile time for native & `wasm32`).
     pub bundled_delta: Option<Arc<TwoScaleDeltaPotential>>,
-    /// User-loaded custom two-scale Δ-potential JSON pack, if any.
+    /// Bundled 8-element DFT-class (`ORB-v3 + PBE-D3(BJ)`) two-scale Δ-potential.
+    pub bundled_dft_delta: Option<Arc<TwoScaleDeltaPotential>>,
+    /// User-loaded custom two-scale Δ-potential `.edelta` or `.json` pack, if any.
     pub custom_delta: Option<Arc<TwoScaleDeltaPotential>>,
     /// Plain-language display name / filename of the loaded custom Δ-potential pack.
     pub custom_delta_label: Option<String>,
@@ -310,6 +318,9 @@ impl WorkbenchState {
         let bundled_delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
             .ok()
             .map(Arc::new);
+        let bundled_dft_delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
+            .ok()
+            .map(Arc::new);
         let now = Instant::now();
 
         Self {
@@ -341,6 +352,7 @@ impl WorkbenchState {
             energy,
             force_model: ForceModelKind::UffBaseline,
             bundled_delta,
+            bundled_dft_delta,
             custom_delta: None,
             custom_delta_label: None,
             force_model_notice: None,
@@ -384,9 +396,11 @@ impl WorkbenchState {
         match self.force_model {
             ForceModelKind::UffBaseline => None,
             ForceModelKind::BundledAireboDelta => self.bundled_delta.clone(),
+            ForceModelKind::BundledDftHeteroDelta => self.bundled_dft_delta.clone(),
             ForceModelKind::CustomDelta => self
                 .custom_delta
                 .clone()
+                .or_else(|| self.bundled_dft_delta.clone())
                 .or_else(|| self.bundled_delta.clone()),
         }
     }
@@ -425,6 +439,7 @@ impl WorkbenchState {
         match self.force_model {
             ForceModelKind::UffBaseline => "UFF Baseline".to_string(),
             ForceModelKind::BundledAireboDelta => "Two-Scale Δ-NN (AIREBO)".to_string(),
+            ForceModelKind::BundledDftHeteroDelta => "Two-Scale Δ-NN (DFT 8-Elem)".to_string(),
             ForceModelKind::CustomDelta => self
                 .custom_delta_label
                 .clone()
@@ -432,9 +447,13 @@ impl WorkbenchState {
         }
     }
 
-    /// Parses and activates a custom [`TwoScaleDeltaPotential`] JSON weight pack.
-    pub fn load_custom_delta_json(&mut self, label: String, json: &str) -> Result<String, String> {
-        let pot = TwoScaleDeltaPotential::from_json_str(json)
+    /// Parses and activates a custom [`TwoScaleDeltaPotential`] `.edelta` binary or JSON weight pack.
+    pub fn load_custom_delta_bytes(
+        &mut self,
+        label: String,
+        bytes: &[u8],
+    ) -> Result<String, String> {
+        let pot = TwoScaleDeltaPotential::from_bytes(bytes)
             .map_err(|e| format!("Invalid Δ-NN weight pack: {e}"))?;
         let summary = format!(
             "{} ({}, {} params)",
@@ -447,6 +466,11 @@ impl WorkbenchState {
         self.force_model = ForceModelKind::CustomDelta;
         self.recompute_active_forces();
         Ok(summary)
+    }
+
+    /// Parses and activates a custom [`TwoScaleDeltaPotential`] JSON weight pack.
+    pub fn load_custom_delta_json(&mut self, label: String, json: &str) -> Result<String, String> {
+        self.load_custom_delta_bytes(label, json.as_bytes())
     }
 
     /// Re-evaluates forces and energetics on `self.assembly` using the active force model.

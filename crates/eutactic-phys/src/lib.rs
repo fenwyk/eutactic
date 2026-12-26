@@ -17,11 +17,15 @@ pub mod stiffness;
 pub mod topology_export;
 pub mod trajectory;
 
+#[cfg(feature = "bundled-airebo")]
+pub use delta_mlp::BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON;
+#[cfg(feature = "bundled-dft-hetero")]
+pub use delta_mlp::BUNDLED_TWOSCALE_ORB3_D3_HETERO8_V1_EDELTA;
 pub use delta_mlp::{
-    BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON, DELTA_POTENTIAL_SCHEMA_VERSION, DeltaAceMlpPotential,
-    DeltaEvaluation, DeltaPotentialError, DeltaPotentialMetadata, InterPartPairPotential,
-    NeighborScope, SpeciesMlp, TwoScaleDeltaEvaluation, TwoScaleDeltaPotential,
-    evaluate_forces_with_delta, evaluate_forces_with_two_scale_delta,
+    DELTA_POTENTIAL_SCHEMA_VERSION, DeltaAceMlpPotential, DeltaEvaluation, DeltaPotentialError,
+    DeltaPotentialMetadata, EDELTA_MAGIC, InterPartPairPotential, NeighborScope, SpeciesMlp,
+    TwoScaleDeltaEvaluation, TwoScaleDeltaPotential, evaluate_forces_with_delta,
+    evaluate_forces_with_two_scale_delta,
 };
 pub use dynamics::{
     ACCEL_CONV_A_FS2, BOLTZMANN_EV_PER_K, KE_CONV_EV, LangevinConfig, LangevinResult, MdStepSample,

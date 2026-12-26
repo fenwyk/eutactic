@@ -31,7 +31,7 @@ const MAX_WGSL_SB1: usize = 48;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_WGSL_SB2: usize = 48;
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_WGSL_DESC: usize = 192;
+const MAX_WGSL_DESC: usize = 384;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_WGSL_HIDDEN: usize = 128;
 
@@ -996,7 +996,7 @@ impl GpuFireSolver {
             || h > MAX_WGSL_HIDDEN
         {
             return Err(DeltaPotentialError::InvalidModel(format!(
-                "delta ACE-MLP dimensions exceed WGSL limits (S*b1={}<=48, S*b2={}<=48, D={d}<=192, H={h}<=128)",
+                "delta ACE-MLP dimensions exceed WGSL limits (S*b1={}<=48, S*b2={}<=48, D={d}<=384, H={h}<=128)",
                 s * b1,
                 s * b2
             )));
@@ -1745,7 +1745,7 @@ impl<'a> GpuEvalSession<'a> {
             || h > MAX_WGSL_HIDDEN
         {
             return Err(DeltaPotentialError::InvalidModel(format!(
-                "delta ACE-MLP dimensions exceed WGSL limits (S*b1={}<=48, S*b2={}<=48, D={d}<=192, H={h}<=128)",
+                "delta ACE-MLP dimensions exceed WGSL limits (S*b1={}<=48, S*b2={}<=48, D={d}<=384, H={h}<=128)",
                 s * b1,
                 s * b2
             )));
@@ -2313,6 +2313,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn block_on_simple<F: std::future::Future>(fut: F) -> F::Output {
         let mut fut = std::pin::pin!(fut);
         let waker = std::task::Waker::noop();
@@ -2388,6 +2391,9 @@ mod tests {
         let positions = asm.posed_positions();
         let cpu = crate::fire::evaluate_forces(&topo, &positions);
 
+        let _gpu_guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let instance = wgpu::Instance::default();
         let Ok(adapter) =
             block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -2535,6 +2541,9 @@ mod tests {
         )
         .expect("CPU UFF+delta eval");
 
+        let _gpu_guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let instance = wgpu::Instance::default();
         let Ok(adapter) =
             block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -2693,5 +2702,107 @@ mod tests {
         assert_eq!(md_res.steps_taken, 60);
         assert!(md_res.mean_temperature_k.is_finite());
         assert!(md_res.trajectory.frames.len() >= 8);
+    }
+
+    #[test]
+    #[cfg(feature = "bundled-dft-hetero")]
+    fn gpu_heteroatomic_8_species_delta_matches_cpu_f64_oracle() {
+        let delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
+            .expect("bundled 8-species DFT two-scale delta model must load");
+        assert_eq!(delta.intra.species.len(), 8);
+        assert!(delta.intra.descriptor_dim() > 192);
+        assert!(delta.intra.descriptor_dim() <= MAX_WGSL_DESC);
+
+        // Two-part 16-atom cluster exercising every one of the 8 elements (C, H, Si, Ge, N, O, F, S)
+        // across both intra-part and inter-part cutoffs.
+        let elements = vec![
+            Element::C,
+            Element::H,
+            Element::Si,
+            Element::Ge,
+            Element::N,
+            Element::O,
+            Element::F,
+            Element::S,
+            Element::C,
+            Element::H,
+            Element::Si,
+            Element::Ge,
+            Element::N,
+            Element::O,
+            Element::F,
+            Element::S,
+        ];
+        let part_ids = vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+        let positions = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.09, 0.0, 0.0),
+            DVec3::new(0.0, 1.88, 0.0),
+            DVec3::new(0.0, 0.0, 1.98),
+            DVec3::new(-1.45, 0.2, 0.1),
+            DVec3::new(0.3, -1.42, 0.1),
+            DVec3::new(-0.8, -0.9, 1.2),
+            DVec3::new(1.4, 1.2, -0.6),
+            DVec3::new(0.2, 0.1, 4.4),
+            DVec3::new(1.25, 0.2, 4.3),
+            DVec3::new(0.1, 1.95, 4.6),
+            DVec3::new(0.2, 0.1, 6.4),
+            DVec3::new(-1.3, 0.3, 4.5),
+            DVec3::new(0.4, -1.35, 4.4),
+            DVec3::new(-0.7, -0.8, 5.5),
+            DVec3::new(1.5, 1.1, 3.9),
+        ];
+        let no_frozen = vec![false; positions.len()];
+
+        let cpu = delta
+            .evaluate(&positions, &elements, &part_ids)
+            .expect("CPU 8-species delta eval");
+
+        let _gpu_guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!(
+                "gpu_heteroatomic_8_species_delta_matches_cpu_f64_oracle: no GPU adapter; skipped"
+            );
+            return;
+        };
+        let adapter_name = adapter.get_info().name;
+        let Ok((device, queue)) =
+            block_on_simple(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let solver = GpuFireSolver::new(Arc::new(device), Arc::new(queue));
+        let (gpu_f, gpu_e) = solver
+            .evaluate_delta_only_sync(&positions, &elements, &part_ids, &no_frozen, &delta)
+            .expect("GPU 8-species delta eval");
+        let mut max_f_err = 0.0_f64;
+        for i in 0..positions.len() {
+            let gf = DVec3::new(
+                f64::from(gpu_f[i][0]),
+                f64::from(gpu_f[i][1]),
+                f64::from(gpu_f[i][2]),
+            );
+            max_f_err = max_f_err.max((cpu.forces[i] - gf).length());
+        }
+        let gpu_e_tot: f64 = gpu_e.iter().map(|&v| f64::from(v)).sum();
+        let e_err = (gpu_e_tot - cpu.total_energy_ev).abs();
+        eprintln!(
+            "gpu_heteroatomic_8_species ({adapter_name}, D={}): max |ΔF| = {max_f_err:.3e} eV/Å, |ΔE_tot| = {e_err:.3e} eV",
+            delta.intra.descriptor_dim()
+        );
+        assert!(
+            max_f_err < 1e-4,
+            "GPU vs CPU f64 8-species force mismatch: max |ΔF| = {max_f_err:.6e} eV/Å"
+        );
+        assert!(
+            e_err < 1e-3,
+            "GPU vs CPU f64 8-species energy mismatch: |ΔE| = {e_err:.6e} eV"
+        );
     }
 }

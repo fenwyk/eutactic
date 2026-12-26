@@ -14,7 +14,7 @@
 
 const MAX_SB1: u32 = 48u;
 const MAX_SB2: u32 = 48u;
-const MAX_DESC: u32 = 192u;
+const MAX_DESC: u32 = 384u;
 const MAX_HIDDEN: u32 = 128u;
 const ONE_THIRD: f32 = 0.3333333432674408;
 

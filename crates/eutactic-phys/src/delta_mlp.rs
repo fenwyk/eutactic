@@ -22,9 +22,20 @@ use crate::forcefield::ForceFieldTopology;
 /// Current JSON schema version for [`DeltaAceMlpPotential`].
 pub const DELTA_POTENTIAL_SCHEMA_VERSION: u32 = 1;
 
+/// Magic header for compact `.edelta` v1 binary weight packs (`EDELTA01`).
+pub const EDELTA_MAGIC: &[u8; 8] = b"EDELTA01";
+
 /// Bundled `C/H` two-scale Δ-potential (`LAMMPS AIREBO − UFF`, `0.01 meV` PMF RMSE, MIT OR Apache-2.0).
+#[cfg(feature = "bundled-airebo")]
 pub const BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON: &str =
     include_str!("../../../training/models/twoscale_airebo_ch_v1.json");
+
+/// Bundled 8-element (`C, H, Si, Ge, N, O, F, S`) DFT-class two-scale Δ-potential
+/// (`orb-v3-conservative-inf-omat` + PBE-D3(BJ) minus UFF, compact mixed `f16`/`f32` `.edelta`,
+/// `213.5 KB`, MIT OR Apache-2.0).
+#[cfg(feature = "bundled-dft-hetero")]
+pub const BUNDLED_TWOSCALE_ORB3_D3_HETERO8_V1_EDELTA: &[u8] =
+    include_bytes!("../../../training/models/twoscale_orb3_d3_hetero8_v1.edelta");
 
 /// Provenance and model-card metadata embedded inside every serialized Δ-potential pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1004,12 +1015,393 @@ impl InterPartPairPotential {
     }
 }
 
+/// Compact header for an ACE-MLP section inside an `.edelta` v1 binary pack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BinaryAceHeader {
+    species: Vec<Element>,
+    r_cut: f64,
+    rbf0_centers: Vec<f64>,
+    rbf0_sigma: f64,
+    rbf1_centers: Vec<f64>,
+    rbf1_sigma: f64,
+    rbf2_centers: Vec<f64>,
+    rbf2_sigma: f64,
+    hidden_dim: usize,
+    weight_dtype: String,
+}
+
+/// Compact header for an inter-part pair section inside an `.edelta` v1 binary pack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BinaryInterPairHeader {
+    species: Vec<Element>,
+    r_cut: f64,
+    rbf_centers: Vec<f64>,
+    rbf_sigma: f64,
+}
+
+/// Top-level JSON header embedded at offset `12` in an `EDELTA01` binary weight pack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BinaryDeltaHeader {
+    metadata: DeltaPotentialMetadata,
+    intra: BinaryAceHeader,
+    inter_pair: BinaryInterPairHeader,
+    #[serde(default)]
+    inter_manybody: Option<BinaryAceHeader>,
+}
+
+/// Pure-safe IEEE-754 binary16 (`f16`) to `f64` decoder (no `unsafe`, no external crates).
+fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = if (bits & 0x8000) != 0 {
+        -1.0_f64
+    } else {
+        1.0_f64
+    };
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let frac = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            sign * 0.0
+        } else {
+            // Subnormal: (-1)^s * 2^-14 * (frac / 1024)
+            sign * f64::from(frac) * 2.0_f64.powi(-24)
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * (1.0 + f64::from(frac) * (1.0 / 1024.0)) * 2.0_f64.powi(exp - 15)
+    }
+}
+
+/// Pure-safe IEEE-754 `f64` to binary16 (`f16`) round-to-nearest-even encoder.
+fn f64_to_f16_bits(val: f64) -> u16 {
+    let f = val as f32;
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        return sign | 0x7C00 | u16::from(mant != 0);
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - half_exp);
+        return sign | (m as u16);
+    }
+    let round_bit = (mant >> 12) & 1;
+    let sticky = u32::from((mant & 0x0FFF) != 0);
+    let lsb = (mant >> 13) & 1;
+    let rounded = (mant >> 13) + u32::from(round_bit != 0 && (sticky != 0 || lsb != 0));
+    if rounded == 0x0400 {
+        let next_exp = half_exp + 1;
+        if next_exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((next_exp as u16) << 10)
+        }
+    } else {
+        sign | ((half_exp as u16) << 10) | (rounded as u16)
+    }
+}
+
+fn read_f32_vec(
+    bytes: &[u8],
+    cursor: &mut usize,
+    count: usize,
+) -> Result<Vec<f64>, DeltaPotentialError> {
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| DeltaPotentialError::InvalidModel("tensor size overflow".to_owned()))?;
+    let end = cursor
+        .checked_add(byte_len)
+        .ok_or_else(|| DeltaPotentialError::InvalidModel("cursor overflow".to_owned()))?;
+    let slice = bytes.get(*cursor..end).ok_or_else(|| {
+        DeltaPotentialError::InvalidModel("truncated .edelta f32 payload".to_owned())
+    })?;
+    *cursor = end;
+    let mut out = Vec::with_capacity(count);
+    for &arr in slice.as_chunks::<4>().0 {
+        out.push(f64::from(f32::from_le_bytes(arr)));
+    }
+    Ok(out)
+}
+
+fn read_f16_vec(
+    bytes: &[u8],
+    cursor: &mut usize,
+    count: usize,
+) -> Result<Vec<f64>, DeltaPotentialError> {
+    let byte_len = count
+        .checked_mul(2)
+        .ok_or_else(|| DeltaPotentialError::InvalidModel("tensor size overflow".to_owned()))?;
+    let end = cursor
+        .checked_add(byte_len)
+        .ok_or_else(|| DeltaPotentialError::InvalidModel("cursor overflow".to_owned()))?;
+    let slice = bytes.get(*cursor..end).ok_or_else(|| {
+        DeltaPotentialError::InvalidModel("truncated .edelta f16 payload".to_owned())
+    })?;
+    *cursor = end;
+    let mut out = Vec::with_capacity(count);
+    for &arr in slice.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes(arr);
+        out.push(f16_bits_to_f64(bits));
+    }
+    Ok(out)
+}
+
+fn decode_binary_ace(
+    meta: &DeltaPotentialMetadata,
+    hdr: BinaryAceHeader,
+    bytes: &[u8],
+    cursor: &mut usize,
+) -> Result<DeltaAceMlpPotential, DeltaPotentialError> {
+    let s = hdr.species.len();
+    let p = s * (s + 1) / 2;
+    let d = s * hdr.rbf0_centers.len() + p * hdr.rbf1_centers.len() + p * hdr.rbf2_centers.len();
+    let h = hdr.hidden_dim;
+    let use_f16 = match hdr.weight_dtype.as_str() {
+        "f16" => true,
+        "f32" => false,
+        other => {
+            return Err(DeltaPotentialError::InvalidModel(format!(
+                "unsupported .edelta weight_dtype '{other}'"
+            )));
+        }
+    };
+
+    let mut species_mlps = Vec::with_capacity(s);
+    for _ in 0..s {
+        let feat_mean = read_f32_vec(bytes, cursor, d)?;
+        let feat_inv_std = read_f32_vec(bytes, cursor, d)?;
+        let b1 = read_f32_vec(bytes, cursor, h)?;
+        let b2 = read_f32_vec(bytes, cursor, h)?;
+        let b_out_vec = read_f32_vec(bytes, cursor, 1)?;
+        let b_out = b_out_vec.first().copied().unwrap_or(0.0);
+        let (w1, w2, w_out) = if use_f16 {
+            (
+                read_f16_vec(bytes, cursor, h * d)?,
+                read_f16_vec(bytes, cursor, h * h)?,
+                read_f16_vec(bytes, cursor, h)?,
+            )
+        } else {
+            (
+                read_f32_vec(bytes, cursor, h * d)?,
+                read_f32_vec(bytes, cursor, h * h)?,
+                read_f32_vec(bytes, cursor, h)?,
+            )
+        };
+        species_mlps.push(SpeciesMlp {
+            feat_mean,
+            feat_inv_std,
+            w1,
+            b1,
+            w2,
+            b2,
+            w_out,
+            b_out,
+        });
+    }
+
+    Ok(DeltaAceMlpPotential {
+        metadata: meta.clone(),
+        species: hdr.species,
+        r_cut: hdr.r_cut,
+        rbf0_centers: hdr.rbf0_centers,
+        rbf0_sigma: hdr.rbf0_sigma,
+        rbf1_centers: hdr.rbf1_centers,
+        rbf1_sigma: hdr.rbf1_sigma,
+        rbf2_centers: hdr.rbf2_centers,
+        rbf2_sigma: hdr.rbf2_sigma,
+        hidden_dim: h,
+        species_mlps,
+    })
+}
+
+fn encode_binary_ace_header(ace: &DeltaAceMlpPotential, mixed_f16: bool) -> BinaryAceHeader {
+    BinaryAceHeader {
+        species: ace.species.clone(),
+        r_cut: ace.r_cut,
+        rbf0_centers: ace.rbf0_centers.clone(),
+        rbf0_sigma: ace.rbf0_sigma,
+        rbf1_centers: ace.rbf1_centers.clone(),
+        rbf1_sigma: ace.rbf1_sigma,
+        rbf2_centers: ace.rbf2_centers.clone(),
+        rbf2_sigma: ace.rbf2_sigma,
+        hidden_dim: ace.hidden_dim,
+        weight_dtype: if mixed_f16 {
+            "f16".to_owned()
+        } else {
+            "f32".to_owned()
+        },
+    }
+}
+
+fn append_binary_ace_tensors(out: &mut Vec<u8>, ace: &DeltaAceMlpPotential, mixed_f16: bool) {
+    let push_f32 = |buf: &mut Vec<u8>, vals: &[f64]| {
+        for &v in vals {
+            buf.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+    };
+    let push_w = |buf: &mut Vec<u8>, vals: &[f64]| {
+        if mixed_f16 {
+            for &v in vals {
+                buf.extend_from_slice(&f64_to_f16_bits(v).to_le_bytes());
+            }
+        } else {
+            for &v in vals {
+                buf.extend_from_slice(&(v as f32).to_le_bytes());
+            }
+        }
+    };
+    for mlp in &ace.species_mlps {
+        push_f32(out, &mlp.feat_mean);
+        push_f32(out, &mlp.feat_inv_std);
+        push_f32(out, &mlp.b1);
+        push_f32(out, &mlp.b2);
+        out.extend_from_slice(&(mlp.b_out as f32).to_le_bytes());
+        push_w(out, &mlp.w1);
+        push_w(out, &mlp.w2);
+        push_w(out, &mlp.w_out);
+    }
+}
+
 impl TwoScaleDeltaPotential {
     /// Parses and validates the bundled `C/H` two-scale AIREBO Δ-potential weight pack.
     ///
     /// Available on both native desktop and `wasm32` targets without filesystem access.
+    #[cfg(feature = "bundled-airebo")]
     pub fn bundled_airebo_ch_v1() -> Result<Self, DeltaPotentialError> {
         Self::from_json_str(BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON)
+    }
+
+    /// Parses and validates the bundled 8-element (`C, H, Si, Ge, N, O, F, S`) DFT-class
+    /// two-scale Δ-potential (`orb-v3-conservative-inf-omat` + PBE-D3(BJ) minus UFF).
+    ///
+    /// Stored as a compact `213.5 KB` mixed `f16`/`f32` `.edelta` binary pack, available on
+    /// native desktop and `wasm32` targets without filesystem access.
+    #[cfg(feature = "bundled-dft-hetero")]
+    pub fn bundled_orb3_d3_hetero8_v1() -> Result<Self, DeltaPotentialError> {
+        Self::from_edelta_bytes(BUNDLED_TWOSCALE_ORB3_D3_HETERO8_V1_EDELTA)
+    }
+
+    /// Loads and validates a [`TwoScaleDeltaPotential`] from disk, auto-detecting compact
+    /// `.edelta` binary packs and `.json` files.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, DeltaPotentialError> {
+        let bytes = std::fs::read(path)?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Parses and validates a [`TwoScaleDeltaPotential`] from raw bytes, auto-detecting
+    /// compact `EDELTA01` binary packs and UTF-8 JSON payloads.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DeltaPotentialError> {
+        if bytes.starts_with(EDELTA_MAGIC) {
+            Self::from_edelta_bytes(bytes)
+        } else {
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                DeltaPotentialError::InvalidModel(format!("invalid UTF-8 JSON weight pack: {e}"))
+            })?;
+            Self::from_json_str(text)
+        }
+    }
+
+    /// Parses and validates a compact `EDELTA01` binary weight pack.
+    pub fn from_edelta_bytes(bytes: &[u8]) -> Result<Self, DeltaPotentialError> {
+        if bytes.len() < 12 || !bytes.starts_with(EDELTA_MAGIC) {
+            return Err(DeltaPotentialError::InvalidModel(
+                "missing EDELTA01 magic header".to_owned(),
+            ));
+        }
+        let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let header_end = 12usize.checked_add(header_len).ok_or_else(|| {
+            DeltaPotentialError::InvalidModel("header length overflow".to_owned())
+        })?;
+        let header_slice = bytes.get(12..header_end).ok_or_else(|| {
+            DeltaPotentialError::InvalidModel("truncated .edelta header".to_owned())
+        })?;
+        let header: BinaryDeltaHeader = serde_json::from_slice(header_slice)?;
+
+        let mut cursor = header_end;
+        let intra = decode_binary_ace(&header.metadata, header.intra, bytes, &mut cursor)?;
+
+        let s_ip = header.inter_pair.species.len();
+        let p_ip = s_ip * (s_ip + 1) / 2;
+        let k_ip = header.inter_pair.rbf_centers.len();
+        let ip_weights = read_f32_vec(bytes, &mut cursor, p_ip * k_ip)?;
+        let inter_pair = InterPartPairPotential {
+            species: header.inter_pair.species,
+            r_cut: header.inter_pair.r_cut,
+            rbf_centers: header.inter_pair.rbf_centers,
+            rbf_sigma: header.inter_pair.rbf_sigma,
+            weights: ip_weights,
+        };
+
+        let inter_manybody = match header.inter_manybody {
+            Some(mb_hdr) => Some(decode_binary_ace(
+                &header.metadata,
+                mb_hdr,
+                bytes,
+                &mut cursor,
+            )?),
+            None => None,
+        };
+
+        let pot = Self {
+            metadata: header.metadata,
+            intra,
+            inter_pair,
+            inter_manybody,
+        };
+        pot.validate()?;
+        Ok(pot)
+    }
+
+    /// Serializes this [`TwoScaleDeltaPotential`] into compact `EDELTA01` binary bytes.
+    ///
+    /// When `mixed_f16` is `true`, MLP weight matrices (`w1`, `w2`, `w_out`) are stored in
+    /// IEEE-754 `f16` while standardization vectors, biases (`b1`, `b2`, `b_out`), and
+    /// `inter_pair` weights remain in full `f32` (~`11×` smaller than `f64` JSON with `< 0.1 meV/Å`
+    /// difference).
+    pub fn to_edelta_bytes(&self, mixed_f16: bool) -> Result<Vec<u8>, DeltaPotentialError> {
+        self.validate()?;
+        let header = BinaryDeltaHeader {
+            metadata: self.metadata.clone(),
+            intra: encode_binary_ace_header(&self.intra, mixed_f16),
+            inter_pair: BinaryInterPairHeader {
+                species: self.inter_pair.species.clone(),
+                r_cut: self.inter_pair.r_cut,
+                rbf_centers: self.inter_pair.rbf_centers.clone(),
+                rbf_sigma: self.inter_pair.rbf_sigma,
+            },
+            inter_manybody: self
+                .inter_manybody
+                .as_ref()
+                .map(|mb| encode_binary_ace_header(mb, mixed_f16)),
+        };
+        let header_bytes = serde_json::to_vec(&header)?;
+        let header_len = u32::try_from(header_bytes.len())
+            .map_err(|_| DeltaPotentialError::InvalidModel("header exceeds 4 GiB".to_owned()))?;
+        let mut out = Vec::with_capacity(12 + header_bytes.len() + self.parameter_count() * 4);
+        out.extend_from_slice(EDELTA_MAGIC);
+        out.extend_from_slice(&header_len.to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        append_binary_ace_tensors(&mut out, &self.intra, mixed_f16);
+        for &w in &self.inter_pair.weights {
+            out.extend_from_slice(&(w as f32).to_le_bytes());
+        }
+        if let Some(mb) = &self.inter_manybody {
+            append_binary_ace_tensors(&mut out, mb, mixed_f16);
+        }
+        Ok(out)
     }
 
     /// Loads and validates a serialized [`TwoScaleDeltaPotential`] JSON file.
@@ -1518,5 +1910,41 @@ mod tests {
             "inter energy did not vanish at far separation: {}",
             eval_far.inter_energy_ev
         );
+    }
+
+    #[test]
+    fn edelta_binary_roundtrip_and_bundled_dft_hetero_load() {
+        #[cfg(feature = "bundled-dft-hetero")]
+        {
+            let dft = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
+                .expect("bundled 8-element DFT .edelta pack must load");
+            assert_eq!(dft.intra.species.len(), 8);
+            assert_eq!(dft.intra.descriptor_dim(), 208);
+
+            let pos = vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(1.54, 0.0, 0.0),
+                DVec3::new(0.0, 1.88, 0.0),
+                DVec3::new(0.2, 0.1, 4.1),
+            ];
+            let elems = vec![Element::C, Element::O, Element::Si, Element::S];
+            let pids = vec![0, 0, 0, 1];
+            let ref_eval = dft.evaluate(&pos, &elems, &pids).expect("eval ref");
+
+            // Round-trip via f32 binary and mixed f16 binary and verify exact/tight parity.
+            let bytes_f32 = dft.to_edelta_bytes(false).expect("encode f32");
+            let dec_f32 = TwoScaleDeltaPotential::from_bytes(&bytes_f32).expect("decode f32");
+            let eval_f32 = dec_f32.evaluate(&pos, &elems, &pids).expect("eval f32");
+            assert!((ref_eval.total_energy_ev - eval_f32.total_energy_ev).abs() < 1e-6);
+
+            let bytes_f16 = dft.to_edelta_bytes(true).expect("encode f16");
+            assert!(bytes_f16.len() < bytes_f32.len());
+            let dec_f16 = TwoScaleDeltaPotential::from_bytes(&bytes_f16).expect("decode f16");
+            let eval_f16 = dec_f16.evaluate(&pos, &elems, &pids).expect("eval f16");
+            assert!((ref_eval.total_energy_ev - eval_f16.total_energy_ev).abs() < 1e-4);
+            for (a, b) in ref_eval.forces.iter().zip(&eval_f16.forces) {
+                assert!((*a - *b).length() < 1e-4);
+            }
+        }
     }
 }

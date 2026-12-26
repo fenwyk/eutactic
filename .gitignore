@@ -1,6 +1,10 @@
 /target
 /web/dist
 /training/data*
+/training/.venv
+/training/models/*_hetero*.json
+**/__pycache__/
+*.pyc
 **/*.rs.bk
 *.DS_Store
 .env

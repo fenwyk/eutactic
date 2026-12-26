@@ -88,19 +88,19 @@ fn print_usage() {
         "  dfm                (--preset <slug> | --recipe <file> | --input <file>) [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
     );
     println!(
-        "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
+        "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
     );
     println!(
-        "  md                 (--preset <slug> | --recipe <file> | --input <file>) [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--delta-potential <weights.json|bundled>] [--json]"
+        "  md                 (--preset <slug> | --recipe <file> | --input <file>) [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
     );
     println!(
-        "  stiffness          (--preset <slug> | --recipe <file> | --input <file>) [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.json|bundled>] [--json]"
+        "  stiffness          (--preset <slug> | --recipe <file> | --input <file>) [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
     );
     println!(
-        "  pmf                (--preset <slug> | --recipe <file> | --input <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.json|bundled>] [--json]"
+        "  pmf                (--preset <slug> | --recipe <file> | --input <file>) [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
     );
     println!(
-        "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--measure-drag] [--drag-steps <n>] [--delta-potential <weights.json|bundled>] [--csv <pmf.csv>]"
+        "  calibrate-steric   (--cell <slug> | --recipe <file>) --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--measure-drag] [--drag-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--csv <pmf.csv>]"
     );
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
@@ -625,11 +625,14 @@ fn run_export_xyz(args: &[String]) -> ExitCode {
 }
 
 fn load_cli_delta_potential(spec: &str) -> Result<TwoScaleDeltaPotential, String> {
-    if spec.eq_ignore_ascii_case("bundled") {
+    if spec.eq_ignore_ascii_case("bundled") || spec.eq_ignore_ascii_case("bundled-airebo") {
         TwoScaleDeltaPotential::bundled_airebo_ch_v1()
-            .map_err(|err| format!("Failed to load bundled delta potential: {err}"))
+            .map_err(|err| format!("Failed to load bundled AIREBO delta potential: {err}"))
+    } else if spec.eq_ignore_ascii_case("bundled-dft") || spec.eq_ignore_ascii_case("dft") {
+        TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
+            .map_err(|err| format!("Failed to load bundled DFT 8-element delta potential: {err}"))
     } else {
-        TwoScaleDeltaPotential::from_json_file(spec)
+        TwoScaleDeltaPotential::from_file(spec)
             .map_err(|err| format!("Failed to load delta potential '{spec}': {err}"))
     }
 }

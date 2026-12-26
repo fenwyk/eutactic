@@ -37,20 +37,30 @@ pub fn run() {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(delta_spec) = parse_startup_delta_arg() {
         let mut st = state.borrow_mut();
-        if delta_spec.eq_ignore_ascii_case("bundled") {
+        if delta_spec.eq_ignore_ascii_case("bundled")
+            || delta_spec.eq_ignore_ascii_case("bundled-airebo")
+        {
             st.force_model = crate::state::ForceModelKind::BundledAireboDelta;
             st.recompute_active_forces();
             ui.force_model_select.selected_signal().set(Some(
                 crate::state::ForceModelKind::BundledAireboDelta.index(),
             ));
+        } else if delta_spec.eq_ignore_ascii_case("bundled-dft")
+            || delta_spec.eq_ignore_ascii_case("dft")
+        {
+            st.force_model = crate::state::ForceModelKind::BundledDftHeteroDelta;
+            st.recompute_active_forces();
+            ui.force_model_select.selected_signal().set(Some(
+                crate::state::ForceModelKind::BundledDftHeteroDelta.index(),
+            ));
         } else {
-            match std::fs::read_to_string(&delta_spec) {
-                Ok(text) => {
+            match std::fs::read(&delta_spec) {
+                Ok(bytes) => {
                     let lbl = std::path::Path::new(&delta_spec)
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| delta_spec.clone());
-                    match st.load_custom_delta_json(lbl, &text) {
+                    match st.load_custom_delta_bytes(lbl, &bytes) {
                         Ok(_) => {
                             ui.force_model_select
                                 .selected_signal()

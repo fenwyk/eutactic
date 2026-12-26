@@ -11,7 +11,9 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["bundled-airebo", "bundled-dft-hetero"]
+bundled-airebo = []
+bundled-dft-hetero = []
 gpu = ["dep:wgpu", "dep:bytemuck"]
 
 [dependencies]
