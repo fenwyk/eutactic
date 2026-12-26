@@ -354,6 +354,13 @@ pub fn build_app_menu_bar(
                     ui.bump_scene();
                 }))
                 .into(),
+            menu_item("Machine Co-Simulator (60 fps)")
+                .action(clone!([ui], move || {
+                    ui.drawer_tab.set(7);
+                    ui.drawer_open.set(true);
+                    ui.bump_scene();
+                }))
+                .into(),
         ],
     );
 

@@ -101,6 +101,23 @@ Each part declares `id` (unique slug referenced by mates), `name` (plain-languag
 
 When `coupled_to` references another mate's `id` or `name`, scrubbing or posing the driving mate automatically drives the follower mate at `ratio * driver_value` in lockstep.
 
+### 4. Multibody Machine Co-Simulation (`[machine]`, `[[machine.joints]]`, `[[machine.drives]]`)
+
+Optionally declare live coupled BAOAB multibody dynamics directly in a recipe (see `examples/recipes/planetary_gearbox.eutactic.toml`) to drive the assembly in `eutactic machine --recipe <file>` or the workbench **Machine Sim** drawer tab at `>= 60 fps` via zero-copy per-part GPU `Mat4` transforms:
+
+- **`[machine]`:** `temperature_k` (default `300.0`; `0.0` for pure conservative NVE), `dt_fs` (default `20.0`).
+- **`[[machine.joints]]` (`kind`):**
+  - `revolute_bearing { id, name, part, parent?, axis_origin, axis_dir, pmf_amplitude_mev?, pmf_harmonics?, radial_stiffness_npm?, drag_coeff_nms_rad? }`
+  - `prismatic_slide { id, name, part, parent?, axis_dir, pmf_amplitude_mev?, pmf_period_a?, lateral_stiffness_npm?, drag_coeff_ns_m? }`
+  - `helical_screw { id, name, part, parent?, axis_origin, axis_dir, pitch_a_per_rev, pmf_amplitude_mev?, pmf_harmonics?, drag_coeff_nms_rad? }`
+  - `gear_mesh { name, driving?, driven, carrier?, ratio, tooth_stiffness_nm_rad?, backlash_rad?, mesh_damping_nms_rad? }` (omit `driving` for a fixed stationary planetary outer ring)
+  - `compliant_flexure { id, name, part, axis_origin, axis_dir, is_rotational?, stiffness_si, cubic_stiffness_si?, drag_coeff_si? }`
+  - `hard_stop { name, target, min_q, max_q, wall_stiffness_si }`
+- **`[[machine.drives]]` (`kind`):**
+  - `constant_torque { name, target, effort_si }`
+  - `velocity_servo { name, target, target_vel_si, kp_si, max_effort_si }`
+  - `harmonic_oscillator { name, target, amplitude_si, frequency_hz }`
+
 ---
 
 ## Embedded Recipe Editor & Live Reload in `eutactic-app`

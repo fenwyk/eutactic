@@ -6,6 +6,7 @@ pub mod drc_panel;
 pub mod export_dialog;
 pub mod icons;
 pub mod inspector;
+pub mod machine_panel;
 pub mod mechanosynth_panel;
 pub mod menu;
 pub mod platform_io;

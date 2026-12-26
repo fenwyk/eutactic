@@ -1,0 +1,81 @@
+schema_version = 1
+name = "Rotary Diamondoid Gear Pair (Multibody Machine)"
+description = "M11 declarative [machine.joints] + [machine.drives] example driving a 2-part diamondoid shaft & rotor through a compliant GearMesh."
+
+[params.rotor_radius]
+value = 14.0
+min = 11.0
+max = 20.0
+step = 0.5
+unit = "Å"
+label = "Rotor radius"
+
+[params.half_thickness]
+value = 4.5
+min = 3.5
+max = 8.0
+step = 0.5
+unit = "Å"
+label = "Half thickness"
+
+[locals]
+center_dist = "2.0 * rotor_radius + 6.0"
+
+[[parts]]
+id = "driver_rotor"
+name = "Driver Diamondoid Rotor"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+volume = { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 6.0, outer_radius = "rotor_radius", half_length = "half_thickness" }
+
+[[parts]]
+id = "follower_rotor"
+name = "Follower Diamondoid Rotor"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+volume = { op = "tube", center = ["center_dist", 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 6.0, outer_radius = "rotor_radius", half_length = "half_thickness" }
+
+[machine]
+temperature_k = 300.0
+dt_fs = 15.0
+
+[[machine.joints]]
+kind = "revolute_bearing"
+id = "driver"
+name = "Driver Shaft"
+part = "driver_rotor"
+axis_origin = [0.0, 0.0, 0.0]
+axis_dir = [0.0, 0.0, 1.0]
+pmf_amplitude_mev = 10.0
+pmf_harmonics = 6
+radial_stiffness_npm = 260.0
+drag_coeff_nms_rad = 1.5e-30
+
+[[machine.joints]]
+kind = "revolute_bearing"
+id = "follower"
+name = "Follower Shaft"
+part = "follower_rotor"
+axis_origin = ["center_dist", 0.0, 0.0]
+axis_dir = [0.0, 0.0, 1.0]
+pmf_amplitude_mev = 10.0
+pmf_harmonics = 6
+radial_stiffness_npm = 260.0
+drag_coeff_nms_rad = 1.5e-30
+
+[[machine.joints]]
+kind = "gear_mesh"
+name = "Driver-Follower Mesh"
+driving = "driver"
+driven = "follower"
+ratio = -1.0
+tooth_stiffness_nm_rad = 3.0e-17
+mesh_damping_nms_rad = 4.0e-31
+
+[[machine.drives]]
+kind = "velocity_servo"
+name = "Driver Input Servo"
+target = "driver"
+target_vel_si = 4.5e10
+kp_si = 3.0e-29
+max_effort_si = 2.0e-18

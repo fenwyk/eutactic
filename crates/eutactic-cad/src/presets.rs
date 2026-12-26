@@ -10,6 +10,10 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
+use crate::machine_presets::{
+    PlanetaryReducerParams, StewartWorkstationParams, build_planetary_reducer,
+    build_stewart_workstation, planetary_reducer_machine_spec, stewart_workstation_machine_spec,
+};
 use crate::reactive_subbox::{ReactiveSubboxParams, build_reactive_subbox};
 use crate::standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
@@ -32,6 +36,10 @@ pub enum PresetKind {
     ReactiveSubbox,
     /// M10 Relaxed diamond `(100) 2×1` dimer-row seed crystal for live mechanosynthetic growth.
     Diamond100Seed,
+    /// M11 6-part Planetary Diamondoid Gear Reducer (`4:1` Willis epicyclic, interactive & `>= 100k`).
+    PlanetaryReducer,
+    /// M11 20 nm 6-DOF Stewart Workstation + Rotary Feedstock Carousel (`>= 100k` at full scale).
+    StewartWorkstation,
     /// M3 Physical `PDK-0` diamondoid sliding-rod + beveled steric lock knob cell (`steric` bridge).
     Pdk0Interlock,
     /// M3 Physical `PDK-1` Merkle rotary lock-and-balance pivot cell (`steric` bridge).
@@ -48,11 +56,13 @@ pub enum PresetKind {
 
 impl PresetKind {
     /// Ordered list of all built-in presets.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::HeteroatomicBearing,
         Self::SleeveBearing,
         Self::TelescopingStrut,
         Self::StewartArm,
+        Self::PlanetaryReducer,
+        Self::StewartWorkstation,
         Self::ReactiveSubbox,
         Self::Diamond100Seed,
         Self::Pdk0Interlock,
@@ -71,6 +81,8 @@ impl PresetKind {
             Self::SleeveBearing => "Diamondoid Sleeve Bearing",
             Self::TelescopingStrut => "Telescoping Nanotube Strut",
             Self::StewartArm => "6-DOF Mechanical Arm (Hexapod)",
+            Self::PlanetaryReducer => "Planetary Diamondoid Reducer",
+            Self::StewartWorkstation => "Stewart Workstation + Carousel",
             Self::ReactiveSubbox => "Reactive Tool-Tip Sub-Box",
             Self::Diamond100Seed => "Diamond (100) 2×1 Seed",
             Self::Pdk0Interlock => "PDK-0 Steric Interlock",
@@ -90,6 +102,8 @@ impl PresetKind {
             Self::SleeveBearing => "sleeve-bearing",
             Self::TelescopingStrut => "telescoping-strut",
             Self::StewartArm => "stewart-arm",
+            Self::PlanetaryReducer => "planetary-reducer",
+            Self::StewartWorkstation => "stewart-workstation",
             Self::ReactiveSubbox => "reactive-subbox",
             Self::Diamond100Seed => "diamond-100-seed",
             Self::Pdk0Interlock => "pdk0-interlock",
@@ -109,6 +123,8 @@ impl PresetKind {
             "sleeve-bearing" => Some(Self::SleeveBearing),
             "telescoping-strut" => Some(Self::TelescopingStrut),
             "stewart-arm" => Some(Self::StewartArm),
+            "planetary-reducer" => Some(Self::PlanetaryReducer),
+            "stewart-workstation" => Some(Self::StewartWorkstation),
             "reactive-subbox" => Some(Self::ReactiveSubbox),
             "diamond-100-seed" => Some(Self::Diamond100Seed),
             "pdk0-interlock" => Some(Self::Pdk0Interlock),
@@ -245,6 +261,10 @@ pub enum PresetParams {
     ReactiveSubbox(ReactiveSubboxParams),
     /// M10 Relaxed Diamond `(100) 2×1` mechanosynthesis seed crystal.
     Diamond100Seed(Diamond100SeedParams),
+    /// M11 6-part Planetary Diamondoid Gear Reducer (`4:1` Willis epicyclic).
+    PlanetaryReducer(PlanetaryReducerParams),
+    /// M11 20 nm 6-DOF Stewart Workstation + Rotary Feedstock Carousel.
+    StewartWorkstation(StewartWorkstationParams),
     /// Physical `PDK-0` diamondoid sliding-rod steric interlock cell.
     Pdk0Interlock(Pdk0InterlockParams),
     /// Physical `PDK-1` Merkle rotary lock-and-balance cell.
@@ -274,6 +294,12 @@ impl PresetParams {
             PresetKind::StewartArm => Self::StewartArm(StewartPlatformParams::default()),
             PresetKind::ReactiveSubbox => Self::ReactiveSubbox(ReactiveSubboxParams::default()),
             PresetKind::Diamond100Seed => Self::Diamond100Seed(Diamond100SeedParams::default()),
+            PresetKind::PlanetaryReducer => {
+                Self::PlanetaryReducer(PlanetaryReducerParams::default())
+            }
+            PresetKind::StewartWorkstation => {
+                Self::StewartWorkstation(StewartWorkstationParams::default())
+            }
             PresetKind::Pdk0Interlock => Self::Pdk0Interlock(Pdk0InterlockParams::default()),
             PresetKind::Pdk1Rotary => Self::Pdk1Rotary(Pdk1RotaryParams::default()),
             PresetKind::FlexureHinge => Self::FlexureHinge(FlexureHingeParams::default()),
@@ -293,6 +319,8 @@ impl PresetParams {
             Self::StewartArm(_) => PresetKind::StewartArm,
             Self::ReactiveSubbox(_) => PresetKind::ReactiveSubbox,
             Self::Diamond100Seed(_) => PresetKind::Diamond100Seed,
+            Self::PlanetaryReducer(_) => PresetKind::PlanetaryReducer,
+            Self::StewartWorkstation(_) => PresetKind::StewartWorkstation,
             Self::Pdk0Interlock(_) => PresetKind::Pdk0Interlock,
             Self::Pdk1Rotary(_) => PresetKind::Pdk1Rotary,
             Self::FlexureHinge(_) => PresetKind::FlexureHinge,
@@ -327,12 +355,28 @@ pub fn build_preset(
         PresetParams::StewartArm(p) => build_stewart_platform(p, budget),
         PresetParams::ReactiveSubbox(p) => build_reactive_subbox(p, budget),
         PresetParams::Diamond100Seed(p) => build_diamond_100_seed(p, budget),
+        PresetParams::PlanetaryReducer(p) => build_planetary_reducer(p, budget),
+        PresetParams::StewartWorkstation(p) => build_stewart_workstation(p, budget),
         PresetParams::Pdk0Interlock(p) => build_pdk0_interlock(p, budget),
         PresetParams::Pdk1Rotary(p) => build_pdk1_rotary(p, budget),
         PresetParams::FlexureHinge(p) => build_flexure_hinge(p, budget),
         PresetParams::InvoluteGear(p) => build_involute_gear_pair(p, budget),
         PresetParams::ConcaveChannel(p) => build_concave_channel(p, budget),
         PresetParams::MillionAtomBenchmark => build_million_atom_benchmark(budget),
+    }
+}
+
+/// Returns the calibrated [`eutactic_phys::MachineSpec`] for any built-in [`PresetParams`]
+/// (falling back to [`eutactic_phys::MachineSpec::from_assembly_mates`] for general presets).
+#[must_use]
+pub fn default_machine_spec_for_preset(
+    params: &PresetParams,
+    assembly: &Assembly,
+) -> eutactic_phys::MachineSpec {
+    match *params {
+        PresetParams::PlanetaryReducer(p) => planetary_reducer_machine_spec(p),
+        PresetParams::StewartWorkstation(p) => stewart_workstation_machine_spec(p),
+        _ => eutactic_phys::MachineSpec::from_assembly_mates(assembly),
     }
 }
 

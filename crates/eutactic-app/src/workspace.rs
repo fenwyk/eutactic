@@ -34,6 +34,8 @@ const PRESET_LABELS: &[&str] = &[
     PresetKind::SleeveBearing.display_name(),
     PresetKind::TelescopingStrut.display_name(),
     PresetKind::StewartArm.display_name(),
+    PresetKind::PlanetaryReducer.display_name(),
+    PresetKind::StewartWorkstation.display_name(),
     PresetKind::ReactiveSubbox.display_name(),
     PresetKind::Diamond100Seed.display_name(),
     PresetKind::Pdk0Interlock.display_name(),
@@ -1488,6 +1490,65 @@ mod headless_tests {
             assert!(
                 summary.width >= 500.0 && summary.height >= 64.0,
                 "mechanosynth summary row collapsed at {w}x{h}: {summary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn machine_sim_drawer_tab_lays_out_cleanly() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let built = eutactic_cad::build_preset(
+            &eutactic_cad::PresetParams::default_for(PresetKind::PlanetaryReducer),
+            &eutactic_core::BuildBudget::default(),
+        )
+        .expect("planetary reducer build");
+        {
+            let mut st = state.borrow_mut();
+            st.params = eutactic_cad::PresetParams::default_for(PresetKind::PlanetaryReducer);
+            st.assembly = built.assembly;
+            st.drc = built.drc;
+            st.init_machine_sim();
+            st.step_machine_sim(200);
+        }
+
+        let ui = WorkbenchUi::new();
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(7);
+
+        for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("machine sim view tree");
+            tree.compute_layout(w, h).expect("machine sim layout");
+
+            let tab_btn = tree
+                .find_view_by_key("drawer-tab-machine-sim")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("drawer-tab-machine-sim must have layout");
+            assert!(
+                tab_btn.width >= 32.0 && tab_btn.height >= 24.0,
+                "Machine Sim tab collapsed at {w}x{h}: {tab_btn:?}"
+            );
+
+            let controls = tree
+                .find_view_by_key("machine-controls-bar")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("machine controls bar must have layout");
+            assert!(
+                controls.width >= 500.0 && controls.height >= 28.0,
+                "machine controls bar collapsed at {w}x{h}: {controls:?}"
+            );
+
+            let summary = tree
+                .find_view_by_key("machine-summary-row")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("machine summary row must have layout");
+            assert!(
+                summary.width >= 500.0 && summary.height >= 64.0,
+                "machine summary row collapsed at {w}x{h}: {summary:?}"
             );
         }
     }

@@ -15,6 +15,7 @@ use lumina_ui::widgets::{
 
 use crate::dfm_panel::build_dfm_tab_body;
 use crate::icons;
+use crate::machine_panel::build_machine_tab_body;
 use crate::mechanosynth_panel::build_mechanosynth_tab_body;
 use crate::pmf_panel::build_pmf_tab_body;
 use crate::reactive_panel::build_reactive_tab_body;
@@ -22,7 +23,7 @@ use crate::recipe_editor::build_recipe_editor_tab_body;
 use crate::state::{WorkbenchState, WorkbenchUi};
 use crate::traj_panel::build_trajectory_tab_body;
 
-/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `PMF` | `Trajectory` | `Atomic DFM` | `Reactive` | `Recipe Editor` | `Build / Place`).
+/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `PMF` | `Trajectory` | `Atomic DFM` | `Reactive` | `Recipe Editor` | `Build / Place` | `Machine Sim`).
 pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -110,6 +111,17 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .build()
             .key("drawer-tab-build-place");
 
+        let machine_tab = button("Machine Sim")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::MACHINE)
+            .active(active_tab == 7)
+            .on_click(clone!([ui], move || {
+                ui.drawer_tab.set(7);
+                ui.bump_scene();
+            }))
+            .build()
+            .key("drawer-tab-machine-sim");
+
         let err_badge = badge(format!("{errors} Errors"))
             .variant(if errors > 0 {
                 BadgeVariant::Error
@@ -143,6 +155,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             reactive_tab.no_shrink(),
             recipe_tab.no_shrink(),
             build_place_tab.no_shrink(),
+            machine_tab.no_shrink(),
         ];
         if active_tab == 0 {
             tab_items.push(err_badge);
@@ -196,6 +209,8 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         })
     } else if active_tab == 6 {
         build_mechanosynth_tab_body(state, ui)
+    } else if active_tab == 7 {
+        build_machine_tab_body(state, ui)
     } else {
         let rows: Vec<View> = if findings.is_empty() {
             vec![

@@ -1,0 +1,2213 @@
+//! M11 Reduced-Order Coupled BAOAB Multibody Machine Co-Simulator.
+//!
+//! Integrates arbitrary multi-part nanomechanical assemblies (planetary diamondoid gearboxes,
+//! rotary sorting mills, 6-DOF Stewart workstations with feedstock carousels, compliant flexures,
+//! and helical/prismatic mechanisms) at real mechanical timescales (`ps–ns`) while maintaining:
+//!
+//! - Exact atomistic rigid-body inertias (`mass`, center of mass, and `I_axis` computed directly
+//!   from real `Assembly` atomic positions & element masses).
+//! - Direct parameterization from `eutactic pmf` (corrugation barrier amplitude & harmonics),
+//!   `eutactic stiffness` (radial/axial/flexure compliance & 300 K thermal jitter), and
+//!   `measure_phonon_drag_ringdown` (viscous phonon drag).
+//! - Symmetric **BAOAB** Langevin splitting reducing identically to symplectic velocity-Verlet in
+//!   the conservative NVE limit (`T = 0`, zero drag), with exact **First-Law energy accounting**
+//!   (`ΔE_mech = W_drive − Q_bath − Q_mesh`, conservative residual `< 1e-3`).
+//! - Zero-CPU-vertex-rewrite per-part `Mat4` GPU transforms (`compute_part_transforms_f32`) for
+//!   live `>= 60 fps` rendering of `10⁵–10⁶`-atom machines in `eutactic-app`.
+
+use std::f64::consts::TAU;
+
+use eutactic_core::{Assembly, KinematicMate, RigidTransform};
+use glam::{DMat4, DQuat, DVec3, Mat4};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::steric_bridge::AMU_TO_KG;
+use crate::stewart_ik::{BOLTZMANN_J_PER_K, StewartGeometry, StewartPose, solve_stewart_mechanics};
+
+/// Ångström to meter conversion (`1 Å = 10⁻¹⁰ m`).
+pub const ANGSTROM_TO_M: f64 = 1.0e-10;
+
+/// Electron-volt to Joule conversion (`1 eV = 1.602176634×10⁻¹⁹ J`).
+pub const EV_TO_J: f64 = 1.602_176_634e-19;
+
+/// Milli-electron-volt to Joule conversion (`1 meV = 1.602176634×10⁻²² J`).
+pub const MEV_TO_J: f64 = 1.602_176_634e-22;
+
+/// Femtosecond to second conversion (`1 fs = 10⁻¹⁵ s`).
+pub const FS_TO_S: f64 = 1.0e-15;
+
+/// Nanonewton-nanometer to SI `N·m` (`1 nN·nm = 10⁻¹⁸ N·m`).
+pub const NN_NM_TO_NM: f64 = 1.0e-18;
+
+/// Errors returned while constructing or stepping a [`MultibodySimulation`].
+#[derive(Debug, Error)]
+pub enum MultibodyError {
+    /// A joint referenced a part or parent joint index out of bounds.
+    #[error("Invalid multibody topology: {0}")]
+    InvalidTopology(String),
+    /// A drive or constraint referenced an invalid joint index.
+    #[error("Invalid multibody drive or constraint: {0}")]
+    InvalidReference(String),
+    /// Non-finite state or invalid timestep encountered during integration.
+    #[error("Multibody integration error: {0}")]
+    Numerical(String),
+}
+
+/// Atomistic rigid-body inertial properties computed for one [`Assembly`] part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartInertia {
+    /// Part identifier (`Atom::part_id`).
+    pub part_id: u16,
+    /// Number of atoms belonging to this part.
+    pub atom_count: usize,
+    /// Total atomic mass in kilograms (`kg`).
+    pub mass_kg: f64,
+    /// Center of mass in assembly rest coordinates (Ångströms).
+    pub center_of_mass_a: [f64; 3],
+    /// Principal-frame inertia tensor entries `[Ixx, Iyy, Izz, Ixy, Ixz, Iyz]` about the center of
+    /// mass in `kg·m²`.
+    pub inertia_cm_kg_m2: [f64; 6],
+}
+
+impl PartInertia {
+    /// Computes the scalar moment of inertia (`kg·m²`) about an arbitrary axis `(origin_a, dir)`
+    /// via the parallel-axis theorem.
+    #[must_use]
+    pub fn moment_about_axis(&self, axis_origin_a: [f64; 3], axis_dir: [f64; 3]) -> f64 {
+        let dir = DVec3::from_array(axis_dir).normalize_or(DVec3::Z);
+        let [ixx, iyy, izz, ixy, ixz, iyz] = self.inertia_cm_kg_m2;
+        let i_cm = dir.x * (ixx * dir.x + ixy * dir.y + ixz * dir.z)
+            + dir.y * (ixy * dir.x + iyy * dir.y + iyz * dir.z)
+            + dir.z * (ixz * dir.x + iyz * dir.y + izz * dir.z);
+
+        let r_a = DVec3::from_array(self.center_of_mass_a) - DVec3::from_array(axis_origin_a);
+        let r_perp_m = (r_a - dir * r_a.dot(dir)).length() * ANGSTROM_TO_M;
+        (i_cm + self.mass_kg * r_perp_m * r_perp_m).max(1.0e-44)
+    }
+}
+
+/// Computes exact atomistic mass, center of mass, and inertia tensor for every part in `assembly`.
+#[must_use]
+pub fn compute_part_inertias(assembly: &Assembly) -> Vec<PartInertia> {
+    let num_parts = assembly
+        .parts
+        .iter()
+        .map(|p| usize::from(p.id) + 1)
+        .max()
+        .unwrap_or(1)
+        .max(
+            assembly
+                .atoms
+                .iter()
+                .map(|a| usize::from(a.part_id) + 1)
+                .max()
+                .unwrap_or(1),
+        );
+
+    let mut counts = vec![0usize; num_parts];
+    let mut masses = vec![0.0f64; num_parts];
+    let mut com_accum = vec![DVec3::ZERO; num_parts];
+
+    for atom in &assembly.atoms {
+        let pid = usize::from(atom.part_id);
+        if pid < num_parts {
+            let m = atom.element.mass_amu() * AMU_TO_KG;
+            counts[pid] += 1;
+            masses[pid] += m;
+            com_accum[pid] += DVec3::from_array(atom.pos) * m;
+        }
+    }
+
+    let mut coms = vec![DVec3::ZERO; num_parts];
+    for pid in 0..num_parts {
+        if masses[pid] > 0.0 {
+            coms[pid] = com_accum[pid] / masses[pid];
+        }
+    }
+
+    let mut ixx = vec![0.0f64; num_parts];
+    let mut iyy = vec![0.0f64; num_parts];
+    let mut izz = vec![0.0f64; num_parts];
+    let mut ixy = vec![0.0f64; num_parts];
+    let mut ixz = vec![0.0f64; num_parts];
+    let mut iyz = vec![0.0f64; num_parts];
+
+    for atom in &assembly.atoms {
+        let pid = usize::from(atom.part_id);
+        if pid < num_parts {
+            let m = atom.element.mass_amu() * AMU_TO_KG;
+            let r = (DVec3::from_array(atom.pos) - coms[pid]) * ANGSTROM_TO_M;
+            let r2 = r.length_squared();
+            ixx[pid] += m * (r2 - r.x * r.x);
+            iyy[pid] += m * (r2 - r.y * r.y);
+            izz[pid] += m * (r2 - r.z * r.z);
+            ixy[pid] -= m * r.x * r.y;
+            ixz[pid] -= m * r.x * r.z;
+            iyz[pid] -= m * r.y * r.z;
+        }
+    }
+
+    (0..num_parts)
+        .map(|pid| PartInertia {
+            part_id: u16::try_from(pid).unwrap_or(u16::MAX),
+            atom_count: counts[pid],
+            mass_kg: masses[pid].max(1.0e-26),
+            center_of_mass_a: coms[pid].to_array(),
+            inertia_cm_kg_m2: [
+                ixx[pid].max(1.0e-44),
+                iyy[pid].max(1.0e-44),
+                izz[pid].max(1.0e-44),
+                ixy[pid],
+                ixz[pid],
+                iyz[pid],
+            ],
+        })
+        .collect()
+}
+
+/// Closed static specification of every supported nanomechanical machine joint & constraint.
+///
+/// Primary joints (`RevoluteBearing`, `PrismaticSlide`, `HelicalScrew`, `StewartStrut`,
+/// `CompliantFlexure`) own a generalized coordinate `q` and drive a physical `part_id` (optionally
+/// nested under a `parent_joint`). Coupling constraints (`GearMesh`, `HardStop`) apply exact
+/// conservative forces and optional relative viscous damping between primary joints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MachineJointSpec {
+    /// Rotational nanobearing joint with periodic PMF corrugation, phonon drag, and radial compliance.
+    RevoluteBearing {
+        /// Plain-language joint label.
+        name: String,
+        /// Assembly part controlled by this joint.
+        part_id: u16,
+        /// Optional parent joint index whose rigid transform carries this joint (e.g. planetary carrier).
+        #[serde(default)]
+        parent_joint: Option<usize>,
+        /// Rotation axis origin in local/parent rest coordinates (Ångströms).
+        axis_origin_a: [f64; 3],
+        /// Rotation axis direction vector.
+        axis_dir: [f64; 3],
+        /// Peak-to-peak PMF rotational corrugation barrier in `meV` (from `eutactic pmf`).
+        #[serde(default)]
+        pmf_amplitude_mev: f64,
+        /// Corrugation periodicity per full revolution (e.g. `6` or `12`).
+        #[serde(default = "default_pmf_harmonics")]
+        pmf_harmonics: u32,
+        /// Transverse radial bearing stiffness in `N/m` (from `eutactic stiffness`, used for 300 K jitter).
+        #[serde(default = "default_radial_stiffness_npm")]
+        radial_stiffness_npm: f64,
+        /// Viscous rotational phonon drag coefficient in `N·m·s/rad` (from `measure_phonon_drag_ringdown`).
+        #[serde(default)]
+        drag_coeff_nms_rad: f64,
+        /// Initial angle in radians.
+        #[serde(default)]
+        q_init_rad: f64,
+        /// Initial angular velocity in `rad/s`.
+        #[serde(default)]
+        v_init_rad_s: f64,
+    },
+    /// Linear sliding sleeve or rod-logic bearing joint with periodic PMF corrugation and stops.
+    PrismaticSlide {
+        /// Plain-language joint label.
+        name: String,
+        /// Assembly part controlled by this joint.
+        part_id: u16,
+        /// Optional parent joint index.
+        #[serde(default)]
+        parent_joint: Option<usize>,
+        /// Unit sliding axis direction.
+        axis_dir: [f64; 3],
+        /// Peak-to-peak linear PMF corrugation barrier in `meV`.
+        #[serde(default)]
+        pmf_amplitude_mev: f64,
+        /// Corrugation spatial period in Ångströms (`> 0`).
+        #[serde(default = "default_pmf_period_a")]
+        pmf_period_a: f64,
+        /// Transverse lateral bearing stiffness in `N/m` (for 300 K jitter telemetry).
+        #[serde(default = "default_radial_stiffness_npm")]
+        lateral_stiffness_npm: f64,
+        /// Viscous linear phonon drag coefficient in `N·s/m`.
+        #[serde(default)]
+        drag_coeff_ns_m: f64,
+        /// Initial displacement in meters.
+        #[serde(default)]
+        q_init_m: f64,
+        /// Initial velocity in `m/s`.
+        #[serde(default)]
+        v_init_m_s: f64,
+        /// Optional soft-wall minimum stroke in meters.
+        #[serde(default)]
+        min_m: Option<f64>,
+        /// Optional soft-wall maximum stroke in meters.
+        #[serde(default)]
+        max_m: Option<f64>,
+    },
+    /// Coupled rotary-linear helical screw joint (`z = q · pitch / 2π`).
+    HelicalScrew {
+        /// Plain-language joint label.
+        name: String,
+        /// Assembly part controlled by this joint.
+        part_id: u16,
+        /// Optional parent joint index.
+        #[serde(default)]
+        parent_joint: Option<usize>,
+        /// Screw axis origin in Ångströms.
+        axis_origin_a: [f64; 3],
+        /// Screw axis direction.
+        axis_dir: [f64; 3],
+        /// Axial advance per full revolution in Ångströms.
+        pitch_a_per_rev: f64,
+        /// Peak-to-peak PMF corrugation barrier in `meV`.
+        #[serde(default)]
+        pmf_amplitude_mev: f64,
+        /// Corrugation harmonics per revolution.
+        #[serde(default = "default_pmf_harmonics")]
+        pmf_harmonics: u32,
+        /// Viscous generalized phonon drag in `N·m·s/rad`.
+        #[serde(default)]
+        drag_coeff_nms_rad: f64,
+        /// Initial angle in radians.
+        #[serde(default)]
+        q_init_rad: f64,
+        /// Initial angular velocity in `rad/s`.
+        #[serde(default)]
+        v_init_rad_s: f64,
+    },
+    /// Compliant elastic gear-tooth mesh coupling two rotational joints (optionally epicyclic over a carrier).
+    ///
+    /// - Simple external/internal mesh (`carrier_joint = None`, `driving_joint = Some(a)`):
+    ///   `δ = q_driven − ratio · q_a − phase_offset_rad`.
+    /// - Planetary Sun–Planet mesh (`carrier_joint = Some(c)`, `driving_joint = Some(s)`):
+    ///   `δ = q_driven − ratio · (q_s − q_c) − phase_offset_rad`.
+    /// - Planetary Fixed-Ring–Planet mesh (`carrier_joint = Some(c)`, `driving_joint = None`):
+    ///   `δ = q_driven + ratio · q_c − phase_offset_rad`.
+    GearMesh {
+        /// Plain-language gear mesh label.
+        name: String,
+        /// Driving rotational joint index (`None` represents a fixed stationary ring gear).
+        #[serde(default)]
+        driving_joint: Option<usize>,
+        /// Driven rotational joint index.
+        driven_joint: usize,
+        /// Optional planetary carrier joint index carrying `driven_joint`.
+        #[serde(default)]
+        carrier_joint: Option<usize>,
+        /// Ideal kinematic gear ratio (`Z_driving / Z_driven`, negative for external reversing mesh).
+        ratio: f64,
+        /// Zero-load tooth phase offset in radians.
+        #[serde(default)]
+        phase_offset_rad: f64,
+        /// Torsional tooth mesh stiffness in `N·m/rad` (referred to `driven_joint`).
+        tooth_stiffness_nm_rad: f64,
+        /// Full backlash deadband in radians (`0.0` = zero-backlash diamondoid preload).
+        #[serde(default)]
+        backlash_rad: f64,
+        /// Relative mesh damping in `N·m·s/rad` (energy dissipated into `Q_mesh`).
+        #[serde(default)]
+        mesh_damping_nms_rad: f64,
+    },
+    /// Compliant telescoping CNT Stewart-platform actuator strut.
+    StewartStrut {
+        /// Plain-language strut label.
+        name: String,
+        /// Assembly part controlled by this strut.
+        part_id: u16,
+        /// Base anchor point in Ångströms.
+        base_anchor_a: [f64; 3],
+        /// Platform anchor point in Ångströms.
+        platform_anchor_a: [f64; 3],
+        /// Axial spring stiffness in `N/m` (from `StewartGeometry` / `eutactic stiffness`).
+        axial_stiffness_npm: f64,
+        /// Axial viscous phonon damping in `N·s/m`.
+        #[serde(default)]
+        drag_coeff_ns_m: f64,
+        /// Target equilibrium stroke in meters.
+        #[serde(default)]
+        stroke_target_m: f64,
+        /// Initial stroke in meters.
+        #[serde(default)]
+        stroke_init_m: f64,
+        /// Minimum physical stroke in meters.
+        #[serde(default = "default_strut_min_m")]
+        min_stroke_m: f64,
+        /// Maximum physical stroke in meters.
+        #[serde(default = "default_strut_max_m")]
+        max_stroke_m: f64,
+    },
+    /// Monolithic compliant flexure joint (`U = 0.5 k2 q² + 0.25 k4 q⁴`).
+    CompliantFlexure {
+        /// Plain-language flexure label.
+        name: String,
+        /// Assembly part controlled by this flexure.
+        part_id: u16,
+        /// Optional parent joint index.
+        #[serde(default)]
+        parent_joint: Option<usize>,
+        /// Flexure pivot / axis origin in Ångströms.
+        axis_origin_a: [f64; 3],
+        /// Flexure axis direction (rotation axis if `is_rotational`, else translation axis).
+        axis_dir: [f64; 3],
+        /// `true` = angular flexure (`rad`, `N·m/rad`), `false` = linear flexure (`m`, `N/m`).
+        #[serde(default)]
+        is_rotational: bool,
+        /// Harmonic restoring stiffness (`N·m/rad` or `N/m`).
+        stiffness_si: f64,
+        /// Anharmonic quartic stiffening term (`N·m/rad³` or `N/m³`, from `fit_steric_pmf_anharmonic`).
+        #[serde(default)]
+        cubic_stiffness_si: f64,
+        /// Viscous phonon drag (`N·m·s/rad` or `N·s/m`).
+        #[serde(default)]
+        drag_coeff_si: f64,
+        /// Initial deflection (`rad` or `m`).
+        #[serde(default)]
+        q_init: f64,
+        /// Initial velocity (`rad/s` or `m/s`).
+        #[serde(default)]
+        v_init: f64,
+    },
+    /// Conservative steric hard-stop constraint wall applied to an existing primary joint.
+    HardStop {
+        /// Plain-language stop label.
+        name: String,
+        /// Primary joint index bounded by this stop.
+        target_joint: usize,
+        /// Lower bound (`rad` or `m`).
+        min_q: f64,
+        /// Upper bound (`rad` or `m`).
+        max_q: f64,
+        /// Quadratic wall stiffness (`N·m/rad` or `N/m`).
+        wall_stiffness_si: f64,
+        /// Quartic steric wall stiffening (`N·m/rad³` or `N/m³`).
+        #[serde(default)]
+        cubic_wall_si: f64,
+    },
+}
+
+const fn default_pmf_harmonics() -> u32 {
+    6
+}
+
+const fn default_radial_stiffness_npm() -> f64 {
+    250.0
+}
+
+const fn default_pmf_period_a() -> f64 {
+    2.46
+}
+
+const fn default_strut_min_m() -> f64 {
+    -1.2e-9
+}
+
+const fn default_strut_max_m() -> f64 {
+    1.2e-9
+}
+
+impl MachineJointSpec {
+    /// Plain-language name of this joint or constraint.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::RevoluteBearing { name, .. }
+            | Self::PrismaticSlide { name, .. }
+            | Self::HelicalScrew { name, .. }
+            | Self::GearMesh { name, .. }
+            | Self::StewartStrut { name, .. }
+            | Self::CompliantFlexure { name, .. }
+            | Self::HardStop { name, .. } => name,
+        }
+    }
+
+    /// Returns `true` if this specification owns a dynamic generalized coordinate `q`.
+    #[must_use]
+    pub const fn is_primary_dof(&self) -> bool {
+        !matches!(self, Self::GearMesh { .. } | Self::HardStop { .. })
+    }
+
+    /// Returns `true` if this primary DOF is angular (`rad`).
+    #[must_use]
+    pub const fn is_rotational(&self) -> bool {
+        match self {
+            Self::RevoluteBearing { .. } | Self::HelicalScrew { .. } => true,
+            Self::CompliantFlexure { is_rotational, .. } => *is_rotational,
+            Self::PrismaticSlide { .. }
+            | Self::StewartStrut { .. }
+            | Self::GearMesh { .. }
+            | Self::HardStop { .. } => false,
+        }
+    }
+
+    /// Returns the controlled `part_id` for primary joints, or `None` for coupling constraints.
+    #[must_use]
+    pub const fn part_id(&self) -> Option<u16> {
+        match self {
+            Self::RevoluteBearing { part_id, .. }
+            | Self::PrismaticSlide { part_id, .. }
+            | Self::HelicalScrew { part_id, .. }
+            | Self::StewartStrut { part_id, .. }
+            | Self::CompliantFlexure { part_id, .. } => Some(*part_id),
+            Self::GearMesh { .. } | Self::HardStop { .. } => None,
+        }
+    }
+
+    /// Returns the optional parent joint index for hierarchical rigid-body composition.
+    #[must_use]
+    pub const fn parent_joint(&self) -> Option<usize> {
+        match self {
+            Self::RevoluteBearing { parent_joint, .. }
+            | Self::PrismaticSlide { parent_joint, .. }
+            | Self::HelicalScrew { parent_joint, .. }
+            | Self::CompliantFlexure { parent_joint, .. } => *parent_joint,
+            Self::StewartStrut { .. } | Self::GearMesh { .. } | Self::HardStop { .. } => None,
+        }
+    }
+}
+
+/// Closed static specification of external mechanical drives acting on machine joints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MachineDriveSpec {
+    /// Constant external torque (`N·m`) or force (`N`) applied to `target_joint`.
+    ConstantTorque {
+        /// Plain-language drive name.
+        name: String,
+        /// Index into [`MachineSpec::joints`] (must be a primary DOF joint).
+        target_joint: usize,
+        /// Applied torque (`N·m`) or force (`N`).
+        effort_si: f64,
+    },
+    /// Proportional velocity servo tracking `target_vel_si` (`rad/s` or `m/s`) up to `max_effort_si`.
+    VelocityServo {
+        /// Plain-language drive name.
+        name: String,
+        /// Index into [`MachineSpec::joints`].
+        target_joint: usize,
+        /// Target angular (`rad/s`) or linear (`m/s`) speed.
+        target_vel_si: f64,
+        /// Proportional gain (`N·m·s/rad` or `N·s/m`).
+        kp_si: f64,
+        /// Peak effort clamp (`N·m` or `N`).
+        max_effort_si: f64,
+    },
+    /// Sinusoidal harmonic excitation `A · sin(2π f t + φ)`.
+    HarmonicOscillator {
+        /// Plain-language drive name.
+        name: String,
+        /// Index into [`MachineSpec::joints`].
+        target_joint: usize,
+        /// Effort amplitude (`N·m` or `N`).
+        amplitude_si: f64,
+        /// Drive frequency in Hertz (`Hz`).
+        frequency_hz: f64,
+        /// Initial phase in radians.
+        #[serde(default)]
+        phase_rad: f64,
+    },
+}
+
+impl MachineDriveSpec {
+    /// Plain-language drive label.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::ConstantTorque { name, .. }
+            | Self::VelocityServo { name, .. }
+            | Self::HarmonicOscillator { name, .. } => name,
+        }
+    }
+
+    /// Target joint index in [`MachineSpec::joints`].
+    #[must_use]
+    pub const fn target_joint(&self) -> usize {
+        match self {
+            Self::ConstantTorque { target_joint, .. }
+            | Self::VelocityServo { target_joint, .. }
+            | Self::HarmonicOscillator { target_joint, .. } => *target_joint,
+        }
+    }
+}
+
+/// Optional Stewart 6-DOF workstation kinematics binding so the 6-DOF manipulator end-effector
+/// and its 6 telescoping CNT inner struts co-simulate smoothly alongside rotary/prismatic joints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StewartWorkstationBinding {
+    /// Exact Stewart platform geometry.
+    pub geometry: StewartGeometry,
+    /// Part ID of the mobile end-effector platform + chuck.
+    pub platform_part_id: u16,
+    /// Part IDs of the 6 telescoping inner CNT rods (order `0..6`).
+    pub inner_strut_part_ids: [u16; 6],
+    /// Part IDs of the 6 outer CNT sleeves (order `0..6`).
+    pub outer_strut_part_ids: [u16; 6],
+    /// Optional primary joint index whose angle/phase drives a smooth pick-and-place slew cycle.
+    pub phase_driver_joint: Option<usize>,
+    /// Lateral slew radius in Ångströms (`X/Y` oscillation amplitude during workstation operation).
+    pub slew_radius_a: f64,
+    /// Vertical Z-dip amplitude in Ångströms.
+    pub z_stroke_a: f64,
+}
+
+/// Complete declarative multibody simulation specification for an [`Assembly`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineSpec {
+    /// Plain-language machine name.
+    pub name: String,
+    /// Langevin thermal bath temperature in Kelvin (`0.0` = pure NVE conservative limit).
+    #[serde(default = "default_temp_k")]
+    pub temperature_k: f64,
+    /// Integration timestep `Δt` in femtoseconds (default `25.0 fs`).
+    #[serde(default = "default_dt_fs")]
+    pub dt_fs: f64,
+    /// Deterministic PRNG seed for reproducible thermal trajectories.
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+    /// Ordered list of primary joints and coupling constraints.
+    pub joints: Vec<MachineJointSpec>,
+    /// External mechanical drives.
+    #[serde(default)]
+    pub drives: Vec<MachineDriveSpec>,
+    /// Optional Stewart 6-DOF workstation binding.
+    #[serde(default)]
+    pub stewart_binding: Option<StewartWorkstationBinding>,
+}
+
+const fn default_temp_k() -> f64 {
+    300.0
+}
+
+const fn default_dt_fs() -> f64 {
+    25.0
+}
+
+const fn default_seed() -> u64 {
+    0xE07A_C71C_0011_0001
+}
+
+impl MachineSpec {
+    /// Auto-synthesizes a ready-to-run [`MachineSpec`] from any [`Assembly`]'s existing
+    /// [`KinematicMate`]s and `mate_couplings`, using physically grounded nanomechanical defaults.
+    #[must_use]
+    pub fn from_assembly_mates(assembly: &Assembly) -> Self {
+        let mut joints = Vec::new();
+        let mut mate_to_joint: Vec<Option<usize>> = vec![None; assembly.mates.len()];
+
+        for (m_idx, mate) in assembly.mates.iter().enumerate() {
+            let j_idx = joints.len();
+            match mate {
+                KinematicMate::Fixed { .. } => {}
+                KinematicMate::Revolute {
+                    name,
+                    part_id,
+                    axis_origin,
+                    axis_dir,
+                    angle_deg,
+                    ..
+                } => {
+                    joints.push(MachineJointSpec::RevoluteBearing {
+                        name: name.clone(),
+                        part_id: *part_id,
+                        parent_joint: None,
+                        axis_origin_a: axis_origin.to_array(),
+                        axis_dir: axis_dir.normalize_or(DVec3::Z).to_array(),
+                        pmf_amplitude_mev: 14.0,
+                        pmf_harmonics: 6,
+                        radial_stiffness_npm: 260.0,
+                        drag_coeff_nms_rad: 2.0e-31,
+                        q_init_rad: angle_deg.to_radians(),
+                        v_init_rad_s: 0.0,
+                    });
+                    mate_to_joint[m_idx] = Some(j_idx);
+                }
+                KinematicMate::Prismatic {
+                    name,
+                    part_id,
+                    axis_dir,
+                    offset_angstrom,
+                    min_angstrom,
+                    max_angstrom,
+                } => {
+                    joints.push(MachineJointSpec::PrismaticSlide {
+                        name: name.clone(),
+                        part_id: *part_id,
+                        parent_joint: None,
+                        axis_dir: axis_dir.normalize_or(DVec3::Z).to_array(),
+                        pmf_amplitude_mev: 18.0,
+                        pmf_period_a: 2.46,
+                        lateral_stiffness_npm: 320.0,
+                        drag_coeff_ns_m: 1.5e-13,
+                        q_init_m: offset_angstrom * ANGSTROM_TO_M,
+                        v_init_m_s: 0.0,
+                        min_m: Some(min_angstrom * ANGSTROM_TO_M),
+                        max_m: Some(max_angstrom * ANGSTROM_TO_M),
+                    });
+                    mate_to_joint[m_idx] = Some(j_idx);
+                }
+                KinematicMate::Helical {
+                    name,
+                    part_id,
+                    axis_origin,
+                    axis_dir,
+                    pitch_angstrom,
+                    turns,
+                    ..
+                } => {
+                    joints.push(MachineJointSpec::HelicalScrew {
+                        name: name.clone(),
+                        part_id: *part_id,
+                        parent_joint: None,
+                        axis_origin_a: axis_origin.to_array(),
+                        axis_dir: axis_dir.normalize_or(DVec3::Z).to_array(),
+                        pitch_a_per_rev: *pitch_angstrom,
+                        pmf_amplitude_mev: 20.0,
+                        pmf_harmonics: 6,
+                        drag_coeff_nms_rad: 2.5e-31,
+                        q_init_rad: turns * TAU,
+                        v_init_rad_s: 0.0,
+                    });
+                    mate_to_joint[m_idx] = Some(j_idx);
+                }
+            }
+        }
+
+        // Convert any Assembly mate_couplings into compliant GearMesh constraints.
+        for c in &assembly.mate_couplings {
+            if let (Some(Some(driver_j)), Some(Some(driven_j))) = (
+                mate_to_joint.get(c.driver_mate_idx),
+                mate_to_joint.get(c.follower_mate_idx),
+            ) && joints[*driver_j].is_rotational()
+                && joints[*driven_j].is_rotational()
+            {
+                joints.push(MachineJointSpec::GearMesh {
+                    name: format!(
+                        "Coupled Mesh ({} -> {})",
+                        c.driver_mate_idx, c.follower_mate_idx
+                    ),
+                    driving_joint: Some(*driver_j),
+                    driven_joint: *driven_j,
+                    carrier_joint: None,
+                    ratio: c.ratio,
+                    phase_offset_rad: 0.0,
+                    tooth_stiffness_nm_rad: 1.2e-17,
+                    backlash_rad: 0.0,
+                    mesh_damping_nms_rad: 1.0e-31,
+                });
+            }
+        }
+
+        // Attach a gentle default velocity servo to the first movable DOF if any exists.
+        let mut drives = Vec::new();
+        if let Some((idx, j)) = joints.iter().enumerate().find(|(_, j)| j.is_primary_dof()) {
+            if j.is_rotational() {
+                drives.push(MachineDriveSpec::VelocityServo {
+                    name: format!("{} Drive", j.name()),
+                    target_joint: idx,
+                    target_vel_si: 3.0e10, // ~4.8 GHz
+                    kp_si: 2.0e-29,
+                    max_effort_si: 2.0e-18, // 2 nN·nm
+                });
+            } else {
+                drives.push(MachineDriveSpec::HarmonicOscillator {
+                    name: format!("{} Oscillator", j.name()),
+                    target_joint: idx,
+                    amplitude_si: 0.5e-9, // 0.5 nN
+                    frequency_hz: 1.5e10,
+                    phase_rad: 0.0,
+                });
+            }
+        }
+
+        Self {
+            name: assembly.name.clone(),
+            temperature_k: 300.0,
+            dt_fs: 25.0,
+            seed: default_seed(),
+            joints,
+            drives,
+            stewart_binding: None,
+        }
+    }
+}
+
+/// Live telemetry snapshot for a single primary machine joint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JointTelemetry {
+    /// Joint index in [`MachineSpec::joints`].
+    pub joint_index: usize,
+    /// Plain-language joint name.
+    pub name: String,
+    /// Controlled part ID.
+    pub part_id: u16,
+    /// Whether coordinate is angular (`rad`) vs linear (`m`).
+    pub is_rotational: bool,
+    /// Current generalized position (`rad` or `m`).
+    pub position_si: f64,
+    /// Current generalized velocity (`rad/s` or `m/s`).
+    pub velocity_si: f64,
+    /// Rotational speed in `GHz` (`|v| / 2π / 1e9`) for rotational joints, else `0.0`.
+    pub speed_ghz: f64,
+    /// Current total generalized effort (`N·m` or `N`).
+    pub effort_si: f64,
+    /// Effective inertia (`kg·m²` or `kg`).
+    pub inertia_si: f64,
+    /// Equilibrium 300 K thermal compliance jitter in picometers (`pm`), from `sqrt(k_B T / k)`.
+    pub equilibrium_jitter_pm: f64,
+}
+
+/// Live global thermodynamic, First-Law, and mechanical telemetry for a [`MultibodySimulation`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultibodyTelemetry {
+    /// Total integrated steps.
+    pub step_count: u64,
+    /// Total elapsed mechanical simulation time in picoseconds (`ps`).
+    pub time_ps: f64,
+    /// Active bath temperature in Kelvin.
+    pub temperature_k: f64,
+    /// Total kinetic energy in `eV`.
+    pub kinetic_ev: f64,
+    /// Total conservative potential energy in `eV` (PMF + gear meshes + flexures + hard stops).
+    pub potential_ev: f64,
+    /// Total mechanical energy (`K + U`) in `eV`.
+    pub total_mechanical_ev: f64,
+    /// Cumulative external drive work injected into the machine in `eV`.
+    pub drive_work_ev: f64,
+    /// Cumulative heat absorbed by the Langevin phonon bath in `eV`.
+    pub bath_heat_ev: f64,
+    /// Cumulative heat dissipated in viscous gear-mesh damping in `eV`.
+    pub mesh_damping_heat_ev: f64,
+    /// Normalized First-Law energy conservation residual:
+    /// `|(E_mech(t) - E_mech(0)) - (W_drive - Q_bath - Q_mesh)| / E_scale`.
+    /// Must stay `< 1e-3` in the conservative limit and well-resolved driven trajectories.
+    pub first_law_residual: f64,
+    /// Instantaneous equipartition temperature (`2 K / (N_dof k_B)`) in Kelvin.
+    pub instantaneous_temp_k: f64,
+    /// RMS transverse thermal compliance jitter across active bearings/struts in picometers (`pm`).
+    pub rms_thermal_jitter_pm: f64,
+    /// Instantaneous Stewart end-effector tip jitter in picometers (`pm`) when bound.
+    pub stewart_tip_jitter_pm: Option<f64>,
+    /// Per-joint live telemetry.
+    pub joints: Vec<JointTelemetry>,
+}
+
+/// Internal SplitMix64 + Box-Muller deterministic Gaussian PRNG (zero external crate deps, `wasm32`-safe).
+#[derive(Debug, Clone)]
+struct FastRng {
+    state: u64,
+    spare: Option<f64>,
+}
+
+impl FastRng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+            spare: None,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f64_open(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn next_normal(&mut self) -> f64 {
+        if let Some(s) = self.spare.take() {
+            return s;
+        }
+        let u1 = self.next_f64_open().clamp(1.0e-15, 1.0 - 1.0e-15);
+        let u2 = self.next_f64_open();
+        let mag = (-2.0 * u1.ln()).sqrt();
+        let theta = TAU * u2;
+        self.spare = Some(mag * theta.sin());
+        mag * theta.cos()
+    }
+}
+
+/// Precomputed runtime parameters for one primary DOF joint.
+#[derive(Debug, Clone)]
+struct DofRuntime {
+    joint_index: usize,
+    part_id: u16,
+    is_rotational: bool,
+    inertia_si: f64,
+    drag_si: f64,
+    transverse_stiffness_npm: f64,
+}
+
+/// Stateful coupled BAOAB multibody simulator with exact First-Law energy tracking and
+/// zero-CPU-rewrite per-part GPU `Mat4` output.
+#[derive(Debug, Clone)]
+pub struct MultibodySimulation {
+    /// Active machine specification.
+    pub spec: MachineSpec,
+    /// Exact per-part atomistic inertias computed from the source [`Assembly`].
+    pub part_inertias: Vec<PartInertia>,
+    /// Number of parts in the source assembly.
+    pub num_parts: usize,
+    /// Primary DOF metadata.
+    dofs: Vec<DofRuntime>,
+    /// Map from `spec.joints` index -> index in `dofs` (`None` for constraints).
+    joint_to_dof: Vec<Option<usize>>,
+    /// Current generalized coordinates (`rad` or `m`).
+    q: Vec<f64>,
+    /// Current generalized momenta (`kg·m²·rad/s` or `kg·m/s`).
+    p: Vec<f64>,
+    /// Cached conservative generalized forces (`N·m` or `N`).
+    f_cons: Vec<f64>,
+    /// Cached drive generalized forces (`N·m` or `N`).
+    f_drive: Vec<f64>,
+    /// Cached relative mesh-damping forces (`N·m` or `N`).
+    f_mesh_damp: Vec<f64>,
+    /// Cached total conservative potential energy (`J`).
+    potential_j: f64,
+    /// Initial total mechanical energy (`J`) at `t = 0`.
+    initial_mech_j: f64,
+    /// Running maximum energy magnitude (`J`) for stable residual normalization.
+    energy_scale_j: f64,
+    /// Cumulative drive work injected (`J`).
+    drive_work_j: f64,
+    /// Cumulative heat transferred to the Langevin bath (`J`).
+    bath_heat_j: f64,
+    /// Cumulative heat dissipated by viscous mesh damping (`J`).
+    mesh_damping_heat_j: f64,
+    /// Total integrated steps.
+    step_count: u64,
+    /// Total elapsed mechanical time (`s`).
+    time_s: f64,
+    /// Deterministic PRNG.
+    rng: FastRng,
+    /// Global drive torque / effort multiplier (`1.0` default; live slider in UI).
+    pub drive_scale: f64,
+    /// Cached live Stewart end-effector pose (when `stewart_binding` is active).
+    stewart_pose: StewartPose,
+    /// Cached Stewart 300 K tip jitter (`pm`).
+    stewart_tip_jitter_pm: Option<f64>,
+}
+
+impl MultibodySimulation {
+    /// Builds and initializes a coupled multibody simulator directly from an [`Assembly`] and
+    /// [`MachineSpec`], validating topology and computing exact atomistic inertias.
+    pub fn new(assembly: &Assembly, spec: MachineSpec) -> Result<Self, MultibodyError> {
+        if !spec.dt_fs.is_finite() || spec.dt_fs <= 0.0 {
+            return Err(MultibodyError::Numerical(format!(
+                "Timestep dt_fs must be finite and positive, got {}",
+                spec.dt_fs
+            )));
+        }
+        if !spec.temperature_k.is_finite() || spec.temperature_k < 0.0 {
+            return Err(MultibodyError::Numerical(format!(
+                "Temperature must be finite and >= 0 K, got {}",
+                spec.temperature_k
+            )));
+        }
+
+        let part_inertias = compute_part_inertias(assembly);
+        let num_parts = part_inertias.len().max(1);
+
+        let mut dofs = Vec::new();
+        let mut joint_to_dof = vec![None; spec.joints.len()];
+        let mut q = Vec::new();
+        let mut p = Vec::new();
+
+        // Pass 1: register primary DOF joints and compute exact effective inertias.
+        for (j_idx, joint) in spec.joints.iter().enumerate() {
+            if !joint.is_primary_dof() {
+                continue;
+            }
+            let pid = usize::from(joint.part_id().unwrap_or(0));
+            let inertia_rec = part_inertias.get(pid).ok_or_else(|| {
+                MultibodyError::InvalidTopology(format!(
+                    "Joint '{}' references out-of-range part_id {pid} (assembly has {num_parts} parts)",
+                    joint.name()
+                ))
+            })?;
+
+            let (inertia_si, drag_si, trans_k, q0, v0) = match joint {
+                MachineJointSpec::RevoluteBearing {
+                    axis_origin_a,
+                    axis_dir,
+                    radial_stiffness_npm,
+                    drag_coeff_nms_rad,
+                    q_init_rad,
+                    v_init_rad_s,
+                    ..
+                } => (
+                    inertia_rec.moment_about_axis(*axis_origin_a, *axis_dir),
+                    drag_coeff_nms_rad.max(0.0),
+                    radial_stiffness_npm.max(1.0),
+                    *q_init_rad,
+                    *v_init_rad_s,
+                ),
+                MachineJointSpec::PrismaticSlide {
+                    lateral_stiffness_npm,
+                    drag_coeff_ns_m,
+                    q_init_m,
+                    v_init_m_s,
+                    ..
+                } => (
+                    inertia_rec.mass_kg,
+                    drag_coeff_ns_m.max(0.0),
+                    lateral_stiffness_npm.max(1.0),
+                    *q_init_m,
+                    *v_init_m_s,
+                ),
+                MachineJointSpec::HelicalScrew {
+                    axis_origin_a,
+                    axis_dir,
+                    pitch_a_per_rev,
+                    drag_coeff_nms_rad,
+                    q_init_rad,
+                    v_init_rad_s,
+                    ..
+                } => {
+                    let i_rot = inertia_rec.moment_about_axis(*axis_origin_a, *axis_dir);
+                    let lead_m_per_rad = (*pitch_a_per_rev * ANGSTROM_TO_M) / TAU;
+                    let i_eff = i_rot + inertia_rec.mass_kg * lead_m_per_rad * lead_m_per_rad;
+                    (
+                        i_eff,
+                        drag_coeff_nms_rad.max(0.0),
+                        250.0,
+                        *q_init_rad,
+                        *v_init_rad_s,
+                    )
+                }
+                MachineJointSpec::StewartStrut {
+                    axial_stiffness_npm,
+                    drag_coeff_ns_m,
+                    stroke_init_m,
+                    ..
+                } => (
+                    inertia_rec.mass_kg,
+                    drag_coeff_ns_m.max(0.0),
+                    axial_stiffness_npm.max(1.0),
+                    *stroke_init_m,
+                    0.0,
+                ),
+                MachineJointSpec::CompliantFlexure {
+                    axis_origin_a,
+                    axis_dir,
+                    is_rotational,
+                    stiffness_si,
+                    drag_coeff_si,
+                    q_init,
+                    v_init,
+                    ..
+                } => {
+                    let m_eff = if *is_rotational {
+                        inertia_rec.moment_about_axis(*axis_origin_a, *axis_dir)
+                    } else {
+                        inertia_rec.mass_kg
+                    };
+                    let trans_k = if *is_rotational {
+                        250.0
+                    } else {
+                        stiffness_si.max(1.0)
+                    };
+                    (m_eff, drag_coeff_si.max(0.0), trans_k, *q_init, *v_init)
+                }
+                MachineJointSpec::GearMesh { .. } | MachineJointSpec::HardStop { .. } => {
+                    continue;
+                }
+            };
+
+            let d_idx = dofs.len();
+            joint_to_dof[j_idx] = Some(d_idx);
+            dofs.push(DofRuntime {
+                joint_index: j_idx,
+                part_id: joint.part_id().unwrap_or(0),
+                is_rotational: joint.is_rotational(),
+                inertia_si: inertia_si.max(1.0e-44),
+                drag_si,
+                transverse_stiffness_npm: trans_k,
+            });
+            q.push(q0);
+            p.push(v0 * inertia_si.max(1.0e-44));
+        }
+
+        // Pass 2: validate parent_joint references (and add carried child masses to parent carrier inertia!).
+        for (j_idx, joint) in spec.joints.iter().enumerate() {
+            if let Some(parent_j) = joint.parent_joint() {
+                if parent_j == j_idx || parent_j >= spec.joints.len() {
+                    return Err(MultibodyError::InvalidTopology(format!(
+                        "Joint '{}' has invalid parent_joint index {parent_j}",
+                        joint.name()
+                    )));
+                }
+                let Some(parent_dof) = joint_to_dof[parent_j] else {
+                    return Err(MultibodyError::InvalidTopology(format!(
+                        "Joint '{}' parent_joint {parent_j} is not a primary DOF joint",
+                        joint.name()
+                    )));
+                };
+                // Add carried child part's parallel-axis rotational/translational inertia to its parent
+                // (e.g. planetary carrier carries the orbital inertia of all 3 orbiting planet gears!).
+                if let Some(child_pid) = joint.part_id()
+                    && let Some(child_rec) = part_inertias.get(usize::from(child_pid))
+                {
+                    match &spec.joints[parent_j] {
+                        MachineJointSpec::RevoluteBearing {
+                            axis_origin_a,
+                            axis_dir,
+                            ..
+                        } => {
+                            let r_a = DVec3::from_array(child_rec.center_of_mass_a)
+                                - DVec3::from_array(*axis_origin_a);
+                            let dir = DVec3::from_array(*axis_dir).normalize_or(DVec3::Z);
+                            let r_perp_m = (r_a - dir * r_a.dot(dir)).length() * ANGSTROM_TO_M;
+                            dofs[parent_dof].inertia_si += child_rec.mass_kg * r_perp_m * r_perp_m;
+                        }
+                        MachineJointSpec::PrismaticSlide { .. } => {
+                            dofs[parent_dof].inertia_si += child_rec.mass_kg;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Validate constraint references.
+            match joint {
+                MachineJointSpec::GearMesh {
+                    name,
+                    driving_joint,
+                    driven_joint,
+                    carrier_joint,
+                    ..
+                } => {
+                    if *driven_joint >= spec.joints.len() || joint_to_dof[*driven_joint].is_none() {
+                        return Err(MultibodyError::InvalidReference(format!(
+                            "GearMesh '{name}' driven_joint {driven_joint} is not a primary DOF"
+                        )));
+                    }
+                    if let Some(dj) = driving_joint
+                        && (*dj >= spec.joints.len() || joint_to_dof[*dj].is_none())
+                    {
+                        return Err(MultibodyError::InvalidReference(format!(
+                            "GearMesh '{name}' driving_joint {dj} is not a primary DOF"
+                        )));
+                    }
+                    if let Some(cj) = carrier_joint
+                        && (*cj >= spec.joints.len() || joint_to_dof[*cj].is_none())
+                    {
+                        return Err(MultibodyError::InvalidReference(format!(
+                            "GearMesh '{name}' carrier_joint {cj} is not a primary DOF"
+                        )));
+                    }
+                }
+                MachineJointSpec::HardStop {
+                    name,
+                    target_joint,
+                    min_q,
+                    max_q,
+                    ..
+                } => {
+                    if *target_joint >= spec.joints.len() || joint_to_dof[*target_joint].is_none() {
+                        return Err(MultibodyError::InvalidReference(format!(
+                            "HardStop '{name}' target_joint {target_joint} is not a primary DOF"
+                        )));
+                    }
+                    if min_q > max_q {
+                        return Err(MultibodyError::InvalidReference(format!(
+                            "HardStop '{name}' has min_q ({min_q}) > max_q ({max_q})"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for drive in &spec.drives {
+            let tj = drive.target_joint();
+            if tj >= spec.joints.len() || joint_to_dof[tj].is_none() {
+                return Err(MultibodyError::InvalidReference(format!(
+                    "Drive '{}' target_joint {tj} is not a primary DOF",
+                    drive.name()
+                )));
+            }
+        }
+
+        let n_dof = dofs.len();
+        let stewart_tip_jitter_pm = spec.stewart_binding.as_ref().map(|b| {
+            let rep =
+                solve_stewart_mechanics(&b.geometry, StewartPose::default(), spec.temperature_k);
+            rep.tip_jitter_3d_nm * 1000.0
+        });
+        let seed = spec.seed;
+
+        let mut sim = Self {
+            spec,
+            part_inertias,
+            num_parts,
+            dofs,
+            joint_to_dof,
+            q,
+            p,
+            f_cons: vec![0.0; n_dof],
+            f_drive: vec![0.0; n_dof],
+            f_mesh_damp: vec![0.0; n_dof],
+            potential_j: 0.0,
+            initial_mech_j: 0.0,
+            energy_scale_j: EV_TO_J * 1.0e-3,
+            drive_work_j: 0.0,
+            bath_heat_j: 0.0,
+            mesh_damping_heat_j: 0.0,
+            step_count: 0,
+            time_s: 0.0,
+            rng: FastRng::new(seed),
+            drive_scale: 1.0,
+            stewart_pose: StewartPose::default(),
+            stewart_tip_jitter_pm,
+        };
+        sim.evaluate_forces();
+        let e0 = sim.kinetic_energy_j() + sim.potential_j;
+        sim.initial_mech_j = e0;
+        sim.energy_scale_j = e0.abs().max(EV_TO_J * 1.0e-3);
+        Ok(sim)
+    }
+
+    /// Resets coordinates, velocities, time, and First-Law accumulators back to initial conditions.
+    pub fn reset(&mut self) {
+        self.rng = FastRng::new(self.spec.seed);
+        for d_idx in 0..self.dofs.len() {
+            let j_idx = self.dofs[d_idx].joint_index;
+            let (q0, v0) = match &self.spec.joints[j_idx] {
+                MachineJointSpec::RevoluteBearing {
+                    q_init_rad,
+                    v_init_rad_s,
+                    ..
+                }
+                | MachineJointSpec::HelicalScrew {
+                    q_init_rad,
+                    v_init_rad_s,
+                    ..
+                } => (*q_init_rad, *v_init_rad_s),
+                MachineJointSpec::PrismaticSlide {
+                    q_init_m,
+                    v_init_m_s,
+                    ..
+                } => (*q_init_m, *v_init_m_s),
+                MachineJointSpec::StewartStrut { stroke_init_m, .. } => (*stroke_init_m, 0.0),
+                MachineJointSpec::CompliantFlexure { q_init, v_init, .. } => (*q_init, *v_init),
+                MachineJointSpec::GearMesh { .. } | MachineJointSpec::HardStop { .. } => (0.0, 0.0),
+            };
+            self.q[d_idx] = q0;
+            self.p[d_idx] = v0 * self.dofs[d_idx].inertia_si;
+        }
+        self.drive_work_j = 0.0;
+        self.bath_heat_j = 0.0;
+        self.mesh_damping_heat_j = 0.0;
+        self.step_count = 0;
+        self.time_s = 0.0;
+        self.stewart_pose = StewartPose::default();
+        self.evaluate_forces();
+        let e0 = self.kinetic_energy_j() + self.potential_j;
+        self.initial_mech_j = e0;
+        self.energy_scale_j = e0.abs().max(EV_TO_J * 1.0e-3);
+    }
+
+    /// Updates the bath temperature (`K`) and refreshes analytical Stewart jitter if bound.
+    pub fn set_temperature_k(&mut self, temp_k: f64) {
+        self.spec.temperature_k = temp_k.max(0.0);
+        if let Some(ref b) = self.spec.stewart_binding {
+            let rep =
+                solve_stewart_mechanics(&b.geometry, self.stewart_pose, self.spec.temperature_k);
+            self.stewart_tip_jitter_pm = Some(rep.tip_jitter_3d_nm * 1000.0);
+        }
+    }
+
+    /// Total instantaneous kinetic energy in Joules.
+    #[must_use]
+    pub fn kinetic_energy_j(&self) -> f64 {
+        let mut ke = 0.0;
+        for i in 0..self.dofs.len() {
+            let pi = self.p[i];
+            ke += 0.5 * pi * pi / self.dofs[i].inertia_si;
+        }
+        ke
+    }
+
+    /// Returns the current generalized coordinate `q` (`rad` or `m`) of `joint_index`.
+    #[must_use]
+    pub fn joint_position(&self, joint_index: usize) -> Option<f64> {
+        self.joint_to_dof
+            .get(joint_index)
+            .and_then(|opt| *opt)
+            .and_then(|d| self.q.get(d).copied())
+    }
+
+    /// Returns the current generalized velocity `v` (`rad/s` or `m/s`) of `joint_index`.
+    #[must_use]
+    pub fn joint_velocity(&self, joint_index: usize) -> Option<f64> {
+        self.joint_to_dof
+            .get(joint_index)
+            .and_then(|opt| *opt)
+            .and_then(|d| {
+                self.p
+                    .get(d)
+                    .zip(self.dofs.get(d))
+                    .map(|(pi, dof)| *pi / dof.inertia_si)
+            })
+    }
+
+    /// Evaluates conservative potential energy + conservative, drive, and mesh-damping forces.
+    fn evaluate_forces(&mut self) {
+        self.f_cons.fill(0.0);
+        self.f_drive.fill(0.0);
+        self.f_mesh_damp.fill(0.0);
+        let mut u_total = 0.0;
+
+        // 1. Primary joint internal conservative potentials (PMF corrugation, flexures, struts, stops).
+        for d_idx in 0..self.dofs.len() {
+            let j_idx = self.dofs[d_idx].joint_index;
+            let q = self.q[d_idx];
+            match &self.spec.joints[j_idx] {
+                MachineJointSpec::RevoluteBearing {
+                    pmf_amplitude_mev,
+                    pmf_harmonics,
+                    ..
+                }
+                | MachineJointSpec::HelicalScrew {
+                    pmf_amplitude_mev,
+                    pmf_harmonics,
+                    ..
+                } => {
+                    if *pmf_amplitude_mev > 0.0 && *pmf_harmonics > 0 {
+                        let a_j = *pmf_amplitude_mev * MEV_TO_J;
+                        let n = f64::from(*pmf_harmonics);
+                        u_total += 0.5 * a_j * (1.0 - (n * q).cos());
+                        self.f_cons[d_idx] -= 0.5 * a_j * n * (n * q).sin();
+                    }
+                }
+                MachineJointSpec::PrismaticSlide {
+                    pmf_amplitude_mev,
+                    pmf_period_a,
+                    min_m,
+                    max_m,
+                    ..
+                } => {
+                    if *pmf_amplitude_mev > 0.0 && *pmf_period_a > 0.0 {
+                        let a_j = *pmf_amplitude_mev * MEV_TO_J;
+                        let k_wave = TAU / (*pmf_period_a * ANGSTROM_TO_M);
+                        u_total += 0.5 * a_j * (1.0 - (k_wave * q).cos());
+                        self.f_cons[d_idx] -= 0.5 * a_j * k_wave * (k_wave * q).sin();
+                    }
+                    let k_wall = 400.0; // N/m conservative end stop
+                    if let Some(lo) = min_m
+                        && q < *lo
+                    {
+                        let pen = *lo - q;
+                        u_total += 0.5 * k_wall * pen * pen;
+                        self.f_cons[d_idx] += k_wall * pen;
+                    }
+                    if let Some(hi) = max_m
+                        && q > *hi
+                    {
+                        let pen = q - *hi;
+                        u_total += 0.5 * k_wall * pen * pen;
+                        self.f_cons[d_idx] -= k_wall * pen;
+                    }
+                }
+                MachineJointSpec::StewartStrut {
+                    axial_stiffness_npm,
+                    stroke_target_m,
+                    min_stroke_m,
+                    max_stroke_m,
+                    ..
+                } => {
+                    let dq = q - *stroke_target_m;
+                    let k = axial_stiffness_npm.max(0.0);
+                    u_total += 0.5 * k * dq * dq;
+                    self.f_cons[d_idx] -= k * dq;
+                    let k_wall = k.max(200.0) * 4.0;
+                    if q < *min_stroke_m {
+                        let pen = *min_stroke_m - q;
+                        u_total += 0.5 * k_wall * pen * pen;
+                        self.f_cons[d_idx] += k_wall * pen;
+                    } else if q > *max_stroke_m {
+                        let pen = q - *max_stroke_m;
+                        u_total += 0.5 * k_wall * pen * pen;
+                        self.f_cons[d_idx] -= k_wall * pen;
+                    }
+                }
+                MachineJointSpec::CompliantFlexure {
+                    stiffness_si,
+                    cubic_stiffness_si,
+                    ..
+                } => {
+                    let k2 = stiffness_si.max(0.0);
+                    let k4 = cubic_stiffness_si.max(0.0);
+                    u_total += 0.5 * k2 * q * q + 0.25 * k4 * q * q * q * q;
+                    self.f_cons[d_idx] -= k2 * q + k4 * q * q * q;
+                }
+                MachineJointSpec::GearMesh { .. } | MachineJointSpec::HardStop { .. } => {}
+            }
+        }
+
+        // 2. Coupling constraints: GearMesh (simple + planetary epicyclic) and HardStop.
+        for joint in &self.spec.joints {
+            match joint {
+                MachineJointSpec::GearMesh {
+                    driving_joint,
+                    driven_joint,
+                    carrier_joint,
+                    ratio,
+                    phase_offset_rad,
+                    tooth_stiffness_nm_rad,
+                    backlash_rad,
+                    mesh_damping_nms_rad,
+                    ..
+                } => {
+                    let Some(d_driven) = self.joint_to_dof[*driven_joint] else {
+                        continue;
+                    };
+                    let q_driven = self.q[d_driven];
+                    let v_driven = self.p[d_driven] / self.dofs[d_driven].inertia_si;
+
+                    let (d_driver_opt, q_driver, v_driver) = match driving_joint {
+                        Some(dj) => match self.joint_to_dof[*dj] {
+                            Some(dd) => {
+                                (Some(dd), self.q[dd], self.p[dd] / self.dofs[dd].inertia_si)
+                            }
+                            None => (None, 0.0, 0.0),
+                        },
+                        None => (None, 0.0, 0.0),
+                    };
+                    let (d_carrier_opt, q_carrier, v_carrier) = match carrier_joint {
+                        Some(cj) => match self.joint_to_dof[*cj] {
+                            Some(dc) => {
+                                (Some(dc), self.q[dc], self.p[dc] / self.dofs[dc].inertia_si)
+                            }
+                            None => (None, 0.0, 0.0),
+                        },
+                        None => (None, 0.0, 0.0),
+                    };
+
+                    // Exact epicyclic tooth deflection δ = q_driven - ratio * (q_driver - q_carrier) - phase_0
+                    let delta = q_driven - (*ratio) * (q_driver - q_carrier) - *phase_offset_rad;
+                    let delta_dot = v_driven - (*ratio) * (v_driver - v_carrier);
+                    let half_bl = 0.5 * backlash_rad.max(0.0);
+                    let eff_delta = if delta > half_bl {
+                        delta - half_bl
+                    } else if delta < -half_bl {
+                        delta + half_bl
+                    } else {
+                        0.0
+                    };
+
+                    if eff_delta != 0.0 {
+                        let k = tooth_stiffness_nm_rad.max(0.0);
+                        u_total += 0.5 * k * eff_delta * eff_delta;
+                        // Generalized force along δ: F_δ = -∂U/∂δ = -k · eff_delta
+                        let f_delta = -k * eff_delta;
+                        self.f_cons[d_driven] += f_delta;
+                        if let Some(dd) = d_driver_opt {
+                            self.f_cons[dd] -= (*ratio) * f_delta;
+                        }
+                        if let Some(dc) = d_carrier_opt {
+                            self.f_cons[dc] += (*ratio) * f_delta;
+                        }
+                    }
+
+                    // Relative viscous mesh damping (only active when teeth are engaged or zero-backlash).
+                    if *mesh_damping_nms_rad > 0.0 && (half_bl == 0.0 || eff_delta != 0.0) {
+                        let f_damp = -(*mesh_damping_nms_rad) * delta_dot;
+                        self.f_mesh_damp[d_driven] += f_damp;
+                        if let Some(dd) = d_driver_opt {
+                            self.f_mesh_damp[dd] -= (*ratio) * f_damp;
+                        }
+                        if let Some(dc) = d_carrier_opt {
+                            self.f_mesh_damp[dc] += (*ratio) * f_damp;
+                        }
+                    }
+                }
+                MachineJointSpec::HardStop {
+                    target_joint,
+                    min_q,
+                    max_q,
+                    wall_stiffness_si,
+                    cubic_wall_si,
+                    ..
+                } => {
+                    let Some(d_t) = self.joint_to_dof[*target_joint] else {
+                        continue;
+                    };
+                    let q = self.q[d_t];
+                    let k2 = wall_stiffness_si.max(0.0);
+                    let k4 = cubic_wall_si.max(0.0);
+                    if q < *min_q {
+                        let pen = *min_q - q;
+                        u_total += 0.5 * k2 * pen * pen + 0.25 * k4 * pen * pen * pen * pen;
+                        self.f_cons[d_t] += k2 * pen + k4 * pen * pen * pen;
+                    } else if q > *max_q {
+                        let pen = q - *max_q;
+                        u_total += 0.5 * k2 * pen * pen + 0.25 * k4 * pen * pen * pen * pen;
+                        self.f_cons[d_t] -= k2 * pen + k4 * pen * pen * pen;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. External drives (scaled by `drive_scale`).
+        let scale = self.drive_scale;
+        if scale != 0.0 {
+            for drive in &self.spec.drives {
+                let Some(d_t) = self.joint_to_dof[drive.target_joint()] else {
+                    continue;
+                };
+                let effort = match drive {
+                    MachineDriveSpec::ConstantTorque { effort_si, .. } => *effort_si * scale,
+                    MachineDriveSpec::VelocityServo {
+                        target_vel_si,
+                        kp_si,
+                        max_effort_si,
+                        ..
+                    } => {
+                        let v = self.p[d_t] / self.dofs[d_t].inertia_si;
+                        let target_v = *target_vel_si * scale;
+                        let raw = (*kp_si) * (target_v - v);
+                        let cap = max_effort_si.abs();
+                        raw.clamp(-cap, cap)
+                    }
+                    MachineDriveSpec::HarmonicOscillator {
+                        amplitude_si,
+                        frequency_hz,
+                        phase_rad,
+                        ..
+                    } => {
+                        (*amplitude_si * scale)
+                            * (TAU * (*frequency_hz) * self.time_s + *phase_rad).sin()
+                    }
+                };
+                self.f_drive[d_t] += effort;
+            }
+        }
+
+        self.potential_j = u_total;
+    }
+
+    /// Advances the coupled multibody machine by `n_steps` symmetric BAOAB Langevin steps.
+    pub fn step_n(&mut self, n_steps: usize) -> Result<(), MultibodyError> {
+        let dt_s = self.spec.dt_fs * FS_TO_S;
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(MultibodyError::Numerical(
+                "Invalid integration timestep".to_string(),
+            ));
+        }
+        let half_dt = 0.5 * dt_s;
+        let kbt = BOLTZMANN_J_PER_K * self.spec.temperature_k.max(0.0);
+        let n_dof = self.dofs.len();
+
+        for _ in 0..n_steps {
+            // B (dt/2): first momentum half-kick + exact discrete work/damping accounting
+            for i in 0..n_dof {
+                let m = self.dofs[i].inertia_si;
+                let v0 = self.p[i] / m;
+                self.p[i] += half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
+                let v1 = self.p[i] / m;
+                let dq_b1 = 0.5 * (v0 + v1) * half_dt;
+                self.drive_work_j += self.f_drive[i] * dq_b1;
+                self.mesh_damping_heat_j -= self.f_mesh_damp[i] * dq_b1;
+            }
+
+            // A (dt/2): coordinate half-drift
+            for i in 0..n_dof {
+                self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
+            }
+
+            // O (dt): exact Ornstein-Uhlenbeck Langevin thermostat with exact ΔQ_bath accounting
+            for i in 0..n_dof {
+                let gamma = self.dofs[i].drag_si;
+                if gamma > 0.0 {
+                    let m = self.dofs[i].inertia_si;
+                    let c1 = (-gamma * dt_s / m).exp();
+                    let ke_before = 0.5 * self.p[i] * self.p[i] / m;
+                    let noise = if kbt > 0.0 {
+                        let c2 = (1.0 - c1 * c1).max(0.0).sqrt();
+                        c2 * (m * kbt).sqrt() * self.rng.next_normal()
+                    } else {
+                        0.0
+                    };
+                    self.p[i] = c1 * self.p[i] + noise;
+                    let ke_after = 0.5 * self.p[i] * self.p[i] / m;
+                    self.bath_heat_j += ke_before - ke_after;
+                }
+            }
+
+            // A (dt/2): second coordinate half-drift
+            for i in 0..n_dof {
+                self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
+            }
+
+            self.time_s += dt_s;
+            self.step_count += 1;
+
+            // Force evaluation at new coordinates (and updated velocity for servo/damping).
+            self.evaluate_forces();
+
+            // B (dt/2): second momentum half-kick + exact discrete work/damping accounting
+            for i in 0..n_dof {
+                let m = self.dofs[i].inertia_si;
+                let v2 = self.p[i] / m;
+                self.p[i] += half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
+                if !self.q[i].is_finite() || !self.p[i].is_finite() {
+                    return Err(MultibodyError::Numerical(format!(
+                        "Non-finite state on DOF {i} at step {} (try smaller dt_fs)",
+                        self.step_count
+                    )));
+                }
+                let v3 = self.p[i] / m;
+                let dq_b2 = 0.5 * (v2 + v3) * half_dt;
+                self.drive_work_j += self.f_drive[i] * dq_b2;
+                self.mesh_damping_heat_j -= self.f_mesh_damp[i] * dq_b2;
+            }
+
+            let e_now = self.kinetic_energy_j() + self.potential_j;
+            self.energy_scale_j = self
+                .energy_scale_j
+                .max(e_now.abs())
+                .max(self.drive_work_j.abs())
+                .max(self.bath_heat_j.abs());
+        }
+
+        // Update optional Stewart 6-DOF workstation slew pose from its driver phase.
+        if let Some(ref b) = self.spec.stewart_binding {
+            let phase = b
+                .phase_driver_joint
+                .and_then(|j| self.joint_position(j))
+                .unwrap_or(self.time_s * 1.0e11);
+            self.stewart_pose = StewartPose {
+                tx_angstrom: b.slew_radius_a * phase.cos(),
+                ty_angstrom: b.slew_radius_a * phase.sin(),
+                tz_angstrom: b.z_stroke_a * (2.0 * phase).sin(),
+                rx_deg: 2.0 * phase.sin(),
+                ry_deg: 2.0 * phase.cos(),
+                rz_deg: 4.0 * (0.5 * phase).sin(),
+            };
+        }
+
+        Ok(())
+    }
+
+    /// Computes exact per-part world `RigidTransform`s (in Ångströms) for all `0..self.num_parts`,
+    /// composing hierarchical parent-joint transforms (e.g. planetary carrier → orbiting planets)
+    /// and optional Stewart 6-DOF IK transforms.
+    #[must_use]
+    pub fn compute_part_rigid_transforms(&self) -> Vec<RigidTransform> {
+        let mut joint_world: Vec<Option<RigidTransform>> = vec![None; self.spec.joints.len()];
+
+        // Resolve local joint transforms & compose hierarchically (up to depth = joints.len()).
+        for _pass in 0..self.spec.joints.len().max(1) {
+            let mut progress = false;
+            for (j_idx, joint) in self.spec.joints.iter().enumerate() {
+                if joint_world[j_idx].is_some() || !joint.is_primary_dof() {
+                    continue;
+                }
+                let parent_tf = match joint.parent_joint() {
+                    None => RigidTransform::IDENTITY,
+                    Some(pj) => match joint_world.get(pj).and_then(|o| *o) {
+                        Some(tf) => tf,
+                        None => continue,
+                    },
+                };
+                let Some(d_idx) = self.joint_to_dof[j_idx] else {
+                    continue;
+                };
+                let q = self.q[d_idx];
+                let local_tf = local_joint_transform(joint, q);
+                joint_world[j_idx] = Some(compose_rigid(parent_tf, local_tf));
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        let mut part_tfs = vec![RigidTransform::IDENTITY; self.num_parts];
+        for (j_idx, joint) in self.spec.joints.iter().enumerate() {
+            if let (Some(pid), Some(tf)) = (joint.part_id(), joint_world[j_idx]) {
+                let idx = usize::from(pid);
+                if idx < part_tfs.len() {
+                    part_tfs[idx] = tf;
+                }
+            }
+        }
+
+        // Apply live Stewart 6-DOF inverse kinematics to platform + 6 telescoping CNT struts if bound.
+        if let Some(ref b) = self.spec.stewart_binding {
+            let home_ik = solve_stewart_mechanics(
+                &b.geometry,
+                StewartPose::default(),
+                self.spec.temperature_k,
+            );
+            let live_ik =
+                solve_stewart_mechanics(&b.geometry, self.stewart_pose, self.spec.temperature_k);
+
+            let home_p = DVec3::new(0.0, 0.0, b.geometry.nominal_height_angstrom);
+            let live_rot = self.stewart_pose.rotation();
+            let live_p = home_p
+                + DVec3::new(
+                    self.stewart_pose.tx_angstrom,
+                    self.stewart_pose.ty_angstrom,
+                    self.stewart_pose.tz_angstrom,
+                );
+            let plat_tf = RigidTransform {
+                translation: live_p - live_rot * home_p,
+                rotation: live_rot,
+            };
+            let plat_idx = usize::from(b.platform_part_id);
+            if plat_idx < part_tfs.len() {
+                part_tfs[plat_idx] = plat_tf;
+            }
+
+            // Orient outer CNT sleeves about their base anchors and telescope inner rods along live axes.
+            for s in 0..6 {
+                let base_a = home_ik.struts[s].base_anchor;
+                let dir_home = home_ik.struts[s].axis;
+                let dir_live = live_ik.struts[s].axis;
+                let rot_strut = DQuat::from_rotation_arc(dir_home, dir_live);
+                let outer_tf = RigidTransform {
+                    translation: base_a - rot_strut * base_a,
+                    rotation: rot_strut,
+                };
+                let o_idx = usize::from(b.outer_strut_part_ids[s]);
+                if o_idx < part_tfs.len() {
+                    part_tfs[o_idx] = outer_tf;
+                }
+                let stroke_a = live_ik.struts[s].stroke_delta_angstrom;
+                let inner_tf = RigidTransform {
+                    translation: outer_tf.translation + dir_live * stroke_a,
+                    rotation: rot_strut,
+                };
+                let i_idx = usize::from(b.inner_strut_part_ids[s]);
+                if i_idx < part_tfs.len() {
+                    part_tfs[i_idx] = inner_tf;
+                }
+            }
+        }
+
+        part_tfs
+    }
+
+    /// Computes column-major `f32` `4×4` GPU transform matrices (`[[f32; 4]; 4]`) for every part,
+    /// ready for zero-copy upload to `impostors.wgsl`'s `part_transforms` storage buffer.
+    #[must_use]
+    pub fn compute_part_transforms_f32(&self) -> Vec<[[f32; 4]; 4]> {
+        self.compute_part_rigid_transforms()
+            .into_iter()
+            .map(rigid_to_mat4_f32)
+            .collect()
+    }
+
+    /// Captures a complete thermodynamic, First-Law, and per-joint telemetry snapshot.
+    #[must_use]
+    pub fn telemetry(&self) -> MultibodyTelemetry {
+        let ke_j = self.kinetic_energy_j();
+        let u_j = self.potential_j;
+        let e_mech_j = ke_j + u_j;
+        let lhs = e_mech_j - self.initial_mech_j;
+        let rhs = self.drive_work_j - self.bath_heat_j - self.mesh_damping_heat_j;
+        let first_law_residual = (lhs - rhs).abs() / self.energy_scale_j.max(1.0e-24);
+
+        let n_dof = self.dofs.len();
+        let inst_temp_k = if n_dof > 0 {
+            (2.0 * ke_j) / ((n_dof as f64) * BOLTZMANN_J_PER_K)
+        } else {
+            0.0
+        };
+
+        let kbt = BOLTZMANN_J_PER_K * self.spec.temperature_k.max(0.0);
+        let mut jitter_sq_sum = 0.0;
+        let mut joints_tel = Vec::with_capacity(n_dof);
+        for d_idx in 0..n_dof {
+            let dof = &self.dofs[d_idx];
+            let j_spec = &self.spec.joints[dof.joint_index];
+            let vel = self.p[d_idx] / dof.inertia_si;
+            let speed_ghz = if dof.is_rotational {
+                vel.abs() / (TAU * 1.0e9)
+            } else {
+                0.0
+            };
+            let eq_jitter_pm = (kbt / dof.transverse_stiffness_npm.max(1.0)).sqrt() * 1.0e12;
+            jitter_sq_sum += eq_jitter_pm * eq_jitter_pm;
+            joints_tel.push(JointTelemetry {
+                joint_index: dof.joint_index,
+                name: j_spec.name().to_string(),
+                part_id: dof.part_id,
+                is_rotational: dof.is_rotational,
+                position_si: self.q[d_idx],
+                velocity_si: vel,
+                speed_ghz,
+                effort_si: self.f_cons[d_idx] + self.f_drive[d_idx] + self.f_mesh_damp[d_idx],
+                inertia_si: dof.inertia_si,
+                equilibrium_jitter_pm: eq_jitter_pm,
+            });
+        }
+        let rms_thermal_jitter_pm = if n_dof > 0 {
+            (jitter_sq_sum / (n_dof as f64)).sqrt()
+        } else {
+            0.0
+        };
+
+        MultibodyTelemetry {
+            step_count: self.step_count,
+            time_ps: self.time_s * 1.0e12,
+            temperature_k: self.spec.temperature_k,
+            kinetic_ev: ke_j / EV_TO_J,
+            potential_ev: u_j / EV_TO_J,
+            total_mechanical_ev: e_mech_j / EV_TO_J,
+            drive_work_ev: self.drive_work_j / EV_TO_J,
+            bath_heat_ev: self.bath_heat_j / EV_TO_J,
+            mesh_damping_heat_ev: self.mesh_damping_heat_j / EV_TO_J,
+            first_law_residual,
+            instantaneous_temp_k: inst_temp_k,
+            rms_thermal_jitter_pm,
+            stewart_tip_jitter_pm: self.stewart_tip_jitter_pm,
+            joints: joints_tel,
+        }
+    }
+}
+
+/// Converts a single primary joint coordinate `q` into its local [`RigidTransform`] (Ångströms).
+fn local_joint_transform(joint: &MachineJointSpec, q: f64) -> RigidTransform {
+    match joint {
+        MachineJointSpec::RevoluteBearing {
+            axis_origin_a,
+            axis_dir,
+            ..
+        } => {
+            let origin = DVec3::from_array(*axis_origin_a);
+            let axis = DVec3::from_array(*axis_dir).normalize_or(DVec3::Z);
+            let rot = DQuat::from_axis_angle(axis, q);
+            RigidTransform {
+                translation: origin - rot * origin,
+                rotation: rot,
+            }
+        }
+        MachineJointSpec::PrismaticSlide { axis_dir, .. } => {
+            let axis = DVec3::from_array(*axis_dir).normalize_or(DVec3::Z);
+            RigidTransform {
+                translation: axis * (q / ANGSTROM_TO_M),
+                rotation: DQuat::IDENTITY,
+            }
+        }
+        MachineJointSpec::HelicalScrew {
+            axis_origin_a,
+            axis_dir,
+            pitch_a_per_rev,
+            ..
+        } => {
+            let origin = DVec3::from_array(*axis_origin_a);
+            let axis = DVec3::from_array(*axis_dir).normalize_or(DVec3::Z);
+            let rot = DQuat::from_axis_angle(axis, q);
+            let axial_a = (q / TAU) * (*pitch_a_per_rev);
+            RigidTransform {
+                translation: origin - rot * origin + axis * axial_a,
+                rotation: rot,
+            }
+        }
+        MachineJointSpec::StewartStrut {
+            base_anchor_a,
+            platform_anchor_a,
+            ..
+        } => {
+            let dir = (DVec3::from_array(*platform_anchor_a) - DVec3::from_array(*base_anchor_a))
+                .normalize_or(DVec3::Z);
+            RigidTransform {
+                translation: dir * (q / ANGSTROM_TO_M),
+                rotation: DQuat::IDENTITY,
+            }
+        }
+        MachineJointSpec::CompliantFlexure {
+            axis_origin_a,
+            axis_dir,
+            is_rotational,
+            ..
+        } => {
+            let axis = DVec3::from_array(*axis_dir).normalize_or(DVec3::Z);
+            if *is_rotational {
+                let origin = DVec3::from_array(*axis_origin_a);
+                let rot = DQuat::from_axis_angle(axis, q);
+                RigidTransform {
+                    translation: origin - rot * origin,
+                    rotation: rot,
+                }
+            } else {
+                RigidTransform {
+                    translation: axis * (q / ANGSTROM_TO_M),
+                    rotation: DQuat::IDENTITY,
+                }
+            }
+        }
+        MachineJointSpec::GearMesh { .. } | MachineJointSpec::HardStop { .. } => {
+            RigidTransform::IDENTITY
+        }
+    }
+}
+
+/// Composes two [`RigidTransform`]s: `parent ∘ child`.
+fn compose_rigid(parent: RigidTransform, child: RigidTransform) -> RigidTransform {
+    RigidTransform {
+        translation: parent.translation + parent.rotation * child.translation,
+        rotation: (parent.rotation * child.rotation).normalize(),
+    }
+}
+
+/// Converts a double-precision [`RigidTransform`] to a column-major `f32` `4×4` matrix for WGSL.
+#[must_use]
+pub fn rigid_to_mat4_f32(tf: RigidTransform) -> [[f32; 4]; 4] {
+    let m64 = DMat4::from_rotation_translation(tf.rotation, tf.translation);
+    let m32 = Mat4::from_cols_array_2d(&[
+        [
+            m64.x_axis.x as f32,
+            m64.x_axis.y as f32,
+            m64.x_axis.z as f32,
+            m64.x_axis.w as f32,
+        ],
+        [
+            m64.y_axis.x as f32,
+            m64.y_axis.y as f32,
+            m64.y_axis.z as f32,
+            m64.y_axis.w as f32,
+        ],
+        [
+            m64.z_axis.x as f32,
+            m64.z_axis.y as f32,
+            m64.z_axis.z as f32,
+            m64.z_axis.w as f32,
+        ],
+        [
+            m64.w_axis.x as f32,
+            m64.w_axis.y as f32,
+            m64.w_axis.z as f32,
+            m64.w_axis.w as f32,
+        ],
+    ]);
+    m32.to_cols_array_2d()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eutactic_core::{Atom, Element, Hybridization, PartMeta};
+
+    /// Builds a lightweight synthetic 6-part planetary assembly for analytical physics verification.
+    fn synthetic_planetary_assembly() -> Assembly {
+        let mut asm = Assembly::new("Synthetic Planetary Test");
+        let names = [
+            "Ring Housing",
+            "Sun Gear",
+            "Planet 1",
+            "Planet 2",
+            "Planet 3",
+            "Output Carrier",
+        ];
+        let mut sid = 1u32;
+        for (pid, name) in names.iter().enumerate() {
+            asm.parts.push(PartMeta {
+                id: pid as u16,
+                name: (*name).to_string(),
+                material_summary: "Cubic diamond".to_string(),
+                visible: true,
+                frozen: pid == 0,
+            });
+        }
+        // Populate symmetric rings of carbon atoms around each part's axis so inertias are realistic.
+        let mut add_ring = |pid: u16, cx: f64, cy: f64, radius: f64, count: usize| {
+            for i in 0..count {
+                let th = TAU * (i as f64) / (count as f64);
+                let pos = [cx + radius * th.cos(), cy + radius * th.sin(), 0.0];
+                asm.atoms
+                    .push(Atom::new(pos, Element::C, Hybridization::Sp3, pid, sid));
+                sid += 1;
+            }
+        };
+        add_ring(0, 0.0, 0.0, 32.0, 48); // Ring
+        add_ring(1, 0.0, 0.0, 10.0, 36); // Sun
+        for p in 0..3 {
+            let ang = TAU * (p as f64) / 3.0;
+            add_ring((2 + p) as u16, 20.0 * ang.cos(), 20.0 * ang.sin(), 10.0, 36);
+        }
+        add_ring(5, 0.0, 0.0, 20.0, 48); // Carrier
+        asm
+    }
+
+    fn planetary_spec(temp_k: f64, drag: f64, torque_nm: f64) -> MachineSpec {
+        // Z_s = 12, Z_p = 12, Z_r = 36 -> exact Willis ratio omega_carrier / omega_sun = 12 / (12 + 36) = 0.25!
+        let mut joints = vec![
+            MachineJointSpec::RevoluteBearing {
+                name: "Sun Shaft".to_string(),
+                part_id: 1,
+                parent_joint: None,
+                axis_origin_a: [0.0, 0.0, 0.0],
+                axis_dir: [0.0, 0.0, 1.0],
+                pmf_amplitude_mev: 8.0,
+                pmf_harmonics: 12,
+                radial_stiffness_npm: 240.0,
+                drag_coeff_nms_rad: drag,
+                q_init_rad: 0.0,
+                v_init_rad_s: if torque_nm == 0.0 { 4.0e10 } else { 0.0 },
+            },
+            MachineJointSpec::RevoluteBearing {
+                name: "Output Carrier".to_string(),
+                part_id: 5,
+                parent_joint: None,
+                axis_origin_a: [0.0, 0.0, 0.0],
+                axis_dir: [0.0, 0.0, 1.0],
+                pmf_amplitude_mev: 10.0,
+                pmf_harmonics: 6,
+                radial_stiffness_npm: 320.0,
+                drag_coeff_nms_rad: drag,
+                q_init_rad: 0.0,
+                v_init_rad_s: if torque_nm == 0.0 { 1.0e10 } else { 0.0 },
+            },
+        ];
+        // Planet joints 2, 3, 4 parented to Carrier (joint 1).
+        for p in 0..3 {
+            let ang = TAU * (p as f64) / 3.0;
+            joints.push(MachineJointSpec::RevoluteBearing {
+                name: format!("Planet {}", p + 1),
+                part_id: (2 + p) as u16,
+                parent_joint: Some(1),
+                axis_origin_a: [20.0 * ang.cos(), 20.0 * ang.sin(), 0.0],
+                axis_dir: [0.0, 0.0, 1.0],
+                pmf_amplitude_mev: 4.0,
+                pmf_harmonics: 12,
+                radial_stiffness_npm: 220.0,
+                drag_coeff_nms_rad: drag,
+                q_init_rad: 0.0,
+                v_init_rad_s: if torque_nm == 0.0 { -3.0e10 } else { 0.0 },
+            });
+        }
+        // Sun-Planet and Ring-Planet compliant gear meshes.
+        for p in 0..3 {
+            let pj = 2 + p;
+            joints.push(MachineJointSpec::GearMesh {
+                name: format!("Sun-Planet {} Mesh", p + 1),
+                driving_joint: Some(0),
+                driven_joint: pj,
+                carrier_joint: Some(1),
+                ratio: -1.0, // -Z_s / Z_p = -12 / 12
+                phase_offset_rad: 0.0,
+                tooth_stiffness_nm_rad: 4.0e-17,
+                backlash_rad: 0.0,
+                mesh_damping_nms_rad: drag * 0.25,
+            });
+            joints.push(MachineJointSpec::GearMesh {
+                name: format!("Ring-Planet {} Mesh", p + 1),
+                driving_joint: None, // Fixed ring
+                driven_joint: pj,
+                carrier_joint: Some(1),
+                ratio: 3.0, // +Z_r / Z_p = +36 / 12
+                phase_offset_rad: 0.0,
+                tooth_stiffness_nm_rad: 4.0e-17,
+                backlash_rad: 0.0,
+                mesh_damping_nms_rad: drag * 0.25,
+            });
+        }
+
+        let drives = if torque_nm != 0.0 {
+            vec![MachineDriveSpec::ConstantTorque {
+                name: "Sun Input Torque".to_string(),
+                target_joint: 0,
+                effort_si: torque_nm,
+            }]
+        } else {
+            Vec::new()
+        };
+
+        MachineSpec {
+            name: "Planetary 4:1 Test".to_string(),
+            temperature_k: temp_k,
+            dt_fs: 5.0,
+            seed: 42,
+            joints,
+            drives,
+            stewart_binding: None,
+        }
+    }
+
+    #[test]
+    fn planetary_gearbox_conserves_energy_and_reproduces_exact_willis_ratio() {
+        let asm = synthetic_planetary_assembly();
+        // 1. Pure NVE conservative check: First-Law residual must be << 1e-3!
+        let mut nve = MultibodySimulation::new(&asm, planetary_spec(0.0, 0.0, 0.0)).expect("sim");
+        nve.step_n(4_000).expect("nve step");
+        let tel_nve = nve.telemetry();
+        assert!(
+            tel_nve.first_law_residual < 1.0e-4,
+            "expected NVE First-Law residual < 1e-4, got {:.3e}",
+            tel_nve.first_law_residual
+        );
+
+        // 2. Driven 300 K BAOAB planetary reduction check: Sun torque drives Carrier at exact 1/4 ratio!
+        let mut driven =
+            MultibodySimulation::new(&asm, planetary_spec(300.0, 2.0e-30, 8.0e-19)).expect("sim");
+        driven.step_n(6_000).expect("driven step");
+        let tel = driven.telemetry();
+        let q_sun = driven.joint_position(0).expect("sun");
+        let q_carrier = driven.joint_position(1).expect("carrier");
+        let q_planet = driven.joint_position(2).expect("planet");
+        assert!(q_sun > 0.5, "sun should rotate forward, got {q_sun:.3} rad");
+        let ratio = q_carrier / q_sun;
+        assert!(
+            (ratio - 0.25).abs() < 0.02,
+            "expected exact 1/4 planetary reduction ratio, got {ratio:.4} (sun={q_sun:.3}, carrier={q_carrier:.3})"
+        );
+        let p_ratio = q_planet / q_sun;
+        assert!(
+            (p_ratio + 0.75).abs() < 0.03,
+            "expected planet spin ratio -0.75, got {p_ratio:.4}"
+        );
+        assert!(
+            tel.first_law_residual < 1.0e-3,
+            "expected driven 300 K First-Law residual < 1e-3, got {:.3e}",
+            tel.first_law_residual
+        );
+    }
+
+    #[test]
+    fn baoab_thermal_flexure_matches_analytical_equipartition_jitter() {
+        let mut asm = Assembly::new("Flexure Equipartition Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Tip Mass".to_string(),
+            material_summary: "Cubic diamond".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        for i in 0..40 {
+            asm.atoms.push(Atom::new(
+                [i as f64 * 0.2, 0.0, 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                i + 1,
+            ));
+        }
+
+        let k_npm = 40.0; // N/m -> analytical sigma = sqrt(k_B * 300 / 40) = 10.18 pm
+        let spec = MachineSpec {
+            name: "Equipartition Oscillator".to_string(),
+            temperature_k: 300.0,
+            dt_fs: 10.0,
+            seed: 99,
+            joints: vec![MachineJointSpec::CompliantFlexure {
+                name: "Blade Flexure".to_string(),
+                part_id: 0,
+                parent_joint: None,
+                axis_origin_a: [0.0, 0.0, 0.0],
+                axis_dir: [0.0, 1.0, 0.0],
+                is_rotational: false,
+                stiffness_si: k_npm,
+                cubic_stiffness_si: 0.0,
+                drag_coeff_si: 8.0e-13,
+                q_init: 0.0,
+                v_init: 0.0,
+            }],
+            drives: Vec::new(),
+            stewart_binding: None,
+        };
+
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        // Equilibrate then sample variance over 40,000 steps.
+        sim.step_n(4_000).expect("equilibrate");
+        let mut q2_sum = 0.0;
+        let samples = 40_000usize;
+        for _ in 0..samples {
+            sim.step_n(1).expect("sample");
+            let q = sim.joint_position(0).expect("q");
+            q2_sum += q * q;
+        }
+        let rms_pm = (q2_sum / (samples as f64)).sqrt() * 1.0e12;
+        let expected_pm = (BOLTZMANN_J_PER_K * 300.0 / k_npm).sqrt() * 1.0e12;
+        let rel_err = (rms_pm - expected_pm).abs() / expected_pm;
+        assert!(
+            rel_err < 0.12,
+            "BAOAB thermal jitter {rms_pm:.2} pm drifted from analytical equipartition {expected_pm:.2} pm (rel_err={rel_err:.3})"
+        );
+        assert!(
+            sim.telemetry().first_law_residual < 1.0e-3,
+            "expected thermal flexure First-Law residual < 1e-3, got {:.3e}",
+            sim.telemetry().first_law_residual
+        );
+    }
+
+    #[test]
+    fn hard_stop_and_helical_screw_transforms_are_physically_exact() {
+        let mut asm = Assembly::new("Helical Screw Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Lead Screw".to_string(),
+            material_summary: "Cubic diamond".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        for i in 0..24 {
+            let th = TAU * (i as f64) / 24.0;
+            asm.atoms.push(Atom::new(
+                [5.0 * th.cos(), 5.0 * th.sin(), 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                i + 1,
+            ));
+        }
+
+        let spec = MachineSpec {
+            name: "Screw + HardStop".to_string(),
+            temperature_k: 0.0,
+            dt_fs: 2.0,
+            seed: 7,
+            joints: vec![
+                MachineJointSpec::HelicalScrew {
+                    name: "Diamond Screw".to_string(),
+                    part_id: 0,
+                    parent_joint: None,
+                    axis_origin_a: [0.0, 0.0, 0.0],
+                    axis_dir: [0.0, 0.0, 1.0],
+                    pitch_a_per_rev: 6.0,
+                    pmf_amplitude_mev: 0.0,
+                    pmf_harmonics: 6,
+                    drag_coeff_nms_rad: 0.0,
+                    q_init_rad: 0.0,
+                    v_init_rad_s: 8.0e10,
+                },
+                MachineJointSpec::HardStop {
+                    name: "Upper Travel Stop".to_string(),
+                    target_joint: 0,
+                    min_q: -0.5,
+                    max_q: 0.5,
+                    wall_stiffness_si: 5.0e-17,
+                    cubic_wall_si: 1.0e-16,
+                },
+            ],
+            drives: Vec::new(),
+            stewart_binding: None,
+        };
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        sim.step_n(4_000).expect("bounce");
+        let q = sim.joint_position(0).expect("q");
+        assert!(
+            q.abs() < 0.75,
+            "HardStop failed to contain travel: q={q:.3} rad"
+        );
+        let tfs = sim.compute_part_rigid_transforms();
+        let expected_z = (q / TAU) * 6.0;
+        assert!(
+            (tfs[0].translation.z - expected_z).abs() < 1.0e-9,
+            "Helical axial translation mismatch"
+        );
+        assert!(
+            sim.telemetry().first_law_residual < 5.0e-4,
+            "HardStop bounce broke energy conservation: {:.3e}",
+            sim.telemetry().first_law_residual
+        );
+    }
+}

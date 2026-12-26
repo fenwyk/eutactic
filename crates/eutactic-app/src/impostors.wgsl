@@ -19,24 +19,27 @@ struct Uniforms {
 }
 
 struct GpuAtom {
-    // xyz = world position (Å), w = display radius (Å)
+    // xyz = rest position (Å), w = display radius (Å)
     pos_radius: vec4<f32>,
     // xyz = base RGB color for active lens, w = baked cavity ambient occlusion [0.24..1.0]
     color_ao: vec4<f32>,
     // x = highlight state (0=normal, 1=selected, 2=drc_error, 3=drc_warn),
-    // y = cut_exempt (0/1), z = bulk_interior (1 = hermetically enclosed in Space-Filling mode)
+    // y = cut_exempt (0/1), z = bulk_interior (1 = hermetically enclosed in Space-Filling mode),
+    // w = part_id index into `part_transforms`
     flags: vec4<u32>,
 }
 
 struct GpuBond {
-    a_pos: vec4<f32>, // xyz = start, w = radius
-    b_pos: vec4<f32>, // xyz = end, w = dim factor * AO
-    color: vec4<f32>, // rgb = tint, a = cut_exempt (1.0 if exempt from housing-only cutaway)
+    a_pos: vec4<f32>,    // xyz = start, w = radius
+    b_pos: vec4<f32>,    // xyz = end, w = dim factor * AO
+    color: vec4<f32>,    // rgb = tint, a = cut_exempt (1.0 if exempt from housing-only cutaway)
+    part_ids: vec4<u32>, // x = part_a, y = part_b (0xFFFFFFFFu = world-space overlay), z/w = 0
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> atoms: array<GpuAtom>;
 @group(0) @binding(2) var<storage, read> bonds: array<GpuBond>;
+@group(0) @binding(3) var<storage, read> part_transforms: array<mat4x4<f32>>;
 
 struct AtomVsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -63,7 +66,8 @@ fn vs_atom(
     );
     let corner = corners[vid];
     let atom = atoms[iid];
-    let world_pos = atom.pos_radius.xyz;
+    let part_m = part_transforms[atom.flags.w];
+    let world_pos = (part_m * vec4<f32>(atom.pos_radius.xyz, 1.0)).xyz;
     let r = atom.pos_radius.w;
     let exempt = (u.params.z > 0.5) && (atom.flags.y != 0u);
     let is_space_fill = u.params.x < 0.5;
@@ -223,8 +227,18 @@ fn vs_bond(
     );
     let q = quad[vid];
     let b = bonds[iid];
-    let pa = b.a_pos.xyz;
-    let pb = b.b_pos.xyz;
+    let pa_raw = b.a_pos.xyz;
+    let pb_raw = b.b_pos.xyz;
+    let pa = select(
+        (part_transforms[b.part_ids.x] * vec4<f32>(pa_raw, 1.0)).xyz,
+        pa_raw,
+        b.part_ids.x == 0xFFFFFFFFu,
+    );
+    let pb = select(
+        (part_transforms[b.part_ids.y] * vec4<f32>(pb_raw, 1.0)).xyz,
+        pb_raw,
+        b.part_ids.y == 0xFFFFFFFFu,
+    );
     let mid = (pa + pb) * 0.5;
     let radius = b.a_pos.w;
     let exempt = (u.params.z > 0.5) && (b.color.w > 0.5);

@@ -1,6 +1,7 @@
 //! Code-first parametric nanomechanical assembly builders and standard parts for `eutactic`.
 
 pub mod heteroatomic;
+pub mod machine_presets;
 pub mod presets;
 pub mod reactive_subbox;
 pub mod recipe;
@@ -9,9 +10,13 @@ pub mod standard_parts;
 pub mod stewart_platform;
 
 pub use heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
+pub use machine_presets::{
+    PlanetaryReducerParams, StewartWorkstationParams, build_planetary_reducer,
+    build_stewart_workstation, planetary_reducer_machine_spec, stewart_workstation_machine_spec,
+};
 pub use presets::{
     BuildOutput, ConcaveChannelParams, Diamond100SeedParams, PresetKind, PresetParams,
-    SleeveBearingParams, TelescopingStrutParams, build_preset,
+    SleeveBearingParams, TelescopingStrutParams, build_preset, default_machine_spec_for_preset,
 };
 pub use reactive_subbox::{
     ReactiveArmScale, ReactiveScenario, ReactiveSubboxBuild, ReactiveSubboxParams,
@@ -19,9 +24,10 @@ pub use reactive_subbox::{
 };
 pub use recipe::{
     AssemblyRecipe, RECIPE_SCHEMA_VERSION, RecipeConcavePolicy, RecipeError, RecipeFormat,
-    RecipeGeometry, RecipeMate, RecipeMotif, RecipeMotifSite, RecipeParam, RecipePart,
-    RecipePassivantKind, RecipePassivation, RecipePassivationRegion, RecipeRepeat,
-    RecipeSubstitution, RecipeTemplate, RecipeVolume, build_recipe,
+    RecipeGeometry, RecipeMachine, RecipeMachineDrive, RecipeMachineJoint, RecipeMate, RecipeMotif,
+    RecipeMotifSite, RecipeParam, RecipePart, RecipePassivantKind, RecipePassivation,
+    RecipePassivationRegion, RecipeRepeat, RecipeSubstitution, RecipeTemplate, RecipeVolume,
+    build_recipe, compile_recipe_machine,
 };
 pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_locals, eval_vec3};
 pub use standard_parts::{

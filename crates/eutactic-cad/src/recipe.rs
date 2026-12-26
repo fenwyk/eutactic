@@ -95,6 +95,9 @@ pub struct AssemblyRecipe {
     /// Optional kinematic degree-of-freedom mates referencing parts by `id`.
     #[serde(default)]
     pub mates: Vec<RecipeMate>,
+    /// Optional M11 multibody machine dynamics specification (`[machine]`, `[[machine.joints]]`, `[[machine.drives]]`).
+    #[serde(default)]
+    pub machine: Option<RecipeMachine>,
     /// Optional base directory used to resolve relative `kind = "import"` structure paths.
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
@@ -652,6 +655,218 @@ pub enum RecipeMate {
         /// Optional coupling transmission ratio (`follower = driver * ratio`, default `1.0`).
         #[serde(default)]
         ratio: Option<ScalarExpr>,
+    },
+}
+
+/// Optional M11 declarative multibody machine dynamics section (`[machine]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeMachine {
+    /// Langevin thermal bath temperature in Kelvin (default `300.0`; `0.0` = NVE).
+    #[serde(default = "default_machine_temp_k")]
+    pub temperature_k: f64,
+    /// Integration timestep `Δt` in femtoseconds (default `20.0`).
+    #[serde(default = "default_machine_dt_fs")]
+    pub dt_fs: f64,
+    /// Declarative joints and coupling constraints referencing part/joint string `id` slugs.
+    #[serde(default)]
+    pub joints: Vec<RecipeMachineJoint>,
+    /// Declarative external mechanical drives targeting joints by string `id` or `name`.
+    #[serde(default)]
+    pub drives: Vec<RecipeMachineDrive>,
+}
+
+const fn default_machine_temp_k() -> f64 {
+    300.0
+}
+
+const fn default_machine_dt_fs() -> f64 {
+    20.0
+}
+
+/// Declarative joint or coupling constraint inside `[[machine.joints]]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecipeMachineJoint {
+    /// Rotational nanobearing joint.
+    RevoluteBearing {
+        /// Unique slug identifier referenced by `GearMesh`, `HardStop`, `parent`, or `[[machine.drives]]`.
+        id: String,
+        /// Plain-language display name.
+        name: String,
+        /// Target part `id` slug from `[[parts]]`.
+        part: String,
+        /// Optional parent joint `id` slug.
+        #[serde(default)]
+        parent: Option<String>,
+        /// Rotation axis origin (`Å`).
+        axis_origin: Vec3Expr,
+        /// Rotation axis direction.
+        axis_dir: Vec3Expr,
+        /// Peak-to-peak rotational PMF barrier (`meV`, default `12.0`).
+        #[serde(default)]
+        pmf_amplitude_mev: Option<ScalarExpr>,
+        /// Harmonics per revolution (default `6`).
+        #[serde(default)]
+        pmf_harmonics: Option<u32>,
+        /// Transverse radial bearing stiffness (`N/m`, default `250.0`).
+        #[serde(default)]
+        radial_stiffness_npm: Option<ScalarExpr>,
+        /// Viscous rotational phonon drag (`N·m·s/rad`, default `1.5e-30`).
+        #[serde(default)]
+        drag_coeff_nms_rad: Option<ScalarExpr>,
+    },
+    /// Linear sliding sleeve joint.
+    PrismaticSlide {
+        /// Unique slug identifier.
+        id: String,
+        /// Plain-language display name.
+        name: String,
+        /// Target part `id` slug.
+        part: String,
+        /// Optional parent joint `id` slug.
+        #[serde(default)]
+        parent: Option<String>,
+        /// Unit sliding axis direction.
+        axis_dir: Vec3Expr,
+        /// Peak-to-peak linear PMF barrier (`meV`, default `14.0`).
+        #[serde(default)]
+        pmf_amplitude_mev: Option<ScalarExpr>,
+        /// Spatial corrugation period (`Å`, default `2.46`).
+        #[serde(default)]
+        pmf_period_a: Option<ScalarExpr>,
+        /// Transverse lateral stiffness (`N/m`, default `280.0`).
+        #[serde(default)]
+        lateral_stiffness_npm: Option<ScalarExpr>,
+        /// Viscous linear phonon drag (`N·s/m`, default `1.5e-13`).
+        #[serde(default)]
+        drag_coeff_ns_m: Option<ScalarExpr>,
+    },
+    /// Helical screw joint.
+    HelicalScrew {
+        /// Unique slug identifier.
+        id: String,
+        /// Plain-language display name.
+        name: String,
+        /// Target part `id` slug.
+        part: String,
+        /// Optional parent joint `id` slug.
+        #[serde(default)]
+        parent: Option<String>,
+        /// Screw axis origin (`Å`).
+        axis_origin: Vec3Expr,
+        /// Screw axis direction.
+        axis_dir: Vec3Expr,
+        /// Axial advance per revolution (`Å`).
+        pitch_a_per_rev: ScalarExpr,
+        /// Peak-to-peak PMF barrier (`meV`).
+        #[serde(default)]
+        pmf_amplitude_mev: Option<ScalarExpr>,
+        /// Harmonics per revolution.
+        #[serde(default)]
+        pmf_harmonics: Option<u32>,
+        /// Viscous drag (`N·m·s/rad`).
+        #[serde(default)]
+        drag_coeff_nms_rad: Option<ScalarExpr>,
+    },
+    /// Elastic gear-tooth coupling between rotational joints (simple or planetary epicyclic).
+    GearMesh {
+        /// Plain-language mesh name.
+        name: String,
+        /// Driving joint `id` slug (`None` = fixed stationary outer ring gear).
+        #[serde(default)]
+        driving: Option<String>,
+        /// Driven joint `id` slug.
+        driven: String,
+        /// Optional planetary carrier joint `id` slug.
+        #[serde(default)]
+        carrier: Option<String>,
+        /// Ideal kinematic gear ratio (`Z_driving / Z_driven`).
+        ratio: ScalarExpr,
+        /// Torsional tooth mesh stiffness (`N·m/rad`, default `3.0e-17`).
+        #[serde(default)]
+        tooth_stiffness_nm_rad: Option<ScalarExpr>,
+        /// Backlash deadband in radians (default `0.0`).
+        #[serde(default)]
+        backlash_rad: Option<ScalarExpr>,
+        /// Relative mesh damping (`N·m·s/rad`, default `4.0e-31`).
+        #[serde(default)]
+        mesh_damping_nms_rad: Option<ScalarExpr>,
+    },
+    /// Compliant flexure joint (`U = 0.5 k2 q² + 0.25 k4 q⁴`).
+    CompliantFlexure {
+        /// Unique slug identifier.
+        id: String,
+        /// Plain-language flexure name.
+        name: String,
+        /// Target part `id` slug.
+        part: String,
+        /// Flexure axis origin (`Å`).
+        axis_origin: Vec3Expr,
+        /// Flexure axis direction.
+        axis_dir: Vec3Expr,
+        /// `true` for angular flexure (`rad`), `false` for linear flexure (`m`).
+        #[serde(default)]
+        is_rotational: bool,
+        /// Harmonic stiffness (`N·m/rad` or `N/m`).
+        stiffness_si: ScalarExpr,
+        /// Quartic stiffening coefficient (`N·m/rad³` or `N/m³`, default `0.0`).
+        #[serde(default)]
+        cubic_stiffness_si: Option<ScalarExpr>,
+        /// Viscous drag (`N·m·s/rad` or `N·s/m`, default `1.0e-13`).
+        #[serde(default)]
+        drag_coeff_si: Option<ScalarExpr>,
+    },
+    /// Conservative steric hard-stop constraint on a primary joint.
+    HardStop {
+        /// Plain-language stop name.
+        name: String,
+        /// Target primary joint `id` slug.
+        target: String,
+        /// Lower bound (`rad` or `m`).
+        min_q: ScalarExpr,
+        /// Upper bound (`rad` or `m`).
+        max_q: ScalarExpr,
+        /// Quadratic wall stiffness (`N·m/rad` or `N/m`).
+        wall_stiffness_si: ScalarExpr,
+    },
+}
+
+/// Declarative external drive inside `[[machine.drives]]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecipeMachineDrive {
+    /// Constant applied torque (`N·m`) or force (`N`).
+    ConstantTorque {
+        /// Plain-language drive name.
+        name: String,
+        /// Target joint `id` slug.
+        target: String,
+        /// Torque (`N·m`) or force (`N`).
+        effort_si: ScalarExpr,
+    },
+    /// Proportional velocity servo.
+    VelocityServo {
+        /// Plain-language drive name.
+        name: String,
+        /// Target joint `id` slug.
+        target: String,
+        /// Target velocity (`rad/s` or `m/s`).
+        target_vel_si: ScalarExpr,
+        /// Proportional gain (`N·m·s/rad` or `N·s/m`).
+        kp_si: ScalarExpr,
+        /// Effort clamp (`N·m` or `N`).
+        max_effort_si: ScalarExpr,
+    },
+    /// Harmonic sinusoidal drive.
+    HarmonicOscillator {
+        /// Plain-language drive name.
+        name: String,
+        /// Target joint `id` slug.
+        target: String,
+        /// Effort amplitude (`N·m` or `N`).
+        amplitude_si: ScalarExpr,
+        /// Frequency (`Hz`).
+        frequency_hz: ScalarExpr,
     },
 }
 
@@ -1439,6 +1654,310 @@ pub fn build_recipe(
         drc,
         passivation: combined_stats,
     })
+}
+
+/// Compiles an [`AssemblyRecipe`]'s optional `[machine]` section into a validated
+/// [`eutactic_phys::MachineSpec`] ready for [`eutactic_phys::MultibodySimulation`].
+pub fn compile_recipe_machine(
+    recipe: &AssemblyRecipe,
+) -> Result<Option<eutactic_phys::MachineSpec>, RecipeError> {
+    let Some(ref m) = recipe.machine else {
+        return Ok(None);
+    };
+    let params = recipe.resolved_env()?;
+    let mut part_lookup: HashMap<&str, u16> = HashMap::new();
+    for (idx, p) in recipe.parts.iter().enumerate() {
+        let pid = u16::try_from(idx).map_err(|_| {
+            RecipeError::Validation("Recipe exceeded maximum 65,535 parts.".to_string())
+        })?;
+        part_lookup.insert(p.id.as_str(), pid);
+    }
+
+    // First pass: collect primary joint slug -> index mapping.
+    let mut joint_lookup: HashMap<&str, usize> = HashMap::new();
+    for (j_idx, j) in m.joints.iter().enumerate() {
+        let id_opt = match j {
+            RecipeMachineJoint::RevoluteBearing { id, .. }
+            | RecipeMachineJoint::PrismaticSlide { id, .. }
+            | RecipeMachineJoint::HelicalScrew { id, .. }
+            | RecipeMachineJoint::CompliantFlexure { id, .. } => Some(id.as_str()),
+            RecipeMachineJoint::GearMesh { .. } | RecipeMachineJoint::HardStop { .. } => None,
+        };
+        if let Some(slug) = id_opt
+            && joint_lookup.insert(slug, j_idx).is_some()
+        {
+            return Err(RecipeError::Validation(format!(
+                "Duplicate machine joint id '{slug}'."
+            )));
+        }
+    }
+
+    let lookup_part = |slug: &str| -> Result<u16, RecipeError> {
+        part_lookup.get(slug).copied().ok_or_else(|| {
+            RecipeError::Validation(format!(
+                "Machine joint references unknown part id '{slug}'."
+            ))
+        })
+    };
+    let lookup_joint = |slug: &str| -> Result<usize, RecipeError> {
+        joint_lookup.get(slug).copied().ok_or_else(|| {
+            RecipeError::Validation(format!(
+                "Machine constraint/drive references unknown joint id '{slug}'."
+            ))
+        })
+    };
+
+    let mut compiled_joints = Vec::with_capacity(m.joints.len());
+    for j in &m.joints {
+        let cj = match j {
+            RecipeMachineJoint::RevoluteBearing {
+                name,
+                part,
+                parent,
+                axis_origin,
+                axis_dir,
+                pmf_amplitude_mev,
+                pmf_harmonics,
+                radial_stiffness_npm,
+                drag_coeff_nms_rad,
+                ..
+            } => eutactic_phys::MachineJointSpec::RevoluteBearing {
+                name: name.clone(),
+                part_id: lookup_part(part)?,
+                parent_joint: match parent {
+                    Some(p) => Some(lookup_joint(p)?),
+                    None => None,
+                },
+                axis_origin_a: eval_vec3(axis_origin, &params)?.to_array(),
+                axis_dir: eval_vec3(axis_dir, &params)?
+                    .normalize_or(DVec3::Z)
+                    .to_array(),
+                pmf_amplitude_mev: match pmf_amplitude_mev {
+                    Some(e) => e.eval(&params)?,
+                    None => 12.0,
+                },
+                pmf_harmonics: pmf_harmonics.unwrap_or(6),
+                radial_stiffness_npm: match radial_stiffness_npm {
+                    Some(e) => e.eval(&params)?,
+                    None => 250.0,
+                },
+                drag_coeff_nms_rad: match drag_coeff_nms_rad {
+                    Some(e) => e.eval(&params)?,
+                    None => 1.5e-30,
+                },
+                q_init_rad: 0.0,
+                v_init_rad_s: 0.0,
+            },
+            RecipeMachineJoint::PrismaticSlide {
+                name,
+                part,
+                parent,
+                axis_dir,
+                pmf_amplitude_mev,
+                pmf_period_a,
+                lateral_stiffness_npm,
+                drag_coeff_ns_m,
+                ..
+            } => eutactic_phys::MachineJointSpec::PrismaticSlide {
+                name: name.clone(),
+                part_id: lookup_part(part)?,
+                parent_joint: match parent {
+                    Some(p) => Some(lookup_joint(p)?),
+                    None => None,
+                },
+                axis_dir: eval_vec3(axis_dir, &params)?
+                    .normalize_or(DVec3::Z)
+                    .to_array(),
+                pmf_amplitude_mev: match pmf_amplitude_mev {
+                    Some(e) => e.eval(&params)?,
+                    None => 14.0,
+                },
+                pmf_period_a: match pmf_period_a {
+                    Some(e) => e.eval(&params)?,
+                    None => 2.46,
+                },
+                lateral_stiffness_npm: match lateral_stiffness_npm {
+                    Some(e) => e.eval(&params)?,
+                    None => 280.0,
+                },
+                drag_coeff_ns_m: match drag_coeff_ns_m {
+                    Some(e) => e.eval(&params)?,
+                    None => 1.5e-13,
+                },
+                q_init_m: 0.0,
+                v_init_m_s: 0.0,
+                min_m: None,
+                max_m: None,
+            },
+            RecipeMachineJoint::HelicalScrew {
+                name,
+                part,
+                parent,
+                axis_origin,
+                axis_dir,
+                pitch_a_per_rev,
+                pmf_amplitude_mev,
+                pmf_harmonics,
+                drag_coeff_nms_rad,
+                ..
+            } => eutactic_phys::MachineJointSpec::HelicalScrew {
+                name: name.clone(),
+                part_id: lookup_part(part)?,
+                parent_joint: match parent {
+                    Some(p) => Some(lookup_joint(p)?),
+                    None => None,
+                },
+                axis_origin_a: eval_vec3(axis_origin, &params)?.to_array(),
+                axis_dir: eval_vec3(axis_dir, &params)?
+                    .normalize_or(DVec3::Z)
+                    .to_array(),
+                pitch_a_per_rev: pitch_a_per_rev.eval(&params)?,
+                pmf_amplitude_mev: match pmf_amplitude_mev {
+                    Some(e) => e.eval(&params)?,
+                    None => 18.0,
+                },
+                pmf_harmonics: pmf_harmonics.unwrap_or(6),
+                drag_coeff_nms_rad: match drag_coeff_nms_rad {
+                    Some(e) => e.eval(&params)?,
+                    None => 2.0e-30,
+                },
+                q_init_rad: 0.0,
+                v_init_rad_s: 0.0,
+            },
+            RecipeMachineJoint::GearMesh {
+                name,
+                driving,
+                driven,
+                carrier,
+                ratio,
+                tooth_stiffness_nm_rad,
+                backlash_rad,
+                mesh_damping_nms_rad,
+            } => eutactic_phys::MachineJointSpec::GearMesh {
+                name: name.clone(),
+                driving_joint: match driving {
+                    Some(d) => Some(lookup_joint(d)?),
+                    None => None,
+                },
+                driven_joint: lookup_joint(driven)?,
+                carrier_joint: match carrier {
+                    Some(c) => Some(lookup_joint(c)?),
+                    None => None,
+                },
+                ratio: ratio.eval(&params)?,
+                phase_offset_rad: 0.0,
+                tooth_stiffness_nm_rad: match tooth_stiffness_nm_rad {
+                    Some(e) => e.eval(&params)?,
+                    None => 3.0e-17,
+                },
+                backlash_rad: match backlash_rad {
+                    Some(e) => e.eval(&params)?,
+                    None => 0.0,
+                },
+                mesh_damping_nms_rad: match mesh_damping_nms_rad {
+                    Some(e) => e.eval(&params)?,
+                    None => 4.0e-31,
+                },
+            },
+            RecipeMachineJoint::CompliantFlexure {
+                name,
+                part,
+                axis_origin,
+                axis_dir,
+                is_rotational,
+                stiffness_si,
+                cubic_stiffness_si,
+                drag_coeff_si,
+                ..
+            } => eutactic_phys::MachineJointSpec::CompliantFlexure {
+                name: name.clone(),
+                part_id: lookup_part(part)?,
+                parent_joint: None,
+                axis_origin_a: eval_vec3(axis_origin, &params)?.to_array(),
+                axis_dir: eval_vec3(axis_dir, &params)?
+                    .normalize_or(DVec3::Z)
+                    .to_array(),
+                is_rotational: *is_rotational,
+                stiffness_si: stiffness_si.eval(&params)?,
+                cubic_stiffness_si: match cubic_stiffness_si {
+                    Some(e) => e.eval(&params)?,
+                    None => 0.0,
+                },
+                drag_coeff_si: match drag_coeff_si {
+                    Some(e) => e.eval(&params)?,
+                    None => 1.0e-13,
+                },
+                q_init: 0.0,
+                v_init: 0.0,
+            },
+            RecipeMachineJoint::HardStop {
+                name,
+                target,
+                min_q,
+                max_q,
+                wall_stiffness_si,
+            } => eutactic_phys::MachineJointSpec::HardStop {
+                name: name.clone(),
+                target_joint: lookup_joint(target)?,
+                min_q: min_q.eval(&params)?,
+                max_q: max_q.eval(&params)?,
+                wall_stiffness_si: wall_stiffness_si.eval(&params)?,
+                cubic_wall_si: 0.0,
+            },
+        };
+        compiled_joints.push(cj);
+    }
+
+    let mut compiled_drives = Vec::with_capacity(m.drives.len());
+    for d in &m.drives {
+        let cd = match d {
+            RecipeMachineDrive::ConstantTorque {
+                name,
+                target,
+                effort_si,
+            } => eutactic_phys::MachineDriveSpec::ConstantTorque {
+                name: name.clone(),
+                target_joint: lookup_joint(target)?,
+                effort_si: effort_si.eval(&params)?,
+            },
+            RecipeMachineDrive::VelocityServo {
+                name,
+                target,
+                target_vel_si,
+                kp_si,
+                max_effort_si,
+            } => eutactic_phys::MachineDriveSpec::VelocityServo {
+                name: name.clone(),
+                target_joint: lookup_joint(target)?,
+                target_vel_si: target_vel_si.eval(&params)?,
+                kp_si: kp_si.eval(&params)?,
+                max_effort_si: max_effort_si.eval(&params)?,
+            },
+            RecipeMachineDrive::HarmonicOscillator {
+                name,
+                target,
+                amplitude_si,
+                frequency_hz,
+            } => eutactic_phys::MachineDriveSpec::HarmonicOscillator {
+                name: name.clone(),
+                target_joint: lookup_joint(target)?,
+                amplitude_si: amplitude_si.eval(&params)?,
+                frequency_hz: frequency_hz.eval(&params)?,
+                phase_rad: 0.0,
+            },
+        };
+        compiled_drives.push(cd);
+    }
+
+    Ok(Some(eutactic_phys::MachineSpec {
+        name: recipe.name.clone(),
+        temperature_k: m.temperature_k,
+        dt_fs: m.dt_fs,
+        seed: 0xE07A_C71C_0011_0001,
+        joints: compiled_joints,
+        drives: compiled_drives,
+        stewart_binding: None,
+    }))
 }
 
 fn build_motif(
@@ -2231,5 +2750,28 @@ ratio = -0.5
         out.assembly.set_mate_scalar(0, 60.0);
         let follower_val = out.assembly.mates[1].scalar_range().expect("follower").0;
         assert!((follower_val + 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn declarative_machine_recipe_compiles_and_simulates_cleanly() {
+        let toml = include_str!("../../../examples/recipes/planetary_gearbox.eutactic.toml");
+        let recipe = AssemblyRecipe::parse_str(toml, Some(RecipeFormat::Toml)).expect("parse");
+        let out = build_recipe(&recipe, &BuildBudget::default()).expect("build");
+        assert_eq!(out.drc.error_count, 0);
+        let spec = compile_recipe_machine(&recipe)
+            .expect("compile machine")
+            .expect("has machine section");
+        let mut sim = eutactic_phys::MultibodySimulation::new(&out.assembly, spec).expect("sim");
+        sim.step_n(1_000).expect("step");
+        let tel = sim.telemetry();
+        assert!(
+            tel.first_law_residual < 1.0e-3,
+            "expected First-Law residual < 1e-3, got {:.3e}",
+            tel.first_law_residual
+        );
+        let q_drv = sim.joint_position(0).expect("driver");
+        let q_fol = sim.joint_position(1).expect("follower");
+        assert!(q_drv > 0.2);
+        assert!((q_fol / q_drv + 1.0).abs() < 0.05);
     }
 }

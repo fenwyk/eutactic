@@ -205,6 +205,18 @@ pub struct WorkbenchState {
     pub mechanosynth_report: Option<MechanosynthStrokeReport>,
     /// Chronological log of committed M10 mechanosynthetic strokes.
     pub mechanosynth_history: Vec<String>,
+    /// Active M11 live coupled BAOAB multibody machine simulator (zero-CPU-rewrite GPU `Mat4` fast path).
+    pub machine_sim: Option<eutactic_phys::MultibodySimulation>,
+    /// Whether live M11 multibody dynamics are actively stepping each render frame.
+    pub machine_playing: bool,
+    /// Number of BAOAB substeps integrated per display frame during live M11 playback.
+    pub machine_substeps_per_frame: usize,
+    /// Latest M11 thermodynamic, First-Law, and per-joint telemetry snapshot.
+    pub machine_telemetry: Option<eutactic_phys::MultibodyTelemetry>,
+    /// Latest per-part `Mat4` GPU transforms emitted by `machine_sim`.
+    pub machine_part_transforms: Vec<[[f32; 4]; 4]>,
+    /// Lightweight GPU-only dirty flag for pushing `machine_part_transforms` without rewriting `atom_buf`.
+    pub machine_transforms_dirty: bool,
     /// Selected M5b reactive scenario (`None` = carve from active assembly).
     pub reactive_scenario: Option<ReactiveScenario>,
     /// Selected M4 arm stiffness scale for M5b boundary spring calibration.
@@ -401,6 +413,12 @@ impl WorkbenchState {
             mechanosynth_preview_parent: None,
             mechanosynth_report: None,
             mechanosynth_history: Vec::new(),
+            machine_sim: None,
+            machine_playing: false,
+            machine_substeps_per_frame: 40,
+            machine_telemetry: None,
+            machine_part_transforms: Vec::new(),
+            machine_transforms_dirty: false,
             reactive_scenario: Some(ReactiveScenario::C2Deposition),
             reactive_arm_scale: ReactiveArmScale::Interactive12nm,
             reactive_backend: ReactiveBackendKind::LammpsAirebo,
@@ -1480,6 +1498,11 @@ impl WorkbenchState {
                     self.build_error = None;
                     self.mechanosynth_preview_parent = None;
                     self.mechanosynth_report = None;
+                    self.machine_playing = false;
+                    self.machine_sim = None;
+                    self.machine_telemetry = None;
+                    self.machine_part_transforms.clear();
+                    self.machine_transforms_dirty = false;
                     self.view.selected_atom = None;
                     self.caliper_atoms.clear();
                     self.view.caliper_atoms = [None; 4];
@@ -1788,6 +1811,23 @@ impl WorkbenchState {
                 }
             }
         }
+        if self.machine_playing {
+            if self.machine_sim.is_none() {
+                self.init_machine_sim();
+            }
+            let substeps = self.machine_substeps_per_frame.clamp(1, 200);
+            if let Some(ref mut sim) = self.machine_sim {
+                if let Err(err) = sim.step_n(substeps) {
+                    self.machine_playing = false;
+                    self.pending_toast = Some((true, err.to_string()));
+                    state_changed = true;
+                } else {
+                    self.machine_part_transforms = sim.compute_part_transforms_f32();
+                    self.machine_telemetry = Some(sim.telemetry());
+                    self.machine_transforms_dirty = true;
+                }
+            }
+        }
         if self.traj_playing
             && let Some(ref traj) = self.trajectory
             && traj.frames.len() > 1
@@ -1845,6 +1885,13 @@ impl WorkbenchState {
                 );
                 self.gpu_dirty = false;
                 self.pending_refit = false;
+                if !self.machine_part_transforms.is_empty() {
+                    self.machine_transforms_dirty = true;
+                }
+            }
+            if self.machine_transforms_dirty && !self.machine_part_transforms.is_empty() {
+                r.update_part_transforms(&self.machine_part_transforms);
+                self.machine_transforms_dirty = false;
             }
             r.render_if_dirty(self.view)
         } else {
@@ -1852,6 +1899,90 @@ impl WorkbenchState {
         };
 
         (cmd, state_changed)
+    }
+
+    /// Initializes (or re-initializes) the M11 coupled BAOAB multibody simulator for the active
+    /// assembly, using `[machine]` from the active recipe if present or the calibrated preset spec.
+    pub fn init_machine_sim(&mut self) {
+        let spec = if let Some(ref recipe) = self.active_recipe {
+            match eutactic_cad::compile_recipe_machine(recipe) {
+                Ok(Some(s)) => s,
+                Ok(None) => eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly),
+                Err(err) => {
+                    self.pending_toast = Some((true, err.to_string()));
+                    eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly)
+                }
+            }
+        } else {
+            eutactic_cad::default_machine_spec_for_preset(&self.params, &self.assembly)
+        };
+        match eutactic_phys::MultibodySimulation::new(&self.assembly, spec) {
+            Ok(sim) => {
+                self.machine_part_transforms = sim.compute_part_transforms_f32();
+                self.machine_telemetry = Some(sim.telemetry());
+                self.machine_sim = Some(sim);
+                self.machine_transforms_dirty = true;
+            }
+            Err(err) => {
+                self.machine_playing = false;
+                self.pending_toast = Some((true, err.to_string()));
+            }
+        }
+    }
+
+    /// Advances the active M11 multibody machine simulation by `n_steps` and pushes GPU transforms.
+    pub fn step_machine_sim(&mut self, n_steps: usize) {
+        if self.machine_sim.is_none() {
+            self.init_machine_sim();
+        }
+        if let Some(ref mut sim) = self.machine_sim {
+            match sim.step_n(n_steps) {
+                Ok(()) => {
+                    self.machine_part_transforms = sim.compute_part_transforms_f32();
+                    self.machine_telemetry = Some(sim.telemetry());
+                    self.machine_transforms_dirty = true;
+                }
+                Err(err) => {
+                    self.machine_playing = false;
+                    self.pending_toast = Some((true, err.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Resets the active M11 multibody machine simulation back to `t = 0` rest transforms.
+    pub fn reset_machine_sim(&mut self) {
+        self.machine_playing = false;
+        if let Some(ref mut sim) = self.machine_sim {
+            sim.reset();
+            self.machine_part_transforms = sim.compute_part_transforms_f32();
+            self.machine_telemetry = Some(sim.telemetry());
+            self.machine_transforms_dirty = true;
+        } else {
+            self.init_machine_sim();
+        }
+    }
+
+    /// Updates bath temperature (`K`) on the active M11 multibody simulator (`0 K` = pure NVE).
+    pub fn set_machine_temperature(&mut self, temp_k: f64) {
+        if self.machine_sim.is_none() {
+            self.init_machine_sim();
+        }
+        if let Some(ref mut sim) = self.machine_sim {
+            sim.set_temperature_k(temp_k);
+            self.machine_telemetry = Some(sim.telemetry());
+        }
+    }
+
+    /// Updates the global external drive torque / speed multiplier on the M11 simulator.
+    pub fn set_machine_drive_scale(&mut self, scale: f64) {
+        if self.machine_sim.is_none() {
+            self.init_machine_sim();
+        }
+        if let Some(ref mut sim) = self.machine_sim {
+            sim.drive_scale = scale;
+            self.machine_telemetry = Some(sim.telemetry());
+        }
     }
 }
 
@@ -1924,6 +2055,10 @@ pub struct WorkbenchUi {
     pub mechanosynth_stiffness_select: SelectState,
     /// Build / Place (M10) reactive backend selector (`0` = LAMMPS REBO-2, `1` = MLIP HTTP).
     pub mechanosynth_backend_select: SelectState,
+    /// Machine Sim (M11) thermal bath selector (`0` = 300 K BAOAB, `1` = 0 K NVE).
+    pub machine_temp_select: SelectState,
+    /// Machine Sim (M11) drive effort multiplier selector (`0` = 0× Coast, `1` = 0.5×, `2` = 1.0× Nominal, `3` = 2.0× High).
+    pub machine_drive_select: SelectState,
     /// Trajectory drawer toggle for dynamic per-frame covalent bond inference.
     pub dynamic_bonds_toggle: Signal<bool>,
     /// Localhost MLIP server URL input state.
@@ -1954,6 +2089,8 @@ pub struct WorkbenchUi {
     pub reactive_scroll: ScrollController,
     /// Persistent scroll controller for the Build / Place mechanosynthesis drawer body.
     pub mechanosynth_scroll: ScrollController,
+    /// Persistent scroll controller for the Machine Sim multibody co-simulator drawer body.
+    pub machine_scroll: ScrollController,
     /// Cutaway X/Y/Z normalized sliders (`0.05..=1.0`).
     pub slice_x: Signal<f32>,
     /// Cutaway Y normalized slider (`0.05..=1.0`).
@@ -2063,6 +2200,8 @@ impl WorkbenchUi {
             mechanosynth_op_select: SelectState::new(Some(0)),
             mechanosynth_stiffness_select: SelectState::new(Some(0)),
             mechanosynth_backend_select: SelectState::new(Some(0)),
+            machine_temp_select: SelectState::new(Some(0)),
+            machine_drive_select: SelectState::new(Some(2)),
             dynamic_bonds_toggle: Signal::new(true),
             mlip_url_state: TextFieldState::new("http://127.0.0.1:8765/evaluate"),
             recipe_watch_toggle: Signal::new(true),
@@ -2078,6 +2217,7 @@ impl WorkbenchUi {
             dfm_scroll: ScrollController::new(0.0, 0.0),
             reactive_scroll: ScrollController::new(0.0, 0.0),
             mechanosynth_scroll: ScrollController::new(0.0, 0.0),
+            machine_scroll: ScrollController::new(0.0, 0.0),
             slice_x: Signal::new(1.0),
             slice_y: Signal::new(1.0),
             slice_z: Signal::new(1.0),
@@ -2358,6 +2498,18 @@ impl WorkbenchUi {
             PresetParams::Diamond100Seed(p) => {
                 self.num_outer_r.sync(p.width_angstrom as f32);
                 self.num_length.sync(p.thickness_angstrom as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::PlanetaryReducer(p) => {
+                self.num_cnt_n.sync(p.sun_teeth as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
+            PresetParams::StewartWorkstation(p) => {
+                self.num_cnt_n.sync(p.carousel_pockets as f32);
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));

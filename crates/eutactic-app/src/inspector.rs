@@ -1438,6 +1438,122 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .fill_width(),
                     );
                 }
+                PresetParams::PlanetaryReducer(p) => {
+                    let is_full = p.full_scale_100k;
+                    sections.push(param_number_row(
+                        "Sun / Planet teeth",
+                        "planetary-teeth",
+                        &ui.num_cnt_n,
+                        8.0,
+                        16.0,
+                        2.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::PlanetaryReducer(ref mut pr) = st.params {
+                                pr.sun_teeth = (v.round() as u32).clamp(8, 16);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                    sections.push(
+                        button(if is_full {
+                            "Switch to Interactive (~19k)"
+                        } else {
+                            "Full Scale (111k+ Atoms)"
+                        })
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(clone!([state, ui], move || {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::PlanetaryReducer(ref mut pr) = st.params {
+                                pr.full_scale_100k = !pr.full_scale_100k;
+                                st.request_rebuild(true);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .fill_width(),
+                    );
+                    sections.push(
+                        button("Open Machine Co-Simulator")
+                            .variant(ButtonVariant::Primary)
+                            .icon(icons::MACHINE)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if st.machine_sim.is_none() {
+                                    st.init_machine_sim();
+                                }
+                                st.machine_playing = true;
+                                drop(st);
+                                ui.drawer_tab.set(7);
+                                ui.drawer_open.set(true);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .fill_width(),
+                    );
+                }
+                PresetParams::StewartWorkstation(p) => {
+                    let is_full = p.full_scale_20nm;
+                    sections.push(param_number_row(
+                        "Carousel pockets",
+                        "workstation-pockets",
+                        &ui.num_cnt_n,
+                        4.0,
+                        8.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartWorkstation(ref mut ws) = st.params {
+                                ws.carousel_pockets = (v.round() as u32).clamp(4, 8);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                    sections.push(
+                        button(if is_full {
+                            "Switch to Interactive (~28k)"
+                        } else {
+                            "Full 20 nm Scale (177k Atoms)"
+                        })
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(clone!([state, ui], move || {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::StewartWorkstation(ref mut ws) = st.params {
+                                ws.full_scale_20nm = !ws.full_scale_20nm;
+                                st.request_rebuild(true);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .fill_width(),
+                    );
+                    sections.push(
+                        button("Open Machine Co-Simulator")
+                            .variant(ButtonVariant::Primary)
+                            .icon(icons::MACHINE)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if st.machine_sim.is_none() {
+                                    st.init_machine_sim();
+                                }
+                                st.machine_playing = true;
+                                drop(st);
+                                ui.drawer_tab.set(7);
+                                ui.drawer_open.set(true);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .fill_width(),
+                    );
+                }
                 PresetParams::Pdk0Interlock(_) => {
                     sections.push(param_number_row(
                         "Rod width (Å)",
@@ -2197,6 +2313,8 @@ fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View 
                     PresetParams::TelescopingStrut(ref mut p) => p.passivant = species,
                     PresetParams::StewartArm(ref mut p) => p.passivant = species,
                     PresetParams::Diamond100Seed(ref mut p) => p.passivant = species,
+                    PresetParams::PlanetaryReducer(ref mut p) => p.passivant = species,
+                    PresetParams::StewartWorkstation(ref mut p) => p.passivant = species,
                     PresetParams::Pdk0Interlock(ref mut p) => p.passivant = species,
                     PresetParams::Pdk1Rotary(ref mut p) => p.passivant = species,
                     PresetParams::FlexureHinge(ref mut p) => p.passivant = species,

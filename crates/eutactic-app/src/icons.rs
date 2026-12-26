@@ -196,3 +196,8 @@ pub const ATOM_PLACE: IconSource = IconSource::Svg(
 pub const RECHARGE: IconSource = IconSource::Svg(
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>"##,
 );
+
+/// Multibody nanomechanical machine co-simulator (interlocking gears) icon.
+pub const MACHINE: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="12" r="3"/><path d="M9 6v2M9 16v2M3 12h2M13 12h2M4.76 7.76l1.41 1.41M11.83 14.83l1.41 1.41M4.76 16.24l1.41-1.41M11.83 9.17l1.41-1.41"/><circle cx="17.5" cy="15.5" r="2"/><path d="M17.5 11.5v1.5M17.5 18v1.5M13.5 15.5H15M20 15.5h1.5"/></svg>"##,
+);

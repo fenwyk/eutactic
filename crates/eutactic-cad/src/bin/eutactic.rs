@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario,
-    ReactiveSubboxParams, RecipeTemplate, StewartPlatformParams, build_preset,
-    build_reactive_subbox_full, build_recipe, build_stewart_platform,
+    AssemblyRecipe, BuildOutput, PlanetaryReducerParams, PresetKind, PresetParams,
+    ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams, RecipeTemplate,
+    StewartPlatformParams, StewartWorkstationParams, build_preset, build_reactive_subbox_full,
+    build_recipe, build_stewart_platform, compile_recipe_machine, default_machine_spec_for_preset,
     generate_stewart_pick_and_place_trajectory,
 };
 use eutactic_core::{
@@ -17,16 +18,16 @@ use eutactic_core::{
 };
 use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsExportOptions,
-    LammpsPotential, LangevinConfig, MechanosynthConfig, MlipClientConfig, MlipHttpClient,
-    ReactiveBackendKind, ReactiveDriveProtocol, StericCalibrationConfig, StiffnessProbeConfig,
-    TwoScaleDeltaPotential, calibrate_steric_cell, calibrate_steric_cell_with_delta,
-    compute_mate_pmf, compute_mate_pmf_with_delta, compute_part_stiffness_6x6,
-    compute_part_stiffness_6x6_with_delta, execute_mechanosynthetic_stroke, export_extxyz,
-    export_reactive_subbox_lammps_deck, parse_trajectory_bytes_auto, relax_fire_cpu,
-    relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
-    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
-    write_lammps_deck_streaming, write_mmp_file, write_pdb_file, write_psf_pdb_streaming,
-    write_reactive_lammps_deck,
+    LammpsPotential, LangevinConfig, MachineSpec, MechanosynthConfig, MlipClientConfig,
+    MlipHttpClient, MultibodySimulation, ReactiveBackendKind, ReactiveDriveProtocol,
+    StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
+    calibrate_steric_cell_with_delta, compute_mate_pmf, compute_mate_pmf_with_delta,
+    compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
+    execute_mechanosynthetic_stroke, export_extxyz, export_reactive_subbox_lammps_deck,
+    parse_trajectory_bytes_auto, relax_fire_cpu, relax_fire_cpu_with_delta,
+    run_lammps_reactive_subbox, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
+    run_mlip_reactive_subbox, write_gromacs_streaming, write_lammps_deck_streaming, write_mmp_file,
+    write_pdb_file, write_psf_pdb_streaming, write_reactive_lammps_deck,
 };
 
 fn main() -> ExitCode {
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
         "stewart-report" => run_stewart_report(&args[1..]),
         "reactive-subbox" => run_reactive_subbox_cli(&args[1..]),
         "mechanosynth" => run_mechanosynth_cli(&args[1..]),
+        "machine" => run_machine_cli(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
         "export-gromacs" => run_export_gromacs(&args[1..]),
         "export-psf" => run_export_psf(&args[1..]),
@@ -115,6 +117,9 @@ fn print_usage() {
     );
     println!(
         "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend lammps|mlip] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
+    );
+    println!(
+        "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file>] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--json]"
     );
     println!(
         "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
@@ -2062,6 +2067,252 @@ fn run_mechanosynth_grow_dimer_sequence(
     }
 
     if all_ok && final_drc.error_count == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn run_machine_cli(args: &[String]) -> ExitCode {
+    let mut preset_slug = String::from("planetary-reducer");
+    let mut recipe_path: Option<PathBuf> = None;
+    let mut overrides: Vec<(String, f64)> = Vec::new();
+    let mut full_scale = false;
+    let mut steps: usize = 2_000;
+    let mut dt_fs_override: Option<f64> = None;
+    let mut temp_override: Option<f64> = None;
+    let mut drive_scale: f64 = 1.0;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--preset" if i + 1 < args.len() => {
+                preset_slug = args[i + 1].clone();
+                i += 2;
+            }
+            "--recipe" if i + 1 < args.len() => {
+                recipe_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--set" if i + 1 < args.len() => {
+                if let Some((k, v)) = args[i + 1].split_once('=')
+                    && let Ok(val) = v.trim().parse::<f64>()
+                {
+                    overrides.push((k.trim().to_string(), val));
+                } else {
+                    eprintln!("Invalid --set '{}'; expected key=value.", args[i + 1]);
+                    return ExitCode::from(2);
+                }
+                i += 2;
+            }
+            "--full-scale" => {
+                full_scale = true;
+                i += 1;
+            }
+            "--steps" if i + 1 < args.len() => {
+                match args[i + 1].parse::<usize>() {
+                    Ok(v) if v > 0 => steps = v,
+                    _ => {
+                        eprintln!("Invalid --steps '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--dt-fs" if i + 1 < args.len() => {
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => dt_fs_override = Some(v),
+                    _ => {
+                        eprintln!("Invalid --dt-fs '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--temp" if i + 1 < args.len() => {
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => temp_override = Some(v),
+                    _ => {
+                        eprintln!("Invalid --temp '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--drive-scale" if i + 1 < args.len() => {
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) if v.is_finite() => drive_scale = v,
+                    _ => {
+                        eprintln!("Invalid --drive-scale '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("Unknown option '{other}' for `eutactic machine`.");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let budget = BuildBudget {
+        max_atoms: if full_scale { 500_000 } else { 250_000 },
+        ..BuildBudget::default()
+    };
+
+    let (built, mut spec) = if let Some(ref rpath) = recipe_path {
+        let mut recipe = match AssemblyRecipe::from_file(rpath) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(e) = recipe.apply_param_overrides(&overrides) {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+        let built = match build_recipe(&recipe, &budget) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let spec = match compile_recipe_machine(&recipe) {
+            Ok(Some(s)) => s,
+            Ok(None) => MachineSpec::from_assembly_mates(&built.assembly),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        (built, spec)
+    } else {
+        let Some(kind) = PresetKind::from_cli_slug(&preset_slug) else {
+            eprintln!("Unknown preset '{preset_slug}'. Run `eutactic list-presets`.");
+            return ExitCode::from(2);
+        };
+        let params = match (kind, full_scale) {
+            (PresetKind::PlanetaryReducer, true) => {
+                PresetParams::PlanetaryReducer(PlanetaryReducerParams::full_scale())
+            }
+            (PresetKind::StewartWorkstation, true) => {
+                PresetParams::StewartWorkstation(StewartWorkstationParams::full_scale())
+            }
+            (PresetKind::StewartArm, true) => {
+                PresetParams::StewartArm(StewartPlatformParams::full_scale_20nm())
+            }
+            _ => PresetParams::default_for(kind),
+        };
+        let built = match build_preset(&params, &budget) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let spec = default_machine_spec_for_preset(&params, &built.assembly);
+        (built, spec)
+    };
+
+    if let Some(dt) = dt_fs_override {
+        spec.dt_fs = dt;
+    }
+    if let Some(t) = temp_override {
+        spec.temperature_k = t;
+    }
+
+    let mut sim = match MultibodySimulation::new(&built.assembly, spec) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    sim.drive_scale = drive_scale;
+
+    let t0 = std::time::Instant::now();
+    if let Err(e) = sim.step_n(steps) {
+        eprintln!("{e}");
+        return ExitCode::from(1);
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    let tel = sim.telemetry();
+    let passed = tel.first_law_residual < 1.0e-3 && built.drc.error_count == 0;
+
+    if as_json {
+        let payload = serde_json::json!({
+            "machine": sim.spec.name,
+            "atoms": built.assembly.atoms.len(),
+            "parts": built.assembly.parts.len(),
+            "drc_errors": built.drc.error_count,
+            "wall_ms": elapsed_ms,
+            "passed": passed,
+            "telemetry": tel,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "Machine:      {} ({} atoms · {} parts · {} DRC errors)",
+            sim.spec.name,
+            built.assembly.atoms.len(),
+            built.assembly.parts.len(),
+            built.drc.error_count
+        );
+        println!(
+            "Simulated:    {:.2} ps ({} steps @ {:.1} fs) in {:.2} ms",
+            tel.time_ps, tel.step_count, sim.spec.dt_fs, elapsed_ms
+        );
+        println!(
+            "Energetics:   K = {:.3} eV · U = {:.3} eV · W_drive = {:.3} eV · Q_bath = {:.3} eV",
+            tel.kinetic_ev, tel.potential_ev, tel.drive_work_ev, tel.bath_heat_ev
+        );
+        println!(
+            "First Law:    residual = {:.3e} ({}) · 300 K jitter = {:.2} pm",
+            tel.first_law_residual,
+            if tel.first_law_residual < 1.0e-3 {
+                "CONSERVED"
+            } else {
+                "EXCEEDED 1e-3"
+            },
+            tel.rms_thermal_jitter_pm
+        );
+        if let Some(stew_pm) = tel.stewart_tip_jitter_pm {
+            println!("Stewart Tip:  3D thermal jitter = {stew_pm:.2} pm");
+        }
+        for j in &tel.joints {
+            if j.is_rotational {
+                println!(
+                    "  [J{}] {:<26} {:>7.2} deg · {:>6.2} GHz · jitter {:.2} pm",
+                    j.joint_index,
+                    j.name,
+                    j.position_si.to_degrees(),
+                    j.speed_ghz,
+                    j.equilibrium_jitter_pm
+                );
+            } else {
+                println!(
+                    "  [J{}] {:<26} {:>7.3} nm · {:>6.2} m/s · jitter {:.2} pm",
+                    j.joint_index,
+                    j.name,
+                    j.position_si * 1.0e9,
+                    j.velocity_si,
+                    j.equilibrium_jitter_pm
+                );
+            }
+        }
+    }
+
+    if passed {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)

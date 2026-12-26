@@ -223,7 +223,16 @@ struct GpuBond {
     a_pos: [f32; 4],
     b_pos: [f32; 4],
     color: [f32; 4],
+    part_ids: [u32; 4],
 }
+
+const WORLD_OVERLAY_PART: u32 = u32::MAX;
+const IDENTITY_MAT4: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RenderStateKey {
@@ -286,6 +295,10 @@ pub struct AtomicRenderer {
     bond_buf: wgpu::Buffer,
     bond_capacity: usize,
     bond_count: u32,
+    part_transform_buf: wgpu::Buffer,
+    part_transform_capacity: usize,
+    cached_part_transforms: Vec<[[f32; 4]; 4]>,
+    cached_part_ids: Vec<u16>,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     atom_pipeline: wgpu::RenderPipeline,
@@ -346,6 +359,16 @@ impl AtomicRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -448,6 +471,15 @@ impl AtomicRenderer {
             bond_capacity,
             std::mem::size_of::<GpuBond>(),
         );
+        let part_transform_capacity = 64;
+        let part_transform_buf = create_storage_buf(
+            &device,
+            "eutactic-part-transforms",
+            part_transform_capacity,
+            std::mem::size_of::<[[f32; 4]; 4]>(),
+        );
+        let init_tfs = vec![IDENTITY_MAT4; part_transform_capacity];
+        queue.write_buffer(&part_transform_buf, 0, bytemuck::cast_slice(&init_tfs));
 
         let bind_group = create_bind_group(
             &device,
@@ -455,6 +487,7 @@ impl AtomicRenderer {
             &uniform_buf,
             &atom_buf,
             &bond_buf,
+            &part_transform_buf,
         );
 
         Self {
@@ -473,6 +506,10 @@ impl AtomicRenderer {
             bond_buf,
             bond_capacity,
             bond_count: 0,
+            part_transform_buf,
+            part_transform_capacity,
+            cached_part_transforms: init_tfs,
+            cached_part_ids: Vec::new(),
             bind_group_layout,
             bind_group,
             atom_pipeline,
@@ -593,6 +630,8 @@ impl AtomicRenderer {
         self.cached_radii.reserve(n);
         self.cached_cut_exempt.clear();
         self.cached_cut_exempt.reserve(n);
+        self.cached_part_ids.clear();
+        self.cached_part_ids.reserve(n);
 
         for (idx, (atom, pos)) in assembly.atoms.iter().zip(positions.iter()).enumerate() {
             let p3 = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
@@ -613,6 +652,7 @@ impl AtomicRenderer {
 
             self.cached_positions.push(p3);
             self.cached_radii.push(radius);
+            self.cached_part_ids.push(atom.part_id);
 
             let drc_lvl = atom_drc_level.get(idx).copied().unwrap_or(0);
             let clearance = drc
@@ -692,7 +732,12 @@ impl AtomicRenderer {
             let gpu_atom = GpuAtom {
                 pos_radius: [p3.x, p3.y, p3.z, radius],
                 color_ao: [rgb[0], rgb[1], rgb[2], ao],
-                flags: [state, cut_exempt, u32::from(is_interior), 0],
+                flags: [
+                    state,
+                    cut_exempt,
+                    u32::from(is_interior),
+                    u32::from(atom.part_id),
+                ],
             };
             if is_interior {
                 interior_atoms.push(gpu_atom);
@@ -778,10 +823,15 @@ impl AtomicRenderer {
                         };
                         ([0.58, 0.59, 0.62], 1.0_f32, d)
                     };
+                    let part_b = assembly
+                        .atoms
+                        .get(j)
+                        .map_or(u32::from(atom_i.part_id), |aj| u32::from(aj.part_id));
                     gpu_bonds.push(GpuBond {
                         a_pos: [pa.x, pa.y, pa.z, bond_r * radius_scale],
                         b_pos: [pb.x, pb.y, pb.z, dim],
                         color: [rgb[0], rgb[1], rgb[2], cut_exempt],
+                        part_ids: [u32::from(atom_i.part_id), part_b, 0, 0],
                     });
                 }
             } else {
@@ -821,10 +871,15 @@ impl AtomicRenderer {
                         } else {
                             0.85 * (0.5 * (ao_i + ao_j))
                         };
+                        let part_b = assembly
+                            .atoms
+                            .get(j)
+                            .map_or(u32::from(atom.part_id), |aj| u32::from(aj.part_id));
                         gpu_bonds.push(GpuBond {
                             a_pos: [pa.x, pa.y, pa.z, bond_r],
                             b_pos: [pb.x, pb.y, pb.z, dim],
                             color: [0.58, 0.59, 0.62, cut_exempt],
+                            part_ids: [u32::from(atom.part_id), part_b, 0, 0],
                         });
                     }
                 }
@@ -838,10 +893,19 @@ impl AtomicRenderer {
                 && let (Some(&pa), Some(&pb)) =
                     (self.cached_positions.get(a), self.cached_positions.get(b))
             {
+                let pa_part = self
+                    .cached_part_ids
+                    .get(a)
+                    .map_or(WORLD_OVERLAY_PART, |&p| u32::from(p));
+                let pb_part = self
+                    .cached_part_ids
+                    .get(b)
+                    .map_or(WORLD_OVERLAY_PART, |&p| u32::from(p));
                 gpu_bonds.push(GpuBond {
                     a_pos: [pa.x, pa.y, pa.z, 0.19],
                     b_pos: [pb.x, pb.y, pb.z, 1.0],
                     color: [0.98, 0.78, 0.22, 1.0],
+                    part_ids: [pa_part, pb_part, 0, 0],
                 });
             }
         }
@@ -918,6 +982,7 @@ impl AtomicRenderer {
                         a_pos: [p0.x, p0.y, p0.z, gizmo_r],
                         b_pos: [p1.x, p1.y, p1.z, 0.95],
                         color: teal,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
                     });
 
                     let ref_v = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
@@ -938,6 +1003,7 @@ impl AtomicRenderer {
                                 a_pos: [q0.x, q0.y, q0.z, gizmo_r * 0.78],
                                 b_pos: [q1.x, q1.y, q1.z, 0.9],
                                 color: teal,
+                                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
                             });
                         }
                     } else {
@@ -951,6 +1017,7 @@ impl AtomicRenderer {
                                     a_pos: [tip.x, tip.y, tip.z, gizmo_r * 0.85],
                                     b_pos: [base.x, base.y, base.z, 0.95],
                                     color: teal,
+                                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
                                 });
                             }
                         }
@@ -973,6 +1040,7 @@ impl AtomicRenderer {
                             a_pos: [a.x, a.y, a.z, frame_r],
                             b_pos: [b.x, b.y, b.z, 0.82],
                             color: frame_col,
+                            part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
                         });
                     }
                 };
@@ -1031,6 +1099,28 @@ impl AtomicRenderer {
         }
         self.bond_count = u32::try_from(gpu_bonds.len()).unwrap_or(0);
 
+        let needed_parts = visible_parts.len().max(1);
+        if needed_parts > self.part_transform_capacity {
+            self.part_transform_capacity = needed_parts.next_power_of_two().max(64);
+            self.part_transform_buf = create_storage_buf(
+                &self.device,
+                "eutactic-part-transforms",
+                self.part_transform_capacity,
+                std::mem::size_of::<[[f32; 4]; 4]>(),
+            );
+            rebind = true;
+        }
+        // Reset per-part GPU transforms to identity on fresh assembly upload (multibody playback
+        // pushes live `Mat4` matrices via `update_part_transforms` without rewriting `atom_buf`).
+        self.cached_part_transforms
+            .resize(self.part_transform_capacity, IDENTITY_MAT4);
+        self.cached_part_transforms.fill(IDENTITY_MAT4);
+        self.queue.write_buffer(
+            &self.part_transform_buf,
+            0,
+            bytemuck::cast_slice(&self.cached_part_transforms),
+        );
+
         if rebind {
             self.bind_group = create_bind_group(
                 &self.device,
@@ -1038,8 +1128,52 @@ impl AtomicRenderer {
                 &self.uniform_buf,
                 &self.atom_buf,
                 &self.bond_buf,
+                &self.part_transform_buf,
             );
         }
+    }
+
+    /// Zero-CPU-vertex-rewrite GPU transform update for M11 live multibody co-simulation.
+    ///
+    /// Uploads only `transforms.len() × 64` bytes directly to `impostors.wgsl`'s
+    /// `part_transforms` storage buffer (`< 5 µs` even on `10⁵–10⁶`-atom machines).
+    pub fn update_part_transforms(&mut self, transforms: &[[[f32; 4]; 4]]) {
+        if transforms.is_empty() {
+            return;
+        }
+        if transforms.len() > self.part_transform_capacity {
+            self.part_transform_capacity = transforms.len().next_power_of_two().max(64);
+            self.part_transform_buf = create_storage_buf(
+                &self.device,
+                "eutactic-part-transforms",
+                self.part_transform_capacity,
+                std::mem::size_of::<[[f32; 4]; 4]>(),
+            );
+            self.cached_part_transforms
+                .resize(self.part_transform_capacity, IDENTITY_MAT4);
+            self.bind_group = create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                &self.atom_buf,
+                &self.bond_buf,
+                &self.part_transform_buf,
+            );
+        }
+        for (dst, &src) in self
+            .cached_part_transforms
+            .iter_mut()
+            .zip(transforms.iter())
+        {
+            *dst = src;
+        }
+        self.queue.write_buffer(
+            &self.part_transform_buf,
+            0,
+            bytemuck::cast_slice(transforms),
+        );
+        self.upload_rev = self.upload_rev.wrapping_add(1);
+        self.last_render_key = None;
     }
 
     /// Encodes one 3D impostor frame only when camera, viewport size, scene upload, or
@@ -1208,7 +1342,7 @@ impl AtomicRenderer {
             None
         };
 
-        for (idx, (&center, &radius)) in self
+        for (idx, (&rest_center, &radius)) in self
             .cached_positions
             .iter()
             .zip(self.cached_radii.iter())
@@ -1217,6 +1351,15 @@ impl AtomicRenderer {
             if radius <= 0.0 {
                 continue;
             }
+            let pid = self
+                .cached_part_ids
+                .get(idx)
+                .map_or(0usize, |&p| usize::from(p));
+            let center = if let Some(cols) = self.cached_part_transforms.get(pid) {
+                glam::Mat4::from_cols_array_2d(cols).transform_point3(rest_center)
+            } else {
+                rest_center
+            };
             if let Some(cmax) = clip_max {
                 let exempt = settings.cut_housing_only
                     && self.cached_cut_exempt.get(idx).copied().unwrap_or(false);
@@ -1432,6 +1575,7 @@ fn create_bind_group(
     uniform_buf: &wgpu::Buffer,
     atom_buf: &wgpu::Buffer,
     bond_buf: &wgpu::Buffer,
+    part_transform_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("eutactic-bg"),
@@ -1448,6 +1592,10 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: bond_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: part_transform_buf.as_entire_binding(),
             },
         ],
     })
