@@ -212,6 +212,48 @@ struct GpuBond {
     color: [f32; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RenderStateKey {
+    width: u32,
+    height: u32,
+    upload_rev: u64,
+    cam_bits: [u32; 7],
+    settings_bits: [u32; 6],
+}
+
+impl RenderStateKey {
+    fn from_state(
+        width: u32,
+        height: u32,
+        upload_rev: u64,
+        camera: &OrbitCamera,
+        settings: ViewportSettings,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            upload_rev,
+            cam_bits: [
+                camera.target.x.to_bits(),
+                camera.target.y.to_bits(),
+                camera.target.z.to_bits(),
+                camera.yaw.to_bits(),
+                camera.pitch.to_bits(),
+                camera.distance.to_bits(),
+                camera.fov_y.to_bits(),
+            ],
+            settings_bits: [
+                settings.render_style as u32,
+                u32::from(settings.is_dark),
+                u32::from(settings.cut_housing_only),
+                settings.slice_x.to_bits(),
+                settings.slice_y.to_bits(),
+                settings.slice_z.to_bits(),
+            ],
+        }
+    }
+}
+
 /// Shared-device `wgpu 31` analytical impostor renderer writing straight into a `foreign_viewport`.
 pub struct AtomicRenderer {
     device: Arc<wgpu::Device>,
@@ -225,6 +267,9 @@ pub struct AtomicRenderer {
     atom_buf: wgpu::Buffer,
     atom_capacity: usize,
     atom_count: u32,
+    /// Number of exposed surface / highlighted atoms packed at the front of `atom_buf`.
+    /// When rendering unclipped `Space-Filling` frames, only `0..surface_atom_count` are drawn.
+    surface_atom_count: u32,
     bond_buf: wgpu::Buffer,
     bond_capacity: usize,
     bond_count: u32,
@@ -237,6 +282,8 @@ pub struct AtomicRenderer {
     scene_bounds: Option<Aabb>,
     cached_positions: Vec<Vec3>,
     cached_radii: Vec<f32>,
+    upload_rev: u64,
+    last_render_key: Option<RenderStateKey>,
 }
 
 impl AtomicRenderer {
@@ -405,6 +452,7 @@ impl AtomicRenderer {
             atom_buf,
             atom_capacity,
             atom_count: 0,
+            surface_atom_count: 0,
             bond_buf,
             bond_capacity,
             bond_count: 0,
@@ -416,6 +464,8 @@ impl AtomicRenderer {
             scene_bounds: None,
             cached_positions: Vec::new(),
             cached_radii: Vec::new(),
+            upload_rev: 0,
+            last_render_key: None,
         }
     }
 
@@ -438,6 +488,8 @@ impl AtomicRenderer {
         self.color_texture = ct;
         self.color_view = cv;
         self.depth_view = dv;
+        self.upload_rev = self.upload_rev.wrapping_add(1);
+        self.last_render_key = None;
         Some(self.color_view.clone())
     }
 
@@ -491,15 +543,16 @@ impl AtomicRenderer {
             }
         }
 
-        // Fast spatial-hash baked per-atom cavity Ambient Occlusion (zero GPU pass cost!).
-        let ao_values = compute_baked_cavity_ao(
+        // Fast spatial-hash baked per-atom cavity Ambient Occlusion + bulk-interior occlusion tags.
+        let (ao_values, bulk_interior) = compute_baked_cavity_ao_and_interior(
             assembly,
             &positions,
             &visible_parts,
             settings.hide_hydrogens,
         );
 
-        let mut gpu_atoms = Vec::with_capacity(n);
+        let mut surface_atoms = Vec::with_capacity(n);
+        let mut interior_atoms = Vec::new();
         self.cached_positions.clear();
         self.cached_positions.reserve(n);
         self.cached_radii.clear();
@@ -597,13 +650,23 @@ impl AtomicRenderer {
             };
             let cut_exempt = u32::from(!part_is_housing);
             let ao = ao_values.get(idx).copied().unwrap_or(1.0);
+            let is_interior = bulk_interior.get(idx).copied().unwrap_or(false) && state == 0;
 
-            gpu_atoms.push(GpuAtom {
+            let gpu_atom = GpuAtom {
                 pos_radius: [p3.x, p3.y, p3.z, radius],
                 color_ao: [rgb[0], rgb[1], rgb[2], ao],
-                flags: [state, cut_exempt, 0, 0],
-            });
+                flags: [state, cut_exempt, u32::from(is_interior), 0],
+            };
+            if is_interior {
+                interior_atoms.push(gpu_atom);
+            } else {
+                surface_atoms.push(gpu_atom);
+            }
         }
+
+        let surface_count = surface_atoms.len();
+        surface_atoms.extend_from_slice(&interior_atoms);
+        let gpu_atoms = surface_atoms;
 
         let mut rebind = false;
         if n > self.atom_capacity {
@@ -620,7 +683,10 @@ impl AtomicRenderer {
             self.queue
                 .write_buffer(&self.atom_buf, 0, bytemuck::cast_slice(&gpu_atoms));
         }
+        self.surface_atom_count = u32::try_from(surface_count).unwrap_or(0);
         self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
+        self.upload_rev = self.upload_rev.wrapping_add(1);
+        self.last_render_key = None;
 
         // Upload covalent bonds for Ball & Stick and Covalent Lattice (skipped in Space-Filling where vdW spheres enclose bonds).
         let mut gpu_bonds: Vec<GpuBond> = Vec::new();
@@ -770,6 +836,23 @@ impl AtomicRenderer {
         }
     }
 
+    /// Encodes one 3D impostor frame only when camera, viewport size, scene upload, or
+    /// shading/cutaway settings changed since the previous frame (`0 ms` GPU when static).
+    pub fn render_if_dirty(&mut self, settings: ViewportSettings) -> Option<wgpu::CommandBuffer> {
+        let key = RenderStateKey::from_state(
+            self.width,
+            self.height,
+            self.upload_rev,
+            &self.camera,
+            settings,
+        );
+        if self.last_render_key == Some(key) {
+            return None;
+        }
+        self.last_render_key = Some(key);
+        Some(self.render(settings))
+    }
+
     /// Encodes one 3D impostor frame into a `wgpu::CommandBuffer` for `lumina-ui`'s pre-render hook.
     #[must_use]
     pub fn render(&self, settings: ViewportSettings) -> wgpu::CommandBuffer {
@@ -778,6 +861,9 @@ impl AtomicRenderer {
         let proj = self.camera.proj_matrix(aspect);
         let vp = proj * view;
         let eye = self.camera.eye();
+        let near_plane = (self.camera.distance * 0.01).clamp(0.1, 2.0);
+        let cutaway_active =
+            settings.slice_x < 0.999 || settings.slice_y < 0.999 || settings.slice_z < 0.999;
 
         let (clip_min, clip_max) = match self.scene_bounds {
             Some(bb) => {
@@ -797,10 +883,17 @@ impl AtomicRenderer {
                     min.y + span.y * settings.slice_y.clamp(0.05, 1.0),
                     min.z + span.z * settings.slice_z.clamp(0.05, 1.0),
                 );
-                ([min.x, min.y, min.z, 0.0], [max.x, max.y, max.z, 0.0])
+                (
+                    [min.x, min.y, min.z, if cutaway_active { 1.0 } else { 0.0 }],
+                    [max.x, max.y, max.z, near_plane],
+                )
             }
-            None => ([-1e6, -1e6, -1e6, 0.0], [1e6, 1e6, 1e6, 0.0]),
+            None => ([-1e6, -1e6, -1e6, 0.0], [1e6, 1e6, 1e6, near_plane]),
         };
+
+        let light_dir_view = view
+            .transform_vector3(Vec3::new(0.55, 0.45, 0.70))
+            .normalize_or(Vec3::Z);
 
         let uniforms = Uniforms {
             view: view.to_cols_array_2d(),
@@ -809,7 +902,7 @@ impl AtomicRenderer {
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
             clip_min,
             clip_max,
-            light_dir: [0.55, 0.45, 0.70, 0.0],
+            light_dir: [light_dir_view.x, light_dir_view.y, light_dir_view.z, 0.0],
             params: [
                 settings.render_style as u32 as f32,
                 if settings.is_dark { 1.0 } else { 0.0 },
@@ -859,9 +952,17 @@ impl AtomicRenderer {
                 pass.set_pipeline(&self.bond_pipeline);
                 pass.draw(0..6, 0..self.bond_count);
             }
-            if self.atom_count > 0 {
+            let draw_atom_count = if settings.render_style == RenderStyle::SpaceFilling
+                && !cutaway_active
+                && self.surface_atom_count > 0
+            {
+                self.surface_atom_count
+            } else {
+                self.atom_count
+            };
+            if draw_atom_count > 0 {
                 pass.set_pipeline(&self.atom_pipeline);
-                pass.draw(0..6, 0..self.atom_count);
+                pass.draw(0..6, 0..draw_atom_count);
             }
         }
 
@@ -915,20 +1016,23 @@ fn part_palette(part_id: u16) -> [f32; 3] {
     }
 }
 
-/// Computes fast spatial-hash baked per-atom cavity Ambient Occlusion (`[0.24, 1.0]`).
+/// Computes fast spatial-hash baked per-atom cavity Ambient Occlusion (`[0.24, 1.0]`)
+/// alongside exact solid-angle bulk-interior occlusion flags for `Space-Filling (vdW)` culling.
 ///
-/// Atoms inside deep bores, gear-tooth valleys, or internal channels receive neighbors from
-/// opposing directions (high solid-angle density, low net directional bias -> dark crevice AO),
-/// while exposed facets and crests stay bright (`ao ~ 0.90-1.0`).
-fn compute_baked_cavity_ao(
+/// An atom is marked `bulk_interior` only when it is a heavy atom (`element != H`) with
+/// `>= 4` heavy covalent first-shell neighbors (`<= 2.25 Å`), all 8 spatial octants sealed by
+/// overlapping heavy vdW neighbors (`d <= 0.92 * (r_i + r_j)`), and strong isotropic occlusion
+/// (`ao <= 0.45`). Such atoms are hermetically enclosed inside solid vdW shells from every view
+/// angle unless revealed by a cutaway plane or non-Space-Filling mode.
+fn compute_baked_cavity_ao_and_interior(
     assembly: &Assembly,
     positions: &[DVec3],
     visible_parts: &[bool],
     hide_h: bool,
-) -> Vec<f32> {
+) -> (Vec<f32>, Vec<bool>) {
     let n = assembly.atoms.len().min(positions.len());
     if n == 0 || n > 150_000 {
-        return vec![1.0; n];
+        return (vec![1.0; n], vec![false; n]);
     }
     let ao_radius = 5.6_f64;
     let ao_r2 = ao_radius * ao_radius;
@@ -945,6 +1049,7 @@ fn compute_baked_cavity_ao(
     }
 
     let mut ao = vec![1.0_f32; n];
+    let mut bulk_interior = vec![false; n];
     for (i, (&pi, ai)) in positions.iter().zip(assembly.atoms.iter()).enumerate() {
         let vis = visible_parts
             .get(usize::from(ai.part_id))
@@ -954,8 +1059,12 @@ fn compute_baked_cavity_ao(
         if !vis {
             continue;
         }
+        let ri = ai.element.vdw_radius_angstrom();
+        let is_heavy_i = ai.element != Element::H;
         let mut occ_sum = 0.0_f64;
         let mut occ_vec = DVec3::ZERO;
+        let mut close_heavy: u8 = 0;
+        let mut octants: u8 = 0;
         grid.for_each_in_radius(pi, ao_radius, |j| {
             if j == i {
                 return;
@@ -974,15 +1083,36 @@ fn compute_baked_cavity_ao(
             let w = (rj * rj * falloff) / (d2 + 1.4);
             occ_sum += w;
             occ_vec += (d / dist) * w;
+
+            if is_heavy_i && aj.element != Element::H {
+                if d2 <= 2.25 * 2.25 {
+                    close_heavy = close_heavy.saturating_add(1);
+                }
+                let seal_r = 0.92 * (ri + rj);
+                if dist <= seal_r {
+                    let bit = u8::from(d.x >= 0.0)
+                        | (u8::from(d.y >= 0.0) << 1)
+                        | (u8::from(d.z >= 0.0) << 2);
+                    octants |= 1u8 << bit;
+                }
+            }
         });
         // Cavity occlusion = isotropic density minus exposed-surface bias.
         let cavity = (occ_sum - 0.58 * occ_vec.length()).max(0.0);
-        let val = (1.0 / (1.0 + 0.16 * cavity)).clamp(0.24, 1.0);
+        let val = (1.0 / (1.0 + 0.16 * cavity)).clamp(0.24, 1.0) as f32;
         if let Some(slot) = ao.get_mut(i) {
-            *slot = val as f32;
+            *slot = val;
+        }
+        if is_heavy_i
+            && close_heavy >= 4
+            && octants == 0xFF
+            && val <= 0.45
+            && let Some(slot) = bulk_interior.get_mut(i)
+        {
+            *slot = true;
         }
     }
-    ao
+    (ao, bulk_interior)
 }
 
 fn clearance_color(dist_angstrom: f32) -> [f32; 3] {
@@ -1100,5 +1230,36 @@ mod tests {
         validator
             .validate(&module)
             .expect("impostors.wgsl failed naga validation");
+    }
+
+    #[test]
+    fn bulk_interior_culling_identifies_buried_diamond_core_without_culling_surface() {
+        let built = eutactic_cad::build_preset(
+            &eutactic_cad::PresetParams::default_for(eutactic_cad::PresetKind::HeteroatomicBearing),
+            &eutactic_core::BuildBudget::default(),
+        )
+        .expect("default heteroatomic bearing");
+        let positions = built.assembly.posed_positions();
+        let visible_parts = vec![true; built.assembly.parts.len().max(1)];
+        let (_ao, interior) = compute_baked_cavity_ao_and_interior(
+            &built.assembly,
+            &positions,
+            &visible_parts,
+            false,
+        );
+        let n_interior = interior.iter().filter(|&&b| b).count();
+        let n_total = built.assembly.atoms.len();
+        assert!(
+            n_interior > n_total / 3 && n_interior < n_total,
+            "expected substantial bulk interior culling on solid bearing, got {n_interior}/{n_total}"
+        );
+        for (atom, &is_int) in built.assembly.atoms.iter().zip(interior.iter()) {
+            if atom.element == Element::H || atom.element == Element::F {
+                assert!(
+                    !is_int,
+                    "surface passivant atom must never be interior-culled"
+                );
+            }
+        }
     }
 }

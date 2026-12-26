@@ -1186,7 +1186,7 @@ impl WorkbenchState {
                 self.gpu_dirty = false;
                 self.pending_refit = false;
             }
-            Some(r.render(self.view))
+            r.render_if_dirty(self.view)
         } else {
             None
         };
