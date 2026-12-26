@@ -34,13 +34,21 @@ Ready-to-edit examples live in `examples/recipes/`:
 
 ## Schema Reference (`schema_version = 1`)
 
-### 1. Parameters (`[params.<name>]`) & Expressions
+### 1. Parameters (`[params.<name>]`), Derived `[locals]`, & Expressions
 
-Every numeric geometry, transform, CNT, or mate field accepts either a bare number (`21.0`) or a deterministic formula string referencing `[params.*]`:
+Every numeric geometry, transform, CNT, or mate field accepts either a bare number (`21.0`) or a deterministic formula string referencing `[params.*]` and `[locals.*]`:
 
-- **Operators:** `+`, `-`, `*`, `/`, unary `-`, parentheses `(...)`
-- **Functions:** `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `abs(x)`, `sqrt(x)`, `sin(x)`, `cos(x)`, `sin_deg(x)`, `cos_deg(x)`, `floor(x)`, `ceil(x)`
+- **Operators:** `+`, `-`, `*`, `/`, `%` (modulo), unary `-`, parentheses `(...)`
+- **Functions:** `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `abs(x)`, `sqrt(x)`, `pow(a, b)`, `sin(x)`, `cos(x)`, `tan(x)`, `atan2(y, x)`, `sin_deg(x)`, `cos_deg(x)`, `floor(x)`, `ceil(x)`, `round(x)`
 - **Constants:** `pi`, `tau`
+
+Derived `[locals]` formulas are evaluated in dependency order before building parts or mates (so locals may reference both `[params.*]` and other `[locals.*]`):
+
+```toml
+[locals]
+half_len = "housing_length * 0.5"
+outer_wall = "bore_radius + 6.5"
+```
 
 Any parameter declared under `[params.<name>]` is automatically rendered as a live `NumberInput` stepper inside `eutactic-app`'s Inspector and can be overridden on the CLI via `--set <name>=<value>`.
 
@@ -70,21 +78,28 @@ Each part declares `id` (unique slug referenced by mates), `name` (plain-languag
   - `sphere { center, radius }`
   - `cylinder { center, axis, radius, half_length }`
   - `tube { center, axis, inner_radius, outer_radius, half_length }`
+  - `cone { center, axis, base_radius, top_radius, half_length }`
   - `half_space { normal, offset }`
-  - `union { items = [...] }`, `intersect { items = [...] }`, `subtract { base, cut }`
+  - `miller_half_space { miller = [h, k, l], offset_d }` (cuts along crystal interplanar `d`-spacings)
+  - `union { items = [...] }`, `smooth_union { k, items = [...] }` (polynomial fillet blend), `intersect { items = [...] }`, `subtract { base, cut }`
   - `transform { inner, translation, rotation_deg }`
-- **Chiral nanotubes (`kind = "cnt"`):** `n`, `m`, `length`, optional `element` (default `"C"`), `translation`, `rotation_deg`.
-- **Imported structures (`kind = "import"`):** `path` (resolved relative to the recipe file; supports `.xyz`/`.extxyz`, `.pdb`/`.ent`, NanoEngineer-1 `.mmp`, and LAMMPS `.data`), optional `format = "xyz" | "pdb" | "mmp" | "lammps"` (auto-detected if omitted), `center_at_origin = true|false`, `rotation_deg`, and `translation`. Imported parts skip auto-passivation unless `[parts.passivation]` is explicitly supplied.
+- **Chiral nanotubes (`kind = "cnt"`):** either explicit `n`, `m`, `length` OR concentric auto-selection via `around_radius` + optional `target_clearance` (default `3.4 Å`), plus optional `bond_length` (default `1.42 Å`), `element` (default `"C"`), `translation`, `rotation_deg`.
+- **Imported structures (`kind = "import"`):** `path` (resolved relative to the recipe file; supports `.xyz`/`.extxyz`, `.pdb`/`.ent`, `.mmp`, `.data`, `.cif`/`.mcif`, `.gro`, `.mol`/`.sdf`, and `.mol2`), optional `format`, `center_at_origin = true|false`, `split_parts = true|false` (preserve multi-chain/multi-component subassemblies), `rotation_deg`, and `translation`. Imported parts skip auto-passivation unless `[parts.passivation]` is explicitly supplied.
+- **Pattern repetition (`[parts.repeat]`):**
+  - `kind = "polar"`: `{ count, axis, center?, step_deg?, separate_parts? }`
+  - `kind = "linear"`: `{ count, step, separate_parts? }`
 - **Heteroatomic substitutions (`[[parts.substitutions]]`):** `{ volume, from?, to, only_bond_count? }` applied prior to passivation so valence and passivants adapt automatically.
 - **Boundary & active-site regions:** `[[parts.freeze_regions]]` (`AtomFlags::FROZEN`) and `[[parts.active_site_regions]]` (`AtomFlags::ACTIVE_SITE`).
-- **Passivation (`[parts.passivation]`):** `default = "hydrogen" | "fluorine" | "bare"`, `reconstruct_100_dimers`, `concave_policy = "fill_carbon" | "fill_oxygen" | "fill_nitrogen" | "flag_only"`, and ordered `[[parts.passivation.regions]]` overrides.
+- **Passivation (`[parts.passivation]`):** `default = "hydrogen" | "fluorine" | "chlorine" | "bare"`, `reconstruct_100_dimers`, `concave_policy = "fill_carbon" | "fill_oxygen" | "fill_nitrogen" | "flag_only"`, and ordered `[[parts.passivation.regions]]` overrides.
 
-### 3. Kinematic Mates (`[[mates]]`)
+### 3. Kinematic Mates (`[[mates]]`) & Coupled Gear Ratios
 
-- `fixed { name, part }`
-- `revolute { name, part, axis_origin, axis_dir, angle_deg?, min_deg, max_deg }`
-- `prismatic { name, part, axis_dir, offset_angstrom?, min_angstrom, max_angstrom }`
-- `helical { name, part, axis_origin, axis_dir, pitch_angstrom, turns?, min_turns, max_turns }`
+- `fixed { id?, name, part }`
+- `revolute { id?, name, part, axis_origin, axis_dir, angle_deg?, min_deg, max_deg, coupled_to?, ratio? }`
+- `prismatic { id?, name, part, axis_dir, offset_angstrom?, min_angstrom, max_angstrom, coupled_to?, ratio? }`
+- `helical { id?, name, part, axis_origin, axis_dir, pitch_angstrom, turns?, min_turns, max_turns, coupled_to?, ratio? }`
+
+When `coupled_to` references another mate's `id` or `name`, scrubbing or posing the driving mate automatically drives the follower mate at `ratio * driver_value` in lockstep.
 
 ---
 

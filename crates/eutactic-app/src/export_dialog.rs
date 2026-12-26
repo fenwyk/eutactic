@@ -186,13 +186,70 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .with_style(|s| s.flex_grow(1.0))
             .key("export-psf-btn");
 
+        let mmp_btn = button("NanoEngineer-1 (.mmp)…")
+            .variant(ButtonVariant::Secondary)
+            .on_click(clone!([state, ui], move || {
+                let res = {
+                    let st = state.borrow();
+                    let default_name = format!("{}.mmp", st.active_export_slug());
+                    platform_io::save_mmp_file(&st.assembly, &default_name)
+                };
+                match res {
+                    Ok(Some(dest)) => {
+                        state.borrow_mut().export_snapshot = None;
+                        ui.export_open.set(false);
+                        let _ = ui
+                            .toasts
+                            .success(format!("Exported NanoEngineer-1 MMP to {dest}"));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+            }))
+            .build()
+            .with_style(|s| s.flex_grow(1.0))
+            .key("export-mmp-btn");
+
+        let pdb_btn = button("PDB with Bonds (.pdb)…")
+            .variant(ButtonVariant::Secondary)
+            .on_click(clone!([state, ui], move || {
+                let res = {
+                    let st = state.borrow();
+                    let default_name = format!("{}.pdb", st.active_export_slug());
+                    platform_io::save_pdb_file(&st.assembly, &default_name)
+                };
+                match res {
+                    Ok(Some(dest)) => {
+                        state.borrow_mut().export_snapshot = None;
+                        ui.export_open.set(false);
+                        let _ = ui
+                            .toasts
+                            .success(format!("Exported bond-preserving PDB to {dest}"));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+            }))
+            .build()
+            .with_style(|s| s.flex_grow(1.0))
+            .key("export-pdb-btn");
+
         rows.push(
             vstack([
-                label("Streaming MD Topologies (Bonds · Angles · Dihedrals)")
+                label("Streaming MD Topologies & Atomic CAD Round-Trip")
                     .caption()
                     .secondary()
                     .build(),
                 hstack([gromacs_btn, psf_btn])
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                hstack([mmp_btn, pdb_btn])
                     .gap(Space::Sm)
                     .align(AlignItems::Center)
                     .build()
@@ -206,13 +263,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         vstack(rows).gap(Space::Md).build().fill_width()
     });
 
-    let has_mate = state
-        .borrow()
-        .assembly
-        .mates
-        .first()
-        .and_then(|m| m.scalar_range())
-        .is_some();
+    let has_mate = state.borrow().clamped_mate_index().is_some();
 
     let xyz_button = button("Extended XYZ…")
         .variant(ButtonVariant::Ghost)
@@ -246,11 +297,13 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .on_click(clone!([state, ui], move || {
             {
                 let mut st = state.borrow_mut();
+                let mate_idx = st.clamped_mate_index().unwrap_or(0);
                 let (d, _) = st.active_delta_for_assembly(&st.assembly);
                 let asm = st.assembly.clone();
                 let slug = st.active_export_slug();
                 let model_lbl = st.effective_force_model_label();
-                st.worker.submit_steric_calibration(asm, slug, model_lbl, d);
+                st.worker
+                    .submit_steric_calibration(asm, mate_idx, slug, model_lbl, d);
             }
             ui.export_open.set(false);
             let _ = ui
@@ -266,10 +319,8 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .build();
 
     dialog_shell("Export Assembly", body)
-        .subtitle(
-            "Streams LAMMPS, GROMACS, and OpenMM/NAMD topologies, Extended XYZ, or steric PDK JSON",
-        )
-        .size(580.0, 450.0)
+        .subtitle("Streams LAMMPS, GROMACS, OpenMM/NAMD, MMP, PDB, XYZ, or steric PDK JSON")
+        .size(600.0, 490.0)
         .footer_leading(leading_actions)
         .cancel_label("Cancel")
         .confirm_label("Export LAMMPS…")

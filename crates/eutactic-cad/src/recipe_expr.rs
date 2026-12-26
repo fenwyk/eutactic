@@ -32,7 +32,7 @@ pub enum ExprError {
     },
     /// Unknown function identifier.
     #[error(
-        "Unknown function '{name}' in expression '{expr}'. Supported: min, max, clamp, abs, sqrt, sin, cos, sin_deg, cos_deg, floor, ceil."
+        "Unknown function '{name}' in expression '{expr}'. Supported: min, max, clamp, abs, sqrt, pow, sin, cos, tan, atan2, sin_deg, cos_deg, floor, ceil, round."
     )]
     UnknownFunction {
         /// Unresolved function name.
@@ -117,6 +117,7 @@ enum Token {
     Minus,
     Star,
     Slash,
+    Percent,
     LParen,
     RParen,
     Comma,
@@ -148,6 +149,10 @@ fn tokenize(src: &str) -> Result<Vec<Token>, ExprError> {
             }
             b'/' => {
                 tokens.push(Token::Slash);
+                i += 1;
+            }
+            b'%' => {
+                tokens.push(Token::Percent);
                 i += 1;
             }
             b'(' => {
@@ -257,6 +262,17 @@ impl<'a> Parser<'a> {
                         });
                     }
                     lhs /= rhs;
+                }
+                Some(Token::Percent) => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs.abs() < 1e-15 {
+                        return Err(ExprError::Math {
+                            expr: self.src.to_string(),
+                            message: "modulo by zero".to_string(),
+                        });
+                    }
+                    lhs %= rhs;
                 }
                 _ => break,
             }
@@ -374,6 +390,37 @@ fn eval_builtin_fn(src: &str, name: &str, args: &[f64]) -> Result<f64, ExprError
             }
             Ok(args[0].cos())
         }
+        "tan" => {
+            if args.len() != 1 {
+                return Err(arity_err(1));
+            }
+            Ok(args[0].tan())
+        }
+        "atan2" => {
+            if args.len() != 2 {
+                return Err(arity_err(2));
+            }
+            Ok(args[0].atan2(args[1]))
+        }
+        "pow" => {
+            if args.len() != 2 {
+                return Err(arity_err(2));
+            }
+            let out = args[0].powf(args[1]);
+            if !out.is_finite() {
+                return Err(ExprError::Math {
+                    expr: src.to_string(),
+                    message: "pow produced non-finite value".to_string(),
+                });
+            }
+            Ok(out)
+        }
+        "round" => {
+            if args.len() != 1 {
+                return Err(arity_err(1));
+            }
+            Ok(args[0].round())
+        }
         "sin_deg" => {
             if args.len() != 1 {
                 return Err(arity_err(1));
@@ -453,6 +500,45 @@ pub fn eval_expr_str(src: &str, params: &BTreeMap<String, f64>) -> Result<f64, E
         });
     }
     Ok(val)
+}
+
+/// Evaluates derived `[locals]` formulas against `[params]` using dependency-order resolution
+/// so locals may reference both `[params.*]` and other `[locals.*]` regardless of key order.
+pub fn eval_locals(
+    base_params: &BTreeMap<String, f64>,
+    locals: &BTreeMap<String, ScalarExpr>,
+) -> Result<BTreeMap<String, f64>, ExprError> {
+    let mut env = base_params.clone();
+    if locals.is_empty() {
+        return Ok(env);
+    }
+    let mut pending: Vec<(&String, &ScalarExpr)> = locals.iter().collect();
+    while !pending.is_empty() {
+        let mut next_pending = Vec::new();
+        let mut progressed = false;
+        let mut last_err: Option<ExprError> = None;
+        for (key, expr) in pending {
+            match expr.eval(&env) {
+                Ok(v) => {
+                    env.insert(key.clone(), v);
+                    progressed = true;
+                }
+                Err(e @ ExprError::UnknownParam { .. }) => {
+                    last_err = Some(e);
+                    next_pending.push((key, expr));
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if !progressed {
+            return Err(last_err.unwrap_or_else(|| ExprError::Syntax {
+                expr: "locals".to_string(),
+                message: "cyclic dependency in [locals]".to_string(),
+            }));
+        }
+        pending = next_pending;
+    }
+    Ok(env)
 }
 
 #[cfg(test)]

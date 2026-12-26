@@ -224,6 +224,20 @@ pub fn run() {
                 }
             }),
         )
+        .shortcut(
+            Shortcut::key_only(Key::Y),
+            "Redo Last Direct Atomic Edit",
+            clone!([state, ui], move || {
+                if ui.export_open.get_untracked() {
+                    return;
+                }
+                let redone = state.borrow_mut().redo_direct_edit();
+                if redone {
+                    let _ = ui.toasts.info("Re-applied atomic edit.");
+                    ui.bump_scene();
+                }
+            }),
+        )
         .global_shortcut(
             Shortcut::key_only(Key::Escape),
             "Dismiss Modal / Clear Selection",

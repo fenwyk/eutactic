@@ -1,12 +1,13 @@
 //! 3D geometric calipers (distance, bond angle, dihedral torsion) and direct atomic editing
-//! operations (`TransmuteElement`, `SetFrozen`, `ToggleActiveSite`, `DeleteAtoms`,
-//! `RePassivatePart`, `TranslatePart`) with safe inline-bond index remapping.
+//! operations (`TransmuteElement`, `SetFrozen`, `SetActiveSite`, `DeleteAtoms`, `AddBond`,
+//! `RemoveBond`, `AttachGroup`, `RePassivatePart`, `TranslatePart`, `RotatePart`, `NudgeAtoms`,
+//! `DeletePart`, `MergeParts`) with safe inline-bond index remapping.
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::assembly::Assembly;
-use crate::element::{AtomFlags, Element, Hybridization};
+use crate::element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond};
 use crate::lattice::BuildBudget;
 use crate::passivation::{Passivant, PassivationOptions, passivate_part};
 
@@ -116,6 +117,48 @@ pub fn measure_caliper(assembly: &Assembly, selection: &[usize]) -> Option<Calip
     }
 }
 
+/// Functional group species attachable to an open valence site via [`AtomicEditOp::AttachGroup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FunctionalGroup {
+    /// Terminal hydrogen (`–H`).
+    Hydrogen,
+    /// Terminal fluorine (`–F`).
+    Fluorine,
+    /// Terminal chlorine (`–Cl`).
+    Chlorine,
+    /// Hydroxyl group (`–OH`, 104.5° bend).
+    Hydroxyl,
+    /// Thiol group (`–SH`, 92.1° bend).
+    Thiol,
+    /// Methyl group (`–CH3`, tetrahedral H tripod).
+    Methyl,
+}
+
+impl FunctionalGroup {
+    /// Ordered list of all attachable functional groups for UI dropdowns.
+    pub const ALL: [Self; 6] = [
+        Self::Hydrogen,
+        Self::Fluorine,
+        Self::Chlorine,
+        Self::Hydroxyl,
+        Self::Thiol,
+        Self::Methyl,
+    ];
+
+    /// Plain-language display label for UI controls and edit summaries.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Hydrogen => "Hydrogen (–H)",
+            Self::Fluorine => "Fluorine (–F)",
+            Self::Chlorine => "Chlorine (–Cl)",
+            Self::Hydroxyl => "Hydroxyl (–OH)",
+            Self::Thiol => "Thiol (–SH)",
+            Self::Methyl => "Methyl (–CH₃)",
+        }
+    }
+}
+
 /// Direct atomic or part-level editing operation applied to an [`Assembly`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtomicEditOp {
@@ -145,11 +188,34 @@ pub enum AtomicEditOp {
         /// Atom indices to remove.
         atom_indices: Vec<usize>,
     },
+    /// Adds (or updates the order of) an undirected covalent bond between atoms `a` and `b`.
+    AddBond {
+        /// First atom index.
+        a: usize,
+        /// Second atom index.
+        b: usize,
+        /// Covalent bond order.
+        order: BondOrder,
+    },
+    /// Removes an existing undirected covalent bond between atoms `a` and `b`.
+    RemoveBond {
+        /// First atom index.
+        a: usize,
+        /// Second atom index.
+        b: usize,
+    },
+    /// Attaches a functional group (`–H`, `–F`, `–Cl`, `–OH`, `–SH`, or `–CH3`) to each atom in `atom_indices`.
+    AttachGroup {
+        /// Host atom indices to functionalize.
+        atom_indices: Vec<usize>,
+        /// Functional group to attach along an open valence vector.
+        group: FunctionalGroup,
+    },
     /// Caps any under-coordinated sites on `part_id` using virtual-carbon-safe passivation.
     RePassivatePart {
         /// Subassembly part ID.
         part_id: u16,
-        /// Passivant species (`Hydrogen` or `Fluorine`).
+        /// Passivant species (`Hydrogen`, `Fluorine`, `Chlorine`, or `BareActiveSite`).
         passivant: Passivant,
     },
     /// Translates every atom in `part_id` by `delta_angstrom`.
@@ -158,6 +224,36 @@ pub enum AtomicEditOp {
         part_id: u16,
         /// Translation offset in Ångströms.
         delta_angstrom: DVec3,
+    },
+    /// Rotates every atom in `part_id` around `(axis_origin, axis_dir)` by `angle_deg` degrees.
+    RotatePart {
+        /// Subassembly part ID.
+        part_id: u16,
+        /// Point on the rotation axis in Ångströms.
+        axis_origin: DVec3,
+        /// Rotation axis direction (normalized internally).
+        axis_dir: DVec3,
+        /// Rotation angle in degrees.
+        angle_deg: f64,
+    },
+    /// Translates only the selected `atom_indices` by `delta_angstrom`.
+    NudgeAtoms {
+        /// Atom indices to nudge.
+        atom_indices: Vec<usize>,
+        /// Translation offset in Ångströms.
+        delta_angstrom: DVec3,
+    },
+    /// Deletes an entire subassembly part, remapping remaining bonds and removing mates targeting it.
+    DeletePart {
+        /// Subassembly part ID to remove.
+        part_id: u16,
+    },
+    /// Merges all atoms from `source_part` into `target_part` and removes `source_part`'s metadata.
+    MergeParts {
+        /// Part ID to absorb and remove.
+        source_part: u16,
+        /// Surviving destination part ID.
+        target_part: u16,
     },
 }
 
@@ -345,7 +441,416 @@ pub fn apply_atomic_edit(assembly: &mut Assembly, op: &AtomicEditOp) -> AtomicEd
                 affected_atoms: count,
             }
         }
+        AtomicEditOp::AddBond { a, b, order } => {
+            if *a == *b || *a >= assembly.atoms.len() || *b >= assembly.atoms.len() {
+                return AtomicEditSummary {
+                    description: "Cannot bond invalid or identical atoms".to_string(),
+                    affected_atoms: 0,
+                };
+            }
+            let ok_a = set_or_add_bond(&mut assembly.atoms, *a, *b, *order);
+            let ok_b = set_or_add_bond(&mut assembly.atoms, *b, *a, *order);
+            if ok_a && ok_b {
+                AtomicEditSummary {
+                    description: format!("Bonded atom #{a} and #{b}"),
+                    affected_atoms: 2,
+                }
+            } else {
+                AtomicEditSummary {
+                    description: format!("Atom #{a} or #{b} already at max coordination"),
+                    affected_atoms: 0,
+                }
+            }
+        }
+        AtomicEditOp::RemoveBond { a, b } => {
+            let mut removed = false;
+            if let Some(atom_a) = assembly.atoms.get_mut(*a) {
+                let before = atom_a.bonds.len();
+                atom_a.bonds.retain(|bn| bn.target() != *b);
+                removed |= atom_a.bonds.len() < before;
+            }
+            if let Some(atom_b) = assembly.atoms.get_mut(*b) {
+                let before = atom_b.bonds.len();
+                atom_b.bonds.retain(|bn| bn.target() != *a);
+                removed |= atom_b.bonds.len() < before;
+            }
+            AtomicEditSummary {
+                description: if removed {
+                    format!("Removed bond between #{a} and #{b}")
+                } else {
+                    format!("Atoms #{a} and #{b} were not bonded")
+                },
+                affected_atoms: if removed { 2 } else { 0 },
+            }
+        }
+        AtomicEditOp::AttachGroup {
+            atom_indices,
+            group,
+        } => {
+            let mut next_uid = assembly
+                .atoms
+                .iter()
+                .map(|a| a.stable_id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let mut added_total = 0usize;
+            for &host_idx in atom_indices {
+                let Some(host) = assembly.atoms.get(host_idx) else {
+                    continue;
+                };
+                if host.bond_count() >= 6 {
+                    continue;
+                }
+                let host_pos = host.position();
+                let host_el = host.element;
+                let part_id = host.part_id;
+                let dir = open_valence_direction(&assembly.atoms, host_idx);
+                let perp = arbitrary_perpendicular(dir);
+
+                let attach_single = |atoms: &mut Vec<Atom>,
+                                     uid: &mut u32,
+                                     el: Element,
+                                     hyb: Hybridization,
+                                     bond_len: f64,
+                                     attach_dir: DVec3,
+                                     parent: usize|
+                 -> Option<usize> {
+                    let pos = atoms.get(parent)?.position() + attach_dir * bond_len;
+                    let new_idx = atoms.len();
+                    let mut atom = Atom::new([pos.x, pos.y, pos.z], el, hyb, part_id, *uid);
+                    *uid = uid.saturating_add(1);
+                    if matches!(el, Element::H | Element::F | Element::Cl) {
+                        atom.flags = atom.flags.with(AtomFlags::PASSIVANT);
+                    }
+                    let _ = atom.add_bond(parent, BondOrder::Single);
+                    atoms.push(atom);
+                    if let Some(p_atom) = atoms.get_mut(parent) {
+                        let _ = p_atom.add_bond(new_idx, BondOrder::Single);
+                    }
+                    Some(new_idx)
+                };
+
+                match group {
+                    FunctionalGroup::Hydrogen => {
+                        let d = host_el.covalent_radius_angstrom()
+                            + Element::H.covalent_radius_angstrom();
+                        if attach_single(
+                            &mut assembly.atoms,
+                            &mut next_uid,
+                            Element::H,
+                            Hybridization::Terminal,
+                            d,
+                            dir,
+                            host_idx,
+                        )
+                        .is_some()
+                        {
+                            added_total += 1;
+                        }
+                    }
+                    FunctionalGroup::Fluorine => {
+                        let d = host_el.covalent_radius_angstrom()
+                            + Element::F.covalent_radius_angstrom();
+                        if attach_single(
+                            &mut assembly.atoms,
+                            &mut next_uid,
+                            Element::F,
+                            Hybridization::Terminal,
+                            d,
+                            dir,
+                            host_idx,
+                        )
+                        .is_some()
+                        {
+                            added_total += 1;
+                        }
+                    }
+                    FunctionalGroup::Chlorine => {
+                        let d = host_el.covalent_radius_angstrom()
+                            + Element::Cl.covalent_radius_angstrom();
+                        if attach_single(
+                            &mut assembly.atoms,
+                            &mut next_uid,
+                            Element::Cl,
+                            Hybridization::Terminal,
+                            d,
+                            dir,
+                            host_idx,
+                        )
+                        .is_some()
+                        {
+                            added_total += 1;
+                        }
+                    }
+                    FunctionalGroup::Hydroxyl => {
+                        let d_o = host_el.covalent_radius_angstrom()
+                            + Element::O.covalent_radius_angstrom();
+                        if let Some(o_idx) = attach_single(
+                            &mut assembly.atoms,
+                            &mut next_uid,
+                            Element::O,
+                            Hybridization::Sp3,
+                            d_o,
+                            dir,
+                            host_idx,
+                        ) {
+                            added_total += 1;
+                            // 104.5° H-O-host angle -> bend away from -dir by 104.5°
+                            let bend = (180.0 - 104.5_f64).to_radians();
+                            let h_dir = (dir * bend.cos() + perp * bend.sin()).normalize_or(perp);
+                            if attach_single(
+                                &mut assembly.atoms,
+                                &mut next_uid,
+                                Element::H,
+                                Hybridization::Terminal,
+                                0.96,
+                                h_dir,
+                                o_idx,
+                            )
+                            .is_some()
+                            {
+                                added_total += 1;
+                            }
+                        }
+                    }
+                    FunctionalGroup::Thiol => {
+                        let d_s = host_el.covalent_radius_angstrom()
+                            + Element::S.covalent_radius_angstrom();
+                        if let Some(s_idx) = attach_single(
+                            &mut assembly.atoms,
+                            &mut next_uid,
+                            Element::S,
+                            Hybridization::Sp3,
+                            d_s,
+                            dir,
+                            host_idx,
+                        ) {
+                            added_total += 1;
+                            let bend = (180.0 - 92.1_f64).to_radians();
+                            let h_dir = (dir * bend.cos() + perp * bend.sin()).normalize_or(perp);
+                            if attach_single(
+                                &mut assembly.atoms,
+                                &mut next_uid,
+                                Element::H,
+                                Hybridization::Terminal,
+                                1.34,
+                                h_dir,
+                                s_idx,
+                            )
+                            .is_some()
+                            {
+                                added_total += 1;
+                            }
+                        }
+                    }
+                    FunctionalGroup::Methyl => {
+                        let d_c = host_el.covalent_radius_angstrom()
+                            + Element::C.covalent_radius_angstrom();
+                        if let Some(c_idx) = attach_single(
+                            &mut assembly.atoms,
+                            &mut next_uid,
+                            Element::C,
+                            Hybridization::Sp3,
+                            d_c,
+                            dir,
+                            host_idx,
+                        ) {
+                            added_total += 1;
+                            let perp2 = dir.cross(perp).normalize_or(DVec3::Y);
+                            // Tetrahedral 109.47° from -dir => cos(70.53°) = 1/3 along +dir, sqrt(8)/3 radial.
+                            let cos_t = 1.0 / 3.0;
+                            let sin_t = (8.0_f64 / 9.0).sqrt();
+                            for k in 0..3 {
+                                let phi = (k as f64) * std::f64::consts::TAU / 3.0;
+                                let radial = perp * phi.cos() + perp2 * phi.sin();
+                                let h_dir = (dir * cos_t + radial * sin_t).normalize_or(dir);
+                                if attach_single(
+                                    &mut assembly.atoms,
+                                    &mut next_uid,
+                                    Element::H,
+                                    Hybridization::Terminal,
+                                    1.09,
+                                    h_dir,
+                                    c_idx,
+                                )
+                                .is_some()
+                                {
+                                    added_total += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = host_pos;
+            }
+            assembly.next_stable_id = next_uid;
+            AtomicEditSummary {
+                description: format!("Attached {} (+{added_total} atoms)", group.display_name()),
+                affected_atoms: added_total,
+            }
+        }
+        AtomicEditOp::RotatePart {
+            part_id,
+            axis_origin,
+            axis_dir,
+            angle_deg,
+        } => {
+            let axis = axis_dir.normalize_or(DVec3::Z);
+            let q = DQuat::from_axis_angle(axis, angle_deg.to_radians());
+            let mut count = 0usize;
+            for a in &mut assembly.atoms {
+                if a.part_id == *part_id {
+                    let p = *axis_origin + q * (a.position() - *axis_origin);
+                    a.pos = [p.x, p.y, p.z];
+                    count += 1;
+                }
+            }
+            AtomicEditSummary {
+                description: format!(
+                    "Rotated {} by {angle_deg:+.1}° ({count} atoms)",
+                    assembly.part_name(*part_id)
+                ),
+                affected_atoms: count,
+            }
+        }
+        AtomicEditOp::NudgeAtoms {
+            atom_indices,
+            delta_angstrom,
+        } => {
+            let mut count = 0usize;
+            for &idx in atom_indices {
+                if let Some(a) = assembly.atoms.get_mut(idx) {
+                    a.pos[0] += delta_angstrom.x;
+                    a.pos[1] += delta_angstrom.y;
+                    a.pos[2] += delta_angstrom.z;
+                    count += 1;
+                }
+            }
+            AtomicEditSummary {
+                description: format!("Nudged {count} atom(s)"),
+                affected_atoms: count,
+            }
+        }
+        AtomicEditOp::DeletePart { part_id } => {
+            let part_name = assembly.part_name(*part_id).to_string();
+            let indices: Vec<usize> = assembly
+                .atoms
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| (a.part_id == *part_id).then_some(i))
+                .collect();
+            let del = apply_atomic_edit(
+                assembly,
+                &AtomicEditOp::DeleteAtoms {
+                    atom_indices: indices,
+                },
+            );
+            assembly.parts.retain(|p| p.id != *part_id);
+            assembly.mates.retain(|m| m.part_id() != *part_id);
+            AtomicEditSummary {
+                description: format!("Deleted part '{part_name}' ({} atoms)", del.affected_atoms),
+                affected_atoms: del.affected_atoms,
+            }
+        }
+        AtomicEditOp::MergeParts {
+            source_part,
+            target_part,
+        } => {
+            if *source_part == *target_part {
+                return AtomicEditSummary {
+                    description: "Source and target parts are identical".to_string(),
+                    affected_atoms: 0,
+                };
+            }
+            let src_name = assembly.part_name(*source_part).to_string();
+            let dst_name = assembly.part_name(*target_part).to_string();
+            let mut moved = 0usize;
+            for a in &mut assembly.atoms {
+                if a.part_id == *source_part {
+                    a.part_id = *target_part;
+                    moved += 1;
+                }
+            }
+            assembly.parts.retain(|p| p.id != *source_part);
+            assembly.mates.retain(|m| m.part_id() != *source_part);
+            AtomicEditSummary {
+                description: format!("Merged '{src_name}' into '{dst_name}' ({moved} atoms)"),
+                affected_atoms: moved,
+            }
+        }
     }
+}
+
+fn set_or_add_bond(atoms: &mut [Atom], src: usize, dst: usize, order: BondOrder) -> bool {
+    let Some(atom) = atoms.get_mut(src) else {
+        return false;
+    };
+    if let Some(existing) = atom.bonds.iter_mut().find(|b| b.target() == dst) {
+        let Ok(dst_u32) = u32::try_from(dst) else {
+            return false;
+        };
+        if let Some(updated) = InlineBond::new(dst_u32, order) {
+            *existing = updated;
+            return true;
+        }
+        return false;
+    }
+    atom.add_bond(dst, order)
+}
+
+/// Computes a clean outward open-valence direction for attaching a functional group to `host_idx`.
+fn open_valence_direction(atoms: &[Atom], host_idx: usize) -> DVec3 {
+    let Some(host) = atoms.get(host_idx) else {
+        return DVec3::Z;
+    };
+    let p0 = host.position();
+    let mut bond_dirs: Vec<DVec3> = Vec::with_capacity(host.bonds.len());
+    for b in &host.bonds {
+        if let Some(nb) = atoms.get(b.target()) {
+            let d = (nb.position() - p0).normalize_or(DVec3::ZERO);
+            if d.length_squared() > 0.5 {
+                bond_dirs.push(d);
+            }
+        }
+    }
+    match bond_dirs.as_slice() {
+        [] => DVec3::Z,
+        [d0] => {
+            // Tetrahedral angle (109.5°) away from single existing bond.
+            let perp = arbitrary_perpendicular(*d0);
+            let cos_t = -1.0 / 3.0;
+            let sin_t = (8.0_f64 / 9.0).sqrt();
+            (*d0 * cos_t + perp * sin_t).normalize_or(-*d0)
+        }
+        [d0, d1] => {
+            let bis = (*d0 + *d1).normalize_or(DVec3::ZERO);
+            let normal = d0.cross(*d1).normalize_or(arbitrary_perpendicular(*d0));
+            // Out of plane tetrahedral lobe (~54.7° from -bisector toward normal).
+            let neg_bis = if bis.length_squared() > 0.25 {
+                -bis
+            } else {
+                arbitrary_perpendicular(*d0)
+            };
+            (neg_bis * 0.577_35 + normal * 0.816_50).normalize_or(normal)
+        }
+        many => {
+            let mut sum = DVec3::ZERO;
+            for &d in many {
+                sum += d;
+            }
+            if sum.length_squared() > 1e-6 {
+                (-sum).normalize_or(DVec3::Z)
+            } else {
+                DVec3::Z
+            }
+        }
+    }
+}
+
+fn arbitrary_perpendicular(v: DVec3) -> DVec3 {
+    let ref_axis = if v.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
+    v.cross(ref_axis).normalize_or(DVec3::Y)
 }
 
 #[cfg(test)]
@@ -439,5 +944,106 @@ mod tests {
         assert_eq!(asm.atoms[1].bond_count(), 2);
         assert_eq!(asm.atoms[2].bond_count(), 1);
         assert_eq!(asm.atoms[2].bonds[0].target(), 1);
+    }
+
+    #[test]
+    fn add_remove_bond_attach_groups_rotate_nudge_and_part_ops_work() {
+        let mut asm = sample_chain();
+
+        // Add and remove bond between atoms 0 and 3.
+        let add = apply_atomic_edit(
+            &mut asm,
+            &AtomicEditOp::AddBond {
+                a: 0,
+                b: 3,
+                order: BondOrder::Double,
+            },
+        );
+        assert_eq!(add.affected_atoms, 2);
+        assert!(
+            asm.atoms[0]
+                .bonds
+                .iter()
+                .any(|b| b.target() == 3 && b.order() == BondOrder::Double)
+        );
+
+        let rem = apply_atomic_edit(&mut asm, &AtomicEditOp::RemoveBond { a: 0, b: 3 });
+        assert_eq!(rem.affected_atoms, 2);
+        assert!(!asm.atoms[0].bonds.iter().any(|b| b.target() == 3));
+
+        // Attach Hydroxyl (-OH, +2 atoms) to atom 0 and Methyl (-CH3, +4 atoms) to atom 3.
+        let oh = apply_atomic_edit(
+            &mut asm,
+            &AtomicEditOp::AttachGroup {
+                atom_indices: vec![0],
+                group: FunctionalGroup::Hydroxyl,
+            },
+        );
+        assert_eq!(oh.affected_atoms, 2);
+        let me = apply_atomic_edit(
+            &mut asm,
+            &AtomicEditOp::AttachGroup {
+                atom_indices: vec![3],
+                group: FunctionalGroup::Methyl,
+            },
+        );
+        assert_eq!(me.affected_atoms, 4);
+        assert_eq!(asm.atoms.len(), 10);
+
+        // Rotate part 0 by 90° around Z through origin and verify atom 0 moved from (0,1,0) -> (-1,0,0).
+        let rot = apply_atomic_edit(
+            &mut asm,
+            &AtomicEditOp::RotatePart {
+                part_id: 0,
+                axis_origin: DVec3::ZERO,
+                axis_dir: DVec3::Z,
+                angle_deg: 90.0,
+            },
+        );
+        assert_eq!(rot.affected_atoms, 10);
+        assert!((asm.atoms[0].pos[0] + 1.0).abs() < 1e-9);
+        assert!(asm.atoms[0].pos[1].abs() < 1e-9);
+
+        // Nudge atom 1 by +0.5 Å in Z.
+        let nudge = apply_atomic_edit(
+            &mut asm,
+            &AtomicEditOp::NudgeAtoms {
+                atom_indices: vec![1],
+                delta_angstrom: DVec3::new(0.0, 0.0, 0.5),
+            },
+        );
+        assert_eq!(nudge.affected_atoms, 1);
+        assert!((asm.atoms[1].pos[2] - 0.5).abs() < 1e-9);
+
+        // Add second part, merge it into part 0, then delete part 0.
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Extra".to_string(),
+            material_summary: "H1".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        asm.atoms.push(Atom::new(
+            [5.0, 0.0, 0.0],
+            Element::H,
+            Hybridization::Terminal,
+            1,
+            999,
+        ));
+        let merge = apply_atomic_edit(
+            &mut asm,
+            &AtomicEditOp::MergeParts {
+                source_part: 1,
+                target_part: 0,
+            },
+        );
+        assert_eq!(merge.affected_atoms, 1);
+        assert_eq!(asm.parts.len(), 1);
+        assert!(asm.atoms.iter().all(|a| a.part_id == 0));
+
+        let del_part = apply_atomic_edit(&mut asm, &AtomicEditOp::DeletePart { part_id: 0 });
+        assert_eq!(del_part.affected_atoms, 11);
+        assert!(asm.atoms.is_empty());
+        assert!(asm.parts.is_empty());
     }
 }

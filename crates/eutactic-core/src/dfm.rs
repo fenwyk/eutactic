@@ -303,32 +303,37 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
     let mut tight_findings: Vec<DfmFinding> = Vec::new();
 
     let gather_r = env.shank_length_angstrom + 2.5;
-    let mut candidate_neighbors: Vec<usize> = Vec::with_capacity(256);
+    let exposed_indices: Vec<usize> = assembly
+        .atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, atom)| {
+            let has_bonded_passivant = atom.bonds.iter().any(|b| {
+                assembly
+                    .atoms
+                    .get(b.target())
+                    .is_some_and(|nb| nb.flags.contains(AtomFlags::PASSIVANT))
+            });
+            let is_exposed_site = atom.flags.contains(AtomFlags::PASSIVANT)
+                || atom.flags.contains(AtomFlags::ACTIVE_SITE)
+                || atom.hybridization == Hybridization::Sp2
+                || ((atom.flags.contains(AtomFlags::SURFACE) || atom.bond_count() < 4)
+                    && !has_bonded_passivant);
+            if is_exposed_site && positions.get(i).is_some() {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
 
-    for (i, atom) in assembly.atoms.iter().enumerate() {
-        // Audit outermost exposed sites: terminal passivants, bare active sites, sp2 CNT walls,
-        // or surface heteroatoms/reconstructed dimers that are not buried beneath a passivant cap.
-        let has_bonded_passivant = atom.bonds.iter().any(|b| {
-            assembly
-                .atoms
-                .get(b.target())
-                .is_some_and(|nb| nb.flags.contains(AtomFlags::PASSIVANT))
-        });
-        let is_exposed_site = atom.flags.contains(AtomFlags::PASSIVANT)
-            || atom.flags.contains(AtomFlags::ACTIVE_SITE)
-            || atom.hybridization == Hybridization::Sp2
-            || ((atom.flags.contains(AtomFlags::SURFACE) || atom.bond_count() < 4)
-                && !has_bonded_passivant);
-
-        if !is_exposed_site {
-            continue;
-        }
-        let Some(&pi) = positions.get(i) else {
-            continue;
+    let eval_site = |i: usize| -> (usize, DVec3, DfmSiteStatus, f32, u32, u32, Option<DVec3>) {
+        let Some(atom) = assembly.atoms.get(i) else {
+            return (i, DVec3::ZERO, DfmSiteStatus::Interior, 1.0, 0, 0, None);
         };
-        surface_atom_count += 1;
-
-        // Estimate outward surface normal from negative sum of covalent bond directions.
+        let Some(&pi) = positions.get(i) else {
+            return (i, DVec3::ZERO, DfmSiteStatus::Interior, 1.0, 0, 0, None);
+        };
         let mut normal_sum = DVec3::ZERO;
         for b in &atom.bonds {
             if let Some(&pj) = positions.get(b.target()) {
@@ -341,8 +346,7 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
             DVec3::Z
         };
 
-        // Gather all potentially obstructing atoms within tooltip reach once per site.
-        candidate_neighbors.clear();
+        let mut candidate_neighbors: Vec<usize> = Vec::with_capacity(256);
         grid.for_each_in_radius(pi, gather_r, |j| {
             if j == i || atom.is_bonded_to(j) {
                 return;
@@ -354,8 +358,6 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
                 return;
             }
             if config.mode == DfmBuildMode::LayerByLayerZ {
-                // During per-part bottom-up additive growth along +Z, other subassemblies are not
-                // mounted yet and atomic layers above the current growth front do not exist yet.
                 if aj.part_id != atom.part_id {
                     return;
                 }
@@ -375,7 +377,6 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
 
         let mut test_ray = |dir: DVec3| {
             if config.mode == DfmBuildMode::LayerByLayerZ {
-                // Additive growth approaches the active top growth front from the +Z upper hemisphere.
                 if dir.z < 0.18 {
                     return;
                 }
@@ -394,7 +395,6 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
                 if t <= env.standoff_angstrom * 0.65 || t >= env.shank_length_angstrom + r_atom {
                     continue;
                 }
-                // Two-stage pointed reactive apex (standoff..neck_height) + flaring diamondoid shank.
                 let flare = (t - env.neck_height_angstrom).max(0.0) * tan_half;
                 let tool_r = env.apex_radius_angstrom + flare + env.clearance_margin_angstrom;
                 let min_sep = tool_r + r_atom;
@@ -445,15 +445,34 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
             0.0
         };
         let status = if clear_rays == 0 {
-            blocked_count += 1;
             DfmSiteStatus::Blocked
         } else if frac < 0.25 {
-            tight_count += 1;
             DfmSiteStatus::Tight
         } else {
-            clear_count += 1;
             DfmSiteStatus::Clear
         };
+        (i, pi, status, frac, clear_rays, tested, best_dir)
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let site_results: Vec<_> = {
+        use rayon::prelude::*;
+        exposed_indices.par_iter().map(|&i| eval_site(i)).collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let site_results: Vec<_> = exposed_indices.iter().map(|&i| eval_site(i)).collect();
+
+    for (i, pi, status, frac, clear_rays, tested, best_dir) in site_results {
+        let Some(atom) = assembly.atoms.get(i) else {
+            continue;
+        };
+        surface_atom_count += 1;
+        match status {
+            DfmSiteStatus::Blocked => blocked_count += 1,
+            DfmSiteStatus::Tight => tight_count += 1,
+            DfmSiteStatus::Clear => clear_count += 1,
+            DfmSiteStatus::Interior => {}
+        }
 
         if let Some(slot) = per_atom_status.get_mut(i) {
             *slot = status;

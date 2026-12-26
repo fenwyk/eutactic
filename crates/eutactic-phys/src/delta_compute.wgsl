@@ -140,8 +140,11 @@ fn scope_matches(scope_mode: u32, part_i: u32, part_j: u32) -> bool {
 }
 
 @compute @workgroup_size(64)
-fn delta_ace_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn delta_ace_forward(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = gid.y * (nwg.x * 64u) + gid.x;
     let n_atoms = u.dims_a.x;
     if (i >= n_atoms) {
         return;
@@ -432,8 +435,11 @@ fn delta_ace_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn delta_ace_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn delta_ace_gather(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = gid.y * (nwg.x * 64u) + gid.x;
     let n_atoms = u.dims_a.x;
     if (i >= n_atoms) {
         return;
@@ -579,8 +585,11 @@ fn delta_ace_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn delta_inter_pair(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn delta_inter_pair(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = gid.y * (nwg.x * 64u) + gid.x;
     let n_atoms = u.dims_a.x;
     if (i >= n_atoms) {
         return;

@@ -251,10 +251,38 @@ fn compute_part_stiffness_inner(
         Ok([f_net.x, f_net.y, f_net.z, t_net.x, t_net.y, t_net.z])
     };
 
+    // Evaluate all 12 independent ±DOF perturbations in parallel on native multi-core CPUs.
+    let jobs: [(usize, f64); 12] = [
+        (0, 1.0),
+        (0, -1.0),
+        (1, 1.0),
+        (1, -1.0),
+        (2, 1.0),
+        (2, -1.0),
+        (3, 1.0),
+        (3, -1.0),
+        (4, 1.0),
+        (4, -1.0),
+        (5, 1.0),
+        (5, -1.0),
+    ];
+    #[cfg(not(target_arch = "wasm32"))]
+    let wrenches: Vec<[f64; 6]> = {
+        use rayon::prelude::*;
+        jobs.par_iter()
+            .map(|&(dof, sign)| eval_wrench(dof, sign))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let wrenches: Vec<[f64; 6]> = jobs
+        .iter()
+        .map(|&(dof, sign)| eval_wrench(dof, sign))
+        .collect::<Result<Vec<_>, _>>()?;
+
     let mut k_raw = [[0.0_f64; 6]; 6];
     for col in 0..6 {
-        let w_plus = eval_wrench(col, 1.0)?;
-        let w_minus = eval_wrench(col, -1.0)?;
+        let w_plus = wrenches[col * 2];
+        let w_minus = wrenches[col * 2 + 1];
         let step = if col < 3 { dx } else { dtheta };
         for (row, k_row) in k_raw.iter_mut().enumerate() {
             let deriv = -(w_plus[row] - w_minus[row]) / (2.0 * step);

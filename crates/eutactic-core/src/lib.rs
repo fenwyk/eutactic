@@ -13,18 +13,20 @@ pub mod spatial;
 pub mod subbox;
 pub mod volume;
 
-pub use assembly::{Assembly, KinematicMate, PartMeta};
+pub use assembly::{Assembly, KinematicMate, MateCoupling, PartMeta};
 pub use dfm::{
     DfmBuildMode, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus, TooltipEnvelope, TooltipKind,
     run_atomic_dfm,
 };
 pub use drc::{DrcConfig, DrcFinding, DrcReport, DrcRule, DrcSeverity, run_drc};
 pub use edit::{
-    AtomicEditOp, AtomicEditSummary, CaliperMeasurement, apply_atomic_edit, measure_caliper,
+    AtomicEditOp, AtomicEditSummary, CaliperMeasurement, FunctionalGroup, apply_atomic_edit,
+    measure_caliper,
 };
 pub use element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond, MAX_ATOM_INDEX};
 pub use import::{
-    ImportError, ImportOptions, ImportSummary, StructureFormat, import_structure_str,
+    ImportError, ImportOptions, ImportSummary, StructureFormat, format_pdb_hybrid36,
+    import_structure_str,
 };
 pub use lattice::{
     BuildBudget, CntSpec, CrystalFrame, MillerPlane, Motif, MotifSite, RigidTransform, UnitCell,

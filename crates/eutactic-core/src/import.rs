@@ -1,10 +1,14 @@
 //! Pure-Rust external atomic structure importers for `eutactic` (`wasm32`-ready, zero deps).
 //!
-//! Supports four standard nanomechanics & molecular formats with automatic format detection:
+//! Supports eight standard nanomechanics, crystallography & molecular formats with automatic format detection:
 //! - **Extended XYZ (`.xyz` / `.extxyz`)**: round-trips `eutactic export-xyz` (`part_id`, `frozen`).
-//! - **Protein Data Bank (`.pdb` / `.ent`)**: `ATOM`/`HETATM` records, chain-to-part grouping, and `CONECT` bonds.
-//! - **NanoEngineer-1 (`.mmp`)**: `mol (Name) def` groups, integer `0.001 Å` (`0.1 pm`) atom coordinates, explicit `bond1`/`bond2`/`bond3`/`bonda` records, and clean open-bondpoint (`Z = 0`) skipping.
+//! - **Protein Data Bank (`.pdb` / `.ent`)**: `ATOM`/`HETATM` records, Hybrid-36 serials (`> 99,999` atoms), first-model `ENDMDL` guard, `altLoc` filtering, chain-to-part grouping, and bond-order-aware `CONECT` records.
+//! - **NanoEngineer-1 (`.mmp`)**: `mol (Name) def` groups, integer `0.001 Å` (`0.1 pm`) atom coordinates, forward-safe `bond1`/`bond2`/`bond3`/`bonda` records, and clean open-bondpoint (`Z = 0`) skipping.
 //! - **LAMMPS Data (`.data` / `.lmpdata`)**: `Masses`, `Atoms` (`atomic`/`charge`/`molecular`/`full`), and optional `Bonds` (round-trips `eutactic export-lammps`).
+//! - **Crystallographic Information File (`.cif` / `.mcif`)**: unit-cell triclinic fractional-to-Cartesian conversion or direct Cartesian `_atom_site_Cartn_*` coordinates.
+//! - **GROMACS Coordinate File (`.gro`)**: nanometers-to-Ångströms conversion and residue-to-part grouping.
+//! - **MDL Molfile / SDfile (`.mol` / `.sdf`, V2000)**: coordinates and explicit bond orders (`Single`/`Double`/`Triple`/`Aromatic`).
+//! - **Tripos MOL2 (`.mol2`)**: `@<TRIPOS>ATOM` with Sybyl type hybridization hints and `@<TRIPOS>BOND`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -27,6 +31,14 @@ pub enum StructureFormat {
     NanoEngineerMmp,
     /// LAMMPS data file (`.data`, `.lmpdata`).
     LammpsData,
+    /// Crystallographic Information File (`.cif`, `.mcif`).
+    Cif,
+    /// GROMACS coordinate file (`.gro`).
+    Gro,
+    /// MDL V2000 Molfile / SDfile (`.mol`, `.sdf`).
+    MolSdf,
+    /// Tripos MOL2 (`.mol2`).
+    Mol2,
 }
 
 impl StructureFormat {
@@ -38,10 +50,14 @@ impl StructureFormat {
             Self::Pdb => "PDB",
             Self::NanoEngineerMmp => "NanoEngineer-1 (MMP)",
             Self::LammpsData => "LAMMPS Data",
+            Self::Cif => "CIF Crystal",
+            Self::Gro => "GROMACS (GRO)",
+            Self::MolSdf => "MDL Mol/SDF",
+            Self::Mol2 => "Tripos MOL2",
         }
     }
 
-    /// Parses a format hint string (`"xyz"`, `"pdb"`, `"mmp"`, `"lammps"`).
+    /// Parses a format hint string (`"xyz"`, `"pdb"`, `"mmp"`, `"lammps"`, `"cif"`, `"gro"`, `"sdf"`, `"mol2"`).
     #[must_use]
     pub fn from_hint(hint: &str) -> Option<Self> {
         match hint.trim().to_ascii_lowercase().as_str() {
@@ -49,6 +65,10 @@ impl StructureFormat {
             "pdb" | "ent" => Some(Self::Pdb),
             "mmp" | "nanoengineer" => Some(Self::NanoEngineerMmp),
             "data" | "lammps" | "lmp" | "lmpdata" => Some(Self::LammpsData),
+            "cif" | "mcif" | "mmcif" => Some(Self::Cif),
+            "gro" | "gromacs" => Some(Self::Gro),
+            "mol" | "sdf" | "mdl" => Some(Self::MolSdf),
+            "mol2" | "tripos" => Some(Self::Mol2),
             _ => None,
         }
     }
@@ -67,6 +87,18 @@ impl StructureFormat {
             if lower.ends_with(".data") || lower.ends_with(".lmpdata") {
                 return Self::LammpsData;
             }
+            if lower.ends_with(".cif") || lower.ends_with(".mcif") || lower.ends_with(".mmcif") {
+                return Self::Cif;
+            }
+            if lower.ends_with(".gro") {
+                return Self::Gro;
+            }
+            if lower.ends_with(".mol") || lower.ends_with(".sdf") {
+                return Self::MolSdf;
+            }
+            if lower.ends_with(".mol2") {
+                return Self::Mol2;
+            }
             if lower.ends_with(".xyz") || lower.ends_with(".extxyz") {
                 return Self::Xyz;
             }
@@ -78,6 +110,18 @@ impl StructureFormat {
             }
             if t.starts_with("mmpformat") || t.starts_with("mol (") {
                 return Self::NanoEngineerMmp;
+            }
+            if t.starts_with("@<TRIPOS>") {
+                return Self::Mol2;
+            }
+            if t.starts_with("data_")
+                || t.starts_with("_atom_site_")
+                || t.starts_with("_cell_length_")
+            {
+                return Self::Cif;
+            }
+            if t.contains("V2000") || t == "M  END" {
+                return Self::MolSdf;
             }
             if t.starts_with("ATOM  ") || t.starts_with("HETATM") || t.starts_with("HEADER") {
                 return Self::Pdb;
@@ -155,7 +199,8 @@ pub enum ImportError {
     },
 }
 
-/// Imports an atomic [`Assembly`] from text in `.xyz`, `.pdb`, `.mmp`, or LAMMPS `.data` format.
+/// Imports an atomic [`Assembly`] from text in `.xyz`, `.pdb`, `.mmp`, LAMMPS `.data`, `.cif`,
+/// `.gro`, `.mol`/`.sdf`, or `.mol2` format.
 pub fn import_structure_str(
     name: &str,
     path_hint: Option<&str>,
@@ -176,6 +221,10 @@ pub fn import_structure_str(
         StructureFormat::Pdb => parse_pdb(clean_name, content)?,
         StructureFormat::NanoEngineerMmp => parse_mmp(clean_name, content)?,
         StructureFormat::LammpsData => parse_lammps_data(clean_name, content)?,
+        StructureFormat::Cif => parse_cif(clean_name, content)?,
+        StructureFormat::Gro => parse_gro(clean_name, content)?,
+        StructureFormat::MolSdf => parse_mol_sdf(clean_name, content)?,
+        StructureFormat::Mol2 => parse_mol2(clean_name, content)?,
     };
 
     if asm.atoms.is_empty() {
@@ -324,17 +373,28 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
     let mut asm = Assembly::new(name);
     let mut serial_to_idx: HashMap<i64, usize> = HashMap::new();
     let mut chain_to_part: BTreeMap<char, u16> = BTreeMap::new();
-    let mut explicit_bonds: Vec<(usize, usize)> = Vec::new();
+    let mut directed_bond_counts: HashMap<(usize, usize), u8> = HashMap::new();
     let mut next_uid = 1u32;
+    let mut stopped_at_endmdl = false;
 
     for (line_idx, line) in content.lines().enumerate() {
-        if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+        if line.starts_with("ENDMDL") && !asm.atoms.is_empty() {
+            stopped_at_endmdl = true;
+            continue;
+        }
+        if !stopped_at_endmdl && (line.starts_with("ATOM  ") || line.starts_with("HETATM")) {
             if line.len() < 54 {
                 return Err(ImportError::ParseLine {
                     format: "PDB",
                     line: line_idx + 1,
                     detail: "ATOM/HETATM record shorter than 54 columns".to_string(),
                 });
+            }
+            // Skip secondary alternate conformations (column 17, 0-based byte 16).
+            if let Some(&alt_b) = line.as_bytes().get(16)
+                && !matches!(alt_b, b' ' | b'A' | b'1')
+            {
+                continue;
             }
             let serial: i64 = line
                 .get(6..11)
@@ -397,15 +457,17 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
         } else if line.starts_with("CONECT") {
             let mut serials = Vec::new();
             let mut pos = 6usize;
-            while pos + 5 <= line.len() {
-                if let Some(tok) = line.get(pos..pos + 5)
+            while pos < line.len() {
+                let end = (pos + 5).min(line.len());
+                if let Some(tok) = line.get(pos..end)
                     && let Some(s) = parse_pdb_hybrid36(tok)
                 {
                     serials.push(s);
                 }
                 pos += 5;
             }
-            if serials.is_empty() {
+            if serials.len() < 2 {
+                serials.clear();
                 for tok in line.get(6..).unwrap_or("").split_whitespace() {
                     if let Some(s) = parse_pdb_hybrid36(tok) {
                         serials.push(s);
@@ -419,7 +481,8 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
                     if let Some(&j) = serial_to_idx.get(&dst_ser)
                         && i != j
                     {
-                        explicit_bonds.push((i, j));
+                        let entry = directed_bond_counts.entry((i, j)).or_insert(0);
+                        *entry = entry.saturating_add(1);
                     }
                 }
             }
@@ -436,12 +499,62 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
         });
     }
 
-    let has_explicit = !explicit_bonds.is_empty();
-    for (i, j) in explicit_bonds {
-        add_undirected_bond(&mut asm.atoms, i, j, BondOrder::Single);
+    // Merge directed CONECT counts into undirected bond orders (`CONECT 1 2 2` => Double).
+    let mut undirected_orders: BTreeMap<(usize, usize), u8> = BTreeMap::new();
+    for (&(i, j), &cnt) in &directed_bond_counts {
+        let key = if i < j { (i, j) } else { (j, i) };
+        let entry = undirected_orders.entry(key).or_insert(0);
+        if cnt > *entry {
+            *entry = cnt;
+        }
+    }
+    let has_explicit = !undirected_orders.is_empty();
+    for ((i, j), mult) in undirected_orders {
+        let order = match mult {
+            1 => BondOrder::Single,
+            2 => BondOrder::Double,
+            _ => BondOrder::Triple,
+        };
+        add_undirected_bond(&mut asm.atoms, i, j, order);
     }
     asm.next_stable_id = next_uid;
     Ok((asm, has_explicit, 0))
+}
+
+/// Encodes a 1-based atom serial into a 5-character PDB decimal or Hybrid-36 string
+/// (`1..=99_999` decimal, `A0000..=ZZZZZ` for `100_000..=43_770_015`,
+/// `a0000..=zzzzz` for `43_770_016..=87_440_031`).
+#[must_use]
+pub fn format_pdb_hybrid36(serial: usize) -> String {
+    const BASE36_4: usize = 36 * 36 * 36 * 36;
+    const UPPER_OFFSET: usize = 100_000;
+    const LOWER_OFFSET: usize = UPPER_OFFSET + 26 * BASE36_4;
+    const MAX_SERIAL: usize = LOWER_OFFSET + 26 * BASE36_4 - 1;
+
+    let s = serial.clamp(1, MAX_SERIAL);
+    if s <= 99_999 {
+        return format!("{s:>5}");
+    }
+    let (mut val, alphabet): (usize, &[u8; 36]) = if s < LOWER_OFFSET {
+        (
+            s - UPPER_OFFSET + 10 * BASE36_4,
+            b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        )
+    } else {
+        (
+            s - LOWER_OFFSET + 10 * BASE36_4,
+            b"0123456789abcdefghijklmnopqrstuvwxyz",
+        )
+    };
+    let mut chars = [b'0'; 5];
+    for idx in (0..5).rev() {
+        let digit = val % 36;
+        val /= 36;
+        if let (Some(slot), Some(&ch)) = (chars.get_mut(idx), alphabet.get(digit)) {
+            *slot = ch;
+        }
+    }
+    String::from_utf8_lossy(&chars).into_owned()
 }
 
 /// Decodes a standard 5-column PDB decimal or Hybrid-36 atom serial (`1..=99_999`,
@@ -514,7 +627,7 @@ fn parse_mmp(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
     let mut id_to_idx: HashMap<u32, usize> = HashMap::new();
     let mut active_part: u16 = 0;
     let mut last_atom_idx: Option<usize> = None;
-    let mut explicit_bond_count = 0usize;
+    let mut pending_bonds: Vec<(usize, u32, BondOrder)> = Vec::new();
     let mut skipped_bondpoints = 0usize;
     let mut next_uid = 1u32;
 
@@ -619,12 +732,8 @@ fn parse_mmp(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
             };
             if let (Some(ord), Some(src_idx)) = (order, last_atom_idx) {
                 for tok in parts {
-                    if let Ok(other_id) = tok.parse::<u32>()
-                        && let Some(&dst_idx) = id_to_idx.get(&other_id)
-                        && src_idx != dst_idx
-                    {
-                        add_undirected_bond(&mut asm.atoms, src_idx, dst_idx, ord);
-                        explicit_bond_count += 1;
+                    if let Ok(other_id) = tok.parse::<u32>() {
+                        pending_bonds.push((src_idx, other_id, ord));
                     }
                 }
             }
@@ -639,6 +748,16 @@ fn parse_mmp(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
             } else if t.ends_with("sp") {
                 atom.hybridization = Hybridization::Sp;
             }
+        }
+    }
+
+    let mut explicit_bond_count = 0usize;
+    for (src_idx, other_id, ord) in pending_bonds {
+        if let Some(&dst_idx) = id_to_idx.get(&other_id)
+            && src_idx != dst_idx
+        {
+            add_undirected_bond(&mut asm.atoms, src_idx, dst_idx, ord);
+            explicit_bond_count += 1;
         }
     }
 
@@ -880,6 +999,709 @@ fn parse_lammps_data(name: &str, content: &str) -> Result<(Assembly, bool, usize
     }
     asm.next_stable_id = next_uid;
     Ok((asm, explicit_bond_count > 0, 0))
+}
+
+/// Parses a Crystallographic Information File (`.cif` / `.mcif`), supporting triclinic
+/// fractional-to-Cartesian unit-cell conversion and direct Cartesian `_atom_site_Cartn_*` tables.
+fn parse_cif(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
+    let mut cell_a = 1.0_f64;
+    let mut cell_b = 1.0_f64;
+    let mut cell_c = 1.0_f64;
+    let mut alpha_deg = 90.0_f64;
+    let mut beta_deg = 90.0_f64;
+    let mut gamma_deg = 90.0_f64;
+
+    let lines: Vec<&str> = content.lines().collect();
+    let mut idx = 0usize;
+
+    // First pass: extract scalar unit-cell parameters anywhere in the file.
+    for &raw in &lines {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut toks = t.split_whitespace();
+        let key = toks.next().unwrap_or("");
+        let val = toks.next().and_then(parse_cif_float);
+        if let Some(v) = val {
+            match key {
+                "_cell_length_a" | "_cell.length_a" => cell_a = v,
+                "_cell_length_b" | "_cell.length_b" => cell_b = v,
+                "_cell_length_c" | "_cell.length_c" => cell_c = v,
+                "_cell_angle_alpha" | "_cell.angle_alpha" => alpha_deg = v,
+                "_cell_angle_beta" | "_cell.angle_beta" => beta_deg = v,
+                "_cell_angle_gamma" | "_cell.angle_gamma" => gamma_deg = v,
+                _ => {}
+            }
+        }
+    }
+
+    // Standard crystallographic triclinic basis vectors (a along +X, b in XY plane).
+    let (ar, br, gr) = (
+        alpha_deg.to_radians(),
+        beta_deg.to_radians(),
+        gamma_deg.to_radians(),
+    );
+    let cos_a = ar.cos();
+    let cos_b = br.cos();
+    let cos_g = gr.cos();
+    let sin_g = gr.sin().max(1e-9);
+    let va = DVec3::new(cell_a, 0.0, 0.0);
+    let vb = DVec3::new(cell_b * cos_g, cell_b * sin_g, 0.0);
+    let cx = cell_c * cos_b;
+    let cy = cell_c * (cos_a - cos_b * cos_g) / sin_g;
+    let cz_sq = (cell_c * cell_c - cx * cx - cy * cy).max(0.0);
+    let vc = DVec3::new(cx, cy, cz_sq.sqrt());
+
+    let mut asm = Assembly::new(name);
+    let mut asym_to_part: BTreeMap<String, u16> = BTreeMap::new();
+    let mut next_uid = 1u32;
+
+    while idx < lines.len() {
+        let t = lines.get(idx).copied().unwrap_or("").trim();
+        if !t.eq_ignore_ascii_case("loop_") {
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        let mut headers: Vec<&str> = Vec::new();
+        while idx < lines.len() {
+            let h = lines.get(idx).copied().unwrap_or("").trim();
+            if h.is_empty() || h.starts_with('#') {
+                idx += 1;
+                continue;
+            }
+            if h.starts_with('_') {
+                headers.push(h);
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let is_atom_site = headers
+            .iter()
+            .any(|h| h.starts_with("_atom_site_") || h.starts_with("_atom_site."));
+        if !is_atom_site {
+            continue;
+        }
+
+        let col_of = |names: &[&str]| -> Option<usize> {
+            headers
+                .iter()
+                .position(|h| names.iter().any(|n| h.eq_ignore_ascii_case(n)))
+        };
+        let type_col = col_of(&["_atom_site_type_symbol", "_atom_site.type_symbol"]);
+        let label_col = col_of(&[
+            "_atom_site_label",
+            "_atom_site.label_atom_id",
+            "_atom_site_label_atom_id",
+        ]);
+        let asym_col = col_of(&[
+            "_atom_site.auth_asym_id",
+            "_atom_site_auth_asym_id",
+            "_atom_site.label_asym_id",
+            "_atom_site_label_asym_id",
+        ]);
+        let cart_cols = match (
+            col_of(&["_atom_site_Cartn_x", "_atom_site.Cartn_x"]),
+            col_of(&["_atom_site_Cartn_y", "_atom_site.Cartn_y"]),
+            col_of(&["_atom_site_Cartn_z", "_atom_site.Cartn_z"]),
+        ) {
+            (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+            _ => None,
+        };
+        let fract_cols = match (
+            col_of(&["_atom_site_fract_x", "_atom_site.fract_x"]),
+            col_of(&["_atom_site_fract_y", "_atom_site.fract_y"]),
+            col_of(&["_atom_site_fract_z", "_atom_site.fract_z"]),
+        ) {
+            (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+            _ => None,
+        };
+
+        let n_cols = headers.len();
+        let mut row_tokens: Vec<String> = Vec::with_capacity(n_cols);
+        while idx < lines.len() {
+            let raw = lines.get(idx).copied().unwrap_or("");
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                idx += 1;
+                continue;
+            }
+            if trimmed.starts_with("loop_")
+                || trimmed.starts_with('_')
+                || trimmed.starts_with("data_")
+            {
+                break;
+            }
+            tokenize_cif_line(trimmed, &mut row_tokens);
+            while row_tokens.len() >= n_cols && n_cols > 0 {
+                let row: Vec<String> = row_tokens.drain(..n_cols).collect();
+                let elem_raw = type_col
+                    .and_then(|c| row.get(c))
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty() && *s != "." && *s != "?")
+                    .or_else(|| label_col.and_then(|c| row.get(c)).map(String::as_str))
+                    .unwrap_or("");
+                let el = parse_cif_element(elem_raw).ok_or_else(|| {
+                    ImportError::UnsupportedElement(elem_raw.to_string(), idx + 1)
+                })?;
+
+                let pos = if let Some((cx_i, cy_i, cz_i)) = cart_cols {
+                    let x = row
+                        .get(cx_i)
+                        .and_then(|s| parse_cif_float(s))
+                        .ok_or_else(|| ImportError::ParseLine {
+                            format: "CIF Crystal",
+                            line: idx + 1,
+                            detail: "invalid Cartn_x coordinate".to_string(),
+                        })?;
+                    let y = row
+                        .get(cy_i)
+                        .and_then(|s| parse_cif_float(s))
+                        .ok_or_else(|| ImportError::ParseLine {
+                            format: "CIF Crystal",
+                            line: idx + 1,
+                            detail: "invalid Cartn_y coordinate".to_string(),
+                        })?;
+                    let z = row
+                        .get(cz_i)
+                        .and_then(|s| parse_cif_float(s))
+                        .ok_or_else(|| ImportError::ParseLine {
+                            format: "CIF Crystal",
+                            line: idx + 1,
+                            detail: "invalid Cartn_z coordinate".to_string(),
+                        })?;
+                    DVec3::new(x, y, z)
+                } else if let Some((fx_i, fy_i, fz_i)) = fract_cols {
+                    let fx = row
+                        .get(fx_i)
+                        .and_then(|s| parse_cif_float(s))
+                        .ok_or_else(|| ImportError::ParseLine {
+                            format: "CIF Crystal",
+                            line: idx + 1,
+                            detail: "invalid fract_x coordinate".to_string(),
+                        })?;
+                    let fy = row
+                        .get(fy_i)
+                        .and_then(|s| parse_cif_float(s))
+                        .ok_or_else(|| ImportError::ParseLine {
+                            format: "CIF Crystal",
+                            line: idx + 1,
+                            detail: "invalid fract_y coordinate".to_string(),
+                        })?;
+                    let fz = row
+                        .get(fz_i)
+                        .and_then(|s| parse_cif_float(s))
+                        .ok_or_else(|| ImportError::ParseLine {
+                            format: "CIF Crystal",
+                            line: idx + 1,
+                            detail: "invalid fract_z coordinate".to_string(),
+                        })?;
+                    va * fx + vb * fy + vc * fz
+                } else {
+                    return Err(ImportError::ParseLine {
+                        format: "CIF Crystal",
+                        line: idx + 1,
+                        detail: "atom_site loop missing Cartn or fract coordinates".to_string(),
+                    });
+                };
+
+                let asym = asym_col
+                    .and_then(|c| row.get(c))
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty() && *s != "." && *s != "?")
+                    .unwrap_or("A")
+                    .to_string();
+                let next_pid = u16::try_from(asym_to_part.len()).unwrap_or(u16::MAX);
+                let part_id = *asym_to_part.entry(asym).or_insert(next_pid);
+
+                asm.atoms.push(Atom::new(
+                    [pos.x, pos.y, pos.z],
+                    el,
+                    Hybridization::Unassigned,
+                    part_id,
+                    next_uid,
+                ));
+                next_uid = next_uid.saturating_add(1);
+            }
+            idx += 1;
+        }
+    }
+
+    if asym_to_part.is_empty() {
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: name.to_string(),
+            material_summary: String::new(),
+            visible: true,
+            frozen: false,
+        });
+    } else {
+        for (asym, pid) in asym_to_part {
+            let pname = if asym == "A" && asm.parts.is_empty() {
+                name.to_string()
+            } else {
+                format!("Chain {asym}")
+            };
+            asm.parts.push(PartMeta {
+                id: pid,
+                name: pname,
+                material_summary: String::new(),
+                visible: true,
+                frozen: false,
+            });
+        }
+    }
+    asm.next_stable_id = next_uid;
+    Ok((asm, false, 0))
+}
+
+fn parse_cif_float(tok: &str) -> Option<f64> {
+    let base = tok.split('(').next().unwrap_or(tok).trim();
+    base.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_cif_element(raw: &str) -> Option<Element> {
+    // Strip trailing charge/digits (e.g. `C1`, `Si4+`, `Cl-`, `O2-`).
+    let letters: String = raw
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if letters.is_empty() {
+        return None;
+    }
+    Element::from_symbol(&letters)
+        .or_else(|| letters.get(0..2).and_then(Element::from_symbol))
+        .or_else(|| letters.get(0..1).and_then(Element::from_symbol))
+}
+
+fn tokenize_cif_line(line: &str, out: &mut Vec<String>) {
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '#' {
+            break;
+        }
+        if c == '\'' || c == '"' {
+            let quote = c;
+            chars.next();
+            let mut buf = String::new();
+            for ch in chars.by_ref() {
+                if ch == quote {
+                    break;
+                }
+                buf.push(ch);
+            }
+            out.push(buf);
+        } else {
+            let mut buf = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                buf.push(ch);
+                chars.next();
+            }
+            out.push(buf);
+        }
+    }
+}
+
+/// Parses a GROMACS `.gro` coordinate file (converting nanometers to Ångströms).
+fn parse_gro(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() < 3 {
+        return Err(ImportError::EmptyStructure("GROMACS (GRO)"));
+    }
+    let count_line = lines.get(1).copied().unwrap_or("").trim();
+    let expected_n: usize = count_line.parse().map_err(|_| ImportError::ParseLine {
+        format: "GROMACS (GRO)",
+        line: 2,
+        detail: format!("expected integer atom count, found '{count_line}'"),
+    })?;
+
+    let mut asm = Assembly::new(name);
+    let mut res_to_part: BTreeMap<(i32, String), u16> = BTreeMap::new();
+    let mut next_uid = 1u32;
+
+    for a_i in 0..expected_n {
+        let line_no = a_i + 3;
+        let line = lines
+            .get(a_i + 2)
+            .copied()
+            .ok_or_else(|| ImportError::ParseLine {
+                format: "GROMACS (GRO)",
+                line: line_no,
+                detail: "unexpected end of file before atom count reached".to_string(),
+            })?;
+
+        // Standard GROMACS fixed columns: `%5d%-5s%5s%5d%8.3f%8.3f%8.3f`
+        let parsed_fixed = if line.len() >= 44 {
+            let res_num = line
+                .get(0..5)
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .unwrap_or(1);
+            let res_name = line.get(5..10).unwrap_or("RES").trim().to_string();
+            let atom_name = line.get(10..15).unwrap_or("").trim().to_string();
+            let x_nm = line.get(20..28).and_then(|s| s.trim().parse::<f64>().ok());
+            let y_nm = line.get(28..36).and_then(|s| s.trim().parse::<f64>().ok());
+            let z_nm = line.get(36..44).and_then(|s| s.trim().parse::<f64>().ok());
+            match (x_nm, y_nm, z_nm) {
+                (Some(x), Some(y), Some(z)) => Some((res_num, res_name, atom_name, x, y, z)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let (res_num, res_name, atom_name, x_nm, y_nm, z_nm) = if let Some(v) = parsed_fixed {
+            v
+        } else {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 6 {
+                return Err(ImportError::ParseLine {
+                    format: "GROMACS (GRO)",
+                    line: line_no,
+                    detail: "malformed GRO atom line".to_string(),
+                });
+            }
+            let first = cols.first().copied().unwrap_or("1RES");
+            let digits: String = first.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let rn = digits.parse::<i32>().unwrap_or(1);
+            let rname = first
+                .get(digits.len()..)
+                .unwrap_or("RES")
+                .trim()
+                .to_string();
+            let aname = cols.get(1).copied().unwrap_or("").to_string();
+            let x = parse_f64_col(&cols, 3, "GROMACS (GRO)", line_no)?;
+            let y = parse_f64_col(&cols, 4, "GROMACS (GRO)", line_no)?;
+            let z = parse_f64_col(&cols, 5, "GROMACS (GRO)", line_no)?;
+            (rn, rname, aname, x, y, z)
+        };
+
+        let el = infer_pdb_element("", &atom_name)
+            .ok_or_else(|| ImportError::UnsupportedElement(atom_name.clone(), line_no))?;
+
+        let key = (res_num, res_name);
+        let next_pid = u16::try_from(res_to_part.len()).unwrap_or(u16::MAX);
+        let part_id = *res_to_part.entry(key).or_insert(next_pid);
+
+        asm.atoms.push(Atom::new(
+            [x_nm * 10.0, y_nm * 10.0, z_nm * 10.0],
+            el,
+            Hybridization::Unassigned,
+            part_id,
+            next_uid,
+        ));
+        next_uid = next_uid.saturating_add(1);
+    }
+
+    // Collapse single-atom residue spam (e.g. solvent) into one part if > 32 unique residues.
+    if res_to_part.len() > 32 {
+        for a in &mut asm.atoms {
+            a.part_id = 0;
+        }
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: name.to_string(),
+            material_summary: String::new(),
+            visible: true,
+            frozen: false,
+        });
+    } else {
+        for ((rn, rname), pid) in res_to_part {
+            let label = if rname.is_empty() {
+                format!("Part {rn}")
+            } else {
+                format!("{rname} ({rn})")
+            };
+            asm.parts.push(PartMeta {
+                id: pid,
+                name: label,
+                material_summary: String::new(),
+                visible: true,
+                frozen: false,
+            });
+        }
+    }
+    asm.next_stable_id = next_uid;
+    Ok((asm, false, 0))
+}
+
+/// Parses an MDL V2000 `.mol` / `.sdf` structure (first record in multi-molecule SDF files).
+fn parse_mol_sdf(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() < 4 {
+        return Err(ImportError::EmptyStructure("MDL Mol/SDF"));
+    }
+    let header_title = lines.first().copied().unwrap_or("").trim();
+    let counts_line = lines.get(3).copied().unwrap_or("");
+    let (n_atoms, n_bonds) = if counts_line.len() >= 6 {
+        let na = counts_line
+            .get(0..3)
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let nb = counts_line
+            .get(3..6)
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        match (na, nb) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                let mut toks = counts_line.split_whitespace();
+                let a = toks
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| ImportError::ParseLine {
+                        format: "MDL Mol/SDF",
+                        line: 4,
+                        detail: "invalid V2000 atom count".to_string(),
+                    })?;
+                let b = toks
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                (a, b)
+            }
+        }
+    } else {
+        return Err(ImportError::ParseLine {
+            format: "MDL Mol/SDF",
+            line: 4,
+            detail: "counts line shorter than 6 columns".to_string(),
+        });
+    };
+
+    let mut asm = Assembly::new(if header_title.is_empty() {
+        name
+    } else {
+        header_title
+    });
+    asm.parts.push(PartMeta {
+        id: 0,
+        name: if header_title.is_empty() {
+            name.to_string()
+        } else {
+            header_title.to_string()
+        },
+        material_summary: String::new(),
+        visible: true,
+        frozen: false,
+    });
+    let mut next_uid = 1u32;
+
+    for i in 0..n_atoms {
+        let line_no = 5 + i;
+        let line = lines
+            .get(4 + i)
+            .copied()
+            .ok_or_else(|| ImportError::ParseLine {
+                format: "MDL Mol/SDF",
+                line: line_no,
+                detail: "unexpected end of atom block".to_string(),
+            })?;
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            return Err(ImportError::ParseLine {
+                format: "MDL Mol/SDF",
+                line: line_no,
+                detail: "expected X Y Z Symbol columns".to_string(),
+            });
+        }
+        let x = parse_f64_col(&cols, 0, "MDL Mol/SDF", line_no)?;
+        let y = parse_f64_col(&cols, 1, "MDL Mol/SDF", line_no)?;
+        let z = parse_f64_col(&cols, 2, "MDL Mol/SDF", line_no)?;
+        let sym = cols.get(3).copied().unwrap_or("");
+        let el = Element::from_symbol(sym)
+            .ok_or_else(|| ImportError::UnsupportedElement(sym.to_string(), line_no))?;
+        asm.atoms.push(Atom::new(
+            [x, y, z],
+            el,
+            Hybridization::Unassigned,
+            0,
+            next_uid,
+        ));
+        next_uid = next_uid.saturating_add(1);
+    }
+
+    let mut explicit_bonds = 0usize;
+    let bond_start = 4 + n_atoms;
+    for b in 0..n_bonds {
+        let Some(line) = lines.get(bond_start + b).copied() else {
+            break;
+        };
+        if line.starts_with("M  ") || line.starts_with("$$$$") {
+            break;
+        }
+        let (a1, a2, btype) = if line.len() >= 9 {
+            let p1 = line.get(0..3).and_then(|s| s.trim().parse::<usize>().ok());
+            let p2 = line.get(3..6).and_then(|s| s.trim().parse::<usize>().ok());
+            let bt = line.get(6..9).and_then(|s| s.trim().parse::<u8>().ok());
+            match (p1, p2, bt) {
+                (Some(i), Some(j), Some(t)) => (i, j, t),
+                _ => continue,
+            }
+        } else {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let p1 = cols.first().and_then(|s| s.parse::<usize>().ok());
+            let p2 = cols.get(1).and_then(|s| s.parse::<usize>().ok());
+            let bt = cols.get(2).and_then(|s| s.parse::<u8>().ok());
+            match (p1, p2, bt) {
+                (Some(i), Some(j), Some(t)) => (i, j, t),
+                _ => continue,
+            }
+        };
+        if a1 >= 1 && a2 >= 1 && a1 <= n_atoms && a2 <= n_atoms && a1 != a2 {
+            let order = match btype {
+                2 => BondOrder::Double,
+                3 => BondOrder::Triple,
+                4 => BondOrder::Aromatic,
+                _ => BondOrder::Single,
+            };
+            add_undirected_bond(&mut asm.atoms, a1 - 1, a2 - 1, order);
+            explicit_bonds += 1;
+        }
+    }
+
+    asm.next_stable_id = next_uid;
+    Ok((asm, explicit_bonds > 0, 0))
+}
+
+/// Parses a Tripos `.mol2` structure (`@<TRIPOS>ATOM` + `@<TRIPOS>BOND`).
+fn parse_mol2(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Atom,
+        Bond,
+    }
+    let mut section = Section::None;
+    let mut asm = Assembly::new(name);
+    let mut id_to_idx: HashMap<u32, usize> = HashMap::new();
+    let mut subst_to_part: BTreeMap<(u32, String), u16> = BTreeMap::new();
+    let mut explicit_bonds = 0usize;
+    let mut next_uid = 1u32;
+
+    for (line_idx, raw) in content.lines().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with("@<TRIPOS>") {
+            section = if t.eq_ignore_ascii_case("@<TRIPOS>ATOM") {
+                Section::Atom
+            } else if t.eq_ignore_ascii_case("@<TRIPOS>BOND") {
+                Section::Bond
+            } else {
+                Section::None
+            };
+            continue;
+        }
+
+        match section {
+            Section::Atom => {
+                let cols: Vec<&str> = t.split_whitespace().collect();
+                if cols.len() < 6 {
+                    return Err(ImportError::ParseLine {
+                        format: "Tripos MOL2",
+                        line: line_idx + 1,
+                        detail: "expected at least 6 columns in @<TRIPOS>ATOM".to_string(),
+                    });
+                }
+                let atom_id: u32 = cols
+                    .first()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| u32::try_from(asm.atoms.len() + 1).unwrap_or(u32::MAX));
+                let x = parse_f64_col(&cols, 2, "Tripos MOL2", line_idx + 1)?;
+                let y = parse_f64_col(&cols, 3, "Tripos MOL2", line_idx + 1)?;
+                let z = parse_f64_col(&cols, 4, "Tripos MOL2", line_idx + 1)?;
+                let atom_type = cols.get(5).copied().unwrap_or("");
+                let (sym_part, hyb_part) = match atom_type.split_once('.') {
+                    Some((s, h)) => (s, h),
+                    None => (atom_type, ""),
+                };
+                let el = Element::from_symbol(sym_part).ok_or_else(|| {
+                    ImportError::UnsupportedElement(atom_type.to_string(), line_idx + 1)
+                })?;
+                let hyb = match hyb_part.to_ascii_lowercase().as_str() {
+                    "3" => Hybridization::Sp3,
+                    "2" | "ar" | "am" | "pl3" => Hybridization::Sp2,
+                    "1" => Hybridization::Sp,
+                    _ => Hybridization::Unassigned,
+                };
+                let subst_id: u32 = cols.get(6).and_then(|s| s.parse().ok()).unwrap_or(1);
+                let subst_name = cols.get(7).copied().unwrap_or("MOL").to_string();
+                let next_pid = u16::try_from(subst_to_part.len()).unwrap_or(u16::MAX);
+                let part_id = *subst_to_part
+                    .entry((subst_id, subst_name))
+                    .or_insert(next_pid);
+
+                let idx = asm.atoms.len();
+                id_to_idx.insert(atom_id, idx);
+                asm.atoms
+                    .push(Atom::new([x, y, z], el, hyb, part_id, next_uid));
+                next_uid = next_uid.saturating_add(1);
+            }
+            Section::Bond => {
+                let cols: Vec<&str> = t.split_whitespace().collect();
+                if cols.len() >= 4
+                    && let (Ok(id_a), Ok(id_b)) = (
+                        cols.get(1).copied().unwrap_or("").parse::<u32>(),
+                        cols.get(2).copied().unwrap_or("").parse::<u32>(),
+                    )
+                    && let (Some(&ia), Some(&ib)) = (id_to_idx.get(&id_a), id_to_idx.get(&id_b))
+                    && ia != ib
+                {
+                    let btype = cols.get(3).copied().unwrap_or("1").to_ascii_lowercase();
+                    let order = match btype.as_str() {
+                        "2" => BondOrder::Double,
+                        "3" => BondOrder::Triple,
+                        "ar" | "am" => BondOrder::Aromatic,
+                        _ => BondOrder::Single,
+                    };
+                    add_undirected_bond(&mut asm.atoms, ia, ib, order);
+                    explicit_bonds += 1;
+                }
+            }
+            Section::None => {}
+        }
+    }
+
+    if subst_to_part.is_empty() {
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: name.to_string(),
+            material_summary: String::new(),
+            visible: true,
+            frozen: false,
+        });
+    } else if subst_to_part.len() > 32 {
+        for a in &mut asm.atoms {
+            a.part_id = 0;
+        }
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: name.to_string(),
+            material_summary: String::new(),
+            visible: true,
+            frozen: false,
+        });
+    } else {
+        for ((sid, sname), pid) in subst_to_part {
+            asm.parts.push(PartMeta {
+                id: pid,
+                name: format!("{sname} ({sid})"),
+                material_summary: String::new(),
+                visible: true,
+                frozen: false,
+            });
+        }
+    }
+    asm.next_stable_id = next_uid;
+    Ok((asm, explicit_bonds > 0, 0))
 }
 
 fn parse_f64_col(
@@ -1277,5 +2099,153 @@ Atoms
         .expect("charge style");
         assert_eq!(sum_q.atom_count, 2);
         assert!((asm_q.atoms[1].pos[0] - 1.54).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pdb_hardening_handles_endmdl_altloc_hybrid36_roundtrip_and_double_conect() {
+        assert_eq!(format_pdb_hybrid36(1), "    1");
+        assert_eq!(format_pdb_hybrid36(99_999), "99999");
+        assert_eq!(format_pdb_hybrid36(100_000), "A0000");
+        assert_eq!(format_pdb_hybrid36(43_770_016), "a0000");
+        assert_eq!(
+            parse_pdb_hybrid36(&format_pdb_hybrid36(123_456)),
+            Some(123_456)
+        );
+
+        let pdb = "\
+MODEL        1
+ATOM      1  C1 AC10 A   1       0.000   0.000   0.000  0.60  0.00           C
+ATOM      2  C1 BC10 A   1       0.200   0.000   0.000  0.40  0.00           C
+ATOM      3  C2  C10 A   1       1.340   0.000   0.000  1.00  0.00           C
+CONECT    1    3    3
+CONECT    3    1    1
+ENDMDL
+MODEL        2
+ATOM      4  C3  C10 A   1       5.000   0.000   0.000  1.00  0.00           C
+ENDMDL
+";
+        let (asm, sum) =
+            import_structure_str("Ethene", Some("ethene.pdb"), pdb, &ImportOptions::default())
+                .expect("hardened pdb import");
+        assert_eq!(sum.atom_count, 2, "must skip altLoc B and MODEL 2");
+        assert_eq!(sum.bond_count, 1);
+        assert_eq!(asm.atoms[0].bonds[0].order(), BondOrder::Double);
+    }
+
+    #[test]
+    fn mmp_resolves_forward_bond_references() {
+        let mmp = "\
+mmpformat 050920 required; 051103 preferred
+mol (Forward Test) def
+atom 1 (6) (0, 0, 0) def
+bond2 2
+atom 2 (6) (1340, 0, 0) def
+";
+        let (asm, sum) = import_structure_str(
+            "Forward MMP",
+            Some("fwd.mmp"),
+            mmp,
+            &ImportOptions::default(),
+        )
+        .expect("forward mmp import");
+        assert_eq!(sum.atom_count, 2);
+        assert_eq!(sum.bond_count, 1);
+        assert!(!sum.bonds_inferred);
+        assert_eq!(asm.atoms[0].bonds[0].order(), BondOrder::Double);
+    }
+
+    #[test]
+    fn parses_cif_gro_sdf_and_mol2_formats() {
+        let cif = "\
+data_diamond
+_cell_length_a 3.567(1)
+_cell_length_b 3.567
+_cell_length_c 3.567
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+C1 C 0.000 0.000 0.000
+C2 C 0.250 0.250 0.250
+";
+        let (asm_cif, sum_cif) = import_structure_str(
+            "Diamond CIF",
+            Some("dia.cif"),
+            cif,
+            &ImportOptions::default(),
+        )
+        .expect("cif import");
+        assert_eq!(sum_cif.format, StructureFormat::Cif);
+        assert_eq!(sum_cif.atom_count, 2);
+        assert!((asm_cif.atoms[1].pos[0] - 0.89175).abs() < 1e-5);
+        assert_eq!(sum_cif.bond_count, 1);
+
+        let gro = "\
+Ethane fragment
+2
+    1P000     C    1   0.000   0.000   0.000
+    1P000     C    2   0.154   0.000   0.000
+   2.00000   2.00000   2.00000
+";
+        let (asm_gro, sum_gro) =
+            import_structure_str("GRO Test", Some("sys.gro"), gro, &ImportOptions::default())
+                .expect("gro import");
+        assert_eq!(sum_gro.format, StructureFormat::Gro);
+        assert_eq!(sum_gro.atom_count, 2);
+        assert!((asm_gro.atoms[1].pos[0] - 1.54).abs() < 1e-6);
+
+        let sdf = "\
+Ethyne
+  eutactic
+
+  2  1  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.2000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  3  0  0  0  0
+M  END
+$$$$
+";
+        let (asm_sdf, sum_sdf) = import_structure_str(
+            "SDF Test",
+            Some("ethyne.sdf"),
+            sdf,
+            &ImportOptions::default(),
+        )
+        .expect("sdf import");
+        assert_eq!(sum_sdf.format, StructureFormat::MolSdf);
+        assert_eq!(sum_sdf.atom_count, 2);
+        assert!(!sum_sdf.bonds_inferred);
+        assert_eq!(asm_sdf.atoms[0].bonds[0].order(), BondOrder::Triple);
+
+        let mol2 = "\
+@<TRIPOS>MOLECULE
+BenzenePair
+2 1 1 0 0
+SMALL
+NO_CHARGES
+
+@<TRIPOS>ATOM
+1 C1 0.000 0.000 0.000 C.ar 1 BNZ 0.0
+2 C2 1.390 0.000 0.000 C.ar 1 BNZ 0.0
+@<TRIPOS>BOND
+1 1 2 ar
+";
+        let (asm_m2, sum_m2) = import_structure_str(
+            "MOL2 Test",
+            Some("ring.mol2"),
+            mol2,
+            &ImportOptions::default(),
+        )
+        .expect("mol2 import");
+        assert_eq!(sum_m2.format, StructureFormat::Mol2);
+        assert_eq!(sum_m2.atom_count, 2);
+        assert!(!sum_m2.bonds_inferred);
+        assert_eq!(asm_m2.atoms[0].hybridization, Hybridization::Sp2);
+        assert_eq!(asm_m2.atoms[0].bonds[0].order(), BondOrder::Aromatic);
     }
 }

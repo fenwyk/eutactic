@@ -103,6 +103,21 @@ pub enum StericRegime {
         /// Smooth tanh regularization velocity in `m/s`.
         v_reg_mps: f64,
     },
+    /// Monolithic SOI silicon MEMS flexure regime (`~1-2 um` stroke, zero Coulomb friction).
+    MemsFlexure {
+        /// Package temperature in kelvin (e.g. `300.0`).
+        temp_k: f64,
+        /// Viscous squeeze-film damping per shuttle in SI `kg/s`.
+        squeeze_drag_kgps: f64,
+        /// Conservative folded-beam silicon flexure spring stiffness per shuttle in SI `N/m`.
+        flexure_stiffness_npm: f64,
+        /// Neutral undeflected flexure rest position in stroke units (`0.5` = midpoint).
+        flexure_rest_stroke: f64,
+        /// Nominal lithography flexure beam width in micrometers.
+        flexure_beam_width_um: f64,
+        /// Nominal flexure beam segment length in micrometers.
+        flexure_beam_length_um: f64,
+    },
 }
 
 /// Wire-compatible mirror of `steric_sim::calibrate::StericPmfFit`.
@@ -169,6 +184,27 @@ pub struct MacroFrictionFit {
     pub static_rmse_n: f64,
 }
 
+/// Wire-compatible mirror of `steric_sim::calibrate::InclineFrictionFit`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InclineFrictionFit {
+    /// Fitted static breakaway friction coefficient `mu_s`.
+    pub static_mu: f64,
+    /// Fitted kinetic sliding friction coefficient `mu_k`.
+    pub kinetic_mu: f64,
+    /// Fitted zero-load guide-sleeve normal preload `N_0` in SI newtons.
+    pub sleeve_preload_n: f64,
+    /// RMS tangential force residual on static breakaway fit in SI newtons.
+    pub static_rmse_n: f64,
+    /// RMS tangential force residual on kinetic sliding fit in SI newtons.
+    pub kinetic_rmse_n: f64,
+    /// Coefficient of determination `R^2` on static breakaway regression.
+    pub static_r_squared: f64,
+    /// Coefficient of determination `R^2` on kinetic sliding regression.
+    pub kinetic_r_squared: f64,
+    /// Number of incline trials included in the fit.
+    pub sample_count: usize,
+}
+
 /// Wire-compatible mirror of `steric_sim::calibrate::CalibratedMaterial` (drop-in JSON for `steric-sim`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StericCalibratedMaterial {
@@ -196,6 +232,9 @@ pub struct StericCalibratedMaterial {
     pub drag_fit: Option<PhononDragFit>,
     /// Macro friction metrics (`None` for nanoscale diamondoid cells).
     pub macro_fit: Option<MacroFrictionFit>,
+    /// Optional incline-plane macro-friction fit metrics (`None` for nanoscale cells).
+    #[serde(default)]
+    pub incline_fit: Option<InclineFrictionFit>,
 }
 
 /// Configuration for running an automated atomistic `steric` cell calibration sweep.
@@ -338,10 +377,6 @@ fn calibrate_steric_cell_inner(
     let topo = ForceFieldTopology::from_assembly(assembly, &[]);
     let elements: Vec<Element> = assembly.atoms.iter().map(|a| a.element).collect();
     let part_ids: Vec<u16> = assembly.atoms.iter().map(|a| a.part_id).collect();
-    let mut scratch = assembly.clone();
-    let mut pmf_samples_m_n = Vec::with_capacity(n_samples);
-    let mut peak_force_n = 0.0_f64;
-
     // Limit the sweep range for Revolute mates to the forward engagement stroke (`0..max_val`).
     let sweep_lo = match mate {
         KinematicMate::Revolute { .. } => min_val.max(0.0),
@@ -349,9 +384,10 @@ fn calibrate_steric_cell_inner(
     };
     let sweep_hi = max_val;
 
-    for i in 0..n_samples {
+    let eval_pose = |i: usize| -> Result<(f64, f64), StericCalibrationError> {
         let frac = (i as f64) / ((n_samples - 1) as f64);
         let coord = sweep_lo + (sweep_hi - sweep_lo) * frac;
+        let mut scratch = assembly.clone();
         if let Some(m) = scratch.mates.get_mut(mate_idx) {
             m.set_scalar(coord);
         }
@@ -411,10 +447,26 @@ fn calibrate_steric_cell_inner(
             }
             _ => (0.0, 0.0),
         };
-        let f_n = f_block_ev_a * EV_PER_ANGSTROM_TO_NEWTON;
-        peak_force_n = peak_force_n.max(f_n);
-        pmf_samples_m_n.push((q_m, f_n));
-    }
+        Ok((q_m, f_block_ev_a * EV_PER_ANGSTROM_TO_NEWTON))
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let pmf_samples_m_n: Vec<(f64, f64)> = {
+        use rayon::prelude::*;
+        (0..n_samples)
+            .into_par_iter()
+            .map(eval_pose)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let pmf_samples_m_n: Vec<(f64, f64)> = (0..n_samples)
+        .map(eval_pose)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let peak_force_n = pmf_samples_m_n
+        .iter()
+        .map(|&(_, f)| f)
+        .fold(0.0_f64, f64::max);
 
     if peak_force_n <= 1.0e-13 {
         return Err(StericCalibrationError::NoStericContact);
@@ -496,6 +548,7 @@ fn calibrate_steric_cell_inner(
         anharmonic_pmf_fit,
         drag_fit: Some(drag_fit),
         macro_fit: None,
+        incline_fit: None,
     };
 
     Ok(StericCalibrationReport {
@@ -663,26 +716,92 @@ pub fn measure_phonon_drag_ringdown(
     let v_end_mps = measure_speed_mps(&res.velocities_a_fs, &res.positions);
     let total_time_s = (md_steps as f64) * dt_fs * 1.0e-15;
 
-    // Combine momentum-loss decay rate with physical diamondoid floor when ultra-low-friction
-    // short ringdowns experience thermal bounce noise.
+    // Build multi-point (t_s, v_mps) series across recorded trajectory frames via finite-difference
+    // generalized displacement of `moving_part` for OLS log-linear exponential decay regression.
+    let mut series: Vec<(f64, f64)> = Vec::with_capacity(res.trajectory.frames.len() + 2);
+    series.push((0.0, v_start_mps));
+    for win in res.trajectory.frames.windows(2) {
+        let f0 = &win[0];
+        let f1 = &win[1];
+        if f1.step <= f0.step {
+            continue;
+        }
+        let dt_win_fs = ((f1.step - f0.step) as f64) * dt_fs;
+        let t_mid_s = (0.5 * (f0.step + f1.step) as f64) * dt_fs * 1.0e-15;
+        let v_win = if is_revolute {
+            let mut sum_m_dtheta = 0.0_f64;
+            let mut sum_m = 0.0_f64;
+            for ((a, &p0), &p1) in assembly
+                .atoms
+                .iter()
+                .zip(f0.positions.iter())
+                .zip(f1.positions.iter())
+            {
+                if a.part_id == moving_part {
+                    let r0 = (p0 - axis_origin) - axis_dir * (p0 - axis_origin).dot(axis_dir);
+                    let r1 = (p1 - axis_origin) - axis_dir * (p1 - axis_origin).dot(axis_dir);
+                    let len2 = r0.length_squared().max(1e-6);
+                    let dtheta = r0.cross(r1).dot(axis_dir) / len2;
+                    let m = a.element.mass_amu();
+                    sum_m_dtheta += m * dtheta;
+                    sum_m += m;
+                }
+            }
+            let omega = if sum_m > 0.0 {
+                (sum_m_dtheta / sum_m) / dt_win_fs
+            } else {
+                0.0
+            };
+            omega * eff_lever_a * 1.0e5
+        } else {
+            let mut sum_m_dq = 0.0_f64;
+            let mut sum_m = 0.0_f64;
+            for ((a, &p0), &p1) in assembly
+                .atoms
+                .iter()
+                .zip(f0.positions.iter())
+                .zip(f1.positions.iter())
+            {
+                if a.part_id == moving_part {
+                    let m = a.element.mass_amu();
+                    sum_m_dq += m * (p1 - p0).dot(axis_dir);
+                    sum_m += m;
+                }
+            }
+            if sum_m > 0.0 {
+                ((sum_m_dq / sum_m) / dt_win_fs) * 1.0e5
+            } else {
+                0.0
+            }
+        };
+        if v_win > 0.05 * v_start_mps {
+            series.push((t_mid_s, v_win));
+        }
+    }
+    if v_end_mps > 0.05 * v_start_mps {
+        series.push((total_time_s, v_end_mps));
+    }
+
+    // Ordinary least-squares regression on `ln(v(t)) = a - rate * t`, falling back cleanly to the
+    // physical diamondoid floor when ultra-low-friction short trajectories show thermal bounce noise.
     let mass_ratio = (moving_mass_kg / REF_AIREBO_MASS_KG).clamp(0.1, 20.0);
     let fallback_gamma = REF_AIREBO_DRAG_KGPS * mass_ratio.powf(2.0 / 3.0);
-    let drag_kgps = if v_end_mps > 0.0 && v_end_mps < v_start_mps {
-        let rate_inv_s = (v_start_mps / v_end_mps).ln() / total_time_s.max(1e-18);
-        (moving_mass_kg * rate_inv_s).clamp(1.0e-15, 1.0e-10)
-    } else {
-        fallback_gamma
-    };
 
-    // Estimate residual force scale `m * |Δv| / Δt` against viscous prediction `γ * v_mid`.
-    let v_mid = 0.5 * (v_start_mps + v_end_mps.max(0.0));
-    let f_obs = moving_mass_kg * (v_start_mps - v_end_mps).abs() / total_time_s.max(1e-18);
-    let f_pred = drag_kgps * v_mid;
-    let rmse_n = (f_obs - f_pred).abs();
-    let r_squared = if f_obs > 1e-18 {
-        (1.0 - (rmse_n / f_obs).min(1.0)).clamp(0.0, 1.0)
+    let (drag_kgps, rmse_n, r_squared) = if series.len() >= 3 {
+        fit_log_linear_ringdown(&series, moving_mass_kg, fallback_gamma)
+    } else if v_end_mps > 0.0 && v_end_mps < v_start_mps {
+        let rate_inv_s = (v_start_mps / v_end_mps).ln() / total_time_s.max(1e-18);
+        let gamma = (moving_mass_kg * rate_inv_s).clamp(1.0e-15, 1.0e-10);
+        let f_obs = moving_mass_kg * (v_start_mps - v_end_mps).abs() / total_time_s.max(1e-18);
+        let rmse = (f_obs - gamma * 0.5 * (v_start_mps + v_end_mps)).abs();
+        let r2 = if f_obs > 1e-18 {
+            (1.0 - (rmse / f_obs).min(1.0)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (gamma, rmse, r2)
     } else {
-        1.0
+        (fallback_gamma, 0.0, 0.0)
     };
 
     Ok(PhononDragFit {
@@ -1079,6 +1198,50 @@ fn inter_part_lj_torque_on_part(
     total_torque
 }
 
+fn fit_log_linear_ringdown(
+    series: &[(f64, f64)],
+    moving_mass_kg: f64,
+    fallback_gamma: f64,
+) -> (f64, f64, f64) {
+    let nf = series.len() as f64;
+    let t_mean = series.iter().map(|&(t, _)| t).sum::<f64>() / nf;
+    let y_mean = series.iter().map(|&(_, v)| v.ln()).sum::<f64>() / nf;
+    let mut s_tt = 0.0_f64;
+    let mut s_ty = 0.0_f64;
+    let mut s_yy = 0.0_f64;
+    for &(t, v) in series {
+        let dt_c = t - t_mean;
+        let dy_c = v.ln() - y_mean;
+        s_tt += dt_c * dt_c;
+        s_ty += dt_c * dy_c;
+        s_yy += dy_c * dy_c;
+    }
+    let slope = if s_tt > 1.0e-36 { s_ty / s_tt } else { 0.0 };
+    let rate_inv_s = -slope;
+    let gamma = if rate_inv_s > 0.0 {
+        (moving_mass_kg * rate_inv_s).clamp(1.0e-15, 1.0e-10)
+    } else {
+        fallback_gamma
+    };
+    let intercept = y_mean - slope * t_mean;
+    let mut sse_y = 0.0_f64;
+    let mut sse_f = 0.0_f64;
+    for &(t, v) in series {
+        let y_pred = intercept + slope * t;
+        let ey = v.ln() - y_pred;
+        sse_y += ey * ey;
+        let v_pred = y_pred.exp();
+        let ef = gamma * (v - v_pred);
+        sse_f += ef * ef;
+    }
+    let r2 = if s_yy > 1.0e-18 && rate_inv_s > 0.0 {
+        (1.0 - sse_y / s_yy).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (gamma, (sse_f / nf).sqrt(), r2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1197,5 +1360,54 @@ mod tests {
             assert!(json.contains("steric_stiffness_npm"));
             assert!(json.contains("anharmonic_pmf_fit"));
         }
+    }
+
+    #[test]
+    fn ringdown_ols_and_mems_flexure_schema_match_steric() {
+        let m_kg = 4.0e-24_f64;
+        let gamma_true = 2.5e-13_f64;
+        let rate = gamma_true / m_kg;
+        let v0 = 80.0_f64;
+        let series: Vec<(f64, f64)> = (0..12)
+            .map(|i| {
+                let t = (i as f64) * 5.0e-13;
+                (t, v0 * (-rate * t).exp())
+            })
+            .collect();
+        let (gamma_fit, rmse_n, r2) = fit_log_linear_ringdown(&series, m_kg, 1.0e-14);
+        assert!(
+            ((gamma_fit - gamma_true) / gamma_true).abs() < 1e-10,
+            "OLS ringdown must recover exact gamma: got {gamma_fit:.6e} vs {gamma_true:.6e}"
+        );
+        assert!(r2 > 0.999_999, "expected R^2 ~ 1.0, got {r2}");
+        assert!(rmse_n < 1e-20, "expected ~0 force RMSE, got {rmse_n:.3e}");
+
+        let regime = StericRegime::MemsFlexure {
+            temp_k: 300.0,
+            squeeze_drag_kgps: 1.2e-7,
+            flexure_stiffness_npm: 4.5,
+            flexure_rest_stroke: 0.25,
+            flexure_beam_width_um: 2.0,
+            flexure_beam_length_um: 80.0,
+        };
+        let r_json = serde_json::to_string(&regime).expect("serialize MemsFlexure");
+        assert!(r_json.contains("\"MemsFlexure\""));
+        assert!(r_json.contains("flexure_beam_length_um"));
+
+        let incline = InclineFrictionFit {
+            static_mu: 0.14,
+            kinetic_mu: 0.11,
+            sleeve_preload_n: 1.5e-9,
+            static_rmse_n: 2.0e-11,
+            kinetic_rmse_n: 1.5e-11,
+            static_r_squared: 0.98,
+            kinetic_r_squared: 0.97,
+            sample_count: 16,
+        };
+        let i_json = serde_json::to_string(&incline).expect("serialize InclineFrictionFit");
+        assert!(i_json.contains("sleeve_preload_n"));
+        let decoded: InclineFrictionFit =
+            serde_json::from_str(&i_json).expect("deserialize InclineFrictionFit");
+        assert_eq!(decoded.sample_count, 16);
     }
 }

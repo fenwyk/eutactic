@@ -1,4 +1,5 @@
-//! Round-trip molecular trajectory importer (`LAMMPS text dump` + multi-frame `Extended XYZ`),
+//! Round-trip molecular trajectory importer (`LAMMPS text dump`, multi-frame `Extended XYZ`,
+//! multi-frame GROMACS `.gro`, and binary CHARMM/NAMD/OpenMM/LAMMPS `.dcd`),
 //! FIRE relaxation frame storage, per-frame RMSD structural diffing, and per-atom thermal RMS jitter.
 
 use eutactic_core::{BondDiff, Element, diff_dynamic_bonds, infer_dynamic_bonds};
@@ -192,21 +193,339 @@ impl Trajectory {
     }
 }
 
-/// Auto-detects format (`LAMMPS text dump` vs. multi-frame `Extended XYZ`) and parses a trajectory.
+/// Auto-detects binary (`.dcd`) vs. text (`LAMMPS dump`, multi-frame `.gro`, `Extended XYZ`)
+/// and parses a molecular trajectory from raw bytes.
+pub fn parse_trajectory_bytes_auto(
+    source: impl Into<String>,
+    bytes: &[u8],
+) -> Result<Trajectory, TrajectoryError> {
+    if is_dcd_header(bytes) {
+        return parse_dcd_bytes(source, bytes);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| TrajectoryError::Parse {
+        line: 1,
+        message: format!("input is neither a valid binary DCD file nor UTF-8 text: {e}"),
+    })?;
+    parse_trajectory_auto(source, text)
+}
+
+/// Auto-detects text format (`LAMMPS text dump`, multi-frame GROMACS `.gro`, or `Extended XYZ`)
+/// and parses a trajectory.
 pub fn parse_trajectory_auto(
     source: impl Into<String>,
     text: &str,
 ) -> Result<Trajectory, TrajectoryError> {
+    let source_str = source.into();
+    let lower_src = source_str.to_ascii_lowercase();
     let first_non_empty = text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
     if first_non_empty.starts_with("ITEM: TIMESTEP") {
-        parse_lammps_dump(source, text)
+        parse_lammps_dump(source_str, text)
+    } else if lower_src.ends_with(".gro") || looks_like_gro_text(text) {
+        parse_gro_trajectory(source_str, text)
     } else {
-        parse_extxyz_trajectory(source, text)
+        parse_extxyz_trajectory(source_str, text)
     }
+}
+
+fn looks_like_gro_text(text: &str) -> bool {
+    let mut lines = text.lines();
+    let Some(title) = lines.next() else {
+        return false;
+    };
+    let Some(count_line) = lines.next() else {
+        return false;
+    };
+    // Extended XYZ starts with an integer on line 1; GRO has a text title on line 1 and integer on line 2.
+    if title.trim().parse::<usize>().is_ok() {
+        return false;
+    }
+    count_line.trim().parse::<usize>().is_ok()
+}
+
+fn is_dcd_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let le_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let be_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    (le_len == 84 || be_len == 84) && &bytes[4..8] == b"CORD"
+}
+
+/// Parses a binary CHARMM / NAMD / OpenMM / LAMMPS `.dcd` trajectory (`CORD` Fortran records,
+/// automatic little/big-endian detection, optional 48-byte unit-cell crystal block, and fixed atoms).
+pub fn parse_dcd_bytes(
+    source: impl Into<String>,
+    bytes: &[u8],
+) -> Result<Trajectory, TrajectoryError> {
+    if !is_dcd_header(bytes) {
+        return Err(TrajectoryError::Parse {
+            line: 1,
+            message: "missing 84-byte DCD 'CORD' header record".to_string(),
+        });
+    }
+    let big_endian = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 84;
+    let read_u32 = |off: usize| -> Result<u32, TrajectoryError> {
+        let slice = bytes
+            .get(off..off + 4)
+            .ok_or_else(|| TrajectoryError::Parse {
+                line: 1,
+                message: format!("unexpected EOF in DCD at byte {off}"),
+            })?;
+        let arr = [slice[0], slice[1], slice[2], slice[3]];
+        Ok(if big_endian {
+            u32::from_be_bytes(arr)
+        } else {
+            u32::from_le_bytes(arr)
+        })
+    };
+    let read_f32 =
+        |off: usize| -> Result<f32, TrajectoryError> { Ok(f32::from_bits(read_u32(off)?)) };
+    let read_record = |cursor: &mut usize| -> Result<(usize, usize), TrajectoryError> {
+        let len = read_u32(*cursor)? as usize;
+        let start = *cursor + 4;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| TrajectoryError::Parse {
+                line: 1,
+                message: "DCD Fortran record length overflow".to_string(),
+            })?;
+        let tail = read_u32(end)?;
+        if tail as usize != len {
+            return Err(TrajectoryError::Parse {
+                line: 1,
+                message: format!(
+                    "DCD Fortran record marker mismatch (lead={len}, tail={tail}) at byte {}",
+                    *cursor
+                ),
+            });
+        }
+        *cursor = end + 4;
+        Ok((start, len))
+    };
+
+    let mut cursor = 0usize;
+    let (hdr_start, hdr_len) = read_record(&mut cursor)?;
+    if hdr_len != 84 || bytes.get(hdr_start..hdr_start + 4) != Some(b"CORD".as_slice()) {
+        return Err(TrajectoryError::Parse {
+            line: 1,
+            message: "invalid DCD header block".to_string(),
+        });
+    }
+    // ICNTRL[0..20] starts immediately after "CORD" (4 bytes).
+    let istart = read_u32(hdr_start + 4 + 4)? as u64; // ICNTRL[1]
+    let nsavc = (read_u32(hdr_start + 4 + 8)? as u64).max(1); // ICNTRL[2]
+    let n_fixed = read_u32(hdr_start + 4 + 32)? as usize; // ICNTRL[8]
+    let charmm_ver = read_u32(hdr_start + 4 + 76)?; // ICNTRL[19]
+    let has_unit_cell = charmm_ver != 0 && read_u32(hdr_start + 4 + 40)? != 0; // ICNTRL[10]
+    let has_4dims = charmm_ver != 0 && read_u32(hdr_start + 4 + 44)? != 0; // ICNTRL[11]
+
+    // Title record (NTITLE * 80 + 4 bytes).
+    let _ = read_record(&mut cursor)?;
+    // NATOM record (4 bytes).
+    let (natom_start, natom_len) = read_record(&mut cursor)?;
+    if natom_len != 4 {
+        return Err(TrajectoryError::Parse {
+            line: 1,
+            message: format!("invalid DCD NATOM record length {natom_len}"),
+        });
+    }
+    let n_atoms = read_u32(natom_start)? as usize;
+    if n_atoms == 0 {
+        return Err(TrajectoryError::EmptyTrajectory);
+    }
+
+    // Optional free-atom index table when `n_fixed > 0`.
+    let free_indices: Option<Vec<usize>> = if n_fixed > 0 {
+        let (idx_start, idx_len) = read_record(&mut cursor)?;
+        let expected_free = n_atoms.saturating_sub(n_fixed);
+        if idx_len != expected_free * 4 {
+            return Err(TrajectoryError::Parse {
+                line: 1,
+                message: format!(
+                    "DCD free-atom index record size {idx_len} does not match {}",
+                    expected_free * 4
+                ),
+            });
+        }
+        let mut ids = Vec::with_capacity(expected_free);
+        for k in 0..expected_free {
+            let one_based = read_u32(idx_start + k * 4)? as usize;
+            if one_based == 0 || one_based > n_atoms {
+                return Err(TrajectoryError::Parse {
+                    line: 1,
+                    message: format!("DCD free-atom index {one_based} out of range 1..={n_atoms}"),
+                });
+            }
+            ids.push(one_based - 1);
+        }
+        Some(ids)
+    } else {
+        None
+    };
+
+    let mut raw_frames: Vec<(u64, Option<f64>, Vec<DVec3>)> = Vec::new();
+    let mut base_positions: Vec<DVec3> = Vec::new();
+    let mut frame_idx = 0u64;
+
+    while cursor + 8 <= bytes.len() {
+        // Optional 48-byte unit-cell record (6 x f64 crystal block).
+        if has_unit_cell {
+            let _ = read_record(&mut cursor)?;
+        } else if n_atoms != 12 && read_u32(cursor)? == 48 {
+            // Defensive check for NAMD/OpenMM files that emit unit-cell records without setting ICNTRL[10].
+            let _ = read_record(&mut cursor)?;
+        }
+
+        let (x_start, x_len) = read_record(&mut cursor)?;
+        let (y_start, y_len) = read_record(&mut cursor)?;
+        let (z_start, z_len) = read_record(&mut cursor)?;
+        if has_4dims && cursor + 8 <= bytes.len() {
+            let _ = read_record(&mut cursor)?;
+        }
+
+        let positions = if frame_idx == 0 || free_indices.is_none() {
+            if x_len != n_atoms * 4 || y_len != n_atoms * 4 || z_len != n_atoms * 4 {
+                return Err(TrajectoryError::Parse {
+                    line: (frame_idx + 1) as usize,
+                    message: format!(
+                        "DCD frame {frame_idx} coordinate block bytes ({x_len}, {y_len}, {z_len}) != {}",
+                        n_atoms * 4
+                    ),
+                });
+            }
+            let mut pts = Vec::with_capacity(n_atoms);
+            for i in 0..n_atoms {
+                let x = f64::from(read_f32(x_start + i * 4)?);
+                let y = f64::from(read_f32(y_start + i * 4)?);
+                let z = f64::from(read_f32(z_start + i * 4)?);
+                pts.push(DVec3::new(x, y, z));
+            }
+            if frame_idx == 0 {
+                base_positions = pts.clone();
+            }
+            pts
+        } else {
+            let Some(free) = &free_indices else {
+                unreachable!()
+            };
+            let n_free = free.len();
+            if x_len != n_free * 4 || y_len != n_free * 4 || z_len != n_free * 4 {
+                return Err(TrajectoryError::Parse {
+                    line: (frame_idx + 1) as usize,
+                    message: format!(
+                        "DCD frame {frame_idx} free-atom block bytes ({x_len}, {y_len}, {z_len}) != {}",
+                        n_free * 4
+                    ),
+                });
+            }
+            let mut pts = base_positions.clone();
+            for (k, &atom_i) in free.iter().enumerate() {
+                let x = f64::from(read_f32(x_start + k * 4)?);
+                let y = f64::from(read_f32(y_start + k * 4)?);
+                let z = f64::from(read_f32(z_start + k * 4)?);
+                pts[atom_i] = DVec3::new(x, y, z);
+            }
+            pts
+        };
+
+        let step = istart.saturating_add(frame_idx.saturating_mul(nsavc));
+        raw_frames.push((step, None, positions));
+        frame_idx += 1;
+    }
+
+    Trajectory::from_frames(source, raw_frames)
+}
+
+/// Parses a single- or multi-frame GROMACS `.gro` trajectory (converting nanometers to Ångströms).
+pub fn parse_gro_trajectory(
+    source: impl Into<String>,
+    text: &str,
+) -> Result<Trajectory, TrajectoryError> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut idx = 0usize;
+    let mut raw_frames = Vec::new();
+    let mut frame_no = 0u64;
+
+    while idx < lines.len() {
+        while idx < lines.len() && lines.get(idx).copied().unwrap_or("").trim().is_empty() {
+            idx += 1;
+        }
+        if idx + 2 >= lines.len() {
+            break;
+        }
+        let title = lines.get(idx).copied().unwrap_or("");
+        let step = extract_comment_float(title, "step=")
+            .or_else(|| extract_comment_float(title, "t="))
+            .map(|v| v.max(0.0).round() as u64)
+            .unwrap_or(frame_no);
+        idx += 1;
+
+        let n_atoms: usize = lines
+            .get(idx)
+            .copied()
+            .unwrap_or("")
+            .trim()
+            .parse()
+            .map_err(|_| TrajectoryError::Parse {
+                line: idx + 1,
+                message: "expected integer atom count in GRO frame".to_string(),
+            })?;
+        idx += 1;
+
+        let mut positions = Vec::with_capacity(n_atoms);
+        for _ in 0..n_atoms {
+            let line = lines
+                .get(idx)
+                .copied()
+                .ok_or_else(|| TrajectoryError::Parse {
+                    line: idx + 1,
+                    message: "unexpected EOF inside GRO coordinate frame".to_string(),
+                })?;
+            let coords = if line.len() >= 44 {
+                match (
+                    line.get(20..28).and_then(|s| s.trim().parse::<f64>().ok()),
+                    line.get(28..36).and_then(|s| s.trim().parse::<f64>().ok()),
+                    line.get(36..44).and_then(|s| s.trim().parse::<f64>().ok()),
+                ) {
+                    (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let (x_nm, y_nm, z_nm) = if let Some(c) = coords {
+                c
+            } else {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                let x = cols.get(3).and_then(|s| s.parse::<f64>().ok());
+                let y = cols.get(4).and_then(|s| s.parse::<f64>().ok());
+                let z = cols.get(5).and_then(|s| s.parse::<f64>().ok());
+                match (x, y, z) {
+                    (Some(x), Some(y), Some(z)) => (x, y, z),
+                    _ => {
+                        return Err(TrajectoryError::Parse {
+                            line: idx + 1,
+                            message: "invalid GRO atom coordinates".to_string(),
+                        });
+                    }
+                }
+            };
+            positions.push(DVec3::new(x_nm * 10.0, y_nm * 10.0, z_nm * 10.0));
+            idx += 1;
+        }
+        // Skip box vector line at the end of the GRO frame.
+        if idx < lines.len() {
+            idx += 1;
+        }
+        raw_frames.push((step, None, positions));
+        frame_no += 1;
+    }
+
+    Trajectory::from_frames(source, raw_frames)
 }
 
 /// Parses a LAMMPS text dump file (`ITEM: TIMESTEP`, `ITEM: NUMBER OF ATOMS`, `ITEM: BOX BOUNDS`,
@@ -500,5 +819,95 @@ H 1.19 0.0 0.0
         assert_eq!(traj.frames[1].step, 10);
         assert_eq!(traj.frames[1].energy_ev, Some(-11.2));
         assert!(traj.frames[1].rmsd_angstrom > 0.04);
+    }
+
+    fn build_synthetic_dcd(big_endian: bool, with_unit_cell: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| {
+            if big_endian {
+                buf.extend_from_slice(&v.to_be_bytes());
+            } else {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let push_rec = |buf: &mut Vec<u8>, payload: &[u8]| {
+            push_u32(buf, payload.len() as u32);
+            buf.extend_from_slice(payload);
+            push_u32(buf, payload.len() as u32);
+        };
+
+        // 84-byte CORD header
+        let mut hdr = Vec::with_capacity(84);
+        hdr.extend_from_slice(b"CORD");
+        let mut icntrl = [0u32; 20];
+        icntrl[0] = 2; // n_frames
+        icntrl[1] = 10; // istart
+        icntrl[2] = 50; // nsavc
+        icntrl[10] = u32::from(with_unit_cell);
+        icntrl[19] = 24; // CHARMM version
+        for v in icntrl {
+            push_u32(&mut hdr, v);
+        }
+        push_rec(&mut out, &hdr);
+
+        // Title record (1 x 80 bytes)
+        let mut title = Vec::with_capacity(84);
+        push_u32(&mut title, 1);
+        title.extend_from_slice(&[b' '; 80]);
+        push_rec(&mut out, &title);
+
+        // NATOM = 2
+        let mut natom = Vec::with_capacity(4);
+        push_u32(&mut natom, 2);
+        push_rec(&mut out, &natom);
+
+        let frames: [([f32; 2], [f32; 2], [f32; 2]); 2] = [
+            ([0.0, 1.54], [0.0, 0.0], [0.0, 0.0]),
+            ([0.10, 1.44], [0.0, 0.0], [0.0, 0.0]),
+        ];
+        for (xs, ys, zs) in frames {
+            if with_unit_cell {
+                push_rec(&mut out, &[0u8; 48]);
+            }
+            for arr in [xs, ys, zs] {
+                let mut block = Vec::with_capacity(8);
+                for f in arr {
+                    push_u32(&mut block, f.to_bits());
+                }
+                push_rec(&mut out, &block);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn parses_binary_dcd_little_and_big_endian_with_unit_cell_and_multiframe_gro() {
+        for (be, uc) in [(false, false), (false, true), (true, true)] {
+            let bytes = build_synthetic_dcd(be, uc);
+            let traj = parse_trajectory_bytes_auto("sim.dcd", &bytes).expect("binary DCD parse");
+            assert_eq!(traj.frames.len(), 2);
+            assert_eq!(traj.frames[0].step, 10);
+            assert_eq!(traj.frames[1].step, 60);
+            assert!((traj.frames[1].rmsd_angstrom - 0.10).abs() < 1e-5);
+            assert!((traj.max_atom_jitter_angstrom - 0.05).abs() < 1e-5);
+        }
+
+        let gro_traj = "\
+Generated frame t= 0.0
+2
+    1P000     C    1   0.000   0.000   0.000
+    1P000     C    2   0.154   0.000   0.000
+   2.00000   2.00000   2.00000
+Generated frame t= 10.0
+2
+    1P000     C    1   0.010   0.000   0.000
+    1P000     C    2   0.144   0.000   0.000
+   2.00000   2.00000   2.00000
+";
+        let traj = parse_trajectory_bytes_auto("md.gro", gro_traj.as_bytes())
+            .expect("multi-frame GRO parse");
+        assert_eq!(traj.frames.len(), 2);
+        assert_eq!(traj.frames[1].step, 10);
+        assert!((traj.frames[1].rmsd_angstrom - 0.10).abs() < 1e-6);
     }
 }

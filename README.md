@@ -14,11 +14,11 @@ Until now, designing and verifying an atomic mechanism meant bouncing between 4�
 
 `eutactic` closes that loop in one native GPU workbench and CLI—without locking you out of your existing parts or production MD stack:
 
-- **Open your existing library directly** — Imports NanoEngineer-1 `.mmp`, `.pdb` (including `> 99,999`-atom Hybrid-36 `CONECT`), LAMMPS `.data`, Extended `.xyz`, and `.lammpstrj` trajectories across 12 elements (`C, H, Si, Ge, N, O, F, S, P, Al, B, Cl`) at locked display refresh.
-- **Catch mechanical bugs before running batch MD** — Instant **Atomic DRC** (dangling valences, over-coordination, vdW-scaled steric clashes, cold-weld hazards, strained bonds/angles), **3D Calipers** (`C` / Caliper toggle or `Shift+Click` for distances, angles, dihedrals), cutaway planes, and 5-axis **Atomic DFM** tooltip reachability.
-- **Run live GPU relaxation, 300 K MD & `6×6` stiffness inside CAD** — Press `F` (FIRE relaxation), `M` (300 K BAOAB Langevin MD), or **Measure 6×6** (directional stiffness & picometer thermal jitter) powered by a bundled **8-element DFT-class neural Δ-solver** (`ORB-v3 + PBE-D3`, zero Python/PyTorch/CUDA required).
-- **Edit directly or author parametrically** — Fix imported structures in place (element transmutation, pin/unpin frozen, delete, re-passivate, 20-step Undo `Z`), or author live-reloading `.eutactic.toml` recipes that compose crystals, chiral CNTs, and imported `.mmp` sub-parts.
-- **Stream clean production topologies back out** — Zero-allocation streaming export of full `Bonds + Angles + Dihedrals` topologies to **LAMMPS**, **GROMACS** (`.gro + .top`), and **OpenMM / NAMD** (`PSF EXT` `.psf + .pdb`, tested past `1M+` atoms in seconds), plus calibrated [`steric`](https://github.com/fenwyk/steric) PDK export and stiffness-coupled **Reactive Sub-Box** carving for local bond-forming chemistry.
+- **Open your existing library directly** — Imports NanoEngineer-1 `.mmp`, `.pdb` (including `> 99,999`-atom Hybrid-36 `CONECT`, `ENDMDL` & `altLoc`), LAMMPS `.data`, Extended `.xyz`, `.cif`, `.gro`, `.mol`/`.sdf`, and `.mol2` structures plus `.lammpstrj`, binary `.dcd`, multi-frame `.gro`, and `.xyz` trajectories across 12 elements (`C, H, Si, Ge, N, O, F, S, P, Al, B, Cl`) at locked display refresh.
+- **Catch mechanical bugs before running batch MD** — Instant **Atomic DRC** (dangling valences, over-coordination, vdW-scaled steric clashes, cold-weld hazards, strained bonds/angles), **3D Calipers** (`C` / Caliper toggle or `Shift+Click` for distances, angles, dihedrals), cutaway planes with 3D boundary frame & kinematic mate axis gizmos, and 5-axis **Atomic DFM** tooltip reachability.
+- **Run live GPU relaxation, 300 K MD & `6×6` stiffness inside CAD** — Press `F` (GPU-resident FIRE relaxation), `M` (300 K BAOAB Langevin MD), or **Measure 6×6** (directional stiffness & picometer thermal jitter) powered by a bundled **8-element DFT-class neural Δ-solver** (`ORB-v3 + PBE-D3`, zero Python/PyTorch/CUDA required).
+- **Edit directly or author parametrically** — Fix imported structures in place (element transmutation, functional group attachment `–H/–F/–Cl/–OH/–SH/–CH₃`, add/remove bonds, pin/unpin frozen, active-site flagging, part shift/rotate, batch Select Part / Select Element, delete, re-passivate, 20-step Undo `Z` / Redo `Y`), or author live-reloading `.eutactic.toml` recipes with `[locals]`, polar/linear pattern arrays, concentric CNT auto-selection, coupled mate ratios, and imported sub-parts.
+- **Stream clean production topologies & CAD files back out** — Zero-allocation streaming export of full `Bonds + Angles + Dihedrals` topologies to **LAMMPS**, **GROMACS** (`.gro + .top`), and **OpenMM / NAMD** (`PSF EXT` `.psf + .pdb`, Hybrid-36 serials tested past `1M+` atoms), standalone round-trip **NanoEngineer-1 `.mmp`** and bond-preserving **`.pdb`**, plus calibrated [`steric`](https://github.com/fenwyk/steric) PDK export and stiffness-coupled **Reactive Sub-Box** carving for local bond-forming chemistry.
 
 > **`eutactic` + [`steric`](https://github.com/fenwyk/steric):** `eutactic` is the physical atomistic layer underneath `steric` (Mechanical SPICE & reversible mechanical EDA). It authors, verifies, and calibrates `10³–4×10⁶`-atom mechanisms and exports fitted stiffness, PMF, mass, and phonon-drag parameters into `steric-sim`.
 
@@ -62,6 +62,9 @@ cargo run --release -p eutactic-cad --bin eutactic -- validate-recipe --recipe .
 cargo run --release -p eutactic-cad --bin eutactic -- reactive-subbox --scenario c2-deposition --backend lammps --out ./reactive_run
 cargo run --release -p eutactic-cad --bin eutactic -- export-gromacs --preset heteroatomic-bearing --out ./gromacs_topology
 cargo run --release -p eutactic-cad --bin eutactic -- export-psf --preset heteroatomic-bearing --out ./psf_topology
+cargo run --release -p eutactic-cad --bin eutactic -- export-mmp --preset heteroatomic-bearing --out ./bearing.mmp
+cargo run --release -p eutactic-cad --bin eutactic -- export-pdb --preset heteroatomic-bearing --out ./bearing.pdb
+cargo run --release -p eutactic-cad --bin eutactic -- inspect-trajectory --input ./sim.dcd
 
 # Launch workbench with a live-reloading declarative recipe
 cargo run --release -p eutactic-app -- --delta-potential bundled-dft --recipe examples/recipes/sleeve_bearing.eutactic.toml

@@ -20,10 +20,10 @@ pub use reactive_subbox::{
 pub use recipe::{
     AssemblyRecipe, RECIPE_SCHEMA_VERSION, RecipeConcavePolicy, RecipeError, RecipeFormat,
     RecipeGeometry, RecipeMate, RecipeMotif, RecipeMotifSite, RecipeParam, RecipePart,
-    RecipePassivantKind, RecipePassivation, RecipePassivationRegion, RecipeSubstitution,
-    RecipeTemplate, RecipeVolume, build_recipe,
+    RecipePassivantKind, RecipePassivation, RecipePassivationRegion, RecipeRepeat,
+    RecipeSubstitution, RecipeTemplate, RecipeVolume, build_recipe,
 };
-pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_vec3};
+pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_locals, eval_vec3};
 pub use standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
     select_concentric_cnt_pair,

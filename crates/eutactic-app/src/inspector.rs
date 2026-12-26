@@ -8,8 +8,10 @@ use eutactic_cad::{
     generate_stewart_pick_and_place_trajectory,
 };
 use eutactic_core::{
-    AtomFlags, AtomicEditOp, CaliperMeasurement, Element, Passivant, measure_caliper,
+    AtomFlags, AtomicEditOp, BondOrder, CaliperMeasurement, Element, FunctionalGroup, Passivant,
+    measure_caliper,
 };
+use glam::DVec3;
 use lumina::{AlignItems, Overflow, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
@@ -24,7 +26,20 @@ use crate::platform_io;
 use crate::recipe_inspector::build_recipe_inspector_sections;
 use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi, format_count, idx_to_passivant};
 
-const PASSIVANT_OPTIONS: &[&str] = &["Hydrogen (H)", "Fluorine (F)", "Bare active site"];
+const PASSIVANT_OPTIONS: &[&str] = &[
+    "Hydrogen (H)",
+    "Fluorine (F)",
+    "Chlorine (Cl)",
+    "Bare active site",
+];
+const GROUP_OPTIONS: &[&str] = &[
+    "Hydrogen (–H)",
+    "Fluorine (–F)",
+    "Chlorine (–Cl)",
+    "Hydroxyl (–OH)",
+    "Thiol (–SH)",
+    "Methyl (–CH₃)",
+];
 const FORCE_MODEL_BASE_OPTIONS: &[&str] = &[
     "UFF Baseline",
     "Two-Scale Δ-NN (AIREBO C/H)",
@@ -81,9 +96,24 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             is_busy,
         ) = {
             let st = state.borrow();
-            let mate = st.assembly.mates.first().and_then(|m| {
+            let active_m_idx = st.clamped_mate_index().unwrap_or(0);
+            let mate_names: Vec<String> = st
+                .assembly
+                .mates
+                .iter()
+                .map(|m| m.name().to_string())
+                .collect();
+            let mate = st.assembly.mates.get(active_m_idx).and_then(|m| {
                 m.scalar_range().map(|(val, min, max, unit_lbl)| {
-                    (m.name().to_string(), val, min, max, unit_lbl)
+                    (
+                        active_m_idx,
+                        mate_names,
+                        m.name().to_string(),
+                        val,
+                        min,
+                        max,
+                        unit_lbl,
+                    )
                 })
             });
             let sel = st.view.selected_atom.and_then(|idx| {
@@ -114,13 +144,41 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             });
             let caliper_meas = measure_caliper(&st.assembly, &st.caliper_atoms);
             let caliper_ids = st.caliper_atoms.clone();
-            let any_frozen = caliper_ids.iter().any(|&i| {
+            let edit_ids = st.active_edit_atoms();
+            let is_batch_sel = !st.batch_selected_atoms.is_empty();
+            let any_frozen = edit_ids.iter().any(|&i| {
                 st.assembly
                     .atoms
                     .get(i)
                     .is_some_and(|a| a.flags.contains(AtomFlags::FROZEN))
             });
-            let edit_ctx = (caliper_ids.clone(), any_frozen, st.undo_stack.len());
+            let any_active = edit_ids.iter().any(|&i| {
+                st.assembly
+                    .atoms
+                    .get(i)
+                    .is_some_and(|a| a.flags.contains(AtomFlags::ACTIVE_SITE))
+            });
+            let pair_bond_info = if caliper_ids.len() == 2 {
+                let a = caliper_ids[0];
+                let b = caliper_ids[1];
+                let bonded = st
+                    .assembly
+                    .atoms
+                    .get(a)
+                    .is_some_and(|at| at.bonds.iter().any(|bn| bn.target() == b));
+                Some((a, b, bonded))
+            } else {
+                None
+            };
+            let edit_ctx = (
+                edit_ids,
+                is_batch_sel,
+                any_frozen,
+                any_active,
+                pair_bond_info,
+                st.undo_stack.len(),
+                st.redo_stack.len(),
+            );
             let fm_meta = match st.force_model {
                 ForceModelKind::UffBaseline => None,
                 ForceModelKind::BundledAireboDelta => st.bundled_delta.as_ref().map(|d| {
@@ -201,13 +259,16 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 .build()
         };
 
-        // Contextual Priority Section: whenever an atom/caliper is selected (or undo is available),
+        // Contextual Priority Section: whenever an atom/caliper is selected (or undo/redo is available),
         // surface Selected Atom + 3D Caliper + Direct Atomic Edit immediately at the top of the Inspector!
-        let has_active_atom_selection =
-            selected_atom_info.is_some() || !edit_context.0.is_empty() || edit_context.2 > 0;
+        let has_active_atom_selection = selected_atom_info.is_some()
+            || !edit_context.0.is_empty()
+            || edit_context.5 > 0
+            || edit_context.6 > 0;
         let mut selection_views: Vec<View> = Vec::new();
         {
             let mut selected_part_for_passivate: Option<u16> = None;
+            let mut selected_elem_for_batch: Option<Element> = None;
             if has_active_atom_selection {
                 selection_views.push(
                     hstack([
@@ -236,6 +297,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             )) = selected_atom_info
             {
                 selected_part_for_passivate = Some(part_id);
+                selected_elem_for_batch = Some(elem);
                 selection_views.push(kv_row("Atom", format!("#{idx} · {}", elem.display_name())));
                 selection_views.push(kv_row("Subassembly", part_name));
                 selection_views.push(kv_row("Hybridization", hyb.display_name().to_string()));
@@ -372,11 +434,65 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 selection_views.push(label(prompt).caption().secondary().build());
             }
 
-            // Direct Atomic Editing + Undo Card
-            let (selected_ids, any_frozen, undo_depth) = edit_context;
-            if !selected_ids.is_empty() || undo_depth > 0 {
+            // Direct Atomic Editing + Undo/Redo Card
+            let (
+                selected_ids,
+                is_batch_sel,
+                any_frozen,
+                any_active,
+                pair_bond_info,
+                undo_depth,
+                redo_depth,
+            ) = edit_context;
+            if !selected_ids.is_empty() || undo_depth > 0 || redo_depth > 0 {
                 let mut edit_rows: Vec<View> = Vec::new();
                 edit_rows.push(section_heading("DIRECT ATOMIC EDIT"));
+
+                if is_batch_sel {
+                    edit_rows.push(kv_row(
+                        "Selection",
+                        format!("{} atoms (batch)", format_count(selected_ids.len())),
+                    ));
+                }
+
+                if let (Some(pid), Some(sel_el)) =
+                    (selected_part_for_passivate, selected_elem_for_batch)
+                {
+                    edit_rows.push(
+                        hstack([
+                            button("Select Part")
+                                .variant(ButtonVariant::Ghost)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui], move || {
+                                    let n = state.borrow_mut().select_part_atoms(pid);
+                                    let _ = ui
+                                        .toasts
+                                        .info(format!("Selected {n} atoms in active part."));
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0)),
+                            button(format!("Select {}", sel_el.symbol()))
+                                .variant(ButtonVariant::Ghost)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui], move || {
+                                    let n = state.borrow_mut().select_element_atoms(sel_el);
+                                    let _ = ui.toasts.info(format!(
+                                        "Selected {n} {} atoms.",
+                                        sel_el.display_name()
+                                    ));
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0)),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+                }
+
                 if !selected_ids.is_empty() {
                     let target_ids_tr = selected_ids.clone();
                     edit_rows.push(
@@ -412,9 +528,47 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .fill_width(),
                     );
 
+                    // Attach functional group (-H, -F, -Cl, -OH, -SH, -CH3)
+                    let target_ids_grp = selected_ids.clone();
+                    edit_rows.push(
+                        hstack([
+                            select_with_state(GROUP_OPTIONS, &ui.group_select)
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                            button("Attach")
+                                .variant(ButtonVariant::Secondary)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui, target_ids_grp], move || {
+                                    let g_idx = ui
+                                        .group_select
+                                        .selected_signal()
+                                        .get_untracked()
+                                        .unwrap_or(0);
+                                    let group = FunctionalGroup::ALL
+                                        .get(g_idx)
+                                        .copied()
+                                        .unwrap_or(FunctionalGroup::Hydrogen);
+                                    let sum = state.borrow_mut().apply_direct_edit(
+                                        &AtomicEditOp::AttachGroup {
+                                            atom_indices: target_ids_grp.clone(),
+                                            group,
+                                        },
+                                    );
+                                    let _ = ui.toasts.success(sum.description);
+                                    ui.bump_scene();
+                                }))
+                                .build(),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+
                     let target_ids_pin = selected_ids.clone();
-                    let target_ids_del = selected_ids.clone();
+                    let target_ids_act = selected_ids.clone();
                     let next_freeze = !any_frozen;
+                    let next_active = !any_active;
                     edit_rows.push(
                         hstack([
                             button(if any_frozen { "Unpin" } else { "Pin Frozen" })
@@ -433,14 +587,127 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                                 }))
                                 .build()
                                 .with_style(|s| s.flex_grow(1.0)),
-                            button("Delete")
+                            button(if any_active {
+                                "Clear Site"
+                            } else {
+                                "Active Site"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::CROSSHAIR)
+                            .disabled(is_busy)
+                            .on_click(clone!([state, ui, target_ids_act], move || {
+                                let sum = state.borrow_mut().apply_direct_edit(
+                                    &AtomicEditOp::SetActiveSite {
+                                        atom_indices: target_ids_act.clone(),
+                                        active: next_active,
+                                    },
+                                );
+                                let _ = ui.toasts.success(sum.description);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0)),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+
+                    // Bond toggle (when 2 caliper atoms are selected) + Delete Atoms
+                    let target_ids_del = selected_ids.clone();
+                    let mut bond_del_row: Vec<View> = Vec::new();
+                    if let Some((a, b, bonded)) = pair_bond_info {
+                        bond_del_row.push(
+                            button(if bonded { "Remove Bond" } else { "Add Bond" })
                                 .variant(ButtonVariant::Ghost)
-                                .icon(icons::TRASH)
+                                .icon(if bonded { icons::UNLINK } else { icons::LINK })
                                 .disabled(is_busy)
-                                .on_click(clone!([state, ui, target_ids_del], move || {
+                                .on_click(clone!([state, ui], move || {
+                                    let op = if bonded {
+                                        AtomicEditOp::RemoveBond { a, b }
+                                    } else {
+                                        AtomicEditOp::AddBond {
+                                            a,
+                                            b,
+                                            order: BondOrder::Single,
+                                        }
+                                    };
+                                    let sum = state.borrow_mut().apply_direct_edit(&op);
+                                    let _ = ui.toasts.success(sum.description);
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0)),
+                        );
+                    }
+                    bond_del_row.push(
+                        button("Delete")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::TRASH)
+                            .disabled(is_busy)
+                            .on_click(clone!([state, ui, target_ids_del], move || {
+                                let sum = state.borrow_mut().apply_direct_edit(
+                                    &AtomicEditOp::DeleteAtoms {
+                                        atom_indices: target_ids_del.clone(),
+                                    },
+                                );
+                                let _ = ui.toasts.success(sum.description);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0)),
+                    );
+                    edit_rows.push(
+                        hstack(bond_del_row)
+                            .gap(Space::Xs)
+                            .align(AlignItems::Center)
+                            .build()
+                            .fill_width(),
+                    );
+                }
+
+                if let Some(pid) = selected_part_for_passivate {
+                    edit_rows.push(
+                        hstack([
+                            button("Shift +1 Å Z")
+                                .variant(ButtonVariant::Ghost)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui], move || {
                                     let sum = state.borrow_mut().apply_direct_edit(
-                                        &AtomicEditOp::DeleteAtoms {
-                                            atom_indices: target_ids_del.clone(),
+                                        &AtomicEditOp::TranslatePart {
+                                            part_id: pid,
+                                            delta_angstrom: DVec3::new(0.0, 0.0, 1.0),
+                                        },
+                                    );
+                                    let _ = ui.toasts.success(sum.description);
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0)),
+                            button("Rotate +15°")
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::ROTATE_CW)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui], move || {
+                                    let origin = {
+                                        let st = state.borrow();
+                                        let mut s = DVec3::ZERO;
+                                        let mut c = 0usize;
+                                        for a in &st.assembly.atoms {
+                                            if a.part_id == pid {
+                                                s += a.position();
+                                                c += 1;
+                                            }
+                                        }
+                                        if c > 0 { s / (c as f64) } else { DVec3::ZERO }
+                                    };
+                                    let sum = state.borrow_mut().apply_direct_edit(
+                                        &AtomicEditOp::RotatePart {
+                                            part_id: pid,
+                                            axis_origin: origin,
+                                            axis_dir: DVec3::Z,
+                                            angle_deg: 15.0,
                                         },
                                     );
                                     let _ = ui.toasts.success(sum.description);
@@ -454,11 +721,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .build()
                         .fill_width(),
                     );
-                }
-
-                let mut bottom_actions: Vec<View> = Vec::new();
-                if let Some(pid) = selected_part_for_passivate {
-                    bottom_actions.push(
+                    edit_rows.push(
                         button("Passivate Part")
                             .variant(ButtonVariant::Ghost)
                             .icon(icons::RELAX)
@@ -474,33 +737,49 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                                 ui.bump_scene();
                             }))
                             .build()
-                            .with_style(|s| s.flex_grow(1.0)),
+                            .fill_width(),
                     );
                 }
-                bottom_actions.push(
-                    button(if undo_depth > 0 {
-                        format!("Undo ({undo_depth})")
-                    } else {
-                        "Undo".to_string()
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::UNDO)
-                    .disabled(is_busy || undo_depth == 0)
-                    .on_click(clone!([state, ui], move || {
-                        if state.borrow_mut().undo_direct_edit() {
-                            let _ = ui.toasts.info("Reverted last atomic edit.");
-                            ui.bump_scene();
-                        }
-                    }))
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0)),
-                );
+
                 edit_rows.push(
-                    hstack(bottom_actions)
-                        .gap(Space::Xs)
-                        .align(AlignItems::Center)
+                    hstack([
+                        button(if undo_depth > 0 {
+                            format!("Undo ({undo_depth})")
+                        } else {
+                            "Undo".to_string()
+                        })
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::UNDO)
+                        .disabled(is_busy || undo_depth == 0)
+                        .on_click(clone!([state, ui], move || {
+                            if state.borrow_mut().undo_direct_edit() {
+                                let _ = ui.toasts.info("Reverted last atomic edit.");
+                                ui.bump_scene();
+                            }
+                        }))
                         .build()
-                        .fill_width(),
+                        .with_style(|s| s.flex_grow(1.0)),
+                        button(if redo_depth > 0 {
+                            format!("Redo ({redo_depth})")
+                        } else {
+                            "Redo".to_string()
+                        })
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::REDO)
+                        .disabled(is_busy || redo_depth == 0)
+                        .on_click(clone!([state, ui], move || {
+                            if state.borrow_mut().redo_direct_edit() {
+                                let _ = ui.toasts.info("Re-applied atomic edit.");
+                                ui.bump_scene();
+                            }
+                        }))
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0)),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
                 );
 
                 selection_views.push(
@@ -1392,10 +1671,28 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             }
         }
 
-        // Section 2: Kinematic Mate Scrubber
-        if let Some((mate_name, val, min, max, unit_lbl)) = mate_info {
+        // Section 2: Kinematic Mate Scrubber (supports multi-mate selection)
+        if let Some((active_m_idx, mate_names, mate_name, val, min, max, unit_lbl)) = mate_info {
             sections.push(divider().build());
             sections.push(section_heading("KINEMATIC MATE"));
+            if mate_names.len() > 1 {
+                ui.mate_select.selected_signal().set(Some(active_m_idx));
+                let mate_opts: Vec<&str> = mate_names.iter().map(String::as_str).collect();
+                sections.push(
+                    select_with_state(&mate_opts, &ui.mate_select)
+                        .on_change(clone!([state, ui], move |idx, _| {
+                            let mut st = state.borrow_mut();
+                            st.active_mate_idx = idx;
+                            st.view.active_mate_idx = idx;
+                            st.pmf_curve = None;
+                            st.gpu_dirty = true;
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .fill_width(),
+                );
+            }
             ui.mate_val.set(val as f32);
             let readout = format!("{val:.1}{unit_lbl}");
             sections.push(
@@ -1412,8 +1709,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     .range(min as f32, max as f32)
                     .on_change(clone!([state, ui], move |v| {
                         let mut st = state.borrow_mut();
-                        if let Some(m) = st.assembly.mates.first_mut() {
-                            m.set_scalar(f64::from(v));
+                        if let Some(m_idx) = st.clamped_mate_index() {
+                            st.assembly.set_mate_scalar(m_idx, f64::from(v));
                             st.refresh_pose_and_drc();
                         }
                         drop(st);
@@ -1441,6 +1738,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         st.view.slice_x = 1.0;
                         st.view.slice_y = 1.0;
                         st.view.slice_z = 1.0;
+                        st.gpu_dirty = true;
                         drop(st);
                         ui.bump_scene();
                     }))
@@ -1453,7 +1751,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             "X slice",
             &ui.slice_x,
             clone!([state, ui], move |v| {
-                state.borrow_mut().view.slice_x = v;
+                let mut st = state.borrow_mut();
+                st.view.slice_x = v;
+                st.gpu_dirty = true;
+                drop(st);
                 ui.bump_scene();
             }),
         ));
@@ -1461,7 +1762,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             "Y slice",
             &ui.slice_y,
             clone!([state, ui], move |v| {
-                state.borrow_mut().view.slice_y = v;
+                let mut st = state.borrow_mut();
+                st.view.slice_y = v;
+                st.gpu_dirty = true;
+                drop(st);
                 ui.bump_scene();
             }),
         ));
@@ -1469,7 +1773,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             "Z slice",
             &ui.slice_z,
             clone!([state, ui], move |v| {
-                state.borrow_mut().view.slice_z = v;
+                let mut st = state.borrow_mut();
+                st.view.slice_z = v;
+                st.gpu_dirty = true;
+                drop(st);
                 ui.bump_scene();
             }),
         ));

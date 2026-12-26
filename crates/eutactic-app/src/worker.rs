@@ -667,6 +667,7 @@ impl BuildWorker {
     pub fn submit_steric_calibration(
         &mut self,
         assembly: Assembly,
+        mate_index: usize,
         slug: String,
         model_label: String,
         delta: Option<Arc<TwoScaleDeltaPotential>>,
@@ -683,9 +684,9 @@ impl BuildWorker {
                 ..StericCalibrationConfig::default()
             };
             let report = if let Some(ref d) = delta {
-                calibrate_steric_cell_with_delta(&assembly, 0, &cfg, d)
+                calibrate_steric_cell_with_delta(&assembly, mate_index, &cfg, d)
             } else {
-                calibrate_steric_cell(&assembly, 0, &cfg)
+                calibrate_steric_cell(&assembly, mate_index, &cfg)
             }
             .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
             let json = report

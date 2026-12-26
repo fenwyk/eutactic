@@ -249,8 +249,14 @@ pub struct WorkbenchState {
     pub view: ViewportSettings,
     /// Ordered 3D caliper atom selection (up to 4 atoms for Distance / Angle / Dihedral).
     pub caliper_atoms: Vec<usize>,
+    /// Optional batch multi-selection (e.g. from "Select Part" or "Select Element") for bulk edits.
+    pub batch_selected_atoms: Vec<usize>,
     /// Bounded undo stack of pre-edit assembly snapshots for direct atomic editing.
     pub undo_stack: Vec<Assembly>,
+    /// Bounded redo stack of undone assembly snapshots for direct atomic editing.
+    pub redo_stack: Vec<Assembly>,
+    /// Active kinematic mate index for Inspector scrubbing, PMF sweeps, steric calibration, and 3D gizmos.
+    pub active_mate_idx: usize,
     /// Metadata for the currently imported external structure file, if loaded via Import / `--input`.
     pub last_import_summary: Option<ImportSummary>,
     /// Original filename of the currently imported external structure (for toolbar & Inspector).
@@ -373,7 +379,10 @@ impl WorkbenchState {
             build_error: None,
             view: ViewportSettings::default(),
             caliper_atoms: Vec::new(),
+            batch_selected_atoms: Vec::new(),
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            active_mate_idx: 0,
             last_import_summary: None,
             last_import_filename: None,
             selected_part: Some(0),
@@ -553,6 +562,9 @@ impl WorkbenchState {
         self.last_import_summary = None;
         self.last_import_filename = None;
         self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_mate_idx = 0;
+        self.view.active_mate_idx = 0;
         self.clear_caliper();
         let delta = self.selected_delta();
         if let Some(ref recipe) = self.active_recipe {
@@ -583,6 +595,9 @@ impl WorkbenchState {
         self.last_import_summary = None;
         self.last_import_filename = None;
         self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_mate_idx = 0;
+        self.view.active_mate_idx = 0;
         self.clear_caliper();
         self.request_rebuild(refit);
         Ok(recipe)
@@ -639,6 +654,7 @@ impl WorkbenchState {
 
     /// Updates the 3D caliper / atom selection from a viewport click (`append = true` on `Shift+Click`).
     pub fn select_atom_for_caliper(&mut self, picked: Option<usize>, append: bool) {
+        self.batch_selected_atoms.clear();
         match picked {
             None => {
                 if !append {
@@ -662,9 +678,69 @@ impl WorkbenchState {
         self.sync_caliper_to_view();
     }
 
+    /// Selects every atom belonging to `part_id` for batch direct editing.
+    pub fn select_part_atoms(&mut self, part_id: u16) -> usize {
+        self.batch_selected_atoms = self
+            .assembly
+            .atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a.part_id == part_id).then_some(i))
+            .collect();
+        if let Some(&first) = self.batch_selected_atoms.first() {
+            self.view.selected_atom = Some(first);
+        }
+        self.gpu_dirty = true;
+        self.batch_selected_atoms.len()
+    }
+
+    /// Selects every atom matching `element` across the active assembly for batch direct editing.
+    pub fn select_element_atoms(&mut self, element: Element) -> usize {
+        self.batch_selected_atoms = self
+            .assembly
+            .atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a.element == element).then_some(i))
+            .collect();
+        if let Some(&first) = self.batch_selected_atoms.first() {
+            self.view.selected_atom = Some(first);
+        }
+        self.gpu_dirty = true;
+        self.batch_selected_atoms.len()
+    }
+
+    /// Returns the effective target atom list for direct edits (batch selection if non-empty, else caliper selection).
+    #[must_use]
+    pub fn active_edit_atoms(&self) -> Vec<usize> {
+        if !self.batch_selected_atoms.is_empty() {
+            self.batch_selected_atoms.clone()
+        } else {
+            self.caliper_atoms.clone()
+        }
+    }
+
+    /// Returns the clamped active kinematic mate index, if the assembly has any movable mate.
+    #[must_use]
+    pub fn clamped_mate_index(&self) -> Option<usize> {
+        if self.assembly.mates.is_empty() {
+            return None;
+        }
+        let idx = self.active_mate_idx.min(self.assembly.mates.len() - 1);
+        if self.assembly.mates[idx].scalar_range().is_some() {
+            Some(idx)
+        } else {
+            self.assembly
+                .mates
+                .iter()
+                .position(|m| m.scalar_range().is_some())
+        }
+    }
+
     /// Clears all selected atoms and 3D caliper highlights.
     pub fn clear_caliper(&mut self) {
         self.caliper_atoms.clear();
+        self.batch_selected_atoms.clear();
         self.sync_caliper_to_view();
     }
 
@@ -703,7 +779,11 @@ impl WorkbenchState {
         self.traj_frame = 0;
         self.traj_playing = false;
         self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_mate_idx = 0;
+        self.view.active_mate_idx = 0;
         self.caliper_atoms.clear();
+        self.batch_selected_atoms.clear();
         self.assembly = asm;
         self.passivation = PassivationStats::default();
         self.last_import_summary = Some(summary.clone());
@@ -723,12 +803,18 @@ impl WorkbenchState {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(self.assembly.clone());
+        self.redo_stack.clear();
         let summary = apply_atomic_edit(&mut self.assembly, op);
-        if matches!(op, AtomicEditOp::DeleteAtoms { .. }) {
+        if matches!(
+            op,
+            AtomicEditOp::DeleteAtoms { .. } | AtomicEditOp::DeletePart { .. }
+        ) {
             self.caliper_atoms.clear();
+            self.batch_selected_atoms.clear();
         } else {
             let n = self.assembly.atoms.len();
             self.caliper_atoms.retain(|&idx| idx < n);
+            self.batch_selected_atoms.retain(|&idx| idx < n);
         }
         self.is_relaxed = false;
         self.dfm = None;
@@ -747,8 +833,37 @@ impl WorkbenchState {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        if self.redo_stack.len() >= 20 {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(self.assembly.clone());
         self.assembly = prev;
         self.caliper_atoms.clear();
+        self.batch_selected_atoms.clear();
+        self.is_relaxed = false;
+        self.dfm = None;
+        self.pmf_curve = None;
+        self.stiffness_report = None;
+        self.trajectory = None;
+        self.traj_frame = 0;
+        self.traj_playing = false;
+        self.refresh_pose_and_drc();
+        self.sync_caliper_to_view();
+        true
+    }
+
+    /// Re-applies the most recently undone direct atomic edit snapshot, returning `true` if restored.
+    pub fn redo_direct_edit(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        if self.undo_stack.len() >= 20 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.assembly.clone());
+        self.assembly = next;
+        self.caliper_atoms.clear();
+        self.batch_selected_atoms.clear();
         self.is_relaxed = false;
         self.dfm = None;
         self.pmf_curve = None;
@@ -904,12 +1019,13 @@ impl WorkbenchState {
             .submit_stiffness_probe(self.assembly.clone(), target_part, cfg, delta);
     }
 
-    /// Submits a background kinematic PMF sweep along the primary movable mate.
+    /// Submits a background kinematic PMF sweep along the active movable mate.
     pub fn request_pmf_sweep(&mut self, samples: usize) {
         self.build_error = None;
+        let mate_idx = self.clamped_mate_index().unwrap_or(0);
         let delta = self.selected_delta();
         self.worker
-            .submit_pmf(self.assembly.clone(), 0, samples, delta);
+            .submit_pmf(self.assembly.clone(), mate_idx, samples, delta);
     }
 
     /// Submits a background 5-axis Atomic DFM tooltip accessibility audit.
@@ -1378,6 +1494,10 @@ pub struct WorkbenchUi {
     pub force_model_select: SelectState,
     /// Direct atomic edit element transmutation selector (indexed by `Element::ALL`).
     pub transmute_select: SelectState,
+    /// Direct atomic edit functional group attachment selector (indexed by `FunctionalGroup::ALL`).
+    pub group_select: SelectState,
+    /// Active kinematic mate selector when an assembly has multiple movable mates.
+    pub mate_select: SelectState,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
     pub caliper_mode: Signal<bool>,
     /// Toast notification host.
@@ -1443,6 +1563,8 @@ impl WorkbenchUi {
             passivant_select: SelectState::new(Some(0)),
             force_model_select: SelectState::new(Some(0)),
             transmute_select: SelectState::new(Some(0)),
+            group_select: SelectState::new(Some(0)),
+            mate_select: SelectState::new(Some(0)),
             caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
         }
@@ -1695,7 +1817,8 @@ pub const fn passivant_to_idx(p: eutactic_core::Passivant) -> usize {
     match p {
         eutactic_core::Passivant::Hydrogen => 0,
         eutactic_core::Passivant::Fluorine => 1,
-        eutactic_core::Passivant::BareActiveSite => 2,
+        eutactic_core::Passivant::Chlorine => 2,
+        eutactic_core::Passivant::BareActiveSite => 3,
     }
 }
 
@@ -1704,7 +1827,8 @@ pub const fn passivant_to_idx(p: eutactic_core::Passivant) -> usize {
 pub const fn idx_to_passivant(idx: usize) -> eutactic_core::Passivant {
     match idx {
         1 => eutactic_core::Passivant::Fluorine,
-        2 => eutactic_core::Passivant::BareActiveSite,
+        2 => eutactic_core::Passivant::Chlorine,
+        3 => eutactic_core::Passivant::BareActiveSite,
         _ => eutactic_core::Passivant::Hydrogen,
     }
 }

@@ -181,6 +181,52 @@ pub fn save_extxyz_file(default_name: &str, content: &str) -> Result<Option<Stri
     Ok(Some(default_name.to_string()))
 }
 
+/// Saves a NanoEngineer-1 `.mmp` file on desktop (streaming) or downloads it on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_mmp_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export NanoEngineer-1 (.mmp)")
+        .set_file_name(default_name)
+        .add_filter("NanoEngineer-1 MMP", &["mmp"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    eutactic_phys::write_mmp_file(assembly, &path).map_err(|e| e.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Downloads a NanoEngineer-1 `.mmp` file via a browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_mmp_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
+    let content = eutactic_phys::export_mmp_string(assembly).map_err(|e| e.to_string())?;
+    download_text(default_name, &content)?;
+    Ok(Some(default_name.to_string()))
+}
+
+/// Saves a standalone bond-preserving Hybrid-36 `.pdb` file on desktop or downloads it on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_pdb_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export Bond-Preserving PDB (.pdb)")
+        .set_file_name(default_name)
+        .add_filter("Protein Data Bank", &["pdb"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    eutactic_phys::write_pdb_file(assembly, &path).map_err(|e| e.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Downloads a standalone bond-preserving Hybrid-36 `.pdb` file via a browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_pdb_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
+    let content = eutactic_phys::export_pdb_string(assembly).map_err(|e| e.to_string())?;
+    download_text(default_name, &content)?;
+    Ok(Some(default_name.to_string()))
+}
+
 /// Saves a `steric` calibrated PDK JSON file on desktop or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_json_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
@@ -203,32 +249,32 @@ pub fn save_json_file(default_name: &str, content: &str) -> Result<Option<String
     Ok(Some(default_name.to_string()))
 }
 
-/// Opens a LAMMPS dump or Extended XYZ trajectory file on desktop.
+/// Opens a LAMMPS dump, binary `.dcd`, multi-frame `.gro`, or Extended XYZ trajectory file on desktop.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_trajectory_file() -> Result<Option<(String, String)>, String> {
+pub fn open_trajectory_file() -> Result<Option<(String, Vec<u8>)>, String> {
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Open Trajectory (LAMMPS Dump or Extended XYZ)")
+        .set_title("Open Trajectory (DCD, LAMMPS Dump, GRO, or Extended XYZ)")
         .add_filter(
             "Trajectories",
-            &["lammpstrj", "dump", "xyz", "extxyz", "txt"],
+            &["dcd", "lammpstrj", "dump", "gro", "xyz", "extxyz", "txt"],
         )
         .pick_file()
     else {
         return Ok(None);
     };
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "trajectory".to_string());
-    Ok(Some((name, text)))
+    Ok(Some((name, bytes)))
 }
 
 /// Browser trajectory file import placeholder (use desktop build for local disk trajectories).
 #[cfg(target_arch = "wasm32")]
-pub fn open_trajectory_file() -> Result<Option<(String, String)>, String> {
+pub fn open_trajectory_file() -> Result<Option<(String, Vec<u8>)>, String> {
     Err(
-        "Run Relax (FIRE) in browser mode to record trajectories, or open LAMMPS dumps on desktop."
+        "Run Relax (FIRE) in browser mode to record trajectories, or open DCD/LAMMPS dumps on desktop."
             .to_string(),
     )
 }
@@ -313,14 +359,17 @@ pub fn open_delta_weights_file() -> Result<Option<(String, Vec<u8>)>, String> {
     )
 }
 
-/// Opens an external atomic structure file (`.xyz`, `.pdb`, NanoEngineer-1 `.mmp`, or LAMMPS `.data`).
+/// Opens an external atomic structure file (`.xyz`, `.pdb`, `.mmp`, `.data`, `.cif`, `.gro`, `.sdf`, `.mol2`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_structure_file() -> Result<Option<(String, String)>, String> {
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Import Atomic Structure (.xyz, .pdb, .mmp, .data)")
+        .set_title("Import Atomic Structure (.xyz, .pdb, .mmp, .data, .cif, .gro, .sdf, .mol2)")
         .add_filter(
             "Atomic Structures",
-            &["xyz", "extxyz", "pdb", "ent", "mmp", "data", "lmpdata"],
+            &[
+                "xyz", "extxyz", "pdb", "ent", "mmp", "data", "lmpdata", "cif", "mcif", "mmcif",
+                "gro", "mol", "sdf", "mol2",
+            ],
         )
         .pick_file()
     else {

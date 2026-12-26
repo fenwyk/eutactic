@@ -166,6 +166,10 @@ pub struct ViewportSettings {
     pub is_dark: bool,
     /// Whether covalent bond cylinders are drawn (automatically disabled in Space-Filling or >150k atoms).
     pub show_bonds: bool,
+    /// Active kinematic mate index highlighted by the 3D axis gizmo overlay.
+    pub active_mate_idx: usize,
+    /// Whether 3D kinematic mate axis & cutaway plane gizmo overlays are visible.
+    pub show_gizmos: bool,
 }
 
 impl Default for ViewportSettings {
@@ -182,6 +186,8 @@ impl Default for ViewportSettings {
             hide_hydrogens: false,
             is_dark: true,
             show_bonds: true,
+            active_mate_idx: 0,
+            show_gizmos: true,
         }
     }
 }
@@ -833,6 +839,172 @@ impl AtomicRenderer {
                     b_pos: [pb.x, pb.y, pb.z, 1.0],
                     color: [0.98, 0.78, 0.22, 1.0],
                 });
+            }
+        }
+
+        // Render crisp 3D kinematic mate axis & cutaway plane gizmo overlays (`cut_exempt = 1.0`).
+        if settings.show_gizmos
+            && let Some(bb) = self.scene_bounds
+        {
+            let bb_min = Vec3::new(bb.min.x as f32, bb.min.y as f32, bb.min.z as f32);
+            let bb_max = Vec3::new(bb.max.x as f32, bb.max.y as f32, bb.max.z as f32);
+            let diag = (bb_max - bb_min).length().max(4.0);
+            let gizmo_r = (diag * 0.0038).clamp(0.08, 0.35);
+
+            // 1. Active kinematic mate axis gizmo (Optical Teal axis rod + directional ticks/ring).
+            if let Some(mate) = assembly
+                .mates
+                .get(settings.active_mate_idx)
+                .or_else(|| assembly.mates.first())
+            {
+                let (origin, dir, is_rotary) = match *mate {
+                    eutactic_core::KinematicMate::Revolute {
+                        axis_origin,
+                        axis_dir,
+                        ..
+                    }
+                    | eutactic_core::KinematicMate::Helical {
+                        axis_origin,
+                        axis_dir,
+                        ..
+                    } => (
+                        Vec3::new(
+                            axis_origin.x as f32,
+                            axis_origin.y as f32,
+                            axis_origin.z as f32,
+                        ),
+                        Vec3::new(axis_dir.x as f32, axis_dir.y as f32, axis_dir.z as f32)
+                            .normalize_or(Vec3::Z),
+                        true,
+                    ),
+                    eutactic_core::KinematicMate::Prismatic {
+                        part_id, axis_dir, ..
+                    } => {
+                        let mut sum = Vec3::ZERO;
+                        let mut cnt = 0usize;
+                        for (a, &p) in assembly.atoms.iter().zip(self.cached_positions.iter()) {
+                            if a.part_id == part_id {
+                                sum += p;
+                                cnt += 1;
+                            }
+                        }
+                        let c = if cnt > 0 {
+                            sum / (cnt as f32)
+                        } else {
+                            0.5 * (bb_min + bb_max)
+                        };
+                        (
+                            c,
+                            Vec3::new(axis_dir.x as f32, axis_dir.y as f32, axis_dir.z as f32)
+                                .normalize_or(Vec3::Z),
+                            false,
+                        )
+                    }
+                    eutactic_core::KinematicMate::Fixed { .. } => (Vec3::ZERO, Vec3::ZERO, false),
+                };
+
+                if dir.length_squared() > 0.5 {
+                    let axis_extent = 0.5 * (bb_max - bb_min).abs().dot(dir.abs());
+                    let half_span = (axis_extent + 5.0).max(4.0);
+                    let p0 = origin - dir * half_span;
+                    let p1 = origin + dir * half_span;
+                    let teal = [0.16, 0.86, 0.88, 1.0];
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [p0.x, p0.y, p0.z, gizmo_r],
+                        b_pos: [p1.x, p1.y, p1.z, 0.95],
+                        color: teal,
+                    });
+
+                    let ref_v = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                    let u = dir.cross(ref_v).normalize_or(Vec3::Y);
+                    let v = dir.cross(u).normalize_or(Vec3::X);
+
+                    if is_rotary {
+                        // Draw a crisp 12-segment rotation arc ring around the +dir end of the axis.
+                        let ring_r = (diag * 0.08).clamp(1.2, 5.5);
+                        let ring_c = p1 - dir * (half_span * 0.12);
+                        let segs = 12usize;
+                        for k in 0..segs {
+                            let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
+                            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+                            let q0 = ring_c + (u * a0.cos() + v * a0.sin()) * ring_r;
+                            let q1 = ring_c + (u * a1.cos() + v * a1.sin()) * ring_r;
+                            gpu_bonds.push(GpuBond {
+                                a_pos: [q0.x, q0.y, q0.z, gizmo_r * 0.78],
+                                b_pos: [q1.x, q1.y, q1.z, 0.9],
+                                color: teal,
+                            });
+                        }
+                    } else {
+                        // Draw dual chevron arrowheads at both ends for prismatic slide axes.
+                        let head_len = (diag * 0.09).clamp(1.2, 5.0);
+                        let head_w = head_len * 0.55;
+                        for (tip, back_dir) in [(p1, -dir), (p0, dir)] {
+                            for side in [u, -u, v, -v] {
+                                let base = tip + back_dir * head_len + side * head_w;
+                                gpu_bonds.push(GpuBond {
+                                    a_pos: [tip.x, tip.y, tip.z, gizmo_r * 0.85],
+                                    b_pos: [base.x, base.y, base.z, 0.95],
+                                    color: teal,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Cutaway plane boundary frame wire overlay when any slice plane is active.
+            let cmin = bb_min - Vec3::splat(2.0);
+            let cmax_full = bb_max + Vec3::splat(2.0);
+            let span = cmax_full - cmin;
+            let frame_r = (gizmo_r * 0.65).clamp(0.06, 0.22);
+            let frame_col = [0.46, 0.74, 0.98, 1.0];
+            let push_quad = |bonds: &mut Vec<GpuBond>, pts: [Vec3; 4]| {
+                for k in 0..4 {
+                    let a = pts[k];
+                    let b = pts[(k + 1) % 4];
+                    bonds.push(GpuBond {
+                        a_pos: [a.x, a.y, a.z, frame_r],
+                        b_pos: [b.x, b.y, b.z, 0.82],
+                        color: frame_col,
+                    });
+                }
+            };
+            if settings.slice_x < 0.999 {
+                let x = cmin.x + span.x * settings.slice_x.clamp(0.05, 1.0);
+                push_quad(
+                    &mut gpu_bonds,
+                    [
+                        Vec3::new(x, cmin.y, cmin.z),
+                        Vec3::new(x, cmax_full.y, cmin.z),
+                        Vec3::new(x, cmax_full.y, cmax_full.z),
+                        Vec3::new(x, cmin.y, cmax_full.z),
+                    ],
+                );
+            }
+            if settings.slice_y < 0.999 {
+                let y = cmin.y + span.y * settings.slice_y.clamp(0.05, 1.0);
+                push_quad(
+                    &mut gpu_bonds,
+                    [
+                        Vec3::new(cmin.x, y, cmin.z),
+                        Vec3::new(cmax_full.x, y, cmin.z),
+                        Vec3::new(cmax_full.x, y, cmax_full.z),
+                        Vec3::new(cmin.x, y, cmax_full.z),
+                    ],
+                );
+            }
+            if settings.slice_z < 0.999 {
+                let z = cmin.z + span.z * settings.slice_z.clamp(0.05, 1.0);
+                push_quad(
+                    &mut gpu_bonds,
+                    [
+                        Vec3::new(cmin.x, cmin.y, z),
+                        Vec3::new(cmax_full.x, cmin.y, z),
+                        Vec3::new(cmax_full.x, cmax_full.y, z),
+                        Vec3::new(cmin.x, cmax_full.y, z),
+                    ],
+                );
             }
         }
 

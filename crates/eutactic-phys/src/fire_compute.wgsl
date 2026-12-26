@@ -34,7 +34,7 @@ struct GpuCsrAngle {
     _pad1: u32,
 }
 
-// Packed into 7 storage buffers (<= WebGPU default max_storage_buffers_per_shader_stage = 8).
+// Packed into 8 storage buffers (<= WebGPU default max_storage_buffers_per_shader_stage = 8).
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read_write> positions: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> velocities: array<vec4<f32>>;
@@ -45,6 +45,9 @@ struct GpuCsrAngle {
 @group(0) @binding(6) var<storage, read> angle_entries: array<GpuCsrAngle>;
 // Contiguous u32 pool: [bond_offsets | angle_offsets | excl_offsets | excl_entries | cell_offsets | cell_atoms]
 @group(0) @binding(7) var<storage, read> index_pool: array<u32>;
+// Per-workgroup FIRE reduction scratch: 2 vec4<f32> per 128-atom workgroup
+// [wg*2 + 0] = (sum_power, sum_v2, sum_f2, max_f), [wg*2 + 1] = (sum_energy, mobile_count, 0, 0)
+@group(0) @binding(8) var<storage, read_write> reduce_out: array<vec4<f32>>;
 
 fn is_excluded(i: u32, j: u32) -> bool {
     let eo_base = u.pool_bases_a.z;
@@ -85,8 +88,11 @@ fn shifted_force_lj(r: f32, sigma: f32, eps: f32, rc: f32) -> vec2<f32> {
 }
 
 @compute @workgroup_size(128)
-fn compute_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn compute_forces(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = gid.y * (nwg.x * 128u) + gid.x;
     let n = u.counts.x;
     if (i >= n) {
         return;
@@ -211,8 +217,11 @@ fn compute_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(128)
-fn fire_step(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn fire_step(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = gid.y * (nwg.x * 128u) + gid.x;
     if (i >= u.counts.x) {
         return;
     }
@@ -249,4 +258,59 @@ fn fire_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p_old = positions[i];
     positions[i] = vec4<f32>(p_old.xyz + disp, p_old.w);
     velocities[i] = vec4<f32>(v, 0.0);
+}
+
+var<workgroup> smem_a: array<vec4<f32>, 128>;
+var<workgroup> smem_b: array<vec4<f32>, 128>;
+
+@compute @workgroup_size(128)
+fn fire_reduce(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = gid.y * (nwg.x * 128u) + gid.x;
+    let lane = lid.x;
+    var a = vec4<f32>(0.0);
+    var b = vec4<f32>(0.0);
+    if (i < u.counts.x) {
+        let ap = atom_params[i];
+        let fs = forces_strain[i];
+        b.x = fs.w;
+        if (ap.z > 0.0 && ap.w <= 0.5) {
+            let f = fs.xyz;
+            let v = velocities[i].xyz;
+            let f2 = dot(f, f);
+            let v2 = dot(v, v);
+            let p = dot(f, v);
+            let fmag = sqrt(f2);
+            a = vec4<f32>(p, v2, f2, fmag);
+            b.y = 1.0;
+        }
+    }
+    smem_a[lane] = a;
+    smem_b[lane] = b;
+    workgroupBarrier();
+
+    var stride = 64u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lane < stride) {
+            let oa = smem_a[lane + stride];
+            let ca = smem_a[lane];
+            smem_a[lane] = vec4<f32>(ca.x + oa.x, ca.y + oa.y, ca.z + oa.z, max(ca.w, oa.w));
+            smem_b[lane] = smem_b[lane] + smem_b[lane + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+
+    if (lane == 0u) {
+        let wg_idx = wid.y * nwg.x + wid.x;
+        reduce_out[wg_idx * 2u] = smem_a[0];
+        reduce_out[wg_idx * 2u + 1u] = smem_b[0];
+    }
 }

@@ -20,10 +20,11 @@ use eutactic_phys::{
     StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
     calibrate_steric_cell_with_delta, compute_mate_pmf, compute_mate_pmf_with_delta,
     compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta, export_extxyz,
-    export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
+    export_reactive_subbox_lammps_deck, parse_trajectory_bytes_auto, relax_fire_cpu,
     relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
     run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
-    write_lammps_deck_streaming, write_psf_pdb_streaming, write_reactive_lammps_deck,
+    write_lammps_deck_streaming, write_mmp_file, write_pdb_file, write_psf_pdb_streaming,
+    write_reactive_lammps_deck,
 };
 
 fn main() -> ExitCode {
@@ -57,6 +58,8 @@ fn main() -> ExitCode {
         "export-gromacs" => run_export_gromacs(&args[1..]),
         "export-psf" => run_export_psf(&args[1..]),
         "export-xyz" => run_export_xyz(&args[1..]),
+        "export-mmp" => run_export_mmp(&args[1..]),
+        "export-pdb" => run_export_pdb(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -77,7 +80,7 @@ fn print_usage() {
         "  init-recipe        [--template bearing|flexure|workpiece] --out <file.eutactic.toml> [--format toml|json]"
     );
     println!("  validate-recipe    --recipe <file.toml|json> [--set key=val ...] [--json]");
-    println!("  import-info        --input <file.xyz|pdb|mmp|data> [--json]");
+    println!("  import-info        --input <file.xyz|pdb|mmp|data|cif|gro|sdf|mol2> [--json]");
     println!(
         "  build              (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--json]"
     );
@@ -102,7 +105,7 @@ fn print_usage() {
     println!(
         "  calibrate-steric   (--cell <slug> | --recipe <file>) [--set key=val ...] [--mate <idx>] --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--measure-drag] [--drag-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--csv <pmf.csv>]"
     );
-    println!("  inspect-trajectory --input <dump.lammpstrj|traj.xyz> [--json]");
+    println!("  inspect-trajectory --input <dump.lammpstrj|traj.dcd|traj.gro|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
     println!(
         "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--radius <Å>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--potential-dir <dir>] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
@@ -118,6 +121,12 @@ fn print_usage() {
     );
     println!(
         "  export-xyz         (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <file.xyz>"
+    );
+    println!(
+        "  export-mmp         (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <file.mmp>"
+    );
+    println!(
+        "  export-pdb         (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <file.pdb>"
     );
 }
 
@@ -236,7 +245,7 @@ fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
 
 fn run_import_info(args: &[String]) -> ExitCode {
     let Some(input_path) = flag_value(args, "--input") else {
-        eprintln!("Missing --input <file.xyz|pdb|mmp|data>.");
+        eprintln!("Missing --input <file.xyz|pdb|mmp|data|cif|gro|sdf|mol2>.");
         return ExitCode::from(2);
     };
     let path = PathBuf::from(input_path);
@@ -641,6 +650,60 @@ fn run_export_xyz(args: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("Failed to write {}: {err}", out_path.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_export_mmp(args: &[String]) -> ExitCode {
+    let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("./assembly.mmp"));
+    let out = match build_from_cli_source(args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    match write_mmp_file(&out.assembly, &out_path) {
+        Ok(bytes) => {
+            println!(
+                "Exported {} [NanoEngineer-1 MMP] ({} atoms · {:.2} KiB) to {}",
+                out.assembly.name,
+                out.assembly.atoms.len(),
+                bytes as f64 / 1024.0,
+                out_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_export_pdb(args: &[String]) -> ExitCode {
+    let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("./assembly.pdb"));
+    let out = match build_from_cli_source(args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    match write_pdb_file(&out.assembly, &out_path) {
+        Ok(bytes) => {
+            println!(
+                "Exported {} [PDB + CONECT Hybrid-36] ({} atoms · {:.2} KiB) to {}",
+                out.assembly.name,
+                out.assembly.atoms.len(),
+                bytes as f64 / 1024.0,
+                out_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
             ExitCode::from(1)
         }
     }
@@ -1201,14 +1264,14 @@ fn run_inspect_trajectory(args: &[String]) -> ExitCode {
         eprintln!("Missing --input <path>.");
         return ExitCode::from(2);
     };
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(err) => {
             eprintln!("Failed to read {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    let traj = match parse_trajectory_auto(path, &text) {
+    let traj = match parse_trajectory_bytes_auto(path, &bytes) {
         Ok(t) => t,
         Err(err) => {
             eprintln!("{err}");

@@ -65,8 +65,8 @@ pub use reactive::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use reactive::{discover_lammps_potential_dir, discover_local_lammps_binary};
 pub use steric_bridge::{
-    AMU_TO_KG, AnharmonicPmfFit, EV_PER_ANGSTROM_TO_NEWTON, MacroFrictionFit, PhononDragFit,
-    StericCalibratedMaterial, StericCalibrationConfig, StericCalibrationError,
+    AMU_TO_KG, AnharmonicPmfFit, EV_PER_ANGSTROM_TO_NEWTON, InclineFrictionFit, MacroFrictionFit,
+    PhononDragFit, StericCalibratedMaterial, StericCalibrationConfig, StericCalibrationError,
     StericCalibrationReport, StericPmfFit, StericRegime, StericUnitScale, calibrate_steric_cell,
     calibrate_steric_cell_with_delta, fit_steric_pmf, fit_steric_pmf_anharmonic,
     measure_phonon_drag_ringdown,
@@ -80,11 +80,13 @@ pub use stiffness::{
     compute_part_stiffness_6x6_with_delta,
 };
 pub use topology_export::{
-    EV_TO_KJ_MOL, TopologyExportReport, export_gromacs_strings, export_psf_pdb_strings,
-    write_gro_to, write_gromacs_streaming, write_pdb_to, write_psf_pdb_streaming, write_psf_to,
-    write_top_to,
+    EV_TO_KJ_MOL, TopologyExportReport, export_gromacs_strings, export_mmp_string,
+    export_pdb_string, export_psf_pdb_strings, write_gro_to, write_gromacs_streaming,
+    write_mmp_file, write_mmp_to, write_pdb_file, write_pdb_to, write_pdb_with_conect_to,
+    write_psf_pdb_streaming, write_psf_to, write_top_to,
 };
 pub use trajectory::{
-    Trajectory, TrajectoryError, TrajectoryFrame, TrajectorySummary, parse_extxyz_trajectory,
-    parse_lammps_dump, parse_trajectory_auto,
+    Trajectory, TrajectoryError, TrajectoryFrame, TrajectorySummary, parse_dcd_bytes,
+    parse_extxyz_trajectory, parse_gro_trajectory, parse_lammps_dump, parse_trajectory_auto,
+    parse_trajectory_bytes_auto,
 };

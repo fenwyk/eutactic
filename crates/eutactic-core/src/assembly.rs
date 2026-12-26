@@ -206,6 +206,17 @@ impl KinematicMate {
     }
 }
 
+/// Kinematic ratio coupling driving `follower_mate_idx = ratio * driver_mate_idx` (e.g. gear trains).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MateCoupling {
+    /// Index into [`Assembly::mates`] of the driving mate.
+    pub driver_mate_idx: usize,
+    /// Index into [`Assembly::mates`] of the coupled follower mate.
+    pub follower_mate_idx: usize,
+    /// Scalar transmission ratio (`follower_value = driver_value * ratio`, e.g. `-0.5` for 2:1 counter-rotation).
+    pub ratio: f64,
+}
+
 /// Complete multi-part atomistic assembly with kinematic mates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Assembly {
@@ -215,6 +226,9 @@ pub struct Assembly {
     pub parts: Vec<PartMeta>,
     /// Kinematic mates controlling movable parts.
     pub mates: Vec<KinematicMate>,
+    /// Optional lockstep kinematic couplings between mates (e.g. geared ratios).
+    #[serde(default)]
+    pub mate_couplings: Vec<MateCoupling>,
     /// Flat array of 64-byte atoms across all parts.
     pub atoms: Vec<Atom>,
     /// Next free deterministic `stable_id`.
@@ -229,8 +243,34 @@ impl Assembly {
             name: name.into(),
             parts: Vec::new(),
             mates: Vec::new(),
+            mate_couplings: Vec::new(),
             atoms: Vec::new(),
             next_stable_id: 1,
+        }
+    }
+
+    /// Sets `mates[mate_idx]` to `value` and propagates any declared [`MateCoupling`] gear ratios.
+    pub fn set_mate_scalar(&mut self, mate_idx: usize, value: f64) {
+        if let Some(m) = self.mates.get_mut(mate_idx) {
+            m.set_scalar(value);
+        }
+        let actual = self
+            .mates
+            .get(mate_idx)
+            .and_then(KinematicMate::scalar_range)
+            .map_or(value, |(v, _, _, _)| v);
+        let couplings: Vec<(usize, f64)> = self
+            .mate_couplings
+            .iter()
+            .filter(|c| c.driver_mate_idx == mate_idx)
+            .map(|c| (c.follower_mate_idx, c.ratio))
+            .collect();
+        for (follower_idx, ratio) in couplings {
+            if follower_idx != mate_idx
+                && let Some(follower) = self.mates.get_mut(follower_idx)
+            {
+                follower.set_scalar(actual * ratio);
+            }
         }
     }
 

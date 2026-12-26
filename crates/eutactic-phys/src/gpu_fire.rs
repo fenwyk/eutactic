@@ -15,9 +15,7 @@ use crate::delta_mlp::{DeltaAceMlpPotential, DeltaPotentialError, TwoScaleDeltaP
 #[cfg(not(target_arch = "wasm32"))]
 use crate::dynamics::{LangevinConfig, LangevinResult, run_langevin_md_generic};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::fire::{
-    EnergyBreakdown, FireConfig, ForceEvaluation, RelaxationResult, relax_fire_cpu_generic,
-};
+use crate::fire::{EnergyBreakdown, FireConfig, ForceEvaluation, RelaxationResult};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::forcefield::ForceFieldTopology;
 #[cfg(not(target_arch = "wasm32"))]
@@ -96,6 +94,7 @@ pub struct GpuFireSolver {
     bgl: wgpu::BindGroupLayout,
     force_pipeline: wgpu::ComputePipeline,
     step_pipeline: wgpu::ComputePipeline,
+    reduce_pipeline: wgpu::ComputePipeline,
     delta_bgl: wgpu::BindGroupLayout,
     delta_ace_forward_pipeline: wgpu::ComputePipeline,
     delta_ace_gather_pipeline: wgpu::ComputePipeline,
@@ -117,7 +116,7 @@ impl GpuFireSolver {
 
         let ro = wgpu::BufferBindingType::Storage { read_only: true };
         let rw = wgpu::BufferBindingType::Storage { read_only: false };
-        let mut entries = Vec::with_capacity(8);
+        let mut entries = Vec::with_capacity(9);
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -128,8 +127,8 @@ impl GpuFireSolver {
             },
             count: None,
         });
-        for binding in 1..=7u32 {
-            let ty = if binding <= 3 { rw } else { ro };
+        for binding in 1..=8u32 {
+            let ty = if binding <= 3 || binding == 8 { rw } else { ro };
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -165,6 +164,14 @@ impl GpuFireSolver {
             layout: Some(&pl),
             module: &shader,
             entry_point: Some("fire_step"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let reduce_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("eutactic-fire-reduce"),
+            layout: Some(&pl),
+            module: &shader,
+            entry_point: Some("fire_reduce"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -285,6 +292,7 @@ impl GpuFireSolver {
             bgl,
             force_pipeline,
             step_pipeline,
+            reduce_pipeline,
             delta_bgl,
             delta_ace_forward_pipeline,
             delta_ace_gather_pipeline,
@@ -320,6 +328,12 @@ impl GpuFireSolver {
     #[must_use]
     pub fn step_pipeline(&self) -> &wgpu::ComputePipeline {
         &self.step_pipeline
+    }
+
+    /// Returns the compiled `fire_reduce` WGSL workgroup reduction pipeline.
+    #[must_use]
+    pub fn reduce_pipeline(&self) -> &wgpu::ComputePipeline {
+        &self.reduce_pipeline
     }
 
     /// Returns the compute bind-group layout for the two-scale Δ-potential kernels.
@@ -517,44 +531,27 @@ impl GpuFireSolver {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("eutactic-fire-bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pos_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: vel_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: force_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: param_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: be_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: ae_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: pool_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let reduce_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "reduce_out",
+            bytemuck::cast_slice(&[[0.0_f32; 4]; 2]),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        );
+        let bg = self.make_uff_bind_group(
+            "eutactic-fire-bg",
+            &u_buf,
+            &pos_buf,
+            &vel_buf,
+            &force_buf,
+            &param_buf,
+            &be_buf,
+            &ae_buf,
+            &pool_buf,
+            &reduce_buf,
+        );
 
         let byte_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -576,11 +573,9 @@ impl GpuFireSolver {
             });
             pass.set_pipeline(&self.force_pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            let groups = (n as u32).div_ceil(128);
-            pass.dispatch_workgroups(groups, 1, 1);
+            dispatch_2d(&mut pass, n, 128);
         }
         encoder.copy_buffer_to_buffer(&force_buf, 0, &readback, 0, byte_size);
-        let _ = self.step_pipeline;
         self.queue.submit(Some(encoder.finish()));
 
         let slice = readback.slice(..);
@@ -861,44 +856,27 @@ impl GpuFireSolver {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("eutactic-fire-bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pos_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: vel_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: force_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: param_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: be_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: ae_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: pool_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let reduce_buf = make_buf(
+            &self.device,
+            &self.queue,
+            "reduce_out",
+            bytemuck::cast_slice(&[[0.0_f32; 4]; 2]),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        );
+        let bg = self.make_uff_bind_group(
+            "eutactic-fire-bg",
+            &u_buf,
+            &pos_buf,
+            &vel_buf,
+            &force_buf,
+            &param_buf,
+            &be_buf,
+            &ae_buf,
+            &pool_buf,
+            &reduce_buf,
+        );
 
         let mut encoder = self
             .device
@@ -912,7 +890,7 @@ impl GpuFireSolver {
             });
             pass.set_pipeline(&self.force_pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups((n as u32).div_ceil(128), 1, 1);
+            dispatch_2d(&mut pass, n, 128);
         }
 
         self.encode_two_scale_delta(
@@ -1206,7 +1184,6 @@ impl GpuFireSolver {
             ],
         });
 
-        let groups = (n as u32).div_ceil(64);
         // Separate compute passes guarantee memory visibility between `adj_scratch` write and read.
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1215,7 +1192,7 @@ impl GpuFireSolver {
             });
             pass.set_pipeline(&self.delta_ace_forward_pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            dispatch_2d(&mut pass, n, 64);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1224,7 +1201,7 @@ impl GpuFireSolver {
             });
             pass.set_pipeline(&self.delta_ace_gather_pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            dispatch_2d(&mut pass, n, 64);
         }
         if k_pair > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1233,9 +1210,68 @@ impl GpuFireSolver {
             });
             pass.set_pipeline(&self.delta_inter_pair_pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            dispatch_2d(&mut pass, n, 64);
         }
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn make_uff_bind_group(
+        &self,
+        label: &str,
+        u_buf: &wgpu::Buffer,
+        pos_buf: &wgpu::Buffer,
+        vel_buf: &wgpu::Buffer,
+        force_buf: &wgpu::Buffer,
+        param_buf: &wgpu::Buffer,
+        be_buf: &wgpu::Buffer,
+        ae_buf: &wgpu::Buffer,
+        pool_buf: &wgpu::Buffer,
+        reduce_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pos_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: force_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: param_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: be_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: ae_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: pool_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: reduce_buf.as_entire_binding(),
+                },
+            ],
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1295,31 +1331,12 @@ impl GpuFireSolver {
             GpuEvalSession::new(self, topo, initial_positions, elements, part_ids, delta)?;
         let cap = max_frames.clamp(2, 64);
         let stride = (config.max_steps / (cap - 1)).max(1);
-        let (res, traj) = relax_fire_cpu_generic::<_, DeltaPotentialError>(
-            topo,
-            initial_positions,
-            config,
-            Some(stride),
-            |pos| Ok(session.evaluate(pos)),
-        )?;
         let source = match delta {
             Some(d) => format!("GPU FIRE Relaxation ({})", d.metadata.name),
             None => "GPU FIRE Relaxation (UFF)".to_string(),
         };
-        let fallback = Trajectory::from_frames(
-            source.clone(),
-            vec![(0, Some(res.final_energy.total_ev), res.positions.clone())],
-        );
-        let trajectory = traj.unwrap_or_else(|| match fallback {
-            Ok(t) => t,
-            Err(_) => Trajectory {
-                source,
-                frames: Vec::new(),
-                per_atom_rms_jitter_angstrom: Vec::new(),
-                max_atom_jitter_angstrom: 0.0,
-                mean_atom_jitter_angstrom: 0.0,
-            },
-        });
+        let (res, trajectory) =
+            session.run_fire_gpu_resident(initial_positions, config, stride, &source);
         Ok((res, trajectory))
     }
 
@@ -1388,7 +1405,11 @@ struct GpuEvalSession<'a> {
     be_buf: wgpu::Buffer,
     ae_buf: wgpu::Buffer,
     pool_buf: wgpu::Buffer,
+    reduce_buf: wgpu::Buffer,
+    reduce_readback_buf: wgpu::Buffer,
+    reduce_wg_count: usize,
     readback_buf: wgpu::Buffer,
+    uff_uniforms: SimUniforms,
     uff_bg: wgpu::BindGroup,
     delta_stages: Vec<GpuDeltaStageState>,
     pos_staging: Vec<[f32; 4]>,
@@ -1502,7 +1523,9 @@ impl<'a> GpuEvalSession<'a> {
             &solver.queue,
             "sess-pos",
             bytemuck::cast_slice(&pos_staging),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
         );
         let vel_buf = make_buf(
             &solver.device,
@@ -1549,7 +1572,22 @@ impl<'a> GpuEvalSession<'a> {
             mapped_at_creation: false,
         });
 
-        let (pool_buf, uff_bg) = Self::build_uff_cells_and_bg(
+        let reduce_wg_count = n.max(1).div_ceil(128);
+        let reduce_bytes = (reduce_wg_count * 2 * std::mem::size_of::<[f32; 4]>()) as u64;
+        let reduce_buf = solver.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sess-reduce-out"),
+            size: reduce_bytes.max(32),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let reduce_readback_buf = solver.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sess-reduce-readback"),
+            size: reduce_bytes.max(32),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let (pool_buf, uff_uniforms, uff_bg) = Self::build_uff_cells_and_bg(
             solver,
             &positions[..n],
             topo.lj_cutoff,
@@ -1565,6 +1603,7 @@ impl<'a> GpuEvalSession<'a> {
             &param_buf,
             &be_buf,
             &ae_buf,
+            &reduce_buf,
         );
 
         let mut delta_stages = Vec::new();
@@ -1615,7 +1654,11 @@ impl<'a> GpuEvalSession<'a> {
             be_buf,
             ae_buf,
             pool_buf,
+            reduce_buf,
+            reduce_readback_buf,
+            reduce_wg_count,
             readback_buf,
+            uff_uniforms,
             uff_bg,
             delta_stages,
             pos_staging,
@@ -1640,7 +1683,8 @@ impl<'a> GpuEvalSession<'a> {
         param_buf: &wgpu::Buffer,
         be_buf: &wgpu::Buffer,
         ae_buf: &wgpu::Buffer,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        reduce_buf: &wgpu::Buffer,
+    ) -> (wgpu::Buffer, SimUniforms, wgpu::BindGroup) {
         let n = positions.len();
         let (grid_origin, grid_dims, eff_cell_size, cell_offsets, cell_atoms) =
             build_uniform_cell_list(positions, lj_cutoff + Self::VERLET_SKIN_A);
@@ -1678,45 +1722,19 @@ impl<'a> GpuEvalSession<'a> {
             bytemuck::cast_slice(&index_pool),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
-        let bg = solver.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sess-uff-bg"),
-            layout: &solver.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pos_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: vel_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: force_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: param_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: be_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: ae_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: pool_buf.as_entire_binding(),
-                },
-            ],
-        });
-        (pool_buf, bg)
+        let bg = solver.make_uff_bind_group(
+            "sess-uff-bg",
+            u_buf,
+            pos_buf,
+            vel_buf,
+            force_buf,
+            param_buf,
+            be_buf,
+            ae_buf,
+            &pool_buf,
+            reduce_buf,
+        );
+        (pool_buf, uniforms, bg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2020,43 +2038,7 @@ impl<'a> GpuEvalSession<'a> {
             max_disp2 = max_disp2.max((*cur - *prev).length_squared());
         }
         if max_disp2 > Self::REBUILD_THRESH_A * Self::REBUILD_THRESH_A {
-            let (pool_buf, uff_bg) = Self::build_uff_cells_and_bg(
-                self.solver,
-                &positions[..n],
-                self.lj_cutoff,
-                &self.static_index_prefix,
-                self.bond_off_base,
-                self.angle_off_base,
-                self.excl_off_base,
-                self.excl_ent_base,
-                &self.u_buf,
-                &self.pos_buf,
-                &self.vel_buf,
-                &self.force_buf,
-                &self.param_buf,
-                &self.be_buf,
-                &self.ae_buf,
-            );
-            self.pool_buf = pool_buf;
-            self.uff_bg = uff_bg;
-            for stage in &mut self.delta_stages {
-                let (cell_buf, bg) = Self::rebuild_delta_stage_cells(
-                    self.solver,
-                    &positions[..n],
-                    stage.ace_rcut,
-                    stage.pair_rcut,
-                    &stage.uniforms_template,
-                    &stage.u_buf,
-                    &self.pos_buf,
-                    &self.force_buf,
-                    &stage.meta_buf,
-                    &stage.weights_buf,
-                    &stage.adj_buf,
-                );
-                stage.cell_buf = cell_buf;
-                stage.bg = bg;
-            }
-            self.last_cell_pos[..n].copy_from_slice(&positions[..n]);
+            self.rebuild_all_cells(&positions[..n]);
         }
 
         for (dst, src) in self.pos_staging[..n].iter_mut().zip(positions[..n].iter()) {
@@ -2074,45 +2056,7 @@ impl<'a> GpuEvalSession<'a> {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("sess-eval-enc"),
                 });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sess-uff-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.solver.force_pipeline);
-            pass.set_bind_group(0, &self.uff_bg, &[]);
-            pass.dispatch_workgroups((n as u32).div_ceil(128), 1, 1);
-        }
-        let delta_groups = (n as u32).div_ceil(64);
-        for stage in &self.delta_stages {
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("sess-delta-fwd"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.solver.delta_ace_forward_pipeline);
-                pass.set_bind_group(0, &stage.bg, &[]);
-                pass.dispatch_workgroups(delta_groups, 1, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("sess-delta-gather"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.solver.delta_ace_gather_pipeline);
-                pass.set_bind_group(0, &stage.bg, &[]);
-                pass.dispatch_workgroups(delta_groups, 1, 1);
-            }
-            if stage.k_pair > 0 {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("sess-delta-pair"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.solver.delta_inter_pair_pipeline);
-                pass.set_bind_group(0, &stage.bg, &[]);
-                pass.dispatch_workgroups(delta_groups, 1, 1);
-            }
-        }
+        self.encode_force_passes(&mut encoder);
 
         let byte_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
         encoder.copy_buffer_to_buffer(&self.force_buf, 0, &self.readback_buf, 0, byte_size);
@@ -2178,6 +2122,368 @@ impl<'a> GpuEvalSession<'a> {
             },
         }
     }
+
+    fn rebuild_all_cells(&mut self, positions: &[DVec3]) {
+        let n = self.n.min(positions.len());
+        let (pool_buf, uff_uniforms, uff_bg) = Self::build_uff_cells_and_bg(
+            self.solver,
+            &positions[..n],
+            self.lj_cutoff,
+            &self.static_index_prefix,
+            self.bond_off_base,
+            self.angle_off_base,
+            self.excl_off_base,
+            self.excl_ent_base,
+            &self.u_buf,
+            &self.pos_buf,
+            &self.vel_buf,
+            &self.force_buf,
+            &self.param_buf,
+            &self.be_buf,
+            &self.ae_buf,
+            &self.reduce_buf,
+        );
+        self.pool_buf = pool_buf;
+        self.uff_uniforms = uff_uniforms;
+        self.uff_bg = uff_bg;
+        for stage in &mut self.delta_stages {
+            let (cell_buf, bg) = Self::rebuild_delta_stage_cells(
+                self.solver,
+                &positions[..n],
+                stage.ace_rcut,
+                stage.pair_rcut,
+                &stage.uniforms_template,
+                &stage.u_buf,
+                &self.pos_buf,
+                &self.force_buf,
+                &stage.meta_buf,
+                &stage.weights_buf,
+                &stage.adj_buf,
+            );
+            stage.cell_buf = cell_buf;
+            stage.bg = bg;
+        }
+        self.last_cell_pos[..n].copy_from_slice(&positions[..n]);
+    }
+
+    fn encode_force_passes(&self, encoder: &mut wgpu::CommandEncoder) {
+        let n = self.n;
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sess-uff-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.solver.force_pipeline);
+            pass.set_bind_group(0, &self.uff_bg, &[]);
+            dispatch_2d(&mut pass, n, 128);
+        }
+        for stage in &self.delta_stages {
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sess-delta-fwd"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.solver.delta_ace_forward_pipeline);
+                pass.set_bind_group(0, &stage.bg, &[]);
+                dispatch_2d(&mut pass, n, 64);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sess-delta-gather"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.solver.delta_ace_gather_pipeline);
+                pass.set_bind_group(0, &stage.bg, &[]);
+                dispatch_2d(&mut pass, n, 64);
+            }
+            if stage.k_pair > 0 {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sess-delta-pair"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.solver.delta_inter_pair_pipeline);
+                pass.set_bind_group(0, &stage.bg, &[]);
+                dispatch_2d(&mut pass, n, 64);
+            }
+        }
+    }
+
+    fn readback_vec4_buffer(&self, src: &wgpu::Buffer) -> Vec<[f32; 4]> {
+        let n = self.n;
+        if n == 0 {
+            return Vec::new();
+        }
+        let byte_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
+        let mut encoder =
+            self.solver
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sess-vec4-readback-enc"),
+                });
+        encoder.copy_buffer_to_buffer(src, 0, &self.readback_buf, 0, byte_size);
+        self.solver.queue.submit(Some(encoder.finish()));
+
+        let slice = self.readback_buf.slice(..byte_size);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.solver.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = rx.recv();
+
+        let out = if let Ok(mapped) = slice.get_mapped_range() {
+            let raw: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+            let v = raw.to_vec();
+            drop(mapped);
+            v
+        } else {
+            vec![[0.0; 4]; n]
+        };
+        self.readback_buf.unmap();
+        out
+    }
+
+    fn evaluate_and_reduce_gpu(&self) -> (f64, f64, f64, f64, f64, f64) {
+        let n = self.n;
+        if n == 0 {
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let mut encoder =
+            self.solver
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sess-fire-eval-reduce-enc"),
+                });
+        self.encode_force_passes(&mut encoder);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sess-fire-reduce-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.solver.reduce_pipeline);
+            pass.set_bind_group(0, &self.uff_bg, &[]);
+            dispatch_2d(&mut pass, n, 128);
+        }
+        let reduce_bytes = (self.reduce_wg_count * 2 * std::mem::size_of::<[f32; 4]>()) as u64;
+        encoder.copy_buffer_to_buffer(
+            &self.reduce_buf,
+            0,
+            &self.reduce_readback_buf,
+            0,
+            reduce_bytes,
+        );
+        self.solver.queue.submit(Some(encoder.finish()));
+
+        let slice = self.reduce_readback_buf.slice(..reduce_bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.solver.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = rx.recv();
+
+        let mut sum_p = 0.0_f64;
+        let mut sum_v2 = 0.0_f64;
+        let mut sum_f2 = 0.0_f64;
+        let mut max_f = 0.0_f64;
+        let mut sum_e = 0.0_f64;
+        let mut mobile = 0.0_f64;
+
+        if let Ok(mapped) = slice.get_mapped_range() {
+            let raw: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+            for pair in raw.as_chunks::<2>().0 {
+                sum_p += f64::from(pair[0][0]);
+                sum_v2 += f64::from(pair[0][1]);
+                sum_f2 += f64::from(pair[0][2]);
+                max_f = max_f.max(f64::from(pair[0][3]));
+                sum_e += f64::from(pair[1][0]);
+                mobile += f64::from(pair[1][1]);
+            }
+            drop(mapped);
+        }
+        self.reduce_readback_buf.unmap();
+        (sum_p, sum_v2, sum_f2, max_f, sum_e, mobile)
+    }
+
+    /// Runs GPU-resident FIRE relaxation using the WGSL `fire_step` integrator and workgroup
+    /// `fire_reduce` scalar readback (only 32 bytes per 128 atoms per step; zero per-step
+    /// position uploads from CPU).
+    fn run_fire_gpu_resident(
+        &mut self,
+        initial_positions: &[DVec3],
+        config: &FireConfig,
+        record_stride: usize,
+        source: &str,
+    ) -> (RelaxationResult, Trajectory) {
+        let n = self.n.min(initial_positions.len());
+        let (_p0, _v2_0, f2_0, max_f0, e0, mob0) = self.evaluate_and_reduce_gpu();
+        let initial_energy = EnergyBreakdown {
+            total_ev: e0,
+            bond_ev: 0.0,
+            angle_ev: 0.0,
+            vdw_ev: 0.0,
+            max_force_ev_a: max_f0,
+            rms_force_ev_a: if mob0 > 0.0 {
+                (f2_0 / mob0).sqrt()
+            } else {
+                0.0
+            },
+        };
+
+        let mut recorded: Vec<(u64, Option<f64>, Vec<DVec3>)> = vec![(
+            0,
+            Some(initial_energy.total_ev),
+            initial_positions[..n].to_vec(),
+        )];
+
+        let mut dt = config.dt_init;
+        let mut alpha = 0.1_f64;
+        let mut n_pos = 0usize;
+        let mut steps_taken = 0usize;
+        let mut last_max_f = max_f0;
+        let mut last_e = e0;
+        let mut last_rms_f = initial_energy.rms_force_ev_a;
+        let mut cum_disp_bound = 0.0_f64;
+
+        let mut next_fire_mix = 0.0_f32;
+        let mut next_reset_vel = 1.0_f32; // Step 1 starts from v = 0
+
+        if last_max_f > config.force_tol_ev_a && config.max_steps > 0 {
+            for step in 1..=config.max_steps {
+                steps_taken = step;
+                self.uff_uniforms.sim_params = [
+                    self.lj_cutoff as f32,
+                    dt as f32,
+                    alpha as f32,
+                    config.max_disp_angstrom as f32,
+                ];
+                self.uff_uniforms.fire_params = [next_fire_mix, next_reset_vel, 0.0, 0.0];
+                self.solver.queue.write_buffer(
+                    &self.u_buf,
+                    0,
+                    bytemuck::bytes_of(&self.uff_uniforms),
+                );
+
+                let mut encoder =
+                    self.solver
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("sess-fire-step-enc"),
+                        });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("sess-fire-step-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.solver.step_pipeline);
+                    pass.set_bind_group(0, &self.uff_bg, &[]);
+                    dispatch_2d(&mut pass, n, 128);
+                }
+                self.solver.queue.submit(Some(encoder.finish()));
+
+                cum_disp_bound += config.max_disp_angstrom;
+                let need_snapshot = step % record_stride == 0;
+                let mut snapshot_pos: Option<Vec<DVec3>> = None;
+
+                if cum_disp_bound >= Self::REBUILD_THRESH_A || need_snapshot {
+                    let raw_pos = self.readback_vec4_buffer(&self.pos_buf);
+                    let cur_pos: Vec<DVec3> = raw_pos
+                        .iter()
+                        .map(|p| DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
+                        .collect();
+                    let mut max_disp2 = 0.0_f64;
+                    for (cur, prev) in cur_pos.iter().zip(self.last_cell_pos.iter()) {
+                        max_disp2 = max_disp2.max((*cur - *prev).length_squared());
+                    }
+                    if max_disp2 > Self::REBUILD_THRESH_A * Self::REBUILD_THRESH_A {
+                        self.rebuild_all_cells(&cur_pos);
+                        cum_disp_bound = 0.0;
+                    } else {
+                        cum_disp_bound = max_disp2.sqrt();
+                    }
+                    if need_snapshot {
+                        snapshot_pos = Some(cur_pos);
+                    }
+                }
+
+                let (power, v2, f2, max_f, e_tot, mob) = self.evaluate_and_reduce_gpu();
+                last_max_f = max_f;
+                last_e = e_tot;
+                last_rms_f = if mob > 0.0 { (f2 / mob).sqrt() } else { 0.0 };
+
+                if let Some(pos_snap) = snapshot_pos {
+                    recorded.push((step as u64, Some(e_tot), pos_snap));
+                }
+                if max_f <= config.force_tol_ev_a {
+                    break;
+                }
+
+                if power > 0.0 && f2 > 1e-24 {
+                    n_pos += 1;
+                    if n_pos > 5 {
+                        dt = (dt * 1.1).min(config.dt_max);
+                        alpha *= 0.99;
+                    }
+                    next_fire_mix = (alpha * (v2 / f2).sqrt()) as f32;
+                    next_reset_vel = 0.0;
+                } else {
+                    n_pos = 0;
+                    dt = (dt * 0.5).max(config.dt_init * 0.1);
+                    alpha = 0.1;
+                    next_fire_mix = 0.0;
+                    next_reset_vel = 1.0;
+                }
+            }
+        }
+
+        // Single final readback of positions and per-atom forces/strain.
+        let final_raw_pos = self.readback_vec4_buffer(&self.pos_buf);
+        let final_positions: Vec<DVec3> = final_raw_pos
+            .iter()
+            .map(|p| DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
+            .collect();
+        let final_raw_force = self.readback_vec4_buffer(&self.force_buf);
+        let mut per_atom_strain_ev = vec![0.0_f32; n];
+        let mut per_atom_force_mag = vec![0.0_f32; n];
+        for i in 0..n {
+            let v = final_raw_force[i];
+            per_atom_strain_ev[i] = v[3].max(0.0);
+            if !self.frozen[i] {
+                per_atom_force_mag[i] = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            }
+        }
+
+        if recorded.last().map(|f| f.0) != Some(steps_taken as u64) {
+            recorded.push((steps_taken as u64, Some(last_e), final_positions.clone()));
+        }
+
+        let trajectory =
+            Trajectory::from_frames(source.to_string(), recorded).unwrap_or_else(|_| Trajectory {
+                source: source.to_string(),
+                frames: Vec::new(),
+                per_atom_rms_jitter_angstrom: Vec::new(),
+                max_atom_jitter_angstrom: 0.0,
+                mean_atom_jitter_angstrom: 0.0,
+            });
+
+        let result = RelaxationResult {
+            positions: final_positions,
+            initial_energy,
+            final_energy: EnergyBreakdown {
+                total_ev: last_e,
+                bond_ev: 0.0,
+                angle_ev: 0.0,
+                vdw_ev: 0.0,
+                max_force_ev_a: last_max_f,
+                rms_force_ev_a: last_rms_f,
+            },
+            per_atom_strain_ev,
+            per_atom_force_mag,
+            steps_taken,
+            converged: last_max_f <= config.force_tol_ev_a,
+        };
+        (result, trajectory)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2231,6 +2537,15 @@ fn make_buf(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn dispatch_2d(pass: &mut wgpu::ComputePass<'_>, n: usize, wg_size: u32) {
+    let total_wg = (n as u32).div_ceil(wg_size).max(1);
+    const MAX_DIM: u32 = 32_768;
+    let gx = total_wg.min(MAX_DIM);
+    let gy = total_wg.div_ceil(gx);
+    pass.dispatch_workgroups(gx, gy, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn build_uniform_cell_list(
     positions: &[DVec3],
     cell_size: f64,
@@ -2250,27 +2565,37 @@ fn build_uniform_cell_list(
     let ny = ((span.y / eff_cell_size).ceil() as usize).clamp(1, 128);
     let nz = ((span.z / eff_cell_size).ceil() as usize).clamp(1, 128);
     let total = nx * ny * nz;
+    let inv_cell = 1.0 / eff_cell_size;
 
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); total];
-    for (idx, &p) in positions.iter().enumerate() {
-        let rel = (p - origin) / eff_cell_size;
+    // Two-pass flat counting sort: zero per-cell Vec allocations even at 128^3 cells.
+    let mut atom_cells = Vec::with_capacity(positions.len());
+    let mut counts = vec![0u32; total];
+    for &p in positions {
+        let rel = (p - origin) * inv_cell;
         let cx = (rel.x.floor() as isize).clamp(0, (nx - 1) as isize) as usize;
         let cy = (rel.y.floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let cz = (rel.z.floor() as isize).clamp(0, (nz - 1) as isize) as usize;
         let cell_id = (cx * ny + cy) * nz + cz;
-        if let Some(b) = buckets.get_mut(cell_id)
-            && let Ok(u) = u32::try_from(idx)
-        {
-            b.push(u);
-        }
+        atom_cells.push(cell_id);
+        counts[cell_id] += 1;
     }
 
     let mut offsets = Vec::with_capacity(total + 1);
-    let mut atoms = Vec::with_capacity(positions.len());
+    let mut running = 0u32;
     offsets.push(0);
-    for b in buckets {
-        atoms.extend(b);
-        offsets.push(u32::try_from(atoms.len()).unwrap_or(u32::MAX));
+    for &c in &counts {
+        running = running.saturating_add(c);
+        offsets.push(running);
+    }
+
+    let mut cursor = offsets[..total].to_vec();
+    let mut atoms = vec![0u32; positions.len()];
+    for (idx, &cell_id) in atom_cells.iter().enumerate() {
+        let dst = cursor[cell_id] as usize;
+        cursor[cell_id] += 1;
+        if let Ok(u) = u32::try_from(idx) {
+            atoms[dst] = u;
+        }
     }
 
     (
@@ -2797,5 +3122,138 @@ mod tests {
             e_err < 1e-3,
             "GPU vs CPU f64 8-species energy mismatch: |ΔE| = {e_err:.6e} eV"
         );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn uniform_cell_list_counting_sort_preserves_all_atoms() {
+        let (_, dims, _, offsets, atoms) = build_uniform_cell_list(&[], 4.0);
+        assert_eq!(dims, [1, 1, 1]);
+        assert_eq!(offsets, vec![0, 0]);
+        assert!(atoms.is_empty());
+
+        let pts = vec![
+            DVec3::new(-10.0, 2.5, 0.0),
+            DVec3::new(-9.5, 2.7, 0.1),
+            DVec3::new(15.2, -4.1, 8.3),
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(15.1, -4.0, 8.4),
+        ];
+        let (_origin, _dims, _cs, offsets, mut atoms) = build_uniform_cell_list(&pts, 4.0);
+        assert_eq!(*offsets.last().unwrap_or(&0) as usize, pts.len());
+        atoms.sort_unstable();
+        assert_eq!(atoms, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn gpu_resident_fire_uff_matches_cpu_relaxation() {
+        use eutactic_core::{
+            Assembly, BuildBudget, CrystalFrame, Element, Motif, PartMeta, Passivant,
+            PassivationOptions, RigidTransform, VolumeExpr, infer_part_bonds, materialize_crystal,
+            passivate_part,
+        };
+        let mut asm = Assembly::new("gpu_fire_test");
+        let budget = BuildBudget::default();
+        let frame = CrystalFrame {
+            motif: Motif::cubic_diamond(3.567),
+            transform: RigidTransform::IDENTITY,
+        };
+        let mut atoms = materialize_crystal(
+            &frame,
+            &VolumeExpr::Sphere {
+                center: DVec3::ZERO,
+                radius: 3.1,
+            },
+            0,
+            1,
+            &budget,
+        )
+        .expect("materialize diamond cluster");
+        infer_part_bonds(&mut atoms, 0);
+        let mut next_uid = atoms.len() as u32 + 1;
+        passivate_part(
+            &mut atoms,
+            0,
+            &PassivationOptions {
+                default_passivant: Passivant::Hydrogen,
+                ..PassivationOptions::default()
+            },
+            &mut next_uid,
+            &budget,
+        )
+        .expect("passivate cluster");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "cluster".to_string(),
+            material_summary: "Diamond".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        asm.atoms = atoms;
+        let topo = ForceFieldTopology::from_assembly(&asm, &[]);
+
+        // Perturb mobile atoms deterministically so FIRE has real strain to relax.
+        let positions: Vec<DVec3> = asm
+            .atoms
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let s = (i as f64 * 1.13).sin() * 0.12;
+                let c = (i as f64 * 0.77).cos() * 0.12;
+                a.position() + DVec3::new(s, c, -0.5 * s)
+            })
+            .collect();
+        let elements: Vec<Element> = asm.atoms.iter().map(|a| a.element).collect();
+        let part_ids: Vec<u16> = asm.atoms.iter().map(|a| a.part_id).collect();
+        let cfg = FireConfig {
+            max_steps: 120,
+            force_tol_ev_a: 1e-2,
+            ..FireConfig::default()
+        };
+
+        let cpu_res = crate::fire::relax_fire_cpu(&topo, &positions, &cfg);
+
+        let _gpu_guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("gpu_resident_fire_uff_matches_cpu_relaxation: no GPU adapter; skipped");
+            return;
+        };
+        let adapter_name = adapter.get_info().name;
+        let Ok((device, queue)) =
+            block_on_simple(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let solver = GpuFireSolver::new(Arc::new(device), Arc::new(queue));
+        let (gpu_res, traj) = solver
+            .relax_fire_gpu_recorded(&topo, &positions, &elements, &part_ids, None, &cfg, 12)
+            .expect("GPU-resident FIRE relaxation");
+
+        let e_diff = (gpu_res.final_energy.total_ev - cpu_res.final_energy.total_ev).abs();
+        eprintln!(
+            "gpu_resident_fire_uff ({adapter_name}): steps={}, E_init={:.3} -> E_gpu={:.4} vs E_cpu={:.4} (|ΔE|={e_diff:.3e} eV), max|F|={:.4}",
+            gpu_res.steps_taken,
+            gpu_res.initial_energy.total_ev,
+            gpu_res.final_energy.total_ev,
+            cpu_res.final_energy.total_ev,
+            gpu_res.final_energy.max_force_ev_a
+        );
+        assert!(
+            gpu_res.final_energy.total_ev < gpu_res.initial_energy.total_ev,
+            "GPU-resident FIRE must reduce total energy"
+        );
+        assert!(
+            e_diff < 5e-2,
+            "GPU-resident FIRE final energy drifted from CPU: gpu={:.4} vs cpu={:.4}",
+            gpu_res.final_energy.total_ev,
+            cpu_res.final_energy.total_ev
+        );
+        assert!(traj.frames.len() >= 2);
     }
 }

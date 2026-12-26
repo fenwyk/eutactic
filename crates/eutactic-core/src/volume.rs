@@ -161,8 +161,30 @@ pub enum VolumeExpr {
         /// Radius in Ångströms.
         radius: f64,
     },
+    /// Finite tapered frustum / cone centered at `center` along unit vector `axis`.
+    Cone {
+        /// Center point in Ångströms (midpoint between base at `-half_length` and top at `+half_length`).
+        center: DVec3,
+        /// Unit cone axis pointing from base toward top.
+        axis: DVec3,
+        /// Radius at `-half_length` in Ångströms.
+        base_radius: f64,
+        /// Radius at `+half_length` in Ångströms (`0.0` for a pointed cone).
+        top_radius: f64,
+        /// Half-length along `axis` in Ångströms.
+        half_length: f64,
+    },
     /// Set union (`min(sd_a, sd_b)`).
     Union(Box<VolumeExpr>, Box<VolumeExpr>),
+    /// Polynomial smooth fillet union (`smin(sd_a, sd_b, k)` with blend radius `k` in Ångströms).
+    SmoothUnion {
+        /// First child volume.
+        a: Box<VolumeExpr>,
+        /// Second child volume.
+        b: Box<VolumeExpr>,
+        /// Fillet smoothing radius `k` in Ångströms (`<= 0` degenerates to sharp `Union`).
+        k: f64,
+    },
     /// Set intersection (`max(sd_a, sd_b)`).
     Intersect(Box<VolumeExpr>, Box<VolumeExpr>),
     /// Set difference `a \ b` (`max(sd_a, -sd_b)`).
@@ -223,10 +245,38 @@ impl VolumeExpr {
         }
     }
 
+    /// Convenience constructor for a finite capped cone / frustum along `axis`.
+    #[must_use]
+    pub fn cone(
+        center: DVec3,
+        axis: DVec3,
+        base_radius: f64,
+        top_radius: f64,
+        half_length: f64,
+    ) -> Self {
+        Self::Cone {
+            center,
+            axis: axis.normalize_or(DVec3::Z),
+            base_radius: base_radius.max(0.0),
+            top_radius: top_radius.max(0.0),
+            half_length: half_length.max(0.0),
+        }
+    }
+
     /// Boolean union `self ∪ other`.
     #[must_use]
     pub fn union(self, other: Self) -> Self {
         Self::Union(Box::new(self), Box::new(other))
+    }
+
+    /// Smooth fillet union `smin(self, other, k)`.
+    #[must_use]
+    pub fn smooth_union(self, other: Self, k: f64) -> Self {
+        Self::SmoothUnion {
+            a: Box::new(self),
+            b: Box::new(other),
+            k: k.max(0.0),
+        }
     }
 
     /// Boolean intersection `self ∩ other`.
@@ -282,7 +332,46 @@ impl VolumeExpr {
                 out + d_rad.max(d_ax).min(0.0)
             }
             Self::Sphere { center, radius } => (p - *center).length() - *radius,
+            Self::Cone {
+                center,
+                axis,
+                base_radius,
+                top_radius,
+                half_length,
+            } => {
+                // Exact 2D capped-cone SDF in cylindrical (r, h) coordinates (Inigo Quilez formula).
+                let rel = p - *center;
+                let h = rel.dot(*axis);
+                let qx = (rel - *axis * h).length();
+                let qy = h;
+                let r1 = *base_radius;
+                let r2 = *top_radius;
+                let hl = *half_length;
+                let k1x = r2;
+                let k1y = hl;
+                let k2x = r2 - r1;
+                let k2y = 2.0 * hl;
+                let cax = qx - qx.min(if qy < 0.0 { r1 } else { r2 });
+                let cay = qy.abs() - hl;
+                let k2_dot = (k2x * k2x + k2y * k2y).max(1e-12);
+                let t = (((k1x - qx) * k2x + (k1y - qy) * k2y) / k2_dot).clamp(0.0, 1.0);
+                let cbx = qx - k1x + k2x * t;
+                let cby = qy - k1y + k2y * t;
+                let sign = if cbx < 0.0 && cay < 0.0 { -1.0 } else { 1.0 };
+                let d2 = (cax * cax + cay * cay).min(cbx * cbx + cby * cby);
+                sign * d2.sqrt()
+            }
             Self::Union(a, b) => a.signed_distance(p).min(b.signed_distance(p)),
+            Self::SmoothUnion { a, b, k } => {
+                let da = a.signed_distance(p);
+                let db = b.signed_distance(p);
+                if *k <= 1e-9 {
+                    da.min(db)
+                } else {
+                    let h = (*k - (da - db).abs()).max(0.0) / *k;
+                    da.min(db) - h * h * (*k) * 0.25
+                }
+            }
             Self::Intersect(a, b) => a.signed_distance(p).max(b.signed_distance(p)),
             Self::Difference(a, b) => a.signed_distance(p).max(-b.signed_distance(p)),
             Self::Transform {
@@ -307,10 +396,12 @@ impl VolumeExpr {
     pub fn is_bounded(&self) -> bool {
         match self {
             Self::HalfSpace { .. } => false,
-            Self::Box { .. } | Self::Cylinder { .. } | Self::Tube { .. } | Self::Sphere { .. } => {
-                true
-            }
-            Self::Union(a, b) => a.is_bounded() && b.is_bounded(),
+            Self::Box { .. }
+            | Self::Cylinder { .. }
+            | Self::Tube { .. }
+            | Self::Sphere { .. }
+            | Self::Cone { .. } => true,
+            Self::Union(a, b) | Self::SmoothUnion { a, b, .. } => a.is_bounded() && b.is_bounded(),
             Self::Intersect(a, b) => a.is_bounded() || b.is_bounded(),
             Self::Difference(a, _) => a.is_bounded(),
             Self::Transform { inner, .. } => inner.is_bounded(),
@@ -340,7 +431,23 @@ impl VolumeExpr {
                 *center - DVec3::splat(*radius),
                 *center + DVec3::splat(*radius),
             )),
+            Self::Cone {
+                center,
+                axis,
+                base_radius,
+                top_radius,
+                half_length,
+            } => Some(cylinder_aabb(
+                *center,
+                *axis,
+                base_radius.max(*top_radius),
+                *half_length,
+            )),
             Self::Union(a, b) => Some(a.bounding_box()?.union(b.bounding_box()?)),
+            Self::SmoothUnion { a, b, k } => {
+                let u = a.bounding_box()?.union(b.bounding_box()?);
+                Some(u.expand((*k * 0.25).max(0.0)))
+            }
             Self::Intersect(a, b) => match (a.bounding_box(), b.bounding_box()) {
                 (Some(ba), Some(bb)) => ba.intersect(bb),
                 (Some(ba), None) => Some(ba),
@@ -399,5 +506,26 @@ mod tests {
         assert!(!t.contains(DVec3::new(2.0, 0.0, 0.0)));
         assert!(t.contains(DVec3::new(7.5, 0.0, 0.0)));
         assert!(!t.contains(DVec3::new(11.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn cone_tapers_linearly_and_smooth_union_bridges_fillet() {
+        let c = VolumeExpr::cone(DVec3::ZERO, DVec3::Z, 6.0, 2.0, 5.0);
+        // At z = -4.9 (near base), r=5 is inside; at z = +4.9 (near top), r=5 is outside while r=1.5 is inside.
+        assert!(c.contains(DVec3::new(5.0, 0.0, -4.9)));
+        assert!(!c.contains(DVec3::new(5.0, 0.0, 4.9)));
+        assert!(c.contains(DVec3::new(1.5, 0.0, 4.9)));
+
+        let s1 = VolumeExpr::Sphere {
+            center: DVec3::new(-3.0, 0.0, 0.0),
+            radius: 2.8,
+        };
+        let s2 = VolumeExpr::Sphere {
+            center: DVec3::new(3.0, 0.0, 0.0),
+            radius: 2.8,
+        };
+        // Sharp union leaves a 0.4 Å gap at the origin; smooth union with k=2.0 bridges it cleanly.
+        assert!(!s1.clone().union(s2.clone()).contains(DVec3::ZERO));
+        assert!(s1.smooth_union(s2, 2.0).contains(DVec3::ZERO));
     }
 }

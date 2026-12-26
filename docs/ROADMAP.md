@@ -1,4 +1,4 @@
-# `eutactic` — Phased Roadmap (M1–M5)
+# `eutactic` — Phased Roadmap (M1–M9+)
 
 > **Vision:** Close the physical-to-circuit vertical stack for atomically precise manufacturing (APM): author and verify `10³–4×10⁶`-atom nanomechanical assemblies on a home workstation, feed calibrated physical cell parameters up into `../steric` for chip-scale reversible mechanical computing, and design a fully verified 6-DOF nanomechanical manipulator arm.
 
@@ -11,7 +11,9 @@ M1 (Crystal Kernel + Virtual-Carbon Passivation + Atomic DRC + 1M-Atom Impostor 
   └─► M2 (Live WGSL FIRE Minimizer + UFF/MM3 Typing + Interactive Kinematic Mates & PMF)
         ├─► M3 (Parametric Nanomechanics Library + Closed-Loop `steric` PDK-0/PDK-1 Bridge)
         └─► M4 (Generalized 6-DOF 20–30 nm Mechanical Arm Showcase: ~150k–300k Atoms)
-              └─► M5 (Stretch: Local MLIP Reactive Tool-Tip Coupling + Atomic DFM Accessibility)
+              └─► M5 (Atomic DFM 5-Axis Accessibility + Multiscale Reactive Sub-Box Coupling)
+                    └─► M6–M9 (Declarative Recipes, Two-Scale Δ-NN GPU Solver, 300 K MD,
+                               6×6 Stiffness, Streaming Topologies, Full CAD Round-Trip & Direct Editing)
 ```
 
 ---

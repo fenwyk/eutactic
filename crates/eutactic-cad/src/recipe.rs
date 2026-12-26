@@ -9,17 +9,17 @@ use std::path::{Path, PathBuf};
 
 use eutactic_core::{
     Assembly, Atom, AtomFlags, BuildBudget, CntSpec, ConcavePolicy, CrystalFrame, DrcConfig,
-    Element, Hybridization, ImportOptions, InlineBond, KinematicMate, MaterializeError,
-    MillerPlane, Motif, MotifSite, PartMeta, Passivant, PassivationOptions, PassivationRegion,
-    RigidTransform, StructureFormat, UnitCell, VolumeExpr, generate_cnt, import_structure_str,
-    infer_part_bonds, materialize_crystal, passivate_part, run_drc,
+    Element, Hybridization, ImportOptions, InlineBond, KinematicMate, MateCoupling,
+    MaterializeError, MillerPlane, Motif, MotifSite, PartMeta, Passivant, PassivationOptions,
+    PassivationRegion, RigidTransform, StructureFormat, UnitCell, VolumeExpr, generate_cnt,
+    import_structure_str, infer_part_bonds, materialize_crystal, passivate_part, run_drc,
 };
 use glam::{DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::presets::{BuildOutput, prune_undercoordinated_stubs};
-use crate::recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_vec3};
+use crate::recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_locals, eval_vec3};
 
 /// Current declarative recipe schema version.
 pub const RECIPE_SCHEMA_VERSION: u32 = 1;
@@ -87,6 +87,9 @@ pub struct AssemblyRecipe {
     /// Named parametric variables exposed live in the Inspector and via CLI `--set name=value`.
     #[serde(default)]
     pub params: BTreeMap<String, RecipeParam>,
+    /// Derived read-only local expressions evaluated from `[params]` and other `[locals]`.
+    #[serde(default)]
+    pub locals: BTreeMap<String, ScalarExpr>,
     /// Ordered list of covalent subassembly parts (crystals or carbon nanotubes).
     pub parts: Vec<RecipePart>,
     /// Optional kinematic degree-of-freedom mates referencing parts by `id`.
@@ -185,6 +188,41 @@ pub struct RecipePart {
     /// Optional regions whose exposed surface atoms are marked `AtomFlags::ACTIVE_SITE` (kept bare).
     #[serde(default)]
     pub active_site_regions: Vec<RecipeVolume>,
+    /// Optional polar or linear pattern array stamping repeated rigid copies of this part.
+    #[serde(default)]
+    pub repeat: Option<RecipeRepeat>,
+}
+
+/// Polar or linear repetition pattern applied to a [`RecipePart`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecipeRepeat {
+    /// Stamps `count` copies around `(center, axis)` spaced by `step_deg` (default `360 / count`).
+    Polar {
+        /// Total number of patterned copies (`>= 1`).
+        count: ScalarExpr,
+        /// Rotation axis direction `[dx, dy, dz]`.
+        axis: Vec3Expr,
+        /// Optional rotation pivot `[x, y, z]` (`Å`, default `[0, 0, 0]`).
+        #[serde(default)]
+        center: Option<Vec3Expr>,
+        /// Optional angular step between copies in degrees (default `360.0 / count`).
+        #[serde(default)]
+        step_deg: Option<ScalarExpr>,
+        /// Emit each copy as its own `PartMeta` (`id_1..N`) instead of merging into one part.
+        #[serde(default)]
+        separate_parts: bool,
+    },
+    /// Stamps `count` copies translated by `k * step` (`k = 0..count`).
+    Linear {
+        /// Total number of patterned copies (`>= 1`).
+        count: ScalarExpr,
+        /// Per-copy translation stride `[dx, dy, dz]` (`Å`).
+        step: Vec3Expr,
+        /// Emit each copy as its own `PartMeta` (`id_1..N`) instead of merging into one part.
+        #[serde(default)]
+        separate_parts: bool,
+    },
 }
 
 const fn default_true() -> bool {
@@ -214,12 +252,24 @@ pub enum RecipeGeometry {
         #[serde(default)]
         prune_stubs_min_bonds: Option<usize>,
     },
-    /// Exact chiral `(n, m)` carbon (or heteroatomic) nanotube.
+    /// Exact chiral `(n, m)` carbon (or heteroatomic) nanotube, or concentric auto-selected armchair CNT.
     Cnt {
-        /// Chiral index `n` (integer >= 2).
-        n: ScalarExpr,
-        /// Chiral index `m` (integer >= 0).
-        m: ScalarExpr,
+        /// Chiral index `n` (integer >= 2; optional when `around_radius` is provided).
+        #[serde(default)]
+        n: Option<ScalarExpr>,
+        /// Chiral index `m` (integer >= 0; optional when `around_radius` is provided).
+        #[serde(default)]
+        m: Option<ScalarExpr>,
+        /// Optional outer bore/housing radius (`Å`) to automatically select the largest armchair
+        /// `(n, n)` CNT maintaining `target_clearance` (default `3.4 Å` vdW spacing).
+        #[serde(default)]
+        around_radius: Option<ScalarExpr>,
+        /// Desired radial van der Waals clearance (`Å`, default `3.4 Å`) when using `around_radius`.
+        #[serde(default)]
+        target_clearance: Option<ScalarExpr>,
+        /// Optional custom covalent wall bond length (`Å`, default `1.42 Å`).
+        #[serde(default)]
+        bond_length: Option<ScalarExpr>,
         /// Axial nanotube length in Ångströms.
         length: ScalarExpr,
         /// Optional wall element (defaults to Carbon `C`).
@@ -232,16 +282,19 @@ pub enum RecipeGeometry {
         #[serde(default)]
         rotation_deg: Option<Vec3Expr>,
     },
-    /// External atomic structure imported from `.xyz`, `.pdb`, NanoEngineer-1 `.mmp`, or LAMMPS `.data`.
+    /// External atomic structure imported from `.xyz`, `.pdb`, `.mmp`, `.data`, `.cif`, `.gro`, `.sdf`, or `.mol2`.
     Import {
         /// Path to the structure file (resolved relative to the recipe file when non-absolute).
         path: String,
-        /// Optional format override (`"xyz"`, `"pdb"`, `"mmp"`, or `"lammps"`). Auto-detected when omitted.
+        /// Optional format override (`"xyz"`, `"pdb"`, `"mmp"`, `"lammps"`, `"cif"`, `"gro"`, `"sdf"`, `"mol2"`). Auto-detected when omitted.
         #[serde(default)]
         format: Option<String>,
         /// Center the imported structure's bounding box at the origin before rotation/translation.
         #[serde(default)]
         center_at_origin: bool,
+        /// When `true`, preserve multiple imported chains/components as distinct subassembly parts.
+        #[serde(default)]
+        split_parts: bool,
         /// Optional intrinsic XYZ Euler rotation in degrees.
         #[serde(default)]
         rotation_deg: Option<Vec3Expr>,
@@ -343,6 +396,19 @@ pub enum RecipeVolume {
         /// Half-length along `axis` (`Å`).
         half_length: ScalarExpr,
     },
+    /// Finite tapered cone / frustum along `axis` with `base_radius`, `top_radius`, and `half_length` (`Å`).
+    Cone {
+        /// Center `[x, y, z]` (`Å`).
+        center: Vec3Expr,
+        /// Axis direction `[dx, dy, dz]` from base toward top.
+        axis: Vec3Expr,
+        /// Radius at `-half_length` (`Å`).
+        base_radius: ScalarExpr,
+        /// Radius at `+half_length` (`Å`).
+        top_radius: ScalarExpr,
+        /// Half-length along `axis` (`Å`).
+        half_length: ScalarExpr,
+    },
     /// Unbounded half-space `dot(p, normalize(normal)) <= offset`.
     HalfSpace {
         /// Outward normal `[nx, ny, nz]`.
@@ -350,9 +416,23 @@ pub enum RecipeVolume {
         /// Signed offset (`Å`).
         offset: ScalarExpr,
     },
+    /// Crystallographic Miller half-space cut along `[h, k, l]` at `offset_d` interplanar `d`-spacings.
+    MillerHalfSpace {
+        /// Crystallographic Miller indices `[h, k, l]`.
+        miller: [i32; 3],
+        /// Signed plane offset in integer/fractional `d`-spacings from the crystal frame origin.
+        offset_d: ScalarExpr,
+    },
     /// Boolean union of two or more sub-volumes.
     Union {
         /// Child volumes to unite.
+        items: Vec<RecipeVolume>,
+    },
+    /// Polynomial smooth fillet union blending two or more sub-volumes with radius `k` (`Å`).
+    SmoothUnion {
+        /// Fillet smoothing radius `k` (`Å`).
+        k: ScalarExpr,
+        /// Child volumes to smoothly blend.
         items: Vec<RecipeVolume>,
     },
     /// Boolean intersection of two or more sub-volumes.
@@ -388,6 +468,8 @@ pub enum RecipePassivantKind {
     Hydrogen,
     /// Terminate dangling bonds with Fluorine (`F`).
     Fluorine,
+    /// Terminate dangling bonds with Chlorine (`Cl`).
+    Chlorine,
     /// Leave bare as intentional active radical sites.
     Bare,
 }
@@ -397,6 +479,7 @@ impl From<RecipePassivantKind> for Passivant {
         match value {
             RecipePassivantKind::Hydrogen => Self::Hydrogen,
             RecipePassivantKind::Fluorine => Self::Fluorine,
+            RecipePassivantKind::Chlorine => Self::Chlorine,
             RecipePassivantKind::Bare => Self::BareActiveSite,
         }
     }
@@ -481,6 +564,9 @@ pub struct RecipeSubstitution {
 pub enum RecipeMate {
     /// Rigidly anchored part (0 DOF).
     Fixed {
+        /// Optional unique mate slug referenced by `coupled_to`.
+        #[serde(default)]
+        id: Option<String>,
         /// Plain-language mate name.
         name: String,
         /// Target part `id` slug.
@@ -488,6 +574,9 @@ pub enum RecipeMate {
     },
     /// Rotational joint (1 rotational DOF in degrees).
     Revolute {
+        /// Optional unique mate slug referenced by `coupled_to`.
+        #[serde(default)]
+        id: Option<String>,
         /// Plain-language mate name.
         name: String,
         /// Target part `id` slug.
@@ -503,9 +592,18 @@ pub enum RecipeMate {
         min_deg: ScalarExpr,
         /// Maximum allowed angle in degrees.
         max_deg: ScalarExpr,
+        /// Optional driver mate `id` or `name` to couple this mate to in lockstep.
+        #[serde(default)]
+        coupled_to: Option<String>,
+        /// Optional coupling transmission ratio (`follower = driver * ratio`, default `1.0`).
+        #[serde(default)]
+        ratio: Option<ScalarExpr>,
     },
     /// Linear sliding joint (1 translational DOF in Ångströms).
     Prismatic {
+        /// Optional unique mate slug referenced by `coupled_to`.
+        #[serde(default)]
+        id: Option<String>,
         /// Plain-language mate name.
         name: String,
         /// Target part `id` slug.
@@ -519,9 +617,18 @@ pub enum RecipeMate {
         min_angstrom: ScalarExpr,
         /// Maximum displacement (`Å`).
         max_angstrom: ScalarExpr,
+        /// Optional driver mate `id` or `name` to couple this mate to in lockstep.
+        #[serde(default)]
+        coupled_to: Option<String>,
+        /// Optional coupling transmission ratio (`follower = driver * ratio`, default `1.0`).
+        #[serde(default)]
+        ratio: Option<ScalarExpr>,
     },
     /// Helical screw joint (1 coupled rotational+translational DOF).
     Helical {
+        /// Optional unique mate slug referenced by `coupled_to`.
+        #[serde(default)]
+        id: Option<String>,
         /// Plain-language mate name.
         name: String,
         /// Target part `id` slug.
@@ -539,6 +646,12 @@ pub enum RecipeMate {
         min_turns: ScalarExpr,
         /// Maximum revolutions.
         max_turns: ScalarExpr,
+        /// Optional driver mate `id` or `name` to couple this mate to in lockstep.
+        #[serde(default)]
+        coupled_to: Option<String>,
+        /// Optional coupling transmission ratio (`follower = driver * ratio`, default `1.0`).
+        #[serde(default)]
+        ratio: Option<ScalarExpr>,
     },
 }
 
@@ -579,7 +692,13 @@ impl AssemblyRecipe {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    /// Returns the resolved flat parameter lookup map (`name -> value`).
+    /// Returns the resolved flat parameter lookup map (`name -> value`), including evaluated `[locals]`.
+    pub fn resolved_env(&self) -> Result<BTreeMap<String, f64>, RecipeError> {
+        let base = self.param_values();
+        Ok(eval_locals(&base, &self.locals)?)
+    }
+
+    /// Returns the raw declared `[params]` values (`name -> value`).
     #[must_use]
     pub fn param_values(&self) -> BTreeMap<String, f64> {
         self.params
@@ -672,7 +791,7 @@ pub fn build_recipe(
     host_budget: &BuildBudget,
 ) -> Result<BuildOutput, RecipeError> {
     recipe.validate_structure()?;
-    let params = recipe.param_values();
+    let params = recipe.resolved_env()?;
 
     let effective_max = match recipe.max_atoms {
         Some(m) => m.min(host_budget.max_atoms),
@@ -686,13 +805,19 @@ pub fn build_recipe(
     let mut asm = Assembly::new(recipe.name.clone());
     let mut part_id_lookup: HashMap<String, u16> = HashMap::new();
     let mut combined_stats = eutactic_core::PassivationStats::default();
+    let mut next_pid_u16: u16 = 0;
 
-    for (idx, part) in recipe.parts.iter().enumerate() {
+    for part in &recipe.parts {
         budget.check_cancelled()?;
-        let pid = u16::try_from(idx).map_err(|_| {
+        let pid = next_pid_u16;
+        next_pid_u16 = next_pid_u16.checked_add(1).ok_or_else(|| {
             RecipeError::Validation("Recipe exceeded maximum 65,535 parts.".to_string())
         })?;
         part_id_lookup.insert(part.id.clone(), pid);
+
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut extra_imported_parts: Vec<PartMeta> = Vec::new();
+        let mut active_crystal_frame: Option<CrystalFrame> = None;
 
         let (mut part_atoms, material_summary, is_cnt, skip_default_passivation) = match &part
             .geometry
@@ -735,7 +860,8 @@ pub fn build_recipe(
                         rotation: rot,
                     },
                 };
-                let vol_expr = build_volume(volume, &params)?;
+                let vol_expr = build_volume(volume, &params, Some(&frame))?;
+                active_crystal_frame = Some(frame.clone());
                 let mut atoms =
                     materialize_crystal(&frame, &vol_expr, pid, asm.next_stable_id, &budget)?;
                 asm.next_stable_id = asm
@@ -751,19 +877,64 @@ pub fn build_recipe(
             RecipeGeometry::Cnt {
                 n,
                 m,
+                around_radius,
+                target_clearance,
+                bond_length,
                 length,
                 element,
                 translation,
                 rotation_deg,
             } => {
-                let nv = n.eval(&params)?.round();
-                let mv = m.eval(&params)?.round();
-                if nv < 2.0 || mv < 0.0 || nv > 200.0 || mv > 200.0 {
+                let bond_a = match bond_length {
+                    Some(bl) => bl.eval(&params)?,
+                    None => 1.42,
+                };
+                if !(0.8..=3.0).contains(&bond_a) {
                     return Err(RecipeError::Validation(format!(
-                        "Part '{}': invalid CNT chiral indices ({nv}, {mv}).",
+                        "Part '{}': CNT bond_length {bond_a} Å is outside [0.8, 3.0] Å.",
                         part.id
                     )));
                 }
+                let (n_u32, m_u32) = if let Some(outer_r_expr) = around_radius {
+                    let outer_r = outer_r_expr.eval(&params)?;
+                    let clear_a = match target_clearance {
+                        Some(tc) => tc.eval(&params)?,
+                        None => 3.4,
+                    };
+                    let target_r = (outer_r - clear_a).max(1.5);
+                    // Armchair (n, n) radius R = 3 * bond_a * n / (2 * pi)
+                    let est = (target_r * std::f64::consts::TAU / (3.0 * bond_a)).floor();
+                    let best_n = est.clamp(3.0, 200.0) as u32;
+                    (best_n, best_n)
+                } else {
+                    let nv = n
+                        .as_ref()
+                        .ok_or_else(|| {
+                            RecipeError::Validation(format!(
+                                "Part '{}': CNT requires either (n, m) or around_radius.",
+                                part.id
+                            ))
+                        })?
+                        .eval(&params)?
+                        .round();
+                    let mv = m
+                        .as_ref()
+                        .ok_or_else(|| {
+                            RecipeError::Validation(format!(
+                                "Part '{}': CNT requires either (n, m) or around_radius.",
+                                part.id
+                            ))
+                        })?
+                        .eval(&params)?
+                        .round();
+                    if nv < 2.0 || mv < 0.0 || nv > 200.0 || mv > 200.0 {
+                        return Err(RecipeError::Validation(format!(
+                            "Part '{}': invalid CNT chiral indices ({nv}, {mv}).",
+                            part.id
+                        )));
+                    }
+                    (nv as u32, mv as u32)
+                };
                 let len_a = length.eval(&params)?;
                 if len_a <= 1.0 {
                     return Err(RecipeError::Validation(format!(
@@ -771,9 +942,8 @@ pub fn build_recipe(
                         part.id
                     )));
                 }
-                let n_u32 = nv as u32;
-                let m_u32 = mv as u32;
                 let mut spec = CntSpec::carbon(n_u32, m_u32, len_a);
+                spec.bond_length_angstrom = bond_a;
                 if let Some(el) = *element {
                     spec.element = el;
                 }
@@ -819,6 +989,7 @@ pub fn build_recipe(
                 path,
                 format,
                 center_at_origin,
+                split_parts,
                 rotation_deg,
                 translation,
             } => {
@@ -828,6 +999,7 @@ pub fn build_recipe(
                         path,
                         format,
                         center_at_origin,
+                        split_parts,
                         rotation_deg,
                         translation,
                         import_structure_str,
@@ -835,9 +1007,9 @@ pub fn build_recipe(
                         StructureFormat::Xyz,
                     );
                     return Err(RecipeError::Validation(
-                            "File-based 'import' parts require the desktop CLI or app (filesystem access is unavailable in WebAssembly)."
-                                .to_string(),
-                        ));
+                        "File-based 'import' parts require the desktop CLI or app (filesystem access is unavailable in WebAssembly)."
+                            .to_string(),
+                    ));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -858,37 +1030,19 @@ pub fn build_recipe(
                     })?;
                     let format_override = match format.as_deref() {
                         None => None,
-                        Some(s)
-                            if s.eq_ignore_ascii_case("xyz")
-                                || s.eq_ignore_ascii_case("extxyz") =>
-                        {
-                            Some(StructureFormat::Xyz)
-                        }
-                        Some(s)
-                            if s.eq_ignore_ascii_case("pdb") || s.eq_ignore_ascii_case("ent") =>
-                        {
-                            Some(StructureFormat::Pdb)
-                        }
-                        Some(s) if s.eq_ignore_ascii_case("mmp") => {
-                            Some(StructureFormat::NanoEngineerMmp)
-                        }
-                        Some(s)
-                            if s.eq_ignore_ascii_case("lammps")
-                                || s.eq_ignore_ascii_case("data")
-                                || s.eq_ignore_ascii_case("lmpdata") =>
-                        {
-                            Some(StructureFormat::LammpsData)
-                        }
-                        Some(other) => {
-                            return Err(RecipeError::Validation(format!(
-                                "Part '{}': unknown import format '{other}' (expected xyz, pdb, mmp, or lammps).",
-                                part.id
-                            )));
-                        }
+                        Some(s) => match StructureFormat::from_hint(s) {
+                            Some(f) => Some(f),
+                            None => {
+                                return Err(RecipeError::Validation(format!(
+                                    "Part '{}': unknown import format '{s}' (expected xyz, pdb, mmp, lammps, cif, gro, sdf, or mol2).",
+                                    part.id
+                                )));
+                            }
+                        },
                     };
                     let opts = ImportOptions {
                         format: format_override,
-                        split_disconnected_parts: false,
+                        split_disconnected_parts: *split_parts,
                         center_at_origin: *center_at_origin,
                         ..ImportOptions::default()
                     };
@@ -921,13 +1075,47 @@ pub fn build_recipe(
                         None => DVec3::ZERO,
                     };
                     let mut atoms = imported.atoms;
-                    for a in &mut atoms {
-                        a.part_id = pid;
-                        a.stable_id = asm.next_stable_id;
-                        asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
-                        if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
-                            let p = rot * a.position() + trans;
-                            a.pos = [p.x, p.y, p.z];
+                    if *split_parts && imported.parts.len() > 1 {
+                        let mut remap: HashMap<u16, u16> = HashMap::new();
+                        for (k, imp_part) in imported.parts.iter().enumerate() {
+                            let assigned = if k == 0 {
+                                pid
+                            } else {
+                                let np = next_pid_u16;
+                                next_pid_u16 = next_pid_u16.checked_add(1).ok_or_else(|| {
+                                    RecipeError::Validation(
+                                        "Recipe exceeded maximum 65,535 parts.".to_string(),
+                                    )
+                                })?;
+                                extra_imported_parts.push(PartMeta {
+                                    id: np,
+                                    name: format!("{} · {}", part.name, imp_part.name),
+                                    material_summary: imp_part.material_summary.clone(),
+                                    visible: part.visible,
+                                    frozen: part.frozen,
+                                });
+                                np
+                            };
+                            remap.insert(imp_part.id, assigned);
+                        }
+                        for a in &mut atoms {
+                            a.part_id = remap.get(&a.part_id).copied().unwrap_or(pid);
+                            a.stable_id = asm.next_stable_id;
+                            asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
+                            if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                                let p = rot * a.position() + trans;
+                                a.pos = [p.x, p.y, p.z];
+                            }
+                        }
+                    } else {
+                        for a in &mut atoms {
+                            a.part_id = pid;
+                            a.stable_id = asm.next_stable_id;
+                            asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
+                            if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                                let p = rot * a.position() + trans;
+                                a.pos = [p.x, p.y, p.z];
+                            }
                         }
                     }
                     (
@@ -942,7 +1130,7 @@ pub fn build_recipe(
 
         // Apply substitutional heteroatomic chemistry before passivation so valence adjusts cleanly.
         for sub in &part.substitutions {
-            let vol = build_volume(&sub.volume, &params)?;
+            let vol = build_volume(&sub.volume, &params, active_crystal_frame.as_ref())?;
             for atom in &mut part_atoms {
                 if !vol.contains(atom.position()) {
                     continue;
@@ -963,7 +1151,7 @@ pub fn build_recipe(
 
         // Apply active-site radical regions prior to passivation so those sites stay bare.
         for active_vol_spec in &part.active_site_regions {
-            let vol = build_volume(active_vol_spec, &params)?;
+            let vol = build_volume(active_vol_spec, &params, active_crystal_frame.as_ref())?;
             for atom in &mut part_atoms {
                 if vol.contains(atom.position()) && atom.bond_count() < atom.target_valence() {
                     atom.flags = atom.flags.with(AtomFlags::ACTIVE_SITE);
@@ -974,7 +1162,7 @@ pub fn build_recipe(
         // Apply freeze regions (or freeze entire part if `part.frozen && freeze_regions.is_empty()`).
         if !part.freeze_regions.is_empty() {
             for f_spec in &part.freeze_regions {
-                let vol = build_volume(f_spec, &params)?;
+                let vol = build_volume(f_spec, &params, active_crystal_frame.as_ref())?;
                 for atom in &mut part_atoms {
                     if vol.contains(atom.position()) {
                         atom.flags = atom.flags.with(AtomFlags::FROZEN);
@@ -988,7 +1176,12 @@ pub fn build_recipe(
         }
 
         // Passivate surface dangling bonds according to recipe options (skipped by default for imported files).
-        let pass_opts = build_passivation_options(part.passivation.as_ref(), is_cnt, &params)?;
+        let pass_opts = build_passivation_options(
+            part.passivation.as_ref(),
+            is_cnt,
+            &params,
+            active_crystal_frame.as_ref(),
+        )?;
         if !skip_default_passivation {
             let st = passivate_part(
                 &mut part_atoms,
@@ -1019,34 +1212,95 @@ pub fn build_recipe(
             }
         }
 
-        budget.check_count(asm.atoms.len() + part_atoms.len())?;
-        append_atoms_with_offset(&mut asm.atoms, part_atoms);
-        asm.parts.push(PartMeta {
-            id: pid,
-            name: part.name.clone(),
-            material_summary: if skip_default_passivation {
-                material_summary
-            } else {
-                format!(
-                    "{material_summary} ({})",
-                    pass_opts.default_passivant.display_name()
-                )
-            },
-            visible: part.visible,
-            frozen: part.frozen,
-        });
+        let summary_str = if skip_default_passivation {
+            material_summary
+        } else {
+            format!(
+                "{material_summary} ({})",
+                pass_opts.default_passivant.display_name()
+            )
+        };
+
+        // Optional polar or linear pattern repetition (`repeat`).
+        if let Some(ref rep) = part.repeat {
+            let (transforms, separate_parts) = eval_repeat_transforms(rep, &params)?;
+            let template_atoms = part_atoms;
+            for (copy_idx, tf) in transforms.into_iter().enumerate() {
+                let copy_pid = if copy_idx == 0 || !separate_parts {
+                    pid
+                } else {
+                    let np = next_pid_u16;
+                    next_pid_u16 = next_pid_u16.checked_add(1).ok_or_else(|| {
+                        RecipeError::Validation("Recipe exceeded maximum 65,535 parts.".to_string())
+                    })?;
+                    part_id_lookup.insert(format!("{}_{}", part.id, copy_idx + 1), np);
+                    asm.parts.push(PartMeta {
+                        id: np,
+                        name: format!("{} #{}", part.name, copy_idx + 1),
+                        material_summary: summary_str.clone(),
+                        visible: part.visible,
+                        frozen: part.frozen,
+                    });
+                    np
+                };
+                if copy_idx == 0 {
+                    asm.parts.push(PartMeta {
+                        id: pid,
+                        name: if separate_parts {
+                            format!("{} #1", part.name)
+                        } else {
+                            part.name.clone()
+                        },
+                        material_summary: summary_str.clone(),
+                        visible: part.visible,
+                        frozen: part.frozen,
+                    });
+                }
+                let mut cloned = template_atoms.clone();
+                for a in &mut cloned {
+                    let p = tf.transform_point(a.position());
+                    a.pos = [p.x, p.y, p.z];
+                    a.part_id = copy_pid;
+                    if copy_idx > 0 {
+                        a.stable_id = asm.next_stable_id;
+                        asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
+                    }
+                }
+                budget.check_count(asm.atoms.len() + cloned.len())?;
+                append_atoms_with_offset(&mut asm.atoms, cloned);
+            }
+        } else {
+            budget.check_count(asm.atoms.len() + part_atoms.len())?;
+            append_atoms_with_offset(&mut asm.atoms, part_atoms);
+            asm.parts.push(PartMeta {
+                id: pid,
+                name: part.name.clone(),
+                material_summary: summary_str,
+                visible: part.visible,
+                frozen: part.frozen,
+            });
+            asm.parts.extend(extra_imported_parts);
+        }
     }
 
-    // Build kinematic mates.
-    for mate_spec in &recipe.mates {
-        let mate = match mate_spec {
-            RecipeMate::Fixed { name, part } => KinematicMate::Fixed {
-                name: name.clone(),
-                part_id: *part_id_lookup.get(part).ok_or_else(|| {
-                    RecipeError::Validation(format!("Unknown mate part '{part}'."))
-                })?,
-            },
+    // Build kinematic mates and resolve optional lockstep mate couplings (`coupled_to`, `ratio`).
+    let mut mate_slug_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut pending_couplings: Vec<(usize, String, f64)> = Vec::new();
+    for (mate_idx, mate_spec) in recipe.mates.iter().enumerate() {
+        let (mate, slug_opt, coupled_opt, ratio_expr) = match mate_spec {
+            RecipeMate::Fixed { id, name, part } => (
+                KinematicMate::Fixed {
+                    name: name.clone(),
+                    part_id: *part_id_lookup.get(part).ok_or_else(|| {
+                        RecipeError::Validation(format!("Unknown mate part '{part}'."))
+                    })?,
+                },
+                id.as_ref(),
+                None,
+                None,
+            ),
             RecipeMate::Revolute {
+                id,
                 name,
                 part,
                 axis_origin,
@@ -1054,41 +1308,57 @@ pub fn build_recipe(
                 angle_deg,
                 min_deg,
                 max_deg,
-            } => KinematicMate::Revolute {
-                name: name.clone(),
-                part_id: *part_id_lookup.get(part).ok_or_else(|| {
-                    RecipeError::Validation(format!("Unknown mate part '{part}'."))
-                })?,
-                axis_origin: eval_vec3(axis_origin, &params)?,
-                axis_dir: eval_vec3(axis_dir, &params)?.normalize_or(DVec3::Z),
-                angle_deg: match angle_deg {
-                    Some(e) => e.eval(&params)?,
-                    None => 0.0,
+                coupled_to,
+                ratio,
+            } => (
+                KinematicMate::Revolute {
+                    name: name.clone(),
+                    part_id: *part_id_lookup.get(part).ok_or_else(|| {
+                        RecipeError::Validation(format!("Unknown mate part '{part}'."))
+                    })?,
+                    axis_origin: eval_vec3(axis_origin, &params)?,
+                    axis_dir: eval_vec3(axis_dir, &params)?.normalize_or(DVec3::Z),
+                    angle_deg: match angle_deg {
+                        Some(e) => e.eval(&params)?,
+                        None => 0.0,
+                    },
+                    min_deg: min_deg.eval(&params)?,
+                    max_deg: max_deg.eval(&params)?,
                 },
-                min_deg: min_deg.eval(&params)?,
-                max_deg: max_deg.eval(&params)?,
-            },
+                id.as_ref(),
+                coupled_to.as_ref(),
+                ratio.as_ref(),
+            ),
             RecipeMate::Prismatic {
+                id,
                 name,
                 part,
                 axis_dir,
                 offset_angstrom,
                 min_angstrom,
                 max_angstrom,
-            } => KinematicMate::Prismatic {
-                name: name.clone(),
-                part_id: *part_id_lookup.get(part).ok_or_else(|| {
-                    RecipeError::Validation(format!("Unknown mate part '{part}'."))
-                })?,
-                axis_dir: eval_vec3(axis_dir, &params)?.normalize_or(DVec3::Z),
-                offset_angstrom: match offset_angstrom {
-                    Some(e) => e.eval(&params)?,
-                    None => 0.0,
+                coupled_to,
+                ratio,
+            } => (
+                KinematicMate::Prismatic {
+                    name: name.clone(),
+                    part_id: *part_id_lookup.get(part).ok_or_else(|| {
+                        RecipeError::Validation(format!("Unknown mate part '{part}'."))
+                    })?,
+                    axis_dir: eval_vec3(axis_dir, &params)?.normalize_or(DVec3::Z),
+                    offset_angstrom: match offset_angstrom {
+                        Some(e) => e.eval(&params)?,
+                        None => 0.0,
+                    },
+                    min_angstrom: min_angstrom.eval(&params)?,
+                    max_angstrom: max_angstrom.eval(&params)?,
                 },
-                min_angstrom: min_angstrom.eval(&params)?,
-                max_angstrom: max_angstrom.eval(&params)?,
-            },
+                id.as_ref(),
+                coupled_to.as_ref(),
+                ratio.as_ref(),
+            ),
             RecipeMate::Helical {
+                id,
                 name,
                 part,
                 axis_origin,
@@ -1097,23 +1367,58 @@ pub fn build_recipe(
                 turns,
                 min_turns,
                 max_turns,
-            } => KinematicMate::Helical {
-                name: name.clone(),
-                part_id: *part_id_lookup.get(part).ok_or_else(|| {
-                    RecipeError::Validation(format!("Unknown mate part '{part}'."))
-                })?,
-                axis_origin: eval_vec3(axis_origin, &params)?,
-                axis_dir: eval_vec3(axis_dir, &params)?.normalize_or(DVec3::Z),
-                pitch_angstrom: pitch_angstrom.eval(&params)?,
-                turns: match turns {
-                    Some(e) => e.eval(&params)?,
-                    None => 0.0,
+                coupled_to,
+                ratio,
+            } => (
+                KinematicMate::Helical {
+                    name: name.clone(),
+                    part_id: *part_id_lookup.get(part).ok_or_else(|| {
+                        RecipeError::Validation(format!("Unknown mate part '{part}'."))
+                    })?,
+                    axis_origin: eval_vec3(axis_origin, &params)?,
+                    axis_dir: eval_vec3(axis_dir, &params)?.normalize_or(DVec3::Z),
+                    pitch_angstrom: pitch_angstrom.eval(&params)?,
+                    turns: match turns {
+                        Some(e) => e.eval(&params)?,
+                        None => 0.0,
+                    },
+                    min_turns: min_turns.eval(&params)?,
+                    max_turns: max_turns.eval(&params)?,
                 },
-                min_turns: min_turns.eval(&params)?,
-                max_turns: max_turns.eval(&params)?,
-            },
+                id.as_ref(),
+                coupled_to.as_ref(),
+                ratio.as_ref(),
+            ),
         };
+        mate_slug_to_idx.insert(mate.name().to_string(), mate_idx);
+        if let Some(slug) = slug_opt {
+            mate_slug_to_idx.insert(slug.clone(), mate_idx);
+        }
+        if let Some(driver_ref) = coupled_opt {
+            let ratio_val = match ratio_expr {
+                Some(r) => r.eval(&params)?,
+                None => 1.0,
+            };
+            pending_couplings.push((mate_idx, driver_ref.clone(), ratio_val));
+        }
         asm.mates.push(mate);
+    }
+    for (follower_idx, driver_ref, ratio) in pending_couplings {
+        let Some(&driver_idx) = mate_slug_to_idx.get(&driver_ref) else {
+            return Err(RecipeError::Validation(format!(
+                "Mate coupling references unknown driver mate '{driver_ref}'."
+            )));
+        };
+        if driver_idx == follower_idx {
+            return Err(RecipeError::Validation(format!(
+                "Mate '{driver_ref}' cannot couple to itself."
+            )));
+        }
+        asm.mate_couplings.push(MateCoupling {
+            driver_mate_idx: driver_idx,
+            follower_mate_idx: follower_idx,
+            ratio,
+        });
     }
 
     let drc = if asm.atoms.len() <= 200_000 {
@@ -1206,9 +1511,75 @@ fn build_motif(
     }
 }
 
+fn eval_repeat_transforms(
+    repeat: &RecipeRepeat,
+    params: &BTreeMap<String, f64>,
+) -> Result<(Vec<RigidTransform>, bool), RecipeError> {
+    match repeat {
+        RecipeRepeat::Polar {
+            count,
+            axis,
+            center,
+            step_deg,
+            separate_parts,
+        } => {
+            let n = count.eval(params)?.round() as isize;
+            if !(1..=256).contains(&n) {
+                return Err(RecipeError::Validation(format!(
+                    "Polar repeat count {n} must be in 1..=256."
+                )));
+            }
+            let n_usize = n as usize;
+            let axis_dir = eval_vec3(axis, params)?.normalize_or(DVec3::Z);
+            let origin = match center {
+                Some(c) => eval_vec3(c, params)?,
+                None => DVec3::ZERO,
+            };
+            let deg_step = match step_deg {
+                Some(s) => s.eval(params)?,
+                None => 360.0 / (n_usize as f64),
+            };
+            let mut out = Vec::with_capacity(n_usize);
+            for k in 0..n_usize {
+                let ang = (deg_step * (k as f64)).to_radians();
+                let rot = DQuat::from_axis_angle(axis_dir, ang);
+                let translation = origin - rot * origin;
+                out.push(RigidTransform {
+                    translation,
+                    rotation: rot,
+                });
+            }
+            Ok((out, *separate_parts))
+        }
+        RecipeRepeat::Linear {
+            count,
+            step,
+            separate_parts,
+        } => {
+            let n = count.eval(params)?.round() as isize;
+            if !(1..=256).contains(&n) {
+                return Err(RecipeError::Validation(format!(
+                    "Linear repeat count {n} must be in 1..=256."
+                )));
+            }
+            let n_usize = n as usize;
+            let stride = eval_vec3(step, params)?;
+            let mut out = Vec::with_capacity(n_usize);
+            for k in 0..n_usize {
+                out.push(RigidTransform {
+                    translation: stride * (k as f64),
+                    rotation: DQuat::IDENTITY,
+                });
+            }
+            Ok((out, *separate_parts))
+        }
+    }
+}
+
 fn build_volume(
     spec: &RecipeVolume,
     params: &BTreeMap<String, f64>,
+    crystal_frame: Option<&CrystalFrame>,
 ) -> Result<VolumeExpr, RecipeError> {
     match spec {
         RecipeVolume::Aabb { min, max } => Ok(VolumeExpr::aabb(
@@ -1243,10 +1614,45 @@ fn build_volume(
             outer_radius.eval(params)?,
             half_length.eval(params)?,
         )),
+        RecipeVolume::Cone {
+            center,
+            axis,
+            base_radius,
+            top_radius,
+            half_length,
+        } => Ok(VolumeExpr::cone(
+            eval_vec3(center, params)?,
+            eval_vec3(axis, params)?,
+            base_radius.eval(params)?,
+            top_radius.eval(params)?,
+            half_length.eval(params)?,
+        )),
         RecipeVolume::HalfSpace { normal, offset } => Ok(VolumeExpr::half_space(
             eval_vec3(normal, params)?,
             offset.eval(params)?,
         )),
+        RecipeVolume::MillerHalfSpace { miller, offset_d } => {
+            let [h, k, l] = *miller;
+            let d_off = offset_d.eval(params)?;
+            let plane = MillerPlane { h, k, l };
+            if let Some(frame) = crystal_frame {
+                frame.miller_half_space(plane, d_off).ok_or_else(|| {
+                    RecipeError::Validation(format!(
+                        "Degenerate Miller indices [{h}, {k}, {l}] in miller_half_space."
+                    ))
+                })
+            } else {
+                let fallback = CrystalFrame {
+                    motif: Motif::cubic_diamond(3.567),
+                    transform: RigidTransform::IDENTITY,
+                };
+                fallback.miller_half_space(plane, d_off).ok_or_else(|| {
+                    RecipeError::Validation(format!(
+                        "Degenerate Miller indices [{h}, {k}, {l}] in miller_half_space."
+                    ))
+                })
+            }
+        }
         RecipeVolume::Union { items } => {
             let mut iter = items.iter();
             let Some(first) = iter.next() else {
@@ -1254,9 +1660,23 @@ fn build_volume(
                     "Volume 'union' requires at least one item.".to_string(),
                 ));
             };
-            let mut acc = build_volume(first, params)?;
+            let mut acc = build_volume(first, params, crystal_frame)?;
             for item in iter {
-                acc = acc.union(build_volume(item, params)?);
+                acc = acc.union(build_volume(item, params, crystal_frame)?);
+            }
+            Ok(acc)
+        }
+        RecipeVolume::SmoothUnion { k, items } => {
+            let k_val = k.eval(params)?.max(0.0);
+            let mut iter = items.iter();
+            let Some(first) = iter.next() else {
+                return Err(RecipeError::Validation(
+                    "Volume 'smooth_union' requires at least one item.".to_string(),
+                ));
+            };
+            let mut acc = build_volume(first, params, crystal_frame)?;
+            for item in iter {
+                acc = acc.smooth_union(build_volume(item, params, crystal_frame)?, k_val);
             }
             Ok(acc)
         }
@@ -1267,15 +1687,14 @@ fn build_volume(
                     "Volume 'intersect' requires at least one item.".to_string(),
                 ));
             };
-            let mut acc = build_volume(first, params)?;
+            let mut acc = build_volume(first, params, crystal_frame)?;
             for item in iter {
-                acc = acc.intersect(build_volume(item, params)?);
+                acc = acc.intersect(build_volume(item, params, crystal_frame)?);
             }
             Ok(acc)
         }
-        RecipeVolume::Subtract { base, cut } => {
-            Ok(build_volume(base, params)?.difference(build_volume(cut, params)?))
-        }
+        RecipeVolume::Subtract { base, cut } => Ok(build_volume(base, params, crystal_frame)?
+            .difference(build_volume(cut, params, crystal_frame)?)),
         RecipeVolume::Transform {
             inner,
             translation,
@@ -1298,7 +1717,7 @@ fn build_volume(
                 None => DQuat::IDENTITY,
             };
             Ok(VolumeExpr::Transform {
-                inner: Box::new(build_volume(inner, params)?),
+                inner: Box::new(build_volume(inner, params, crystal_frame)?),
                 translation: trans,
                 rotation: rot,
             })
@@ -1310,6 +1729,7 @@ fn build_passivation_options(
     spec: Option<&RecipePassivation>,
     is_cnt: bool,
     params: &BTreeMap<String, f64>,
+    crystal_frame: Option<&CrystalFrame>,
 ) -> Result<PassivationOptions, RecipeError> {
     let default_concave = if is_cnt {
         ConcavePolicy::FlagOnly
@@ -1326,7 +1746,7 @@ fn build_passivation_options(
     let mut regions = Vec::with_capacity(s.regions.len());
     for r in &s.regions {
         regions.push(PassivationRegion {
-            region: Some(build_volume(&r.volume, params)?),
+            region: Some(build_volume(&r.volume, params, crystal_frame)?),
             passivant: r.passivant.into(),
         });
     }
@@ -1736,5 +2156,80 @@ translation = [0.0, 0.0, "z_shift"]
         assert_eq!(out.drc.error_count, 0);
         assert!((out.assembly.atoms[0].pos[2] - 5.0).abs() < 1e-3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2_recipe_locals_math_repeat_cnt_autoselect_volumes_chlorine_and_coupled_mates() {
+        let toml = r#"
+schema_version = 1
+name = "Phase 2 Expressive Mechanism"
+
+[params.bore_r]
+value = 10.5
+min = 8.0
+max = 16.0
+
+[locals]
+outer_r = "pow(bore_r, 1.0) + round(3.6) + (7 % 3)"
+half_len = "atan2(1.0, 1.0) * 4.0 / pi + tan(0.0) + 5.0"
+
+[[parts]]
+id = "cone_pillar"
+name = "Tapered Pillar"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+volume = { op = "intersect", items = [
+    { op = "cone", center = [14.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], base_radius = 4.2, top_radius = 2.6, half_length = "half_len" },
+    { op = "miller_half_space", miller = [1, 1, 1], offset_d = 14.0 }
+] }
+passivation = { default = "chlorine" }
+repeat = { kind = "polar", count = 3, axis = [0.0, 0.0, 1.0], separate_parts = true }
+
+[[parts]]
+id = "cnt_auto"
+name = "Auto-Selected CNT Shaft"
+kind = "cnt"
+around_radius = "bore_r"
+target_clearance = 3.4
+bond_length = 1.42
+length = 14.0
+
+[[mates]]
+id = "driver"
+kind = "revolute"
+name = "Drive Shaft"
+part = "cnt_auto"
+axis_origin = [0.0, 0.0, 0.0]
+axis_dir = [0.0, 0.0, 1.0]
+min_deg = -180.0
+max_deg = 180.0
+
+[[mates]]
+id = "follower"
+kind = "revolute"
+name = "Coupled Pillar"
+part = "cone_pillar"
+axis_origin = [0.0, 0.0, 0.0]
+axis_dir = [0.0, 0.0, 1.0]
+min_deg = -180.0
+max_deg = 180.0
+coupled_to = "driver"
+ratio = -0.5
+"#;
+        let recipe = AssemblyRecipe::parse_str(toml, Some(RecipeFormat::Toml)).expect("parse");
+        let env = recipe.resolved_env().expect("locals");
+        assert!((env["outer_r"] - (10.5 + 4.0 + 1.0)).abs() < 1e-9);
+        assert!((env["half_len"] - 6.0).abs() < 1e-9);
+
+        let mut out = build_recipe(&recipe, &BuildBudget::default()).expect("build phase2 recipe");
+        // 3 polar-repeated crystal pillars (separate_parts = true) + 1 auto-selected CNT = 4 parts!
+        assert_eq!(out.assembly.parts.len(), 4);
+        assert!(out.assembly.atoms.iter().any(|a| a.element == Element::Cl));
+        assert_eq!(out.assembly.mate_couplings.len(), 1);
+
+        // Driving mate 0 to +60° must drive coupled mate 1 to -30° in lockstep!
+        out.assembly.set_mate_scalar(0, 60.0);
+        let follower_val = out.assembly.mates[1].scalar_range().expect("follower").0;
+        assert!((follower_val + 30.0).abs() < 1e-9);
     }
 }

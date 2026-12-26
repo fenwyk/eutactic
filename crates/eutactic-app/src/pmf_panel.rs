@@ -20,7 +20,9 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
     let (has_mate, mate_name, active_coord, pmf, is_busy, model_label) = {
         let st = state.borrow();
-        let mate = st.assembly.mates.first();
+        let mate = st
+            .clamped_mate_index()
+            .and_then(|idx| st.assembly.mates.get(idx));
         let has = mate.and_then(|m| m.scalar_range()).is_some();
         let name = mate.map_or_else(String::new, |m| m.name().to_string());
         let coord = mate.and_then(|m| m.scalar_range()).map(|(v, _, _, _)| v);
@@ -175,8 +177,8 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                         .on_click(clone!([state, ui], move || {
                             ui.mate_val.set(coord as f32);
                             let mut st = state.borrow_mut();
-                            if let Some(m) = st.assembly.mates.first_mut() {
-                                m.set_scalar(coord);
+                            if let Some(m_idx) = st.clamped_mate_index() {
+                                st.assembly.set_mate_scalar(m_idx, coord);
                                 st.refresh_pose_and_drc();
                             }
                             drop(st);

@@ -16,6 +16,8 @@ pub enum Passivant {
     Hydrogen,
     /// Terminate with fluorine (`C–F = 1.35 Å`).
     Fluorine,
+    /// Terminate with chlorine (`C–Cl = 1.77 Å`, `Si–Cl = 2.04 Å`).
+    Chlorine,
     /// Leave bare as an intentional mechanosynthesis active site.
     BareActiveSite,
 }
@@ -27,6 +29,7 @@ impl Passivant {
         match self {
             Self::Hydrogen => "Hydrogen (H)",
             Self::Fluorine => "Fluorine (F)",
+            Self::Chlorine => "Chlorine (Cl)",
             Self::BareActiveSite => "Bare active site",
         }
     }
@@ -50,6 +53,14 @@ impl Passivant {
                     _ => host.covalent_radius_angstrom() + Element::F.covalent_radius_angstrom(),
                 };
                 Some((Element::F, d))
+            }
+            Self::Chlorine => {
+                let d = match host {
+                    Element::C => 1.77,
+                    Element::Si => 2.04,
+                    _ => host.covalent_radius_angstrom() + Element::Cl.covalent_radius_angstrom(),
+                };
+                Some((Element::Cl, d))
             }
             Self::BareActiveSite => None,
         }

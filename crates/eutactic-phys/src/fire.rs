@@ -601,8 +601,6 @@ pub fn compute_mate_pmf(
 
     // Freeze the movable part's backbone during constrained sweep so it doesn't drift off the sampled coordinate.
     let topo = ForceFieldTopology::from_assembly(assembly, &[moved_part]);
-    let mut work_asm = assembly.clone();
-    let mut samples = Vec::with_capacity(n_samples);
 
     let relax_cfg = FireConfig {
         max_steps: relax_steps_per_pose,
@@ -610,9 +608,10 @@ pub fn compute_mate_pmf(
         ..FireConfig::default()
     };
 
-    for idx in 0..n_samples {
+    let eval_pose = |idx: usize| -> PmfSample {
         let frac = idx as f64 / (n_samples - 1) as f64;
         let coord = min_c + (max_c - min_c) * frac;
+        let mut work_asm = assembly.clone();
         if let Some(m) = work_asm.mates.get_mut(mate_index) {
             m.set_scalar(coord);
         }
@@ -622,13 +621,21 @@ pub fn compute_mate_pmf(
         } else {
             evaluate_forces(&topo, &posed).energy
         };
-        samples.push(PmfSample {
+        PmfSample {
             coordinate: coord,
             energy_ev: energy.total_ev,
             delta_ev: 0.0,
             vdw_ev: energy.vdw_ev,
-        });
-    }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut samples: Vec<PmfSample> = {
+        use rayon::prelude::*;
+        (0..n_samples).into_par_iter().map(eval_pose).collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut samples: Vec<PmfSample> = (0..n_samples).map(eval_pose).collect();
 
     let mut min_e = f64::INFINITY;
     let mut max_e = f64::NEG_INFINITY;
@@ -685,18 +692,9 @@ pub fn compute_mate_pmf_with_delta(
     let topo = ForceFieldTopology::from_assembly(assembly, &[moved_part]);
     let elements: Vec<Element> = assembly.atoms.iter().map(|a| a.element).collect();
     let part_ids: Vec<u16> = assembly.atoms.iter().map(|a| a.part_id).collect();
-    let mut work_asm = assembly.clone();
-    let mut samples = Vec::with_capacity(n_samples);
-
-    let relax_cfg = FireConfig {
-        max_steps: relax_steps_per_pose,
-        force_tol_ev_a: 0.05,
-        ..FireConfig::default()
-    };
-
     // For rigid sweeps, `intra_energy_ev` is identically constant across rigid part motion.
     let cached_intra_ev = if relax_steps_per_pose == 0 {
-        let posed0 = work_asm.posed_positions();
+        let posed0 = assembly.posed_positions();
         Some(
             delta
                 .intra
@@ -712,9 +710,16 @@ pub fn compute_mate_pmf_with_delta(
         None
     };
 
-    for idx in 0..n_samples {
+    let relax_cfg = FireConfig {
+        max_steps: relax_steps_per_pose,
+        force_tol_ev_a: 0.05,
+        ..FireConfig::default()
+    };
+
+    let eval_pose = |idx: usize| -> Result<PmfSample, DeltaPotentialError> {
         let frac = idx as f64 / (n_samples - 1) as f64;
         let coord = min_c + (max_c - min_c) * frac;
+        let mut work_asm = assembly.clone();
         if let Some(m) = work_asm.mates.get_mut(mate_index) {
             m.set_scalar(coord);
         }
@@ -744,13 +749,26 @@ pub fn compute_mate_pmf_with_delta(
                 base.vdw_ev + inter_e,
             )
         };
-        samples.push(PmfSample {
+        Ok(PmfSample {
             coordinate: coord,
             energy_ev: total_ev,
             delta_ev: 0.0,
             vdw_ev,
-        });
-    }
+        })
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut samples: Vec<PmfSample> = {
+        use rayon::prelude::*;
+        (0..n_samples)
+            .into_par_iter()
+            .map(eval_pose)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut samples: Vec<PmfSample> = (0..n_samples)
+        .map(eval_pose)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut min_e = f64::INFINITY;
     let mut max_e = f64::NEG_INFINITY;

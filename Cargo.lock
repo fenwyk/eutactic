@@ -1108,6 +1108,7 @@ name = "eutactic-core"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "rayon",
  "rustc-hash 2.1.5",
  "serde",
  "smallvec",
@@ -1122,6 +1123,7 @@ dependencies = [
  "eutactic-core",
  "glam",
  "naga",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
