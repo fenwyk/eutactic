@@ -178,6 +178,24 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             );
         }
 
+        let caliper_mode = ui.caliper_mode.get();
+        let make_caliper_toggle_btn = || {
+            button(if caliper_mode {
+                "Caliper On"
+            } else {
+                "Caliper"
+            })
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::CROSSHAIR)
+            .active(caliper_mode)
+            .on_click(clone!([ui], move || {
+                let next = !ui.caliper_mode.get_untracked();
+                ui.caliper_mode.set(next);
+                ui.bump_scene();
+            }))
+            .build()
+        };
+
         // Contextual Priority Section: whenever an atom/caliper is selected (or undo is available),
         // surface Selected Atom + 3D Caliper + Direct Atomic Edit immediately at the top of the Inspector!
         let has_active_atom_selection =
@@ -186,7 +204,16 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         {
             let mut selected_part_for_passivate: Option<u16> = None;
             if has_active_atom_selection {
-                selection_views.push(section_heading("SELECTED ATOM"));
+                selection_views.push(
+                    hstack([
+                        section_heading("SELECTED ATOM"),
+                        spacer().build(),
+                        make_caliper_toggle_btn(),
+                    ])
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                );
             }
             if let Some((
                 idx,
@@ -1657,10 +1684,19 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         // Section 5: Resting Selected-Atom Hint (active selections are surfaced at the top)
         if !has_active_atom_selection {
             sections.push(divider().build());
-            sections.push(section_heading("SELECTED ATOM"));
+            sections.push(
+                hstack([
+                    section_heading("SELECTED ATOM"),
+                    spacer().build(),
+                    make_caliper_toggle_btn(),
+                ])
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
             sections.push(
                 label(
-                    "Click any atom to inspect or edit it. Shift+Click 2–4 atoms for 3D calipers.",
+                    "Click any atom to inspect or edit it. Enable Caliper (C) or Shift+Click 2–4 atoms to measure.",
                 )
                 .caption()
                 .secondary()

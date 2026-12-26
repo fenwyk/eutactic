@@ -1317,6 +1317,8 @@ pub struct WorkbenchUi {
     pub force_model_select: SelectState,
     /// Direct atomic edit element transmutation selector (indexed by `Element::ALL`).
     pub transmute_select: SelectState,
+    /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
+    pub caliper_mode: Signal<bool>,
     /// Toast notification host.
     pub toasts: ToastHost,
 }
@@ -1380,6 +1382,7 @@ impl WorkbenchUi {
             passivant_select: SelectState::new(Some(0)),
             force_model_select: SelectState::new(Some(0)),
             transmute_select: SelectState::new(Some(0)),
+            caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
         }
     }

@@ -199,6 +199,18 @@ pub fn run() {
             }),
         )
         .shortcut(
+            Shortcut::key_only(Key::C),
+            "Toggle 3D Caliper Mode",
+            clone!([ui], move || {
+                if ui.export_open.get_untracked() {
+                    return;
+                }
+                let next = !ui.caliper_mode.get_untracked();
+                ui.caliper_mode.set(next);
+                ui.bump_scene();
+            }),
+        )
+        .shortcut(
             Shortcut::key_only(Key::Z),
             "Undo Last Direct Atomic Edit",
             clone!([state, ui], move || {

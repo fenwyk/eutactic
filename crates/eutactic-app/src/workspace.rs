@@ -238,7 +238,9 @@ pub fn build_3d_viewport(
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
                             let picked = st.renderer.as_ref().and_then(|r| r.pick_atom_at_uv(u, v));
-                            st.select_atom_for_caliper(picked, e.modifiers.shift);
+                            let extend_caliper =
+                                e.modifiers.shift || ui.caliper_mode.get_untracked();
+                            st.select_atom_for_caliper(picked, extend_caliper);
                             let picked_elem_idx = picked.and_then(|idx| {
                                 let el = st.assembly.atoms.get(idx)?.element;
                                 eutactic_core::Element::ALL
