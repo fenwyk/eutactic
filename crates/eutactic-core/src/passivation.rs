@@ -216,7 +216,22 @@ pub fn reconstruct_diamond_100_dimers(
         let Some(ai) = atoms.get(i) else {
             continue;
         };
+        if ai.bonds.len() != 2 {
+            continue;
+        }
         let pi = ai.position();
+        let (Some(bi0), Some(bi1)) = (ai.bonds.first(), ai.bonds.get(1)) else {
+            continue;
+        };
+        let (Some(pi0), Some(pi1)) = (
+            atoms.get(bi0.target()).map(Atom::position),
+            atoms.get(bi1.target()).map(Atom::position),
+        ) else {
+            continue;
+        };
+        let sub_axis_i = (pi1 - pi0).normalize_or(DVec3::ZERO);
+        let outward_i = (pi - (pi0 + pi1) * 0.5).normalize_or(DVec3::Z);
+
         grid.for_each_in_radius(pi, 2.85, |j| {
             if j <= i {
                 return;
@@ -224,15 +239,42 @@ pub fn reconstruct_diamond_100_dimers(
             let Some(aj) = atoms.get(j) else {
                 return;
             };
-            if ai.is_bonded_to(j) {
+            if aj.bonds.len() != 2 || ai.is_bonded_to(j) {
                 return;
             }
-            let delta = aj.position() - pi;
+            // True (100) 2×1 dimers bridge across the open trough into 5-membered rings;
+            // two carbons sharing a subsurface neighbor can NEVER dimerize (3-membered cyclopropane).
+            let shares_neighbor = ai.bonds.iter().any(|b| aj.is_bonded_to(b.target()));
+            if shares_neighbor {
+                return;
+            }
+            let (Some(bj0), Some(bj1)) = (aj.bonds.first(), aj.bonds.get(1)) else {
+                return;
+            };
+            let (Some(pj0), Some(pj1)) = (
+                atoms.get(bj0.target()).map(Atom::position),
+                atoms.get(bj1.target()).map(Atom::position),
+            ) else {
+                return;
+            };
+            let pj = aj.position();
+            let sub_axis_j = (pj1 - pj0).normalize_or(DVec3::ZERO);
+            let outward_j = (pj - (pj0 + pj1) * 0.5).normalize_or(DVec3::Z);
+            if outward_i.dot(outward_j) < 0.85 {
+                return;
+            }
+            let delta = pj - pi;
             let dist = delta.length();
             // Ideal diamond (100) nearest surface C–C spacing is a / sqrt(2) ≈ 2.522 Å.
             if (2.25..=2.75).contains(&dist) {
-                let align = (delta / dist).dot(axis).abs();
-                if align > 0.85 {
+                let dir = delta / dist;
+                // Dangling bonds lie perpendicular to each atom's subsurface-neighbor bridge axis.
+                if dir.dot(sub_axis_i).abs() > 0.25 || dir.dot(sub_axis_j).abs() > 0.25 {
+                    return;
+                }
+                let align = dir.dot(axis).abs();
+                let ortho_in_plane = dir.cross(outward_i).dot(axis).abs();
+                if align > 0.85 || ortho_in_plane > 0.85 {
                     pairs.push((dist, i, j));
                 }
             }
@@ -259,8 +301,8 @@ pub fn reconstruct_diamond_100_dimers(
         if dist < 1e-6 {
             continue;
         }
-        // Pull each dimer atom slightly inward toward the 1.62 Å reconstructed C–C dimer length.
-        let shift = (delta / dist) * ((dist - 1.62).max(0.0) * 0.45);
+        // Pull each dimer atom symmetrically inward to the 1.62 Å reconstructed C–C dimer length.
+        let shift = (delta / dist) * ((dist - 1.62).max(0.0) * 0.50);
         if let Some(ai) = atoms.get_mut(i) {
             let new_p = pi + shift;
             ai.pos = [new_p.x, new_p.y, new_p.z];
@@ -886,5 +928,32 @@ mod tests {
             (oh_len - 0.97).abs() < 0.05,
             "unexpected O-H length {oh_len}"
         );
+    }
+
+    #[test]
+    fn diamond_100_dimer_reconstruction_never_forms_three_membered_rings() {
+        let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+        let vol = VolumeExpr::aabb(DVec3::new(-7.6, -7.6, -4.6), DVec3::new(7.6, 7.6, 3.2));
+        let budget = BuildBudget::default();
+        let mut atoms = materialize_crystal(&frame, &vol, 0, 1, &budget).unwrap();
+        infer_part_bonds(&mut atoms, 0);
+        let formed = reconstruct_diamond_100_dimers(&mut atoms, 0, DVec3::new(1.0, 1.0, 0.0));
+        assert!(formed > 0, "expected true (100) 2x1 dimers to form");
+        for (i, ai) in atoms.iter().enumerate() {
+            for b in &ai.bonds {
+                if b.order() == BondOrder::Reconstructed {
+                    let j = b.target();
+                    let aj = &atoms[j];
+                    let shared = ai
+                        .bonds
+                        .iter()
+                        .any(|bi| bi.target() != j && aj.is_bonded_to(bi.target()));
+                    assert!(
+                        !shared,
+                        "reconstructed dimer {i}-{j} formed an unphysical 3-membered cyclopropane ring"
+                    );
+                }
+            }
+        }
     }
 }

@@ -9,6 +9,7 @@ pub mod forcefield;
 #[cfg(feature = "gpu")]
 pub mod gpu_fire;
 pub mod lammps;
+pub mod mechanosynthesis;
 pub mod mlip_client;
 pub mod reactive;
 pub mod steric_bridge;
@@ -51,6 +52,11 @@ pub use gpu_fire::GpuFireSolver;
 pub use lammps::{
     LammpsDeck, LammpsExportOptions, LammpsPotential, LammpsWriteReport, PhysError, ThermoSample,
     export_lammps_deck, parse_thermo_log, write_lammps_deck, write_lammps_deck_streaming,
+};
+pub use mechanosynthesis::{
+    MechanosynthConfig, MechanosynthPhysError, MechanosynthStepPlan, MechanosynthStrokeReport,
+    execute_mechanosynthetic_stroke, execute_mechanosynthetic_stroke_with_evaluator,
+    prepare_mechanosynthetic_subbox,
 };
 pub use mlip_client::{
     MlipClientConfig, MlipError, MlipEvaluateRequest, MlipEvaluateResponse, MlipEvaluator,

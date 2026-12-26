@@ -30,6 +30,8 @@ pub enum PresetKind {
     StewartArm,
     /// M5b Multiscale Reactive Tool-Tip + Diamond Workpiece Sub-Box (~500 atoms).
     ReactiveSubbox,
+    /// M10 Relaxed diamond `(100) 2×1` dimer-row seed crystal for live mechanosynthetic growth.
+    Diamond100Seed,
     /// M3 Physical `PDK-0` diamondoid sliding-rod + beveled steric lock knob cell (`steric` bridge).
     Pdk0Interlock,
     /// M3 Physical `PDK-1` Merkle rotary lock-and-balance pivot cell (`steric` bridge).
@@ -46,12 +48,13 @@ pub enum PresetKind {
 
 impl PresetKind {
     /// Ordered list of all built-in presets.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::HeteroatomicBearing,
         Self::SleeveBearing,
         Self::TelescopingStrut,
         Self::StewartArm,
         Self::ReactiveSubbox,
+        Self::Diamond100Seed,
         Self::Pdk0Interlock,
         Self::Pdk1Rotary,
         Self::FlexureHinge,
@@ -69,6 +72,7 @@ impl PresetKind {
             Self::TelescopingStrut => "Telescoping Nanotube Strut",
             Self::StewartArm => "6-DOF Mechanical Arm (Hexapod)",
             Self::ReactiveSubbox => "Reactive Tool-Tip Sub-Box",
+            Self::Diamond100Seed => "Diamond (100) 2×1 Seed",
             Self::Pdk0Interlock => "PDK-0 Steric Interlock",
             Self::Pdk1Rotary => "PDK-1 Rotary Linkage",
             Self::FlexureHinge => "Diamondoid Flexure Hinge",
@@ -87,6 +91,7 @@ impl PresetKind {
             Self::TelescopingStrut => "telescoping-strut",
             Self::StewartArm => "stewart-arm",
             Self::ReactiveSubbox => "reactive-subbox",
+            Self::Diamond100Seed => "diamond-100-seed",
             Self::Pdk0Interlock => "pdk0-interlock",
             Self::Pdk1Rotary => "pdk1-rotary",
             Self::FlexureHinge => "flexure-hinge",
@@ -105,6 +110,7 @@ impl PresetKind {
             "telescoping-strut" => Some(Self::TelescopingStrut),
             "stewart-arm" => Some(Self::StewartArm),
             "reactive-subbox" => Some(Self::ReactiveSubbox),
+            "diamond-100-seed" => Some(Self::Diamond100Seed),
             "pdk0-interlock" => Some(Self::Pdk0Interlock),
             "pdk1-rotary" => Some(Self::Pdk1Rotary),
             "flexure-hinge" => Some(Self::FlexureHinge),
@@ -203,6 +209,27 @@ impl Default for ConcaveChannelParams {
     }
 }
 
+/// Parametric controls for the M10 Diamond `(100) 2×1` mechanosynthesis seed crystal.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Diamond100SeedParams {
+    /// Lateral width in X and Y (`Å`, default `15.2 Å`).
+    pub width_angstrom: f64,
+    /// Slab thickness along Z (`Å`, default `7.8 Å`).
+    pub thickness_angstrom: f64,
+    /// Surface passivation species (default `Hydrogen`).
+    pub passivant: Passivant,
+}
+
+impl Default for Diamond100SeedParams {
+    fn default() -> Self {
+        Self {
+            width_angstrom: 15.2,
+            thickness_angstrom: 7.8,
+            passivant: Passivant::Hydrogen,
+        }
+    }
+}
+
 /// Tagged parameter bundle for any built-in preset.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PresetParams {
@@ -216,6 +243,8 @@ pub enum PresetParams {
     StewartArm(StewartPlatformParams),
     /// M5b Multiscale Reactive Tool-Tip + Workpiece Sub-Box.
     ReactiveSubbox(ReactiveSubboxParams),
+    /// M10 Relaxed Diamond `(100) 2×1` mechanosynthesis seed crystal.
+    Diamond100Seed(Diamond100SeedParams),
     /// Physical `PDK-0` diamondoid sliding-rod steric interlock cell.
     Pdk0Interlock(Pdk0InterlockParams),
     /// Physical `PDK-1` Merkle rotary lock-and-balance cell.
@@ -244,6 +273,7 @@ impl PresetParams {
             }
             PresetKind::StewartArm => Self::StewartArm(StewartPlatformParams::default()),
             PresetKind::ReactiveSubbox => Self::ReactiveSubbox(ReactiveSubboxParams::default()),
+            PresetKind::Diamond100Seed => Self::Diamond100Seed(Diamond100SeedParams::default()),
             PresetKind::Pdk0Interlock => Self::Pdk0Interlock(Pdk0InterlockParams::default()),
             PresetKind::Pdk1Rotary => Self::Pdk1Rotary(Pdk1RotaryParams::default()),
             PresetKind::FlexureHinge => Self::FlexureHinge(FlexureHingeParams::default()),
@@ -262,6 +292,7 @@ impl PresetParams {
             Self::TelescopingStrut(_) => PresetKind::TelescopingStrut,
             Self::StewartArm(_) => PresetKind::StewartArm,
             Self::ReactiveSubbox(_) => PresetKind::ReactiveSubbox,
+            Self::Diamond100Seed(_) => PresetKind::Diamond100Seed,
             Self::Pdk0Interlock(_) => PresetKind::Pdk0Interlock,
             Self::Pdk1Rotary(_) => PresetKind::Pdk1Rotary,
             Self::FlexureHinge(_) => PresetKind::FlexureHinge,
@@ -295,6 +326,7 @@ pub fn build_preset(
         PresetParams::TelescopingStrut(p) => build_telescoping_strut(p, budget),
         PresetParams::StewartArm(p) => build_stewart_platform(p, budget),
         PresetParams::ReactiveSubbox(p) => build_reactive_subbox(p, budget),
+        PresetParams::Diamond100Seed(p) => build_diamond_100_seed(p, budget),
         PresetParams::Pdk0Interlock(p) => build_pdk0_interlock(p, budget),
         PresetParams::Pdk1Rotary(p) => build_pdk1_rotary(p, budget),
         PresetParams::FlexureHinge(p) => build_flexure_hinge(p, budget),
@@ -574,6 +606,84 @@ fn build_concave_channel(
         frozen: false,
     });
     asm.atoms = atoms;
+
+    let drc = run_drc(&asm, &DrcConfig::default());
+    Ok(BuildOutput {
+        assembly: asm,
+        drc,
+        passivation: stats,
+    })
+}
+
+fn build_diamond_100_seed(
+    p: Diamond100SeedParams,
+    budget: &BuildBudget,
+) -> Result<BuildOutput, MaterializeError> {
+    let mut asm = Assembly::new("Diamond (100) 2×1 Seed");
+    let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+    let half_xy = (p.width_angstrom.clamp(10.0, 36.0)) * 0.5;
+    let thickness = p.thickness_angstrom.clamp(5.0, 18.0);
+    let z_max = 3.2;
+    let z_min = z_max - thickness;
+    let vol = VolumeExpr::aabb(
+        DVec3::new(-half_xy, -half_xy, z_min),
+        DVec3::new(half_xy, half_xy, z_max),
+    );
+
+    let mut atoms = materialize_crystal(&frame, &vol, 0, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(atoms.len()).unwrap_or(0));
+    prune_undercoordinated_stubs(&mut atoms, 0, 2);
+    infer_part_bonds(&mut atoms, 0);
+
+    let opts = PassivationOptions {
+        reconstruct_100_dimers: true,
+        dimer_axis: DVec3::new(1.0, 1.0, 0.0).normalize(),
+        concave_policy: ConcavePolicy::FillWith(Element::C),
+        default_passivant: p.passivant,
+        ..PassivationOptions::default()
+    };
+    let stats = passivate_part(&mut atoms, 0, &opts, &mut asm.next_stable_id, budget)?;
+
+    let min_z = atoms.iter().map(|a| a.pos[2]).fold(f64::INFINITY, f64::min);
+    for a in &mut atoms {
+        if a.pos[2] <= min_z + 2.6 {
+            a.flags = a.flags.with(AtomFlags::FROZEN);
+        }
+    }
+
+    asm.parts.push(PartMeta {
+        id: 0,
+        name: "Diamond (100) 2×1 Seed".to_string(),
+        material_summary: format!(
+            "Cubic diamond (100) 2×1 dimer-row seed ({}, {} dimers)",
+            p.passivant.display_name(),
+            stats.dimers_formed
+        ),
+        visible: true,
+        frozen: false,
+    });
+    asm.atoms = atoms;
+
+    // Pre-relax small/interactive seeds to equilibrium so surface dimers and C–H bonds sit at
+    // true physical geometry ready for live mechanosynthetic strokes.
+    if asm.atoms.len() <= 2_500 {
+        let topo = eutactic_phys::ForceFieldTopology::from_assembly(&asm, &[]);
+        let posed = asm.posed_positions();
+        let relaxed = eutactic_phys::relax_fire_cpu(
+            &topo,
+            &posed,
+            &eutactic_phys::FireConfig {
+                max_steps: 200,
+                force_tol_ev_a: 0.02,
+                ..eutactic_phys::FireConfig::default()
+            },
+        );
+        for (a, pos) in asm.atoms.iter_mut().zip(relaxed.positions.iter()) {
+            a.pos = [pos.x, pos.y, pos.z];
+        }
+    }
 
     let drc = run_drc(&asm, &DrcConfig::default());
     Ok(BuildOutput {

@@ -186,3 +186,13 @@ pub const KEYBOARD: IconSource = IconSource::Svg(
 pub const AXIS: IconSource = IconSource::Svg(
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="m9 6 3-3 3 3"/><path d="m9 18 3 3 3-3"/><ellipse cx="12" cy="12" rx="7" ry="3"/></svg>"##,
 );
+
+/// Mechanosynthetic tooltip placement (Build / Place) icon.
+pub const ATOM_PLACE: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6l-1.5 6.5L12 13l-1.5-3.5L9 3z"/><circle cx="12" cy="16.5" r="2"/><path d="M4 21h16"/><path d="M7 18.5 10 17M17 18.5 14 17"/></svg>"##,
+);
+
+/// Tooltip feedstock recharge icon.
+pub const RECHARGE: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>"##,
+);

@@ -10,16 +10,18 @@ use eutactic_cad::{
     generate_stewart_pick_and_place_trajectory,
 };
 use eutactic_core::{
-    BuildBudget, DfmBuildMode, DfmConfig, DrcConfig, ImportOptions, PassivationStats, SubboxConfig,
-    SubboxShape, TooltipKind, carve_reactive_subbox, import_structure_str, run_atomic_dfm, run_drc,
-    suggested_subbox_center,
+    BuildBudget, DfmBuildMode, DfmConfig, DrcConfig, ImportOptions, MechanosyntheticOp,
+    PassivationStats, SubboxConfig, SubboxShape, TooltipKind, TooltipRack, carve_reactive_subbox,
+    find_diamond_100_epitaxial_pairs, import_structure_str, resolve_dimer_partner, run_atomic_dfm,
+    run_drc, suggested_subbox_center,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsExportOptions,
-    LammpsPotential, LangevinConfig, MlipClientConfig, MlipHttpClient, ReactiveDriveProtocol,
-    StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
-    calibrate_steric_cell_with_delta, compute_mate_pmf, compute_mate_pmf_with_delta,
-    compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta, export_extxyz,
+    LammpsPotential, LangevinConfig, MechanosynthConfig, MlipClientConfig, MlipHttpClient,
+    ReactiveBackendKind, ReactiveDriveProtocol, StericCalibrationConfig, StiffnessProbeConfig,
+    TwoScaleDeltaPotential, calibrate_steric_cell, calibrate_steric_cell_with_delta,
+    compute_mate_pmf, compute_mate_pmf_with_delta, compute_part_stiffness_6x6,
+    compute_part_stiffness_6x6_with_delta, execute_mechanosynthetic_stroke, export_extxyz,
     export_reactive_subbox_lammps_deck, parse_trajectory_bytes_auto, relax_fire_cpu,
     relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
     run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
@@ -54,6 +56,7 @@ fn main() -> ExitCode {
         "inspect-trajectory" => run_inspect_trajectory(&args[1..]),
         "stewart-report" => run_stewart_report(&args[1..]),
         "reactive-subbox" => run_reactive_subbox_cli(&args[1..]),
+        "mechanosynth" => run_mechanosynth_cli(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
         "export-gromacs" => run_export_gromacs(&args[1..]),
         "export-psf" => run_export_psf(&args[1..]),
@@ -109,6 +112,9 @@ fn print_usage() {
     println!("  stewart-report     [--full-20nm] [--json]");
     println!(
         "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--radius <Å>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--potential-dir <dir>] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
+    );
+    println!(
+        "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend lammps|mlip] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
     );
     println!(
         "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
@@ -1612,5 +1618,452 @@ fn print_reactive_run_report(
                 e1 - e0
             );
         }
+    }
+}
+
+fn run_mechanosynth_cli(args: &[String]) -> ExitCode {
+    let mut built = if flag_value(args, "--recipe").is_some()
+        || flag_value(args, "--input").is_some()
+        || flag_value(args, "--preset").is_some()
+    {
+        match build_from_cli_source(args) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match build_preset(
+            &PresetParams::default_for(PresetKind::Diamond100Seed),
+            &BuildBudget::default(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    let backend = match flag_value(args, "--backend").unwrap_or("lammps") {
+        "lammps" => ReactiveBackendKind::LammpsAirebo,
+        "mlip" => ReactiveBackendKind::MlipHttp,
+        other => {
+            eprintln!("Unknown backend '{other}'. Use lammps or mlip.");
+            return ExitCode::from(2);
+        }
+    };
+    let stiffness_scale = match parse_f64_flag(args, "--stiffness-scale", 1.0) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mlip_url = flag_value(args, "--mlip-url")
+        .unwrap_or("http://127.0.0.1:8765/evaluate")
+        .to_string();
+    let potential_dir = flag_value(args, "--potential-dir").map(str::to_string);
+    let work_dir = flag_value(args, "--work-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("eutactic_mechanosynth_cli"));
+    let out_xyz = flag_value(args, "--out").map(PathBuf::from);
+    let as_json = has_flag(args, "--json");
+
+    let cfg = MechanosynthConfig {
+        stiffness_scale,
+        backend,
+        mlip_endpoint_url: mlip_url,
+        potential_dir,
+        ..MechanosynthConfig::default()
+    };
+
+    if let Some(seq) = flag_value(args, "--sequence") {
+        if seq != "grow-dimer" {
+            eprintln!("Unknown sequence '{seq}'. Supported sequences: grow-dimer.");
+            return ExitCode::from(2);
+        }
+        return run_mechanosynth_grow_dimer_sequence(
+            &mut built.assembly,
+            &cfg,
+            &work_dir,
+            out_xyz.as_deref(),
+            as_json,
+        );
+    }
+
+    let op_slug = flag_value(args, "--op").unwrap_or("abstract-h");
+    let site_opt = match parse_optional_usize_flag(args, "--site") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let site_b_opt = match parse_optional_usize_flag(args, "--site-b") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let op = match op_slug {
+        "abstract-h" => {
+            let target = site_opt.or_else(|| {
+                find_diamond_100_epitaxial_pairs(&built.assembly)
+                    .into_iter()
+                    .find_map(|p| p.hydrogen_a.or(p.hydrogen_b))
+            });
+            let Some(target_atom) = target else {
+                eprintln!("No passivated surface hydrogen found; specify --site <atom_idx>.");
+                return ExitCode::from(1);
+            };
+            MechanosyntheticOp::AbstractHydrogen { target_atom }
+        }
+        "deposit-c2" => {
+            let Some(site_a) = site_opt.or_else(|| {
+                built.assembly.atoms.iter().position(|a| {
+                    a.element == eutactic_core::Element::C
+                        && a.flags.contains(eutactic_core::AtomFlags::ACTIVE_SITE)
+                })
+            }) else {
+                eprintln!("No exposed surface radical carbon found; specify --site <idx>.");
+                return ExitCode::from(1);
+            };
+            let Some(site_b) =
+                site_b_opt.or_else(|| resolve_dimer_partner(&built.assembly, site_a))
+            else {
+                eprintln!(
+                    "Could not resolve a bare partner radical for site #{site_a}; specify --site-b <idx>."
+                );
+                return ExitCode::from(1);
+            };
+            MechanosyntheticOp::DepositDimer { site_a, site_b }
+        }
+        "donate-h" => {
+            let Some(target_atom) = site_opt.or_else(|| {
+                built.assembly.atoms.iter().position(|a| {
+                    a.element == eutactic_core::Element::C
+                        && (a.flags.contains(eutactic_core::AtomFlags::ACTIVE_SITE)
+                            || a.bond_count() < a.target_valence())
+                })
+            }) else {
+                eprintln!("No open surface radical carbon found; specify --site <atom_idx>.");
+                return ExitCode::from(1);
+            };
+            MechanosyntheticOp::DonateHydrogen { target_atom }
+        }
+        other => {
+            eprintln!("Unknown operation '{other}'. Use abstract-h, deposit-c2, or donate-h.");
+            return ExitCode::from(2);
+        }
+    };
+
+    let report = match execute_mechanosynthetic_stroke(&built.assembly, op, &cfg, &work_dir) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Mechanosynthesis stroke failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut rack = TooltipRack::new_loaded();
+    let commit = if report.outcome.verdict.is_success() {
+        match report.commit_to_assembly(&mut built.assembly, &mut rack) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                eprintln!("Commit failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref path) = out_xyz
+        && let Err(err) = std::fs::write(path, export_extxyz(&built.assembly, None))
+    {
+        eprintln!("Failed to write '{}': {err}", path.display());
+        return ExitCode::from(1);
+    }
+
+    if as_json {
+        let payload = serde_json::json!({
+            "operation": report.op.display_name(),
+            "verdict": report.outcome.verdict.display_name(),
+            "succeeded": report.outcome.verdict.is_success(),
+            "explanation": report.outcome.explanation,
+            "thermal_sigma_xyz_pm": report.plan.thermal_sigma_xyz_pm,
+            "peak_tip_force_nn": report.reactive.peak_tip_force_nn,
+            "bonds_formed": report.reactive.bonds_formed_final.len(),
+            "bonds_broken": report.reactive.bonds_broken_final.len(),
+            "atoms_after": built.assembly.atoms.len(),
+            "post_commit_drc_errors": commit.as_ref().map(|c| c.post_commit_drc.error_count),
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!("Operation:    {}", report.op.display_name());
+        println!(
+            "Verdict:      {} — {}",
+            report.outcome.verdict.display_name(),
+            report.outcome.explanation
+        );
+        println!(
+            "Arm Jitter:   {:.1} / {:.1} / {:.1} pm (scale {:.4}×) · Peak Tip Force {:.2} nN",
+            report.plan.thermal_sigma_xyz_pm[0],
+            report.plan.thermal_sigma_xyz_pm[1],
+            report.plan.thermal_sigma_xyz_pm[2],
+            cfg.stiffness_scale,
+            report.reactive.peak_tip_force_nn
+        );
+        if let Some(ref c) = commit {
+            println!("Commit:       {}", c.description);
+        }
+    }
+
+    if report.outcome.verdict.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn parse_optional_usize_flag(args: &[String], name: &str) -> Result<Option<usize>, String> {
+    let Some(idx) = args.iter().position(|a| a == name) else {
+        return Ok(None);
+    };
+    let Some(raw) = args.get(idx + 1) else {
+        return Err(format!("Missing integer value after {name}."));
+    };
+    raw.parse::<usize>()
+        .map(Some)
+        .map_err(|_| format!("Invalid integer '{raw}' for {name}."))
+}
+
+fn run_mechanosynth_grow_dimer_sequence(
+    assembly: &mut eutactic_core::Assembly,
+    cfg: &MechanosynthConfig,
+    work_dir: &std::path::Path,
+    out_xyz: Option<&std::path::Path>,
+    as_json: bool,
+) -> ExitCode {
+    let pairs = find_diamond_100_epitaxial_pairs(assembly);
+    let Some(target_pair) = pairs
+        .into_iter()
+        .find(|p| p.hydrogen_a.is_some() && p.hydrogen_b.is_some())
+    else {
+        eprintln!(
+            "No fully H-passivated diamond (100) 2×1 epitaxial dimer-row pair found on '{}'.",
+            assembly.name
+        );
+        return ExitCode::from(1);
+    };
+
+    let c_a_sid = assembly.atoms[target_pair.carbon_a].stable_id;
+    let c_b_sid = assembly.atoms[target_pair.carbon_b].stable_id;
+    let mut rack = TooltipRack::new_loaded();
+    let mut step_logs: Vec<serde_json::Value> = Vec::new();
+    let mut all_ok = true;
+
+    let run_and_commit = |asm: &mut eutactic_core::Assembly,
+                          rack: &mut TooltipRack,
+                          step_name: &str,
+                          op: MechanosyntheticOp,
+                          step_logs: &mut Vec<serde_json::Value>|
+     -> Result<bool, String> {
+        let rep = execute_mechanosynthetic_stroke(asm, op, cfg, &work_dir.join(step_name))
+            .map_err(|e| format!("{step_name}: {e}"))?;
+        let ok = rep.outcome.verdict.is_success();
+        let commit_desc = if ok {
+            let c = rep
+                .commit_to_assembly(asm, rack)
+                .map_err(|e| format!("{step_name} commit: {e}"))?;
+            rack.recharge(op.tooltip_kind());
+            Some(c.description)
+        } else {
+            None
+        };
+        if !as_json {
+            println!(
+                "  [{:<14}] {:<20} -> {} ({:.2} nN){}",
+                step_name,
+                op.display_name(),
+                rep.outcome.verdict.display_name(),
+                rep.reactive.peak_tip_force_nn,
+                commit_desc
+                    .as_deref()
+                    .map(|d| format!(" · {d}"))
+                    .unwrap_or_default()
+            );
+        }
+        step_logs.push(serde_json::json!({
+            "step": step_name,
+            "operation": op.display_name(),
+            "verdict": rep.outcome.verdict.display_name(),
+            "succeeded": ok,
+            "explanation": rep.outcome.explanation,
+            "peak_tip_force_nn": rep.reactive.peak_tip_force_nn,
+            "commit": commit_desc,
+        }));
+        Ok(ok)
+    };
+
+    let initial_atoms = assembly.atoms.len();
+    if !as_json {
+        println!(
+            "Mechanosynthesis sequence 'grow-dimer' on '{}' ({initial_atoms} atoms, arm stiffness {:.4}×):",
+            assembly.name, cfg.stiffness_scale
+        );
+    }
+
+    // 1. Abstract H from site A
+    if let Some(h_a) = target_pair.hydrogen_a {
+        match run_and_commit(
+            assembly,
+            &mut rack,
+            "step1_h_abs_a",
+            MechanosyntheticOp::AbstractHydrogen { target_atom: h_a },
+            &mut step_logs,
+        ) {
+            Ok(true) => {}
+            Ok(false) => all_ok = false,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    // 2. Abstract H from site B
+    if all_ok {
+        let Some(c_b_idx) = assembly.atoms.iter().position(|a| a.stable_id == c_b_sid) else {
+            eprintln!("Lost site B reference after step 1.");
+            return ExitCode::from(1);
+        };
+        match run_and_commit(
+            assembly,
+            &mut rack,
+            "step2_h_abs_b",
+            MechanosyntheticOp::AbstractHydrogen {
+                target_atom: c_b_idx,
+            },
+            &mut step_logs,
+        ) {
+            Ok(true) => {}
+            Ok(false) => all_ok = false,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    // 3. Deposit C2 dimer across (A, B)
+    let mut deposited_sids: Vec<u32> = Vec::new();
+    if all_ok {
+        let Some(c_a_idx) = assembly.atoms.iter().position(|a| a.stable_id == c_a_sid) else {
+            eprintln!("Lost site A reference after step 2.");
+            return ExitCode::from(1);
+        };
+        let Some(c_b_idx) = assembly.atoms.iter().position(|a| a.stable_id == c_b_sid) else {
+            eprintln!("Lost site B reference after step 2.");
+            return ExitCode::from(1);
+        };
+        let pre_len = assembly.atoms.len();
+        match run_and_commit(
+            assembly,
+            &mut rack,
+            "step3_c2_deposit",
+            MechanosyntheticOp::DepositDimer {
+                site_a: c_a_idx,
+                site_b: c_b_idx,
+            },
+            &mut step_logs,
+        ) {
+            Ok(true) => {
+                for a in assembly.atoms.iter().skip(pre_len) {
+                    deposited_sids.push(a.stable_id);
+                }
+            }
+            Ok(false) => all_ok = false,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    // 4 & 5. Passivate both newly deposited dimer carbons with H-Donation
+    if all_ok {
+        for (k, sid) in deposited_sids.iter().copied().enumerate() {
+            let Some(t_idx) = assembly.atoms.iter().position(|a| a.stable_id == sid) else {
+                eprintln!("Lost deposited dimer carbon reference.");
+                return ExitCode::from(1);
+            };
+            match run_and_commit(
+                assembly,
+                &mut rack,
+                &format!("step4_h_donate_{k}"),
+                MechanosyntheticOp::DonateHydrogen { target_atom: t_idx },
+                &mut step_logs,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    all_ok = false;
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    let final_drc = run_drc(assembly, &DrcConfig::default());
+    if let Some(path) = out_xyz
+        && let Err(err) = std::fs::write(path, export_extxyz(assembly, None))
+    {
+        eprintln!("Failed to write '{}': {err}", path.display());
+        return ExitCode::from(1);
+    }
+
+    if as_json {
+        let payload = serde_json::json!({
+            "sequence": "grow-dimer",
+            "succeeded": all_ok && final_drc.error_count == 0,
+            "initial_atoms": initial_atoms,
+            "final_atoms": assembly.atoms.len(),
+            "strokes_committed": rack.strokes_committed,
+            "recharges_completed": rack.recharges_completed,
+            "final_drc_errors": final_drc.error_count,
+            "steps": step_logs,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "Result:       {} ({} -> {} atoms, {} strokes, {} DRC error(s))",
+            if all_ok && final_drc.error_count == 0 {
+                "CLEAN EPITAXIAL GROWTH"
+            } else {
+                "STOPPED / FAILED"
+            },
+            initial_atoms,
+            assembly.atoms.len(),
+            rack.strokes_committed,
+            final_drc.error_count
+        );
+    }
+
+    if all_ok && final_drc.error_count == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }

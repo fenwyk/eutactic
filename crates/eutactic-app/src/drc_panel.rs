@@ -15,13 +15,14 @@ use lumina_ui::widgets::{
 
 use crate::dfm_panel::build_dfm_tab_body;
 use crate::icons;
+use crate::mechanosynth_panel::build_mechanosynth_tab_body;
 use crate::pmf_panel::build_pmf_tab_body;
 use crate::reactive_panel::build_reactive_tab_body;
 use crate::recipe_editor::build_recipe_editor_tab_body;
 use crate::state::{WorkbenchState, WorkbenchUi};
 use crate::traj_panel::build_trajectory_tab_body;
 
-/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `PMF` | `Trajectory` | `Atomic DFM` | `Reactive` | `Recipe Editor`).
+/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `PMF` | `Trajectory` | `Atomic DFM` | `Reactive` | `Recipe Editor` | `Build / Place`).
 pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -98,6 +99,17 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .build()
             .key("drawer-tab-recipe-editor");
 
+        let build_place_tab = button("Build / Place")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::ATOM_PLACE)
+            .active(active_tab == 6)
+            .on_click(clone!([ui], move || {
+                ui.drawer_tab.set(6);
+                ui.bump_scene();
+            }))
+            .build()
+            .key("drawer-tab-build-place");
+
         let err_badge = badge(format!("{errors} Errors"))
             .variant(if errors > 0 {
                 BadgeVariant::Error
@@ -130,6 +142,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             dfm_tab.no_shrink(),
             reactive_tab.no_shrink(),
             recipe_tab.no_shrink(),
+            build_place_tab.no_shrink(),
         ];
         if active_tab == 0 {
             tab_items.push(err_badge);
@@ -181,6 +194,8 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 .min_height(0.0)
                 .overflow(Overflow::Hidden)
         })
+    } else if active_tab == 6 {
+        build_mechanosynth_tab_body(state, ui)
     } else {
         let rows: Vec<View> = if findings.is_empty() {
             vec![

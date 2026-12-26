@@ -346,6 +346,14 @@ pub fn build_app_menu_bar(
                     }
                 }))
                 .into(),
+            menu_separator(),
+            menu_item("Build / Place (Mechanosynthesis)")
+                .action(clone!([ui], move || {
+                    ui.drawer_tab.set(6);
+                    ui.drawer_open.set(true);
+                    ui.bump_scene();
+                }))
+                .into(),
         ],
     );
 

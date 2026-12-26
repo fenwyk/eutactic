@@ -35,6 +35,7 @@ const PRESET_LABELS: &[&str] = &[
     PresetKind::TelescopingStrut.display_name(),
     PresetKind::StewartArm.display_name(),
     PresetKind::ReactiveSubbox.display_name(),
+    PresetKind::Diamond100Seed.display_name(),
     PresetKind::Pdk0Interlock.display_name(),
     PresetKind::Pdk1Rotary.display_name(),
     PresetKind::FlexureHinge.display_name(),
@@ -1432,5 +1433,62 @@ mod headless_tests {
             ),
             "expected broken TOML to report RecipeCompileStatus::Error"
         );
+    }
+
+    #[test]
+    fn build_place_mechanosynthesis_tab_lays_out_cleanly() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let built = eutactic_cad::build_preset(
+            &eutactic_cad::PresetParams::default_for(PresetKind::Diamond100Seed),
+            &eutactic_core::BuildBudget::default(),
+        )
+        .expect("diamond 100 seed build");
+        {
+            let mut st = state.borrow_mut();
+            st.params = eutactic_cad::PresetParams::default_for(PresetKind::Diamond100Seed);
+            st.assembly = built.assembly;
+            st.drc = built.drc;
+            let _ = st.auto_pick_next_mechanosynth_site();
+        }
+
+        let ui = WorkbenchUi::new();
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(6);
+
+        for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("mechanosynth view tree");
+            tree.compute_layout(w, h).expect("mechanosynth layout");
+
+            let tab_btn = tree
+                .find_view_by_key("drawer-tab-build-place")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("drawer-tab-build-place must have layout");
+            assert!(
+                tab_btn.width >= 32.0 && tab_btn.height >= 24.0,
+                "Build / Place tab collapsed at {w}x{h}: {tab_btn:?}"
+            );
+
+            let controls = tree
+                .find_view_by_key("mechanosynth-controls-bar")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("mechanosynth controls bar must have layout");
+            assert!(
+                controls.width >= 500.0 && controls.height >= 28.0,
+                "mechanosynth controls bar collapsed at {w}x{h}: {controls:?}"
+            );
+            let summary = tree
+                .find_view_by_key("mechanosynth-summary-row")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("mechanosynth summary row must have layout");
+            assert!(
+                summary.width >= 500.0 && summary.height >= 64.0,
+                "mechanosynth summary row collapsed at {w}x{h}: {summary:?}"
+            );
+        }
     }
 }

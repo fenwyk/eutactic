@@ -11,16 +11,19 @@ use eutactic_cad::{
     RecipeFormat, build_preset,
 };
 use eutactic_core::{
-    Assembly, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget, CarvedSubbox,
-    DEFAULT_DYNAMIC_BOND_SCALE, DfmConfig, DfmReport, DrcConfig, DrcReport, DynamicBond, Element,
-    ImportOptions, ImportSummary, PassivationStats, apply_atomic_edit, diff_dynamic_bonds,
-    import_structure_str, infer_dynamic_bonds, run_drc,
+    Assembly, AtomFlags, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget, CarvedSubbox,
+    DEFAULT_DYNAMIC_BOND_SCALE, DfmBuildMode, DfmConfig, DfmReport, DrcConfig, DrcReport,
+    DynamicBond, Element, ImportOptions, ImportSummary, MechanosyntheticOp, PassivationStats,
+    SiteApproachCone, TooltipKind, TooltipRack, apply_atomic_edit, diff_dynamic_bonds,
+    evaluate_site_approach, find_diamond_100_epitaxial_pairs, import_structure_str,
+    infer_dynamic_bonds, resolve_dimer_partner, resolve_mechanosynthetic_target, run_drc,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, EnergyBreakdown, FireConfig, ForceFieldTopology, GpuFireSolver,
-    LammpsExportOptions, LammpsPotential, LangevinConfig, PartStiffnessReport, PmfCurve,
-    ReactiveBackendKind, ReactiveRunReport, StiffnessProbeConfig, Trajectory,
-    TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
+    LammpsExportOptions, LammpsPotential, LangevinConfig, MechanosynthConfig,
+    MechanosynthStrokeReport, PartStiffnessReport, PmfCurve, ReactiveBackendKind,
+    ReactiveRunReport, StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential, evaluate_forces,
+    evaluate_forces_with_two_scale_delta,
 };
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{
@@ -188,6 +191,20 @@ pub struct WorkbenchState {
     pub subbox_calibration: Option<BoundarySpringCalibration>,
     /// Latest completed M5b reactive coupling run telemetry (LAMMPS AIREBO or MLIP HTTP).
     pub reactive_report: Option<ReactiveRunReport>,
+    /// M10 stateful tooltip rack (`Loaded` / `Spent` / `Recharge` lifecycle).
+    pub tooltip_rack: TooltipRack,
+    /// Active M10 Build / Place operation index (`0` = H-Abstraction, `1` = C2 Deposit, `2` = H-Donation).
+    pub mechanosynth_op_idx: usize,
+    /// Active M10 arm stiffness scale index (`0` = 12 nm 1.0×, `1` = 20 nm 0.35×, `2` = Degraded 0.002×).
+    pub mechanosynth_stiffness_idx: usize,
+    /// Active M10 reactive backend (`LammpsAirebo` or `MlipHttp`).
+    pub mechanosynth_backend: ReactiveBackendKind,
+    /// Saved full parent assembly while previewing an M10 reactive sub-box stroke trajectory.
+    pub mechanosynth_preview_parent: Option<Assembly>,
+    /// Latest completed M10 live mechanosynthetic stroke report awaiting Commit or Discard.
+    pub mechanosynth_report: Option<MechanosynthStrokeReport>,
+    /// Chronological log of committed M10 mechanosynthetic strokes.
+    pub mechanosynth_history: Vec<String>,
     /// Selected M5b reactive scenario (`None` = carve from active assembly).
     pub reactive_scenario: Option<ReactiveScenario>,
     /// Selected M4 arm stiffness scale for M5b boundary spring calibration.
@@ -377,6 +394,13 @@ impl WorkbenchState {
             active_subbox: None,
             subbox_calibration: None,
             reactive_report: None,
+            tooltip_rack: TooltipRack::new_loaded(),
+            mechanosynth_op_idx: 0,
+            mechanosynth_stiffness_idx: 0,
+            mechanosynth_backend: ReactiveBackendKind::LammpsAirebo,
+            mechanosynth_preview_parent: None,
+            mechanosynth_report: None,
+            mechanosynth_history: Vec::new(),
             reactive_scenario: Some(ReactiveScenario::C2Deposition),
             reactive_arm_scale: ReactiveArmScale::Interactive12nm,
             reactive_backend: ReactiveBackendKind::LammpsAirebo,
@@ -1138,6 +1162,295 @@ impl WorkbenchState {
             .submit_dfm(self.assembly.clone(), self.dfm_config);
     }
 
+    /// Returns the active M10 arm stiffness multiplier (`1.0`, `0.35`, or `0.002`).
+    #[must_use]
+    pub const fn mechanosynth_stiffness_scale(&self) -> f64 {
+        match self.mechanosynth_stiffness_idx {
+            1 => 0.35,
+            2 => 0.002,
+            _ => 1.0,
+        }
+    }
+
+    /// Returns the active M10 [`TooltipKind`] matching `mechanosynth_op_idx`.
+    #[must_use]
+    pub const fn mechanosynth_active_tooltip(&self) -> TooltipKind {
+        match self.mechanosynth_op_idx {
+            1 => TooltipKind::Dcb6Ge,
+            2 => TooltipKind::HDonation,
+            _ => TooltipKind::HAbstraction,
+        }
+    }
+
+    /// Returns a reference to the true parent workpiece (excluding any active sub-box preview).
+    #[must_use]
+    pub fn mechanosynth_parent_assembly(&self) -> &Assembly {
+        self.mechanosynth_preview_parent
+            .as_ref()
+            .unwrap_or(&self.assembly)
+    }
+
+    /// Builds a [`MechanosynthConfig`] reflecting current UI backend, stiffness scale, and MLIP URL.
+    #[must_use]
+    pub fn mechanosynth_config(&self) -> MechanosynthConfig {
+        MechanosynthConfig {
+            stiffness_scale: self.mechanosynth_stiffness_scale(),
+            backend: self.mechanosynth_backend,
+            mlip_endpoint_url: self.mlip_endpoint_url.clone(),
+            ..MechanosynthConfig::default()
+        }
+    }
+
+    /// Resolves the currently selected atom + Build/Place operation into a validated [`MechanosyntheticOp`].
+    pub fn resolve_selected_mechanosynth_op(&self) -> Result<MechanosyntheticOp, String> {
+        let parent = self.mechanosynth_parent_assembly();
+        let target = self
+            .view
+            .selected_atom
+            .filter(|&idx| idx < parent.atoms.len())
+            .ok_or_else(|| {
+                "Click a surface atom in the 3D viewport or click Auto-Pick Site.".to_string()
+            })?;
+        let candidate = match self.mechanosynth_op_idx {
+            1 => {
+                let partner = if self.caliper_atoms.len() >= 2
+                    && self.caliper_atoms[0] < parent.atoms.len()
+                    && self.caliper_atoms[1] < parent.atoms.len()
+                    && self.caliper_atoms[0] != self.caliper_atoms[1]
+                {
+                    let a = self.caliper_atoms[0];
+                    let b = self.caliper_atoms[1];
+                    return resolve_mechanosynthetic_target(
+                        parent,
+                        MechanosyntheticOp::DepositDimer {
+                            site_a: a,
+                            site_b: b,
+                        },
+                    )
+                    .map(|r| r.canonical_op)
+                    .map_err(|e| e.to_string());
+                } else {
+                    resolve_dimer_partner(parent, target).ok_or_else(|| {
+                        "Select two bare surface radical carbons (or abstract two adjacent hydrogens first)."
+                            .to_string()
+                    })?
+                };
+                MechanosyntheticOp::DepositDimer {
+                    site_a: target,
+                    site_b: partner,
+                }
+            }
+            2 => MechanosyntheticOp::DonateHydrogen {
+                target_atom: target,
+            },
+            _ => MechanosyntheticOp::AbstractHydrogen {
+                target_atom: target,
+            },
+        };
+        resolve_mechanosynthetic_target(parent, candidate)
+            .map(|r| r.canonical_op)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Evaluates the live 5-axis Atomic DFM approach cone for the active target site and tooltip.
+    #[must_use]
+    pub fn preview_selected_approach_cone(&self) -> Option<SiteApproachCone> {
+        let parent = self.mechanosynth_parent_assembly();
+        let target = self
+            .view
+            .selected_atom
+            .filter(|&idx| idx < parent.atoms.len())?;
+        let cfg = DfmConfig {
+            tooltip: self.mechanosynth_active_tooltip(),
+            mode: DfmBuildMode::FinalState,
+            approach_rays: 26,
+            ..DfmConfig::default()
+        };
+        evaluate_site_approach(parent, target, &cfg)
+    }
+
+    /// Smart one-click site picker: walks through `H-Abstraction × 2 -> C2 Deposit -> H-Passivation × 2`
+    /// on the central diamond `(100) 2×1` epitaxial dimer-row site, updating selection & camera focus.
+    pub fn auto_pick_next_mechanosynth_site(&mut self) -> Result<(usize, usize), String> {
+        if self.mechanosynth_preview_parent.is_some() {
+            self.discard_mechanosynth_preview();
+        }
+        // 1. If a newly deposited C2 dimer carbon (sp2 / double-bonded active site) needs H-passivation, pick it.
+        if let Some(c_idx) = self.assembly.atoms.iter().position(|a| {
+            a.element == Element::C
+                && a.flags.contains(AtomFlags::ACTIVE_SITE)
+                && a.bond_count() < a.target_valence()
+                && a.bonds
+                    .iter()
+                    .any(|b| b.order() == eutactic_core::BondOrder::Double)
+        }) {
+            self.mechanosynth_op_idx = 2;
+            self.select_atom_for_caliper(Some(c_idx), false);
+            return Ok((2, c_idx));
+        }
+
+        // 2. If two bare epitaxial dimer-row radicals exist, pick them for C2 Dimer Deposition!
+        let pairs = find_diamond_100_epitaxial_pairs(&self.assembly);
+        if let Some(bare) = pairs
+            .iter()
+            .find(|p| p.hydrogen_a.is_none() && p.hydrogen_b.is_none())
+        {
+            self.mechanosynth_op_idx = 1;
+            self.caliper_atoms = vec![bare.carbon_a, bare.carbon_b];
+            self.sync_caliper_to_view();
+            return Ok((1, bare.carbon_a));
+        }
+
+        // 3. If one side of a central epitaxial pair is already bare, abstract its partner's H next.
+        if let Some(half) = pairs
+            .iter()
+            .find(|p| p.hydrogen_a.is_none() ^ p.hydrogen_b.is_none())
+            && let Some(h_idx) = half.hydrogen_a.or(half.hydrogen_b)
+        {
+            self.mechanosynth_op_idx = 0;
+            self.select_atom_for_caliper(Some(h_idx), false);
+            return Ok((0, h_idx));
+        }
+
+        // 4. Otherwise pick the central passivated epitaxial dimer-row H for Hydrogen Abstraction #1.
+        if let Some(first) = pairs
+            .iter()
+            .find(|p| p.hydrogen_a.is_some() && p.hydrogen_b.is_some())
+            && let Some(h_idx) = first.hydrogen_a
+        {
+            self.mechanosynth_op_idx = 0;
+            self.select_atom_for_caliper(Some(h_idx), false);
+            return Ok((0, h_idx));
+        }
+
+        // 5. Fallback for general assemblies: any open radical C for H-Donation or top-most surface H for abstraction.
+        if let Some(rad_c) = self.assembly.atoms.iter().position(|a| {
+            a.element == Element::C
+                && (a.flags.contains(AtomFlags::ACTIVE_SITE) || a.bond_count() < a.target_valence())
+        }) {
+            self.mechanosynth_op_idx = 2;
+            self.select_atom_for_caliper(Some(rad_c), false);
+            return Ok((2, rad_c));
+        }
+        let top_h = self
+            .assembly
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.element == Element::H && !a.bonds.is_empty())
+            .max_by(|(_, a), (_, b)| a.pos[2].total_cmp(&b.pos[2]))
+            .map(|(i, _)| i);
+        if let Some(h_idx) = top_h {
+            self.mechanosynth_op_idx = 0;
+            self.select_atom_for_caliper(Some(h_idx), false);
+            return Ok((0, h_idx));
+        }
+        Err("No suitable surface site found. Load the Diamond (100) 2×1 Seed preset.".to_string())
+    }
+
+    /// Validates tooltip state and target chemistry, then submits a live background M10 stroke.
+    pub fn request_mechanosynth_stroke(&mut self) -> Result<(), String> {
+        let op = self.resolve_selected_mechanosynth_op()?;
+        let tooltip = op.tooltip_kind();
+        if !self.tooltip_rack.is_loaded(tooltip) {
+            return Err(format!(
+                "{} is spent. Click Recharge Tooltip before running the next stroke.",
+                tooltip.display_name()
+            ));
+        }
+        let parent = self.mechanosynth_parent_assembly().clone();
+        let cfg = self.mechanosynth_config();
+        self.build_error = None;
+        self.worker.submit_mechanosynth_stroke(parent, op, cfg);
+        Ok(())
+    }
+
+    /// Commits the latest `TransferSucceeded` stroke into the full parent assembly with full Undo support.
+    pub fn commit_mechanosynth_stroke(&mut self) -> Result<String, String> {
+        let Some(report) = self.mechanosynth_report.take() else {
+            return Err("No completed mechanosynthetic stroke to commit.".to_string());
+        };
+        let mut parent = self
+            .mechanosynth_preview_parent
+            .take()
+            .unwrap_or_else(|| self.assembly.clone());
+        let pre_snapshot = parent.clone();
+
+        let commit = match report.commit_to_assembly(&mut parent, &mut self.tooltip_rack) {
+            Ok(c) => c,
+            Err(err) => {
+                self.mechanosynth_preview_parent = Some(parent);
+                self.mechanosynth_report = Some(report);
+                return Err(err.to_string());
+            }
+        };
+
+        if self.undo_stack.len() >= 20 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(pre_snapshot);
+        self.redo_stack.clear();
+
+        self.assembly = parent;
+        self.drc = commit.post_commit_drc;
+        self.dfm = None;
+        self.active_subbox = None;
+        self.subbox_calibration = None;
+        self.trajectory = None;
+        self.traj_frame = 0;
+        self.traj_playing = false;
+        self.ref_dynamic_bonds.clear();
+        self.frame_dynamic_bonds.clear();
+        self.frame_bond_diff = None;
+        self.recompute_active_forces();
+        self.caliper_atoms.clear();
+        self.view.caliper_atoms = [None; 4];
+        self.view.selected_atom = None;
+        self.gpu_dirty = true;
+
+        self.mechanosynth_history.push(commit.description.clone());
+        if self.mechanosynth_history.len() > 24 {
+            self.mechanosynth_history.remove(0);
+        }
+        Ok(commit.description)
+    }
+
+    /// Discards the active M10 reactive stroke preview and restores the full parent assembly.
+    pub fn discard_mechanosynth_preview(&mut self) {
+        if let Some(parent) = self.mechanosynth_preview_parent.take() {
+            self.assembly = parent;
+            self.drc = run_drc(&self.assembly, &DrcConfig::default());
+            self.recompute_active_forces();
+        }
+        self.mechanosynth_report = None;
+        self.active_subbox = None;
+        self.subbox_calibration = None;
+        self.trajectory = None;
+        self.traj_frame = 0;
+        self.traj_playing = false;
+        self.ref_dynamic_bonds.clear();
+        self.frame_dynamic_bonds.clear();
+        self.frame_bond_diff = None;
+        self.gpu_dirty = true;
+    }
+
+    /// Recharges the active operation's tooltip (or all spent tooltips) at the feedstock station.
+    pub fn recharge_active_tooltip(&mut self) -> &'static str {
+        let active = self.mechanosynth_active_tooltip();
+        if !self.tooltip_rack.is_loaded(active) {
+            self.tooltip_rack.recharge(active);
+            return active.display_name();
+        }
+        for kind in TooltipKind::ALL {
+            if !self.tooltip_rack.is_loaded(kind) {
+                self.tooltip_rack.recharge(kind);
+                return kind.display_name();
+            }
+        }
+        self.tooltip_rack.recharge(active);
+        active.display_name()
+    }
+
     /// Polls the background worker and renders one impostor frame if the renderer is initialized.
     pub fn tick_and_render(&mut self) -> (Option<wgpu::CommandBuffer>, bool) {
         let mut state_changed = false;
@@ -1165,6 +1478,8 @@ impl WorkbenchState {
                     self.traj_playing = false;
                     self.last_build_ms = res.elapsed_ms;
                     self.build_error = None;
+                    self.mechanosynth_preview_parent = None;
+                    self.mechanosynth_report = None;
                     self.view.selected_atom = None;
                     self.caliper_atoms.clear();
                     self.view.caliper_atoms = [None; 4];
@@ -1369,6 +1684,45 @@ impl WorkbenchState {
                     self.pending_refit = true;
                     state_changed = true;
                 }
+                Ok(WorkerPayload::MechanosynthCompleted { report }) => {
+                    if self.mechanosynth_preview_parent.is_none() {
+                        self.mechanosynth_preview_parent = Some(self.assembly.clone());
+                    }
+                    let n_frames = report.reactive.trajectory.frames.len();
+                    let verdict = report.outcome.verdict;
+                    let peak_f = report.reactive.peak_tip_force_nn;
+                    let op_name = report.op.display_name();
+                    let subbox = report.plan.subbox.clone();
+                    let cal = report.plan.calibration.clone();
+
+                    self.assembly = subbox.assembly.clone();
+                    self.drc = run_drc(&self.assembly, &DrcConfig::default());
+                    self.dfm = None;
+                    self.per_atom_strain_ev = vec![0.0; self.assembly.atoms.len()];
+                    self.per_atom_force_mag = vec![0.0; self.assembly.atoms.len()];
+                    self.active_subbox = Some(subbox);
+                    self.subbox_calibration = Some(cal);
+                    self.trajectory = Some(report.reactive.trajectory.clone());
+                    self.dynamic_bonds_enabled = true;
+                    self.ref_dynamic_bonds.clear();
+                    self.traj_frame = 0;
+                    self.traj_playing = n_frames > 1;
+                    self.apply_trajectory_frame(0);
+                    self.view.render_style = RenderStyle::BallAndStick;
+                    self.mechanosynth_report = Some(*report);
+                    self.last_build_ms = res.elapsed_ms;
+                    self.pending_toast = Some((
+                        !verdict.is_success(),
+                        format!(
+                            "{op_name}: {} ({:.1} s · peak {peak_f:.1} nN)",
+                            verdict.display_name(),
+                            res.elapsed_ms * 1e-3
+                        ),
+                    ));
+                    self.gpu_dirty = true;
+                    self.pending_refit = true;
+                    state_changed = true;
+                }
                 Ok(WorkerPayload::StericCalibrated {
                     filename,
                     json,
@@ -1564,6 +1918,12 @@ pub struct WorkbenchUi {
     pub reactive_arm_select: SelectState,
     /// Reactive Sub-Box drawer backend selector (`0` = LAMMPS AIREBO, `1` = MLIP HTTP, `2` = Export Deck).
     pub reactive_backend_select: SelectState,
+    /// Build / Place (M10) operation selector (`0` = H-Abstraction, `1` = C2 Deposit, `2` = H-Donation).
+    pub mechanosynth_op_select: SelectState,
+    /// Build / Place (M10) arm stiffness scale selector (`0` = 12 nm 1.0×, `1` = 20 nm 0.35×, `2` = Degraded 0.002×).
+    pub mechanosynth_stiffness_select: SelectState,
+    /// Build / Place (M10) reactive backend selector (`0` = LAMMPS REBO-2, `1` = MLIP HTTP).
+    pub mechanosynth_backend_select: SelectState,
     /// Trajectory drawer toggle for dynamic per-frame covalent bond inference.
     pub dynamic_bonds_toggle: Signal<bool>,
     /// Localhost MLIP server URL input state.
@@ -1592,6 +1952,8 @@ pub struct WorkbenchUi {
     pub dfm_scroll: ScrollController,
     /// Persistent scroll controller for the Reactive Sub-Box drawer body.
     pub reactive_scroll: ScrollController,
+    /// Persistent scroll controller for the Build / Place mechanosynthesis drawer body.
+    pub mechanosynth_scroll: ScrollController,
     /// Cutaway X/Y/Z normalized sliders (`0.05..=1.0`).
     pub slice_x: Signal<f32>,
     /// Cutaway Y normalized slider (`0.05..=1.0`).
@@ -1698,6 +2060,9 @@ impl WorkbenchUi {
             reactive_scenario_select: SelectState::new(Some(0)),
             reactive_arm_select: SelectState::new(Some(0)),
             reactive_backend_select: SelectState::new(Some(0)),
+            mechanosynth_op_select: SelectState::new(Some(0)),
+            mechanosynth_stiffness_select: SelectState::new(Some(0)),
+            mechanosynth_backend_select: SelectState::new(Some(0)),
             dynamic_bonds_toggle: Signal::new(true),
             mlip_url_state: TextFieldState::new("http://127.0.0.1:8765/evaluate"),
             recipe_watch_toggle: Signal::new(true),
@@ -1712,6 +2077,7 @@ impl WorkbenchUi {
             drc_scroll: ScrollController::new(0.0, 0.0),
             dfm_scroll: ScrollController::new(0.0, 0.0),
             reactive_scroll: ScrollController::new(0.0, 0.0),
+            mechanosynth_scroll: ScrollController::new(0.0, 0.0),
             slice_x: Signal::new(1.0),
             slice_y: Signal::new(1.0),
             slice_z: Signal::new(1.0),
@@ -1988,6 +2354,13 @@ impl WorkbenchUi {
             PresetParams::ReactiveSubbox(p) => {
                 self.num_outer_r.sync(p.patch_radius_angstrom as f32);
                 self.num_bore_r.sync(p.approach_gap_angstrom as f32);
+            }
+            PresetParams::Diamond100Seed(p) => {
+                self.num_outer_r.sync(p.width_angstrom as f32);
+                self.num_length.sync(p.thickness_angstrom as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
             }
             PresetParams::Pdk0Interlock(p) => {
                 self.num_outer_r.sync(p.rod_width_angstrom as f32);

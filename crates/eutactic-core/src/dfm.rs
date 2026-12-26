@@ -580,6 +580,193 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
     }
 }
 
+/// Single-site 5-axis approach cone evaluation returned by [`evaluate_site_approach`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SiteApproachCone {
+    /// Target atom index in [`Assembly::atoms`].
+    pub atom_index: usize,
+    /// Tooltip envelope audited.
+    pub tooltip: TooltipKind,
+    /// World-space target position in Ångströms.
+    pub site_pos: [f64; 3],
+    /// Site accessibility classification (`Clear`, `Tight`, or `Blocked`).
+    pub status: DfmSiteStatus,
+    /// Fraction of tested 5-axis approach directions that are collision-free (`0.0..=1.0`).
+    pub accessibility_fraction: f32,
+    /// Number of collision-free approach directions found.
+    pub clear_rays: u32,
+    /// Total 5-axis approach directions evaluated.
+    pub tested_rays: u32,
+    /// Best collision-free outward approach unit vector (`target -> tooltip shank`), if any.
+    pub best_approach_dir: Option<[f64; 3]>,
+    /// All collision-free outward approach unit vectors for 3D cone preview rendering.
+    pub clear_approach_dirs: Vec<[f64; 3]>,
+}
+
+/// Evaluates the 5-axis collision-free tooltip approach cone for a single target `atom_index`.
+///
+/// Uses the exact same steric envelope and neighbor exclusion logic as [`run_atomic_dfm`],
+/// returning all clear approach vectors so live mechanosynthesis and 3D cone previews share
+/// one source of truth.
+#[must_use]
+pub fn evaluate_site_approach(
+    assembly: &Assembly,
+    atom_index: usize,
+    config: &DfmConfig,
+) -> Option<SiteApproachCone> {
+    let atom = assembly.atoms.get(atom_index)?;
+    let positions = assembly.posed_positions();
+    let pi = *positions.get(atom_index)?;
+    let env = config.tooltip.envelope();
+    let tan_half = env.shank_half_angle_deg.to_radians().tan();
+    let ray_count = config.approach_rays.clamp(12, 48);
+    let base_dirs = fibonacci_sphere_dirs(ray_count);
+
+    let mut normal_sum = DVec3::ZERO;
+    for b in &atom.bonds {
+        if let Some(&pj) = positions.get(b.target()) {
+            normal_sum += pi - pj;
+        }
+    }
+    let outward = if normal_sum.length_squared() > 1e-6 {
+        normal_sum.normalize()
+    } else {
+        DVec3::Z
+    };
+
+    let gather_r = env.shank_length_angstrom + 2.5;
+    let gather_r2 = gather_r * gather_r;
+    let mut candidate_neighbors: Vec<usize> = Vec::with_capacity(256);
+    for (j, (aj, &pj)) in assembly.atoms.iter().zip(positions.iter()).enumerate() {
+        if j == atom_index || atom.is_bonded_to(j) {
+            continue;
+        }
+        if pj.distance_squared(pi) > gather_r2 {
+            continue;
+        }
+        if shares_common_neighbor(atom, aj) {
+            continue;
+        }
+        if config.mode == DfmBuildMode::LayerByLayerZ {
+            if aj.part_id != atom.part_id {
+                continue;
+            }
+            if pj.z > pi.z + config.layer_tolerance_angstrom {
+                continue;
+            }
+        }
+        candidate_neighbors.push(j);
+    }
+
+    let mut tested = 0u32;
+    let mut clear_rays = 0u32;
+    let mut best_dir: Option<DVec3> = None;
+    let mut best_align = -2.0_f64;
+    let mut clear_approach_dirs: Vec<[f64; 3]> = Vec::new();
+
+    let mut test_ray = |dir: DVec3| {
+        if config.mode == DfmBuildMode::LayerByLayerZ {
+            if dir.z < 0.18 {
+                return;
+            }
+        } else if dir.dot(outward) < -0.10 {
+            return;
+        }
+        tested += 1;
+        let mut blocked = false;
+        for &j in &candidate_neighbors {
+            let (Some(aj), Some(&pj)) = (assembly.atoms.get(j), positions.get(j)) else {
+                continue;
+            };
+            let v = pj - pi;
+            let t = v.dot(dir);
+            let r_atom = aj.element.vdw_radius_angstrom() * 0.65;
+            if t <= env.standoff_angstrom * 0.65 || t >= env.shank_length_angstrom + r_atom {
+                continue;
+            }
+            let flare = (t - env.neck_height_angstrom).max(0.0) * tan_half;
+            let tool_r = env.apex_radius_angstrom + flare + env.clearance_margin_angstrom;
+            let min_sep = tool_r + r_atom;
+            let lat_sq = (v.length_squared() - t * t).max(0.0);
+            if lat_sq < min_sep * min_sep {
+                if t < env.standoff_angstrom {
+                    let apex_c = pi + dir * env.standoff_angstrom;
+                    let apex_sep =
+                        env.apex_radius_angstrom + env.clearance_margin_angstrom + r_atom;
+                    if pj.distance_squared(apex_c) < apex_sep * apex_sep {
+                        blocked = true;
+                        break;
+                    }
+                } else {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if !blocked {
+            clear_rays += 1;
+            clear_approach_dirs.push([dir.x, dir.y, dir.z]);
+            let align = if config.mode == DfmBuildMode::LayerByLayerZ {
+                dir.z
+            } else {
+                dir.dot(outward)
+            };
+            if align > best_align {
+                best_align = align;
+                best_dir = Some(dir);
+            }
+        }
+    };
+
+    if config.mode == DfmBuildMode::LayerByLayerZ {
+        test_ray(DVec3::Z);
+    } else {
+        test_ray(outward);
+        for cardinal in [
+            DVec3::Z,
+            -DVec3::Z,
+            DVec3::X,
+            -DVec3::X,
+            DVec3::Y,
+            -DVec3::Y,
+        ] {
+            if cardinal.dot(outward) > 0.45 {
+                test_ray(cardinal);
+            }
+        }
+    }
+    for &d in &base_dirs {
+        test_ray(d);
+    }
+
+    let frac = if tested > 0 {
+        let num = f32::from(u16::try_from(clear_rays).unwrap_or(u16::MAX));
+        let den = f32::from(u16::try_from(tested).unwrap_or(u16::MAX));
+        num / den
+    } else {
+        0.0
+    };
+    let status = if clear_rays == 0 {
+        DfmSiteStatus::Blocked
+    } else if frac < 0.25 {
+        DfmSiteStatus::Tight
+    } else {
+        DfmSiteStatus::Clear
+    };
+
+    Some(SiteApproachCone {
+        atom_index,
+        tooltip: config.tooltip,
+        site_pos: [pi.x, pi.y, pi.z],
+        status,
+        accessibility_fraction: frac,
+        clear_rays,
+        tested_rays: tested,
+        best_approach_dir: best_dir.map(|d| [d.x, d.y, d.z]),
+        clear_approach_dirs,
+    })
+}
+
 fn shares_common_neighbor(a: &Atom, b: &Atom) -> bool {
     for ba in &a.bonds {
         let t = ba.target();

@@ -8,6 +8,7 @@ pub mod edit;
 pub mod element;
 pub mod import;
 pub mod lattice;
+pub mod mechanosynthesis;
 pub mod passivation;
 pub mod spatial;
 pub mod subbox;
@@ -15,8 +16,8 @@ pub mod volume;
 
 pub use assembly::{Assembly, KinematicMate, MateCoupling, PartMeta};
 pub use dfm::{
-    DfmBuildMode, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus, TooltipEnvelope, TooltipKind,
-    run_atomic_dfm,
+    DfmBuildMode, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus, SiteApproachCone,
+    TooltipEnvelope, TooltipKind, evaluate_site_approach, run_atomic_dfm,
 };
 pub use drc::{DrcConfig, DrcFinding, DrcReport, DrcRule, DrcSeverity, run_drc};
 pub use edit::{
@@ -31,6 +32,14 @@ pub use import::{
 pub use lattice::{
     BuildBudget, CntSpec, CrystalFrame, MillerPlane, Motif, MotifSite, RigidTransform, UnitCell,
     generate_cnt, materialize_crystal,
+};
+pub use mechanosynthesis::{
+    MechanosynthCoreError, MechanosyntheticCommitReport, MechanosyntheticOp,
+    MechanosyntheticOutcome, MechanosyntheticSubboxMap, MechanosyntheticVerdict,
+    ResolvedSiteTarget, SubboxAtomOrigin, SurfaceDimerPair, TooltipChargeState, TooltipRack,
+    classify_mechanosynthetic_outcome, find_diamond_100_dimer_sites,
+    find_diamond_100_epitaxial_pairs, resolve_dimer_partner, resolve_mechanosynthetic_target,
+    splice_mechanosynthetic_result,
 };
 pub use passivation::{
     ConcavePolicy, Passivant, PassivationOptions, PassivationRegion, PassivationStats,

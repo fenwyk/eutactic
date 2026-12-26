@@ -298,6 +298,17 @@ pub struct ReactiveDriveProtocol {
     pub timestep_ps: f64,
     /// Trajectory dump cadence in LAMMPS steps.
     pub dump_every: usize,
+    /// Include AIREBO's long-range `12-6` LJ term (`pair_style airebo 3.0 1 1` vs `3.0 0 1`).
+    ///
+    /// Set `false` (REBO-2 + torsion) for radical mechanosynthesis strokes so Stuart's `12-6` LJ
+    /// core does not introduce the known `+12 eV` spurious barrier at `r(C–H) = 1.6 Å` before the
+    /// covalent bond-order switching gate opens.
+    #[serde(default = "default_enable_airebo_lj")]
+    pub enable_airebo_lj: bool,
+}
+
+const fn default_enable_airebo_lj() -> bool {
+    true
 }
 
 impl Default for ReactiveDriveProtocol {
@@ -314,6 +325,7 @@ impl Default for ReactiveDriveProtocol {
             temperature_k: 80.0,
             timestep_ps: 0.0005,
             dump_every: 100,
+            enable_airebo_lj: true,
         }
     }
 }
@@ -545,7 +557,12 @@ pub fn export_reactive_subbox_lammps_deck(
     let _ = writeln!(script);
     let _ = writeln!(script, "read_data       atoms.data");
     let _ = writeln!(script);
-    let _ = writeln!(script, "{}", pot.pair_style_line());
+    let pair_line = if pot == LammpsPotential::Airebo && !protocol.enable_airebo_lj {
+        "pair_style      airebo 3.0 0 1"
+    } else {
+        pot.pair_style_line()
+    };
+    let _ = writeln!(script, "{pair_line}");
     let _ = writeln!(script, "pair_coeff      * * {} {}", pot_path, species_syms);
     let _ = writeln!(script);
     let _ = writeln!(script, "neighbor        2.0 bin");

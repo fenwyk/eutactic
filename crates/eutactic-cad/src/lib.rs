@@ -10,8 +10,8 @@ pub mod stewart_platform;
 
 pub use heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
 pub use presets::{
-    BuildOutput, ConcaveChannelParams, PresetKind, PresetParams, SleeveBearingParams,
-    TelescopingStrutParams, build_preset,
+    BuildOutput, ConcaveChannelParams, Diamond100SeedParams, PresetKind, PresetParams,
+    SleeveBearingParams, TelescopingStrutParams, build_preset,
 };
 pub use reactive_subbox::{
     ReactiveArmScale, ReactiveScenario, ReactiveSubboxBuild, ReactiveSubboxParams,

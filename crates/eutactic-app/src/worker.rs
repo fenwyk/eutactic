@@ -9,19 +9,20 @@ use eutactic_cad::{
 };
 use eutactic_core::{
     Assembly, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
-    MaterializeError, SubboxConfig, SubboxShape, carve_reactive_subbox, run_atomic_dfm, run_drc,
-    suggested_subbox_center,
+    MaterializeError, MechanosyntheticOp, SubboxConfig, SubboxShape, carve_reactive_subbox,
+    run_atomic_dfm, run_drc, suggested_subbox_center,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, FireConfig, ForceFieldTopology, GpuFireSolver, LammpsPotential,
-    LangevinConfig, LangevinResult, MlipClientConfig, MlipHttpClient, PartStiffnessReport,
-    PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult,
-    StericCalibrationConfig, StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential,
-    calibrate_steric_cell, calibrate_steric_cell_with_delta, compute_mate_pmf,
-    compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
-    evaluate_forces, evaluate_forces_with_two_scale_delta, export_reactive_subbox_lammps_deck,
-    relax_fire_cpu_recorded, relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox,
-    run_langevin_md_cpu, run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox,
+    LangevinConfig, LangevinResult, MechanosynthConfig, MechanosynthStrokeReport, MlipClientConfig,
+    MlipHttpClient, PartStiffnessReport, PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol,
+    ReactiveRunReport, RelaxationResult, StericCalibrationConfig, StiffnessProbeConfig, Trajectory,
+    TwoScaleDeltaPotential, calibrate_steric_cell, calibrate_steric_cell_with_delta,
+    compute_mate_pmf, compute_mate_pmf_with_delta, compute_part_stiffness_6x6,
+    compute_part_stiffness_6x6_with_delta, evaluate_forces, evaluate_forces_with_two_scale_delta,
+    execute_mechanosynthetic_stroke, export_reactive_subbox_lammps_deck, relax_fire_cpu_recorded,
+    relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
+    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox,
 };
 use web_time::Instant;
 
@@ -100,6 +101,11 @@ pub enum WorkerPayload {
         drc: DrcReport,
         /// Reactive trajectory, dynamic bond events, and tip forces.
         report: Box<ReactiveRunReport>,
+    },
+    /// Completed live M10 mechanosynthetic stroke ready for inspection or transactional commit.
+    MechanosynthCompleted {
+        /// Full stroke report including sub-box plan, trajectory, dynamic bond events, and outcome verdict.
+        report: Box<MechanosynthStrokeReport>,
     },
     /// Completed background `steric` PDK calibration ready to save to disk or browser download.
     StericCalibrated {
@@ -659,6 +665,34 @@ impl BuildWorker {
                     })
                 }
             }
+        });
+        job_id
+    }
+
+    /// Submits a background M10 live reactive mechanosynthetic stroke (`LAMMPS` or `MLIP HTTP`).
+    pub fn submit_mechanosynth_stroke(
+        &mut self,
+        parent: Assembly,
+        op: MechanosyntheticOp,
+        config: MechanosynthConfig,
+    ) -> u64 {
+        let label = match op {
+            MechanosyntheticOp::AbstractHydrogen { .. } => "Running H-abstraction stroke…",
+            MechanosyntheticOp::DepositDimer { .. } => "Running C2 dimer deposition…",
+            MechanosyntheticOp::DonateHydrogen { .. } => "Running H-passivation stroke…",
+            MechanosyntheticOp::RechargeTooltip { .. } => "Recharging tooltip…",
+        };
+        let (job_id, cancel) = self.alloc_job(label);
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let work_dir = std::env::temp_dir().join(format!("eutactic_m10_ui_{job_id}"));
+            let report = execute_mechanosynthetic_stroke(&parent, op, &config, &work_dir)
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+            Ok(WorkerPayload::MechanosynthCompleted {
+                report: Box::new(report),
+            })
         });
         job_id
     }

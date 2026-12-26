@@ -1389,6 +1389,55 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .fill_width(),
                     );
                 }
+                PresetParams::Diamond100Seed(_) => {
+                    sections.push(param_number_row(
+                        "Seed width (Å)",
+                        "seed-width",
+                        &ui.num_outer_r,
+                        10.0,
+                        36.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::Diamond100Seed(ref mut p) = st.params {
+                                p.width_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Slab thickness (Å)",
+                        "seed-thickness",
+                        &ui.num_length,
+                        5.0,
+                        18.0,
+                        0.5,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::Diamond100Seed(ref mut p) = st.params {
+                                p.thickness_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                    sections.push(
+                        button("Open Build / Place Drawer")
+                            .variant(ButtonVariant::Primary)
+                            .icon(icons::ATOM_PLACE)
+                            .on_click(clone!([ui], move || {
+                                ui.drawer_tab.set(6);
+                                ui.drawer_open.set(true);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .fill_width(),
+                    );
+                }
                 PresetParams::Pdk0Interlock(_) => {
                     sections.push(param_number_row(
                         "Rod width (Å)",
@@ -2147,6 +2196,7 @@ fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View 
                     PresetParams::SleeveBearing(ref mut p) => p.passivant = species,
                     PresetParams::TelescopingStrut(ref mut p) => p.passivant = species,
                     PresetParams::StewartArm(ref mut p) => p.passivant = species,
+                    PresetParams::Diamond100Seed(ref mut p) => p.passivant = species,
                     PresetParams::Pdk0Interlock(ref mut p) => p.passivant = species,
                     PresetParams::Pdk1Rotary(ref mut p) => p.passivant = species,
                     PresetParams::FlexureHinge(ref mut p) => p.passivant = species,
