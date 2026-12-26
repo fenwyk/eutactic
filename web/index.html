@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>eutactic — Interactive Atomic CAD &amp; Nanomechanics Workbench</title>
+  <meta name="description" content="Zero-install WebGPU atomic CAD and nanomechanics workbench: heteroatomic diamondoid bearings, 6-DOF Stewart arms, Atomic DFM, FIRE relaxation, and live .eutactic.toml recipes." />
+  <link data-trunk rel="rust" href="../crates/eutactic-app/Cargo.toml" data-bin="eutactic-app" data-cargo-profile="wasm-release" data-wasm-opt="z" />
+  <style>
+    :root {
+      --bg: #141517;
+      --surface: #1D1F22;
+      --surface-elevated: #25282D;
+      --border: #35383E;
+      --accent: #5294FF;
+      --accent-soft: rgba(82, 148, 255, 0.16);
+      --text: #E6E8EB;
+      --muted: #9BA1A6;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+    }
+
+    #loading-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      background: var(--bg);
+      z-index: 100;
+      transition: opacity 240ms ease;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      color: var(--accent);
+    }
+
+    .spinner {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 2px solid var(--border);
+      border-top-color: var(--accent);
+      animation: spin 0.8s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .hint {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+    }
+
+    #fallback {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--bg);
+      z-index: 200;
+    }
+
+    #fallback.visible {
+      display: flex;
+    }
+
+    .fallback-card {
+      max-width: 480px;
+      padding: 24px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .fallback-card h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+    }
+
+    .fallback-card p {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+
+    .fallback-card code {
+      display: block;
+      padding: 10px 12px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    #tour-dock {
+      position: fixed;
+      left: 14px;
+      bottom: 36px;
+      z-index: 60;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      max-width: 276px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(29, 31, 34, 0.92);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+      font-size: 12px;
+    }
+
+    #tour-dock.visible {
+      display: flex;
+    }
+
+    #tour-dock.collapsed .tour-body {
+      display: none;
+    }
+
+    .tour-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .tour-title {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .tour-toggle {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-elevated);
+      color: var(--muted);
+      border-radius: 5px;
+      padding: 2px 7px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .tour-toggle:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .tour-body {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .tour-btn {
+      appearance: none;
+      width: 100%;
+      text-align: left;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+
+    .tour-btn:hover {
+      background: var(--surface-elevated);
+      border-color: var(--border);
+    }
+
+    .tour-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+
+    .tour-btn strong {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .tour-btn span {
+      font-size: 11px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div id="loading-overlay" role="status" aria-live="polite">
+    <div class="brand-row">
+      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polygon points="12 2.2 20.5 7.1 20.5 16.9 12 21.8 3.5 16.9 3.5 7.1"/>
+        <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/>
+        <path d="M12 2.6v7.2M20.1 16.7 13.9 13.1M3.9 16.7 10.1 13.1"/>
+      </svg>
+      <span>eutactic</span>
+    </div>
+    <div class="spinner" aria-hidden="true"></div>
+    <div class="hint">Initializing WebGPU atomic impostor renderer…</div>
+  </div>
+
+  <div id="fallback" role="alert">
+    <div class="fallback-card">
+      <h1>WebGPU is required for the live browser workbench</h1>
+      <p>
+        <strong>eutactic</strong> renders ray-cast analytical atomic spheres, covalent bonds, and
+        cutaway surfaces directly on your GPU using WebGPU. Open this page in Chrome 113+, Edge 113+,
+        Safari 26+, or Firefox with WebGPU enabled — or run the native desktop workbench locally:
+      </p>
+      <code>cargo run --release -p eutactic-app</code>
+    </div>
+  </div>
+
+  <aside id="tour-dock" aria-label="Guided Tour">
+    <div class="tour-header">
+      <span class="tour-title">Guided Tour</span>
+      <button type="button" class="tour-toggle" id="tour-collapse-btn">Hide</button>
+    </div>
+    <div class="tour-body">
+      <button type="button" class="tour-btn" data-tour="bearing">
+        <strong>1. Strained-Shell Bearing</strong>
+        <span>C/Si/O/S/N/F/H · live housing cutaway</span>
+      </button>
+      <button type="button" class="tour-btn" data-tour="stewart">
+        <strong>2. 6-DOF Stewart Arm</strong>
+        <span>Diamondoid hexapod · interactive IK poses</span>
+      </button>
+      <button type="button" class="tour-btn" data-tour="dfm">
+        <strong>3. Atomic DFM Audit</strong>
+        <span>5-axis mechanosynthetic tooltip clearance</span>
+      </button>
+      <button type="button" class="tour-btn" data-tour="reactive">
+        <strong>4. Reactive Sub-Box</strong>
+        <span>Boundary spring coupling &amp; active zone</span>
+      </button>
+      <button type="button" class="tour-btn" data-tour="recipe">
+        <strong>5. Live Recipe Editor</strong>
+        <span>Edit .eutactic.toml · ⌘Enter to build</span>
+      </button>
+    </div>
+  </aside>
+
+  <script>
+    (function() {
+      var overlay = document.getElementById('loading-overlay');
+      var tourDock = document.getElementById('tour-dock');
+      var collapseBtn = document.getElementById('tour-collapse-btn');
+      var buttons = Array.prototype.slice.call(document.querySelectorAll('.tour-btn'));
+
+      function currentTourKey() {
+        var params = new URLSearchParams(window.location.search);
+        return (params.get('tour') || 'bearing').toLowerCase();
+      }
+
+      function highlightTour(key) {
+        buttons.forEach(function(btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-tour') === key);
+        });
+      }
+
+      highlightTour(currentTourKey());
+
+      buttons.forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          var key = btn.getAttribute('data-tour');
+          if (!key) return;
+          highlightTour(key);
+          var url = new URL(window.location.href);
+          url.searchParams.set('tour', key);
+          window.history.replaceState({}, '', url.toString());
+          window.__eutactic_pending_tour = key;
+        });
+      });
+
+      if (collapseBtn && tourDock) {
+        collapseBtn.addEventListener('click', function() {
+          var collapsed = tourDock.classList.toggle('collapsed');
+          collapseBtn.textContent = collapsed ? 'Tour' : 'Hide';
+        });
+      }
+
+      function hideLoading() {
+        if (!overlay) return;
+        overlay.style.opacity = '0';
+        setTimeout(function() {
+          if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        }, 260);
+      }
+
+      function markReady() {
+        if (window.__eutactic_ready) return;
+        window.__eutactic_ready = true;
+        hideLoading();
+        if (tourDock) tourDock.classList.add('visible');
+      }
+
+      function showFallback() {
+        if (window.__eutactic_ready) return;
+        hideLoading();
+        var fb = document.getElementById('fallback');
+        if (fb) fb.classList.add('visible');
+      }
+
+      window.addEventListener('eutactic-ready', markReady);
+
+      if (!('gpu' in navigator)) {
+        showFallback();
+      } else {
+        window.addEventListener('TrunkApplicationStarted', function() {
+          navigator.gpu.requestAdapter().then(function(adapter) {
+            if (!adapter) showFallback();
+          }).catch(function() {
+            showFallback();
+          });
+
+          var observer = new MutationObserver(function() {
+            var canvas = document.querySelector('canvas');
+            if (canvas && canvas.width > 0 && canvas.height > 0) {
+              observer.disconnect();
+              requestAnimationFrame(function() {
+                requestAnimationFrame(markReady);
+              });
+            }
+          });
+          observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true
+          });
+          setTimeout(function() {
+            observer.disconnect();
+            var canvas = document.querySelector('canvas');
+            if (canvas && canvas.width > 0 && canvas.height > 0) {
+              markReady();
+            }
+          }, 12000);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -12,6 +12,7 @@ pub mod pmf_panel;
 pub mod preferences;
 pub mod prefs_dialog;
 pub mod reactive_panel;
+pub mod recipe_editor;
 pub mod recipe_inspector;
 pub mod renderer;
 pub mod shortcuts_dialog;
@@ -127,6 +128,7 @@ pub fn run() {
             }
         }
     } else if let Some(startup_recipe) = parse_startup_recipe_arg() {
+        let raw_text = std::fs::read_to_string(&startup_recipe).ok();
         match state
             .borrow_mut()
             .load_recipe_from_path(startup_recipe, true)
@@ -134,11 +136,20 @@ pub fn run() {
             Ok(rec) => {
                 ui.preset_select.selected_signal().set(None);
                 ui.sync_recipe_param_inputs(&rec);
+                if let Some(txt) = raw_text {
+                    ui.sync_recipe_editor_text(&txt);
+                }
             }
             Err(err) => {
                 state.borrow_mut().recipe_error = Some(err);
             }
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let initial_stop = read_web_url_tour().unwrap_or(WebTourStop::Bearing);
+        apply_web_tour(initial_stop, &state, &ui);
     }
 
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
@@ -282,6 +293,10 @@ pub fn run() {
                     let st_render = Rc::clone(&st_slot);
                     let ui_render = ui_clone.clone();
                     ctx.on_pre_render(move |_device, _queue| {
+                        #[cfg(target_arch = "wasm32")]
+                        if let Some(tour_stop) = take_web_pending_tour() {
+                            apply_web_tour(tour_stop, &st_render, &ui_render);
+                        }
                         let (cmd, scene_changed, sync_hud, toast_msg, open_traj) = {
                             let mut st = st_render.borrow_mut();
                             let (cmd, changed) = st.tick_and_render();
@@ -325,6 +340,12 @@ pub fn run() {
                         }
                         cmd
                     });
+                }
+                #[cfg(target_arch = "wasm32")]
+                if let Some(window) = web_sys::window()
+                    && let Ok(ev) = web_sys::Event::new("eutactic-ready")
+                {
+                    let _ = window.dispatch_event(&ev);
                 }
             }
         })
@@ -406,4 +427,194 @@ fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
         i += 1;
     }
     None
+}
+
+/// Interactive Guided Tour stops exposed via `?tour=<key>` and `window.__eutactic_pending_tour`
+/// in the zero-install WebGPU browser showcase.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebTourStop {
+    /// Heteroatomic Strained-Shell Bearing with X cutaway revealing the internal rotor.
+    Bearing,
+    /// 6-DOF Stewart Mechanical Arm (Hexapod) with live IK poses.
+    Stewart,
+    /// Atomic DFM 5-axis mechanosynthetic tooltip reachability lens and audit tab.
+    Dfm,
+    /// Multiscale Reactive Sub-Box (`M5b`) coupling lens and drawer tab.
+    Reactive,
+    /// Live `.eutactic.toml` Recipe Editor tab pre-loaded with the Parametric Sleeve Bearing.
+    Recipe,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_web_tour_key(raw: &str) -> Option<WebTourStop> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bearing" | "hetero" | "shell" => Some(WebTourStop::Bearing),
+        "stewart" | "hexapod" | "arm" => Some(WebTourStop::Stewart),
+        "dfm" | "tooltip" | "reachability" => Some(WebTourStop::Dfm),
+        "reactive" | "subbox" | "m5b" => Some(WebTourStop::Reactive),
+        "recipe" | "editor" | "toml" => Some(WebTourStop::Recipe),
+        _ => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_web_url_tour() -> Option<WebTourStop> {
+    let search = web_sys::window()?.location().search().ok()?;
+    for pair in search.trim_start_matches('?').split('&') {
+        if let Some(val) = pair.strip_prefix("tour=")
+            && let Some(stop) = parse_web_tour_key(val)
+        {
+            return Some(stop);
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn take_web_pending_tour() -> Option<WebTourStop> {
+    let window = web_sys::window()?;
+    let key_js = wasm_bindgen::JsValue::from_str("__eutactic_pending_tour");
+    let val = js_sys::Reflect::get(&window, &key_js).ok()?;
+    let key = val.as_string()?;
+    if key.is_empty() {
+        return None;
+    }
+    let _ = js_sys::Reflect::set(&window, &key_js, &wasm_bindgen::JsValue::NULL);
+    parse_web_tour_key(&key)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn apply_web_tour(stop: WebTourStop, state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    use crate::renderer::ViewportLens;
+    use eutactic_cad::{PresetKind, RecipeTemplate};
+
+    let set_cutaway = |x_frac: f32, housing_only: bool| {
+        ui.slice_x.set(x_frac);
+        ui.slice_y.set(1.0);
+        ui.slice_z.set(1.0);
+        ui.cut_housing_toggle.set(housing_only);
+        let mut st = state.borrow_mut();
+        st.view.slice_x = x_frac;
+        st.view.slice_y = 1.0;
+        st.view.slice_z = 1.0;
+        st.view.cut_housing_only = housing_only;
+        st.gpu_dirty = true;
+    };
+
+    match stop {
+        WebTourStop::Bearing => {
+            if let Some(idx) = PresetKind::ALL
+                .iter()
+                .position(|&k| k == PresetKind::HeteroatomicBearing)
+            {
+                ui.preset_select.selected_signal().set(Some(idx));
+            }
+            ui.select_preset(PresetKind::HeteroatomicBearing, state);
+            ui.lens_select
+                .selected_signal()
+                .set(Some(ViewportLens::ElementCpk as usize));
+            ui.select_lens(ViewportLens::ElementCpk as usize, state);
+            set_cutaway(0.52, true);
+            ui.drawer_open.set(false);
+        }
+        WebTourStop::Stewart => {
+            if let Some(idx) = PresetKind::ALL
+                .iter()
+                .position(|&k| k == PresetKind::StewartArm)
+            {
+                ui.preset_select.selected_signal().set(Some(idx));
+            }
+            ui.select_preset(PresetKind::StewartArm, state);
+            ui.lens_select
+                .selected_signal()
+                .set(Some(ViewportLens::Subassembly as usize));
+            ui.select_lens(ViewportLens::Subassembly as usize, state);
+            set_cutaway(1.0, false);
+            ui.drawer_open.set(false);
+        }
+        WebTourStop::Dfm => {
+            if let Some(idx) = PresetKind::ALL
+                .iter()
+                .position(|&k| k == PresetKind::HeteroatomicBearing)
+            {
+                ui.preset_select.selected_signal().set(Some(idx));
+            }
+            ui.select_preset(PresetKind::HeteroatomicBearing, state);
+            set_cutaway(1.0, false);
+            ui.lens_select
+                .selected_signal()
+                .set(Some(ViewportLens::AtomicDfm as usize));
+            ui.select_lens(ViewportLens::AtomicDfm as usize, state);
+            ui.drawer_tab.set(3);
+            ui.drawer_open.set(true);
+        }
+        WebTourStop::Reactive => {
+            if let Some(idx) = PresetKind::ALL
+                .iter()
+                .position(|&k| k == PresetKind::ReactiveSubbox)
+            {
+                ui.preset_select.selected_signal().set(Some(idx));
+            }
+            ui.select_preset(PresetKind::ReactiveSubbox, state);
+            set_cutaway(1.0, false);
+            ui.lens_select
+                .selected_signal()
+                .set(Some(ViewportLens::SubboxCoupling as usize));
+            ui.select_lens(ViewportLens::SubboxCoupling as usize, state);
+            ui.drawer_tab.set(4);
+            ui.drawer_open.set(true);
+        }
+        WebTourStop::Recipe => {
+            set_cutaway(0.55, true);
+            ui.lens_select
+                .selected_signal()
+                .set(Some(ViewportLens::ElementCpk as usize));
+            ui.select_lens(ViewportLens::ElementCpk as usize, state);
+            crate::recipe_editor::load_template_into_recipe_editor(
+                RecipeTemplate::SleeveBearing,
+                state,
+                ui,
+            );
+            if ui.drawer_height.get_untracked() < 260.0 {
+                ui.drawer_height.set(280.0);
+            }
+            ui.drawer_tab.set(5);
+            ui.drawer_open.set(true);
+        }
+    }
+    ui.bump_scene();
+}
+
+#[cfg(test)]
+mod web_tour_tests {
+    use super::*;
+
+    #[test]
+    fn web_tour_key_parsing_covers_all_five_stops() {
+        assert_eq!(parse_web_tour_key("bearing"), Some(WebTourStop::Bearing));
+        assert_eq!(parse_web_tour_key("stewart"), Some(WebTourStop::Stewart));
+        assert_eq!(parse_web_tour_key("dfm"), Some(WebTourStop::Dfm));
+        assert_eq!(parse_web_tour_key("reactive"), Some(WebTourStop::Reactive));
+        assert_eq!(parse_web_tour_key("recipe"), Some(WebTourStop::Recipe));
+        assert_eq!(parse_web_tour_key("unknown"), None);
+    }
+
+    #[test]
+    fn apply_web_tour_transitions_all_five_stops_cleanly() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        for stop in [
+            WebTourStop::Bearing,
+            WebTourStop::Stewart,
+            WebTourStop::Dfm,
+            WebTourStop::Reactive,
+            WebTourStop::Recipe,
+        ] {
+            apply_web_tour(stop, &state, &ui);
+        }
+        assert!(ui.drawer_open.get_untracked());
+        assert_eq!(ui.drawer_tab.get_untracked(), 5);
+        assert!(state.borrow().active_recipe.is_some());
+    }
 }

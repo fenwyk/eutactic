@@ -24,12 +24,13 @@ use eutactic_phys::{
 };
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{
-    NumberInputState, ScrollController, SelectState, TextFieldState, ToastHost,
+    CodeEditorState, NumberInputState, ScrollController, SelectState, TextFieldState, ToastHost,
 };
 use serde::{Deserialize, Serialize};
 use web_time::{Duration, Instant};
 
 use crate::preferences::{MateGizmoMode, UserPreferences};
+use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
     AtomicRenderer, RenderStyle, SceneDiagnostics, ViewportLens, ViewportSettings,
 };
@@ -1509,8 +1510,14 @@ pub struct WorkbenchUi {
     pub drawer_open: Signal<bool>,
     /// Persistent height (in logical pixels) of the resizable bottom analysis drawer.
     pub drawer_height: Signal<f32>,
-    /// Active bottom drawer tab (`0` = Atomic DRC, `1` = Kinematic PMF, `2` = Trajectory, `3` = Atomic DFM, `4` = Reactive Sub-Box).
+    /// Active bottom drawer tab (`0` = Atomic DRC, `1` = Kinematic PMF, `2` = Trajectory, `3` = Atomic DFM, `4` = Reactive Sub-Box, `5` = Recipe Editor).
     pub drawer_tab: Signal<usize>,
+    /// Persistent rope-backed TOML code editor for the embedded Live Recipe Editor drawer tab.
+    pub recipe_editor: CodeEditorState,
+    /// Starter template dropdown state for the embedded Live Recipe Editor.
+    pub recipe_template_select: SelectState,
+    /// Latest compilation/build status displayed in the Live Recipe Editor header.
+    pub recipe_editor_status: Signal<RecipeCompileStatus>,
     /// Export to LAMMPS modal open state.
     pub export_open: Signal<bool>,
     /// Preferences modal open state.
@@ -1657,11 +1664,17 @@ impl WorkbenchUi {
         let hetero = eutactic_cad::HeteroatomicBearingParams::default();
         let draft = ExportDraft::default();
         let unit_idx = usize::from(prefs.length_unit == LengthUnit::Angstroms);
+        let recipe_editor =
+            CodeEditorState::new(eutactic_cad::RecipeTemplate::SleeveBearing.toml_source());
+        install_toml_highlighter(&recipe_editor);
         Self {
             dark_mode: Signal::new(prefs.dark_mode),
             drawer_open: Signal::new(false),
             drawer_height: Signal::new(236.0_f32),
             drawer_tab: Signal::new(0),
+            recipe_editor,
+            recipe_template_select: SelectState::new(Some(0)),
+            recipe_editor_status: Signal::new(RecipeCompileStatus::Idle),
             export_open: Signal::new(false),
             prefs_open: Signal::new(false),
             shortcuts_open: Signal::new(false),
@@ -2061,21 +2074,47 @@ impl WorkbenchUi {
         }
     }
 
+    /// Opens the embedded Live Recipe Editor bottom drawer tab.
+    pub fn open_recipe_editor(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let maybe_active = state.borrow().active_recipe.clone();
+        if let Some(rec) = maybe_active
+            && let Ok(toml_src) = rec.to_toml_string()
+        {
+            self.sync_recipe_editor_text(&toml_src);
+        }
+        if self.drawer_height.get_untracked() < 260.0 {
+            self.drawer_height.set(280.0);
+        }
+        self.drawer_tab.set(5);
+        self.drawer_open.set(true);
+    }
+
+    /// Replaces the Live Recipe Editor buffer contents and clears stale diagnostics.
+    pub fn sync_recipe_editor_text(&self, text: &str) {
+        self.recipe_editor.set_text(text);
+        self.recipe_editor.set_diagnostics(Vec::new());
+    }
+
     /// Opens a declarative recipe file via the native file picker.
     pub fn open_recipe_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
         match crate::platform_io::open_recipe_file() {
             Ok(Some((path, text))) => {
+                self.sync_recipe_editor_text(&text);
                 let res = state.borrow_mut().load_recipe_text(&text, Some(path), true);
                 match res {
                     Ok(rec) => {
                         self.preset_select.selected_signal().set(None);
                         self.sync_recipe_param_inputs(&rec);
+                        self.recipe_editor_status
+                            .set(RecipeCompileStatus::Success(format!("Opened {}", rec.name)));
                         let _ = self.toasts.success(format!(
                             "Opened recipe '{}' (live reload enabled).",
                             rec.name
                         ));
                     }
                     Err(err) => {
+                        self.recipe_editor_status
+                            .set(RecipeCompileStatus::Error(err.clone()));
                         let _ = self.toasts.error(err);
                     }
                 }

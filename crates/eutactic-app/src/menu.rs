@@ -70,6 +70,18 @@ pub fn build_app_menu_bar(
                     ui.open_recipe_via_dialog(&state);
                 }))
                 .into(),
+            menu_item("Live Recipe Editor")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::R,
+                ))
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    ui.open_recipe_editor(&state);
+                }))
+                .into(),
             menu_item("Import Structure…")
                 .shortcut(Shortcut::with_modifiers(
                     [Modifier::Primary, Modifier::Shift],

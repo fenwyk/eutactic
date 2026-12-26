@@ -31,6 +31,9 @@ pub fn build_shortcuts_modal(ui: &WorkbenchUi) -> Option<View> {
 /// Builds the inner `dialog_shell` view for the Keyboard Shortcuts directory (exposed for headless tests).
 pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
     let sc_open = Shortcut::open().display();
+    let sc_recipe_ed =
+        Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::R).display();
+    let sc_recipe_build = Shortcut::new(Modifier::Primary, Key::Enter).display();
     let sc_import =
         Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::I).display();
     let sc_traj = Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::T).display();
@@ -60,6 +63,8 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
             "FILES & DIALOGS",
             &[
                 ("Open assembly recipe", &sc_open),
+                ("Open live recipe editor", &sc_recipe_ed),
+                ("Build & load recipe (in editor)", &sc_recipe_build),
                 ("Import atomic structure", &sc_import),
                 ("Load trajectory", &sc_traj),
                 ("Export deck or topology", &sc_export),

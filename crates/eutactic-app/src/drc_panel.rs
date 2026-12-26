@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use eutactic_core::DrcSeverity;
 use lumina::{AlignItems, Overflow, Role, Space, View, clone};
+use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
@@ -16,10 +17,11 @@ use crate::dfm_panel::build_dfm_tab_body;
 use crate::icons;
 use crate::pmf_panel::build_pmf_tab_body;
 use crate::reactive_panel::build_reactive_tab_body;
+use crate::recipe_editor::build_recipe_editor_tab_body;
 use crate::state::{WorkbenchState, WorkbenchUi};
 use crate::traj_panel::build_trajectory_tab_body;
 
-/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `Kinematic PMF` | `Trajectory` | `Atomic DFM` | `Reactive Sub-Box`).
+/// Builds the collapsible bottom analysis drawer (`Atomic DRC` | `PMF` | `Trajectory` | `Atomic DFM` | `Reactive` | `Recipe Editor`).
 pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -44,7 +46,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .on_click(clone!([ui], move || ui.drawer_tab.set(0)))
             .build();
 
-        let pmf_tab = button("Kinematic PMF")
+        let pmf_tab = button("PMF")
             .variant(ButtonVariant::Ghost)
             .icon(icons::ACTIVITY)
             .active(active_tab == 1)
@@ -73,7 +75,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }))
             .build();
 
-        let reactive_tab = button("Reactive Sub-Box")
+        let reactive_tab = button("Reactive")
             .variant(ButtonVariant::Ghost)
             .icon(icons::REACTIVE)
             .active(active_tab == 4)
@@ -82,6 +84,19 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 ui.bump_scene();
             }))
             .build();
+
+        let recipe_tab = button("Recipe Editor")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::FILE_CODE)
+            .active(active_tab == 5)
+            .on_click(clone!([ui], move || {
+                if ui.drawer_height.get_untracked() < 260.0 {
+                    ui.drawer_height.set(280.0);
+                }
+                ui.drawer_tab.set(5);
+            }))
+            .build()
+            .key("drawer-tab-recipe-editor");
 
         let err_badge = badge(format!("{errors} Errors"))
             .variant(if errors > 0 {
@@ -108,15 +123,20 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             format!("{:.0} ms", build_ms)
         };
 
-        hstack([
+        let mut tab_items = vec![
             drc_tab.no_shrink(),
             pmf_tab.no_shrink(),
             traj_tab.no_shrink(),
             dfm_tab.no_shrink(),
             reactive_tab.no_shrink(),
-            err_badge,
-            warn_badge,
-            spacer().build(),
+            recipe_tab.no_shrink(),
+        ];
+        if active_tab == 0 {
+            tab_items.push(err_badge);
+            tab_items.push(warn_badge);
+        }
+        tab_items.push(spacer().build());
+        tab_items.push(
             label(&meta)
                 .caption()
                 .secondary()
@@ -124,16 +144,20 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 .tabular_nums()
                 .build()
                 .no_shrink(),
+        );
+        tab_items.push(
             icon_button(icons::CLOSE, "Close analysis drawer")
                 .on_click(clone!([ui], move || ui.drawer_open.set(false)))
                 .build()
                 .no_shrink(),
-        ])
-        .gap(Space::Sm)
-        .align(AlignItems::Center)
-        .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
-        .build()
-        .no_shrink()
+        );
+
+        hstack(tab_items)
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+            .build()
+            .no_shrink()
     });
 
     let body_view = if active_tab == 1 {
@@ -144,6 +168,19 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         build_dfm_tab_body(state, ui)
     } else if active_tab == 4 {
         build_reactive_tab_body(state, ui)
+    } else if active_tab == 5 {
+        component(
+            "eutactic-recipe-editor-body",
+            clone!([state, ui], move || build_recipe_editor_tab_body(
+                &state, &ui
+            )),
+        )
+        .with_style(|s| {
+            s.flex_grow(1.0)
+                .min_width(0.0)
+                .min_height(0.0)
+                .overflow(Overflow::Hidden)
+        })
     } else {
         let rows: Vec<View> = if findings.is_empty() {
             vec![

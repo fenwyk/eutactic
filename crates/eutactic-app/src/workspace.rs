@@ -1368,4 +1368,69 @@ mod headless_tests {
         let menus = crate::menu::build_app_menu_bar(&state, &ui);
         assert_eq!(menus.len(), 5, "expected File, Edit, View, Physics, Help");
     }
+
+    #[test]
+    fn recipe_editor_drawer_tab_lays_out_and_compiles_cleanly() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.open_recipe_editor(&state);
+
+        // Compile starter template from editor and verify success status.
+        crate::recipe_editor::compile_and_load_recipe_from_editor(&state, &ui, false);
+        assert!(
+            matches!(
+                ui.recipe_editor_status.get_untracked(),
+                crate::recipe_editor::RecipeCompileStatus::Success(_)
+            ),
+            "expected starter recipe to compile cleanly"
+        );
+
+        for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("recipe editor view tree");
+            tree.compute_layout(w, h).expect("recipe editor layout");
+
+            let tab_btn = tree
+                .find_view_by_key("drawer-tab-recipe-editor")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("drawer-tab-recipe-editor must have layout");
+            assert!(
+                tab_btn.width >= 32.0 && tab_btn.height >= 24.0,
+                "Recipe Editor tab collapsed at {w}x{h}: {tab_btn:?}"
+            );
+
+            let build_btn = tree
+                .find_view_by_key("recipe-editor-build-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("recipe-editor-build-btn must have layout");
+            assert!(
+                build_btn.width >= 32.0 && build_btn.height >= 24.0,
+                "Build & Load button collapsed at {w}x{h}: {build_btn:?}"
+            );
+
+            let editor = tree
+                .find_view_by_key("eutactic-recipe-code-editor")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("eutactic-recipe-code-editor must have layout");
+            assert!(
+                editor.width >= 400.0 && editor.height >= 96.0,
+                "TOML code editor collapsed at {w}x{h}: {editor:?}"
+            );
+        }
+
+        // Introduce invalid TOML and verify error diagnostic status is reported cleanly.
+        ui.recipe_editor.set_text("name = [unclosed\n");
+        crate::recipe_editor::compile_and_load_recipe_from_editor(&state, &ui, false);
+        assert!(
+            matches!(
+                ui.recipe_editor_status.get_untracked(),
+                crate::recipe_editor::RecipeCompileStatus::Error(_)
+            ),
+            "expected broken TOML to report RecipeCompileStatus::Error"
+        );
+    }
 }

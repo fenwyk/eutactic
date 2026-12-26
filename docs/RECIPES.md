@@ -103,9 +103,11 @@ When `coupled_to` references another mate's `id` or `name`, scrubbing or posing 
 
 ---
 
-## Live Reload Behavior in `eutactic-app`
+## Embedded Recipe Editor & Live Reload in `eutactic-app`
 
-When a `.eutactic.toml` or `.eutactic.json` file is open (via `--recipe` or the toolbar **Recipe…** button), `eutactic-app` polls its content fingerprint every `250 ms` (safe under atomic editor rename-saves):
-- Saving valid edits automatically rebuilds on the background worker while preserving your 3D camera orbit and updating Inspector parameters.
-- Saving mid-edit syntax or schema errors keeps the last valid 3D assembly on screen and displays an inline error banner in the Inspector until you save a valid file.
-- Editing `[params.*]` steppers in the Inspector updates the live model immediately; click **Save Recipe…** to write updated parameter values back to TOML/JSON.
+You can author and iterate on `.eutactic.toml` recipes either directly inside `eutactic-app` or from an external editor:
+- **Built-in Live Recipe Editor (`File → Live Recipe Editor`, `⇧⌘R`, or Inspector → Edit Source):** Opens the syntax-highlighted **Recipe Editor** drawer tab with starter templates (`Parametric Diamond/CNT Bearing`, `Heteroatomic Silicon-Carbon Flexure`, `Diamond (111) C₂ Deposition Workpiece`), inline parse diagnostics, **Open…** / **Save…** round-tripping, and **`⌘Enter` / Build & Load** to compile straight into the 3D viewport (works identically on desktop and in the WebGPU browser showcase via `?tour=recipe`).
+- **External editor live reload:** When a `.eutactic.toml` or `.eutactic.json` file is opened from disk (via `--recipe` or the toolbar **Recipe…** button), `eutactic-app` polls its content fingerprint every `250 ms` (safe under atomic editor rename-saves):
+  - Saving valid edits automatically rebuilds on the background worker while preserving your 3D camera orbit and updating Inspector parameters.
+  - Saving mid-edit syntax or schema errors keeps the last valid 3D assembly on screen and displays an inline error banner in the Inspector until you save a valid file.
+  - Editing `[params.*]` steppers in the Inspector updates the live model immediately; click **Save Recipe…** to write updated parameter values back to TOML/JSON.

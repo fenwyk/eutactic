@@ -161,8 +161,16 @@ pub fn build_recipe_inspector_sections(
         }))
         .build();
 
+    let edit_src_btn = button("Edit Source")
+        .variant(ButtonVariant::Ghost)
+        .icon(icons::FILE_CODE)
+        .on_click(clone!([state, ui], move || {
+            ui.open_recipe_editor(&state);
+        }))
+        .build();
+
     sections.push(
-        hstack([reload_btn, save_btn, spacer().build()])
+        hstack([edit_src_btn, reload_btn, save_btn, spacer().build()])
             .gap(Space::Xs)
             .align(AlignItems::Center)
             .build()
@@ -241,11 +249,16 @@ pub fn load_starter_recipe_into_workbench(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
 ) {
+    ui.sync_recipe_editor_text(template.toml_source());
+    if let Some(idx) = RecipeTemplate::ALL.iter().position(|&t| t == template) {
+        ui.recipe_template_select.selected_signal().set(Some(idx));
+    }
     let res = state
         .borrow_mut()
         .load_recipe_text(template.toml_source(), None, true);
     match res {
         Ok(rec) => {
+            ui.preset_select.selected_signal().set(None);
             ui.sync_recipe_param_inputs(&rec);
             let _ = ui
                 .toasts
