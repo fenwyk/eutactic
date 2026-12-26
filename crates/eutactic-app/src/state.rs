@@ -23,7 +23,9 @@ use eutactic_phys::{
     TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
 };
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
-use lumina_ui::widgets::{NumberInputState, SelectState, TextFieldState, ToastHost};
+use lumina_ui::widgets::{
+    NumberInputState, ScrollController, SelectState, TextFieldState, ToastHost,
+};
 use web_time::Instant;
 
 use crate::renderer::{
@@ -1176,6 +1178,8 @@ pub struct WorkbenchUi {
     pub dark_mode: Signal<bool>,
     /// Bottom Atomic DRC / Kinematic PMF drawer open state.
     pub drawer_open: Signal<bool>,
+    /// Persistent height (in logical pixels) of the resizable bottom analysis drawer.
+    pub drawer_height: Signal<f32>,
     /// Active bottom drawer tab (`0` = Atomic DRC, `1` = Kinematic PMF).
     pub drawer_tab: Signal<usize>,
     /// Export to LAMMPS modal open state.
@@ -1218,6 +1222,16 @@ pub struct WorkbenchUi {
     pub left_split: Signal<f32>,
     /// Split ratio for right inspector sidebar.
     pub right_split: Signal<f32>,
+    /// Persistent scroll controller for the left Assembly parts sidebar.
+    pub left_scroll: ScrollController,
+    /// Persistent scroll controller for the right Inspector sidebar.
+    pub inspector_scroll: ScrollController,
+    /// Persistent scroll controller for the Atomic DRC findings list.
+    pub drc_scroll: ScrollController,
+    /// Persistent scroll controller for the Atomic DFM hotspot list.
+    pub dfm_scroll: ScrollController,
+    /// Persistent scroll controller for the Reactive Sub-Box drawer body.
+    pub reactive_scroll: ScrollController,
     /// Cutaway X/Y/Z normalized sliders (`0.05..=1.0`).
     pub slice_x: Signal<f32>,
     /// Cutaway Y normalized slider (`0.05..=1.0`).
@@ -1277,6 +1291,7 @@ impl WorkbenchUi {
         Self {
             dark_mode: Signal::new(true),
             drawer_open: Signal::new(false),
+            drawer_height: Signal::new(236.0_f32),
             drawer_tab: Signal::new(0),
             export_open: Signal::new(false),
             scene_rev: Signal::new(0),
@@ -1298,6 +1313,11 @@ impl WorkbenchUi {
             export_steps_input: NumberInputState::new(draft.steps),
             left_split: Signal::new(0.18),
             right_split: Signal::new(0.75),
+            left_scroll: ScrollController::new(0.0, 0.0),
+            inspector_scroll: ScrollController::new(0.0, 0.0),
+            drc_scroll: ScrollController::new(0.0, 0.0),
+            dfm_scroll: ScrollController::new(0.0, 0.0),
+            reactive_scroll: ScrollController::new(0.0, 0.0),
             slice_x: Signal::new(1.0),
             slice_y: Signal::new(1.0),
             slice_z: Signal::new(1.0),

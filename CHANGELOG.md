@@ -4,6 +4,13 @@ All notable changes to `eutactic` will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Lumina Upgrade, Trackpad Zoom & Spring-Animated Drawer (`eutactic-app`)**:
+  - Upgraded workspace Lumina crates to the latest releases (`lumina-engine 0.3.3`, `lumina-ui 0.3.2`, `lumina-devtools 0.3.0`).
+  - Fixed oversensitive macOS trackpad scroll zoom by switching `ViewportEvent::Scroll` from raw `delta_y` to Lumina's pixel-normalized `e.scroll_up_amount()` with `exp(-px * 0.004)` continuous scaling, and wired native trackpad pinch-to-zoom via `ViewportEvent::Magnify`.
+  - Replaced conditional bottom-drawer mounting with a persistent vertical `SplitView` (`.second_size(&ui.drawer_height).second_collapsed(!is_drawer_open)`), matching `steric` so the analysis drawer smoothly spring-animates open/closed and supports drag-resizing (`160–440 px`) while the 3D viewport resizes cleanly alongside it.
+  - Wired persistent `ScrollController`s and `.fill()` into the Assembly sidebar, Inspector sidebar, and bottom analysis drawer (`Atomic DRC`, `Atomic DFM`, `Reactive Sub-Box`) so wheel/trackpad scrolling and auto-hiding scrollbars work smoothly and preserve scroll position across rebuilds.
+
 ### Added
 - **Unified Lattice Visual Identity (`eutactic-app`, shared with `steric-app`)**:
   - Replaced `FrostedTheme`/`ObsidianTheme` amber overrides with a dedicated `LatticeTheme` (`crates/eutactic-app/src/theme.rs`, implementing `lumina_ui::Theme` across **Lattice Dark**, **Lattice Light**, and WCAG AAA **High Contrast Dark/Light** via `ThemeContext::with_high_contrast`): machined mineral graphite & cleanroom silica quartz surfaces, Optical Interferometer Teal (`#38C6D4` / `#0A7382`) accent, chamfered `3px` controls / `4px` panels / `2px` badges, recessed `Outlined` inputs, `ElevationStyle::Tonal` with `1px` hairlines, critically damped `180ms` motion, and WCAG-verified `CodeEditorTheme` syntax tokens.

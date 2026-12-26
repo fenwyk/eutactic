@@ -9,11 +9,11 @@ use eutactic_phys::{
     LammpsPotential, ReactiveBackendKind, ReactiveDriveProtocol, export_reactive_subbox_lammps_deck,
 };
 use lumina::{AlignItems, JustifyContent, Overflow, Space, View, clone};
-use lumina_ui::layout::{columns, hstack, label, spacer, vstack};
+use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    BadgeVariant, ButtonVariant, ControlSize, badge, button, select_with_state, text_input,
-    with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, badge, button, scroll_view, select_with_state,
+    text_input, with_control_size,
 };
 
 use crate::icons;
@@ -413,18 +413,31 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             })
         };
 
-        columns([comp_card, spring_card, run_card])
+        let summary_row = hstack([comp_card, spring_card, run_card])
             .gap(Space::Sm)
+            .align(AlignItems::Stretch)
             .padding_edges(Space::Xs, Space::Md, Space::Sm, Space::Md)
             .build()
             .key("reactive-summary-row")
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0))
+            .fill_width();
+
+        let scroller = scroll_view(summary_row)
+            .controller(&ui.reactive_scroll)
+            .key_prefix("reactive-scroll")
+            .fill()
+            .build();
+
+        View::new()
             .with_style(|s| {
-                s.flex_grow(1.0)
+                s.column()
+                    .flex_grow(1.0)
                     .min_width(0.0)
                     .min_height(0.0)
                     .width_percent(100.0)
                     .overflow(Overflow::Hidden)
             })
+            .child(scroller)
     } else {
         View::new()
             .key("reactive-empty-hint")

@@ -232,7 +232,9 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         };
 
         let list_view = scroll_view(vstack(rows).gap(Space::Px(1.0)).build().fill_width())
+            .controller(&ui.drc_scroll)
             .key_prefix("drc-scroll")
+            .fill()
             .build();
         View::new()
             .with_style(|s| {
@@ -245,14 +247,14 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .child(list_view)
     };
 
-    vstack([divider().build(), header, divider().build(), body_view])
+    vstack([header, divider().build(), body_view])
         .gap(Space::Px(0.0))
         .build()
         .with_style(move |s| {
             s.background(tc.surface)
-                .height(224.0)
-                .flex_shrink(0.0)
                 .width_percent(100.0)
+                .height_percent(100.0)
+                .min_height(0.0)
                 .overflow(Overflow::Hidden)
         })
 }

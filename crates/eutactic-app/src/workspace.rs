@@ -90,16 +90,20 @@ pub fn build_workbench_shell(
         .child(viewport_view);
 
     let center_and_right = split_view(center_host, right_insp)
+        .key("eutactic-right-split")
         .ratio(&ui.right_split)
         .min_first(320.0)
         .min_second(240.0)
+        .divider_width(1.0)
         .build()
         .with_style(|s| s.flex(1.0).min_width(0.0).min_height(0.0));
 
     let main_split = split_view(left_tree, center_and_right)
+        .key("eutactic-left-split")
         .ratio(&ui.left_split)
         .min_first(180.0)
         .min_second(560.0)
+        .divider_width(1.0)
         .build()
         .with_style(|s| s.flex(1.0).min_width(0.0).min_height(0.0));
 
@@ -113,12 +117,46 @@ pub fn build_workbench_shell(
                 .overflow(Overflow::Hidden)
         });
 
-    let mut shell_children = vec![top_bar, divider().build(), main_row];
-    if is_drawer_open {
-        shell_children.push(build_drc_drawer(state, ui));
-    }
-    shell_children.push(divider().build());
-    shell_children.push(build_status_bar(state, ui));
+    // Persistent vertical SplitView with `.second_size` + `.second_collapsed` so the bottom
+    // analysis drawer spring-animates open/closed and supports drag-resizing while the 3D
+    // viewport resizes smoothly alongside it (matching `steric`).
+    let drawer_comp = component(
+        "eutactic-drawer",
+        clone!([state, ui], move || {
+            if !ui.drawer_open.get() {
+                let surface = ThemeContext::current_theme().colors().surface;
+                return View::new()
+                    .key("eutactic-drawer-closed")
+                    .with_style(move |s| {
+                        s.background(surface)
+                            .width_percent(100.0)
+                            .height_percent(100.0)
+                    });
+            }
+            build_drc_drawer(&state, &ui)
+        }),
+    );
+
+    let workspace_body = split_view(main_row, drawer_comp)
+        .key("eutactic-drawer-split")
+        .vertical()
+        .second_size(&ui.drawer_height)
+        .second_collapsed(!is_drawer_open)
+        .min_first(220.0)
+        .min_second(160.0)
+        .max_second(440.0)
+        .divider_width(1.0)
+        .build()
+        .with_style(|s| s.flex_grow(1.0).min_width(0.0).min_height(0.0))
+        .fill_width();
+
+    let shell_children = vec![
+        top_bar,
+        divider().build(),
+        workspace_body,
+        divider().build(),
+        build_status_bar(state, ui),
+    ];
 
     let root = vstack(shell_children)
         .gap(Space::Px(0.0))
@@ -218,7 +256,14 @@ pub fn build_3d_viewport(
                     ViewportEvent::Scroll(e) => {
                         let mut st = state.borrow_mut();
                         if let Some(r) = st.renderer.as_mut() {
-                            r.camera.zoom(e.delta_y);
+                            r.camera.zoom(e.scroll_up_amount());
+                        }
+                        EventResult::Consume
+                    }
+                    ViewportEvent::Magnify(e) => {
+                        let mut st = state.borrow_mut();
+                        if let Some(r) = st.renderer.as_mut() {
+                            r.camera.zoom_pinch(e.delta);
                         }
                         EventResult::Consume
                     }
@@ -590,7 +635,11 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
 
     let part_ids: Vec<u16> = parts.iter().map(|p| p.id).collect();
     let list_inner = vstack(rows).gap(Space::Px(1.0)).build().fill_width();
-    let scroller = scroll_view(list_inner).key_prefix("parts-scroll").build();
+    let scroller = scroll_view(list_inner)
+        .controller(&ui.left_scroll)
+        .key_prefix("parts-scroll")
+        .fill()
+        .build();
     let list_wrap = View::new()
         .with_style(|s| {
             s.column()

@@ -1658,9 +1658,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
     });
 
     let scroller = scroll_view(body)
+        .controller(&ui.inspector_scroll)
         .key_prefix("inspector-scroll")
-        .build()
-        .with_style(|s| s.width_percent(100.0).flex_grow(1.0));
+        .fill()
+        .build();
     let scroller_wrap = View::new()
         .with_style(|s| {
             s.column()

@@ -222,7 +222,9 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 .collect()
         };
         scroll_view(vstack(rows).gap(Space::Px(1.0)).build().fill_width())
+            .controller(&ui.dfm_scroll)
             .key_prefix("dfm-scroll")
+            .fill()
             .build()
     } else {
         View::new()

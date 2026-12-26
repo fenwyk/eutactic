@@ -76,9 +76,19 @@ impl OrbitCamera {
         self.target += up * (dy * scale);
     }
 
-    /// Zooms smoothly by wheel delta (`> 0` zooms in).
-    pub fn zoom(&mut self, delta: f32) {
-        let factor = (-delta * 0.08).exp().clamp(0.75, 1.35);
+    /// Zooms smoothly by a normalized logical-pixel scroll delta (`> 0` zooms in).
+    ///
+    /// Expects `lumina::ScrollEvent::scroll_up_amount()`, where macOS trackpad frames emit
+    /// small continuous pixel deltas (`~2–12 px`, ~1–5% zoom per frame) and a discrete mouse
+    /// wheel notch emits `~32 px` (~12% zoom).
+    pub fn zoom(&mut self, scroll_up_px: f32) {
+        let factor = (-scroll_up_px * 0.004).exp().clamp(0.78, 1.28);
+        self.distance = (self.distance * factor).clamp(4.0, 2_500.0);
+    }
+
+    /// Zooms smoothly by a native trackpad pinch magnification delta (`> 0` zooms in).
+    pub fn zoom_pinch(&mut self, magnify_delta: f32) {
+        let factor = (-magnify_delta).exp().clamp(0.75, 1.35);
         self.distance = (self.distance * factor).clamp(4.0, 2_500.0);
     }
 
@@ -111,5 +121,51 @@ impl OrbitCamera {
         let far_p = far_clip.truncate() / far_clip.w.max(1e-6);
         let dir = (far_p - near_p).normalize_or(Vec3::NEG_Z);
         (self.eye(), dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trackpad_scroll_zoom_is_fine_grained_and_invertible() {
+        let mut cam = OrbitCamera::default();
+        let start = cam.distance;
+
+        // Typical macOS trackpad tick (~4 px) should move distance by < 2%, not clamp at 35%.
+        cam.zoom(4.0);
+        let step_ratio = cam.distance / start;
+        assert!(
+            step_ratio < 1.0 && step_ratio > 0.98,
+            "expected gentle trackpad zoom step, got ratio {step_ratio:.4}"
+        );
+
+        // Equal opposite scroll restores exact starting distance.
+        cam.zoom(-4.0);
+        assert!(
+            (cam.distance - start).abs() < 1e-4,
+            "expected invertible scroll zoom, got {} vs {start}",
+            cam.distance
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_and_pinch_zoom_scale_smoothly() {
+        let mut wheel_cam = OrbitCamera::default();
+        let start = wheel_cam.distance;
+        // Discrete wheel notch (~32 px in Lumina's scroll_up_amount) zooms in ~12%.
+        wheel_cam.zoom(32.0);
+        let wheel_ratio = wheel_cam.distance / start;
+        assert!(
+            (0.84..=0.92).contains(&wheel_ratio),
+            "expected ~12% mouse wheel step, got ratio {wheel_ratio:.4}"
+        );
+
+        let mut pinch_cam = OrbitCamera::default();
+        pinch_cam.zoom_pinch(0.1);
+        assert!(pinch_cam.distance < start);
+        pinch_cam.zoom_pinch(-0.1);
+        assert!((pinch_cam.distance - start).abs() < 1e-4);
     }
 }
