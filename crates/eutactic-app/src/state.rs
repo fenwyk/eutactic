@@ -26,15 +26,18 @@ use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{
     NumberInputState, ScrollController, SelectState, TextFieldState, ToastHost,
 };
-use web_time::Instant;
+use serde::{Deserialize, Serialize};
+use web_time::{Duration, Instant};
 
+use crate::preferences::{MateGizmoMode, UserPreferences};
 use crate::renderer::{
     AtomicRenderer, RenderStyle, SceneDiagnostics, ViewportLens, ViewportSettings,
 };
 use crate::worker::{BuildWorker, WorkerPayload};
 
 /// Display unit for lengths in inspector and status bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LengthUnit {
     /// Nanometers (`1 nm = 10 Å`).
     Nanometers,
@@ -63,7 +66,8 @@ impl LengthUnit {
 }
 
 /// Active interatomic force model driving interactive strain, FIRE relaxation, PMF, and steric calibration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ForceModelKind {
     /// Classical UFF/MM3 covalent + shifted-force Lennard-Jones baseline (all supported elements).
     UffBaseline,
@@ -289,12 +293,28 @@ pub struct WorkbenchState {
     pub last_hud_sync: Instant,
     /// Snapshot captured when the Export dialog opens so Cancel/Escape reverts cleanly.
     pub export_snapshot: Option<ExportDraft>,
+    /// Active persisted user preferences.
+    pub preferences: UserPreferences,
+    /// Snapshot captured when the Preferences dialog opens so Cancel/Escape reverts cleanly.
+    pub prefs_snapshot: Option<UserPreferences>,
+    /// Whether preference changes should be persisted to disk (disabled in headless unit tests).
+    pub persist_preferences: bool,
+    /// Expiration timestamp for temporary mate-axis gizmo illumination in `WhileScrubbing` mode.
+    pub mate_gizmo_until: Option<Instant>,
 }
 
 impl WorkbenchState {
-    /// Boots immediately into the DRC-clean Heteroatomic Strained-Shell Bearing (`C, Si, O, S, N, F, H`).
+    /// Boots immediately into the DRC-clean Heteroatomic Strained-Shell Bearing (`C, Si, O, S, N, F, H`)
+    /// using default in-memory preferences (used by deterministic headless tests).
     #[must_use]
     pub fn new_default() -> Self {
+        Self::new_with_preferences(UserPreferences::default(), false)
+    }
+
+    /// Boots the workbench initialized from `prefs`.
+    #[must_use]
+    pub fn new_with_preferences(prefs: UserPreferences, persist_preferences: bool) -> Self {
+        let prefs = prefs.sanitized();
         let params = PresetParams::default_for(PresetKind::HeteroatomicBearing);
         let start = Instant::now();
         let initial =
@@ -331,7 +351,17 @@ impl WorkbenchState {
             .map(Arc::new);
         let now = Instant::now();
 
-        Self {
+        let view = ViewportSettings {
+            is_dark: prefs.dark_mode,
+            render_style: prefs.default_render_style,
+            cut_housing_only: prefs.cut_housing_only,
+            hide_hydrogens: prefs.hide_hydrogens,
+            show_mate_gizmo: prefs.mate_gizmo_mode == MateGizmoMode::Always,
+            show_cutaway_frame: prefs.show_cutaway_frame,
+            ..ViewportSettings::default()
+        };
+
+        let mut st = Self {
             params,
             active_recipe: None,
             active_recipe_path: None,
@@ -358,7 +388,7 @@ impl WorkbenchState {
             per_atom_strain_ev: strain,
             per_atom_force_mag: fmag,
             energy,
-            force_model: ForceModelKind::UffBaseline,
+            force_model: prefs.default_force_model,
             bundled_delta,
             bundled_dft_delta,
             custom_delta: None,
@@ -377,7 +407,7 @@ impl WorkbenchState {
             last_build_ms: build_ms,
             pending_toast: None,
             build_error: None,
-            view: ViewportSettings::default(),
+            view,
             caliper_atoms: Vec::new(),
             batch_selected_atoms: Vec::new(),
             undo_stack: Vec::new(),
@@ -386,7 +416,7 @@ impl WorkbenchState {
             last_import_summary: None,
             last_import_filename: None,
             selected_part: Some(0),
-            length_unit: LengthUnit::Nanometers,
+            length_unit: prefs.length_unit,
             renderer: None,
             worker: BuildWorker::new(),
             gpu_dirty: true,
@@ -399,7 +429,79 @@ impl WorkbenchState {
             last_frame: now,
             last_hud_sync: now,
             export_snapshot: None,
+            preferences: prefs,
+            prefs_snapshot: None,
+            persist_preferences,
+            mate_gizmo_until: None,
+        };
+        if st.force_model != ForceModelKind::UffBaseline {
+            st.recompute_active_forces();
         }
+        st
+    }
+
+    /// Persists active [`UserPreferences`] when disk persistence is enabled.
+    pub fn save_preferences_if_enabled(&self) {
+        if self.persist_preferences {
+            let _ = self.preferences.save();
+        }
+    }
+
+    /// Applies updated [`UserPreferences`] to the active workbench state.
+    pub fn apply_preferences(&mut self, prefs: UserPreferences, save: bool) {
+        let prefs = prefs.sanitized();
+        let force_changed = self.force_model != prefs.default_force_model;
+        self.preferences = prefs;
+        self.length_unit = prefs.length_unit;
+        self.view.is_dark = prefs.dark_mode;
+        self.view.render_style = prefs.default_render_style;
+        self.view.cut_housing_only = prefs.cut_housing_only;
+        self.view.hide_hydrogens = prefs.hide_hydrogens;
+        self.view.show_cutaway_frame = prefs.show_cutaway_frame;
+        self.mate_gizmo_until = None;
+        self.view.show_mate_gizmo = prefs.mate_gizmo_mode == MateGizmoMode::Always;
+        if force_changed {
+            self.force_model = prefs.default_force_model;
+            self.recompute_active_forces();
+        }
+        self.gpu_dirty = true;
+        if save {
+            self.save_preferences_if_enabled();
+        }
+    }
+
+    /// Briefly illuminates the 3D mate axis gizmo when in [`MateGizmoMode::WhileScrubbing`].
+    pub fn pulse_mate_gizmo(&mut self) {
+        if self.preferences.mate_gizmo_mode == MateGizmoMode::WhileScrubbing {
+            self.mate_gizmo_until = Some(Instant::now() + Duration::from_millis(1_600));
+            if !self.view.show_mate_gizmo {
+                self.view.show_mate_gizmo = true;
+                self.gpu_dirty = true;
+            }
+        }
+    }
+
+    /// Toggles pinned mate axis gizmo visibility (`Always` ↔ `WhileScrubbing`).
+    pub fn toggle_mate_gizmo(&mut self) -> MateGizmoMode {
+        let next = if self.preferences.mate_gizmo_mode == MateGizmoMode::Always {
+            MateGizmoMode::WhileScrubbing
+        } else {
+            MateGizmoMode::Always
+        };
+        self.preferences.mate_gizmo_mode = next;
+        self.mate_gizmo_until = None;
+        self.view.show_mate_gizmo = next == MateGizmoMode::Always;
+        self.gpu_dirty = true;
+        self.save_preferences_if_enabled();
+        next
+    }
+
+    /// Updates cutaway plane boundary frame visibility and persists the preference.
+    pub fn set_cutaway_frame(&mut self, enabled: bool) {
+        self.preferences.show_cutaway_frame = enabled;
+        self.view.show_cutaway_frame = enabled;
+        self.gpu_dirty = true;
+        self.save_preferences_if_enabled();
     }
 
     /// Returns the currently selected [`TwoScaleDeltaPotential`] (if not in `UFF Baseline` mode).
@@ -1341,6 +1443,17 @@ impl WorkbenchState {
             self.apply_trajectory_frame(next_frame);
             state_changed = true;
         }
+        if self.preferences.mate_gizmo_mode == MateGizmoMode::WhileScrubbing
+            && let Some(until) = self.mate_gizmo_until
+            && now >= until
+        {
+            self.mate_gizmo_until = None;
+            if self.view.show_mate_gizmo {
+                self.view.show_mate_gizmo = false;
+                self.gpu_dirty = true;
+            }
+        }
+
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         if dt > 1e-4 && dt < 1.0 {
@@ -1400,6 +1513,30 @@ pub struct WorkbenchUi {
     pub drawer_tab: Signal<usize>,
     /// Export to LAMMPS modal open state.
     pub export_open: Signal<bool>,
+    /// Preferences modal open state.
+    pub prefs_open: Signal<bool>,
+    /// Keyboard Shortcuts directory modal open state.
+    pub shortcuts_open: Signal<bool>,
+    /// Preferences dialog dark appearance draft toggle.
+    pub prefs_dark_toggle: Signal<bool>,
+    /// Preferences dialog length unit dropdown state.
+    pub prefs_unit_select: SelectState,
+    /// Preferences dialog default render style dropdown state.
+    pub prefs_style_select: SelectState,
+    /// Preferences dialog default force model dropdown state.
+    pub prefs_force_select: SelectState,
+    /// Preferences dialog mate axis gizmo mode dropdown state.
+    pub prefs_gizmo_select: SelectState,
+    /// Preferences dialog cutaway boundary frame draft toggle.
+    pub prefs_cut_frame_toggle: Signal<bool>,
+    /// Preferences dialog hide surface hydrogens draft toggle.
+    pub prefs_hide_h_toggle: Signal<bool>,
+    /// Preferences dialog slice housing only draft toggle.
+    pub prefs_cut_housing_toggle: Signal<bool>,
+    /// Scroll controller for the Keyboard Shortcuts directory modal.
+    pub shortcuts_scroll: ScrollController,
+    /// Scroll controller for the Preferences modal body.
+    pub prefs_scroll: ScrollController,
     /// Revision bumped whenever the assembly, DRC, or selection changes.
     pub scene_rev: Signal<u64>,
     /// Revision bumped at low rate for status bar FPS / worker progress.
@@ -1458,6 +1595,8 @@ pub struct WorkbenchUi {
     pub cut_housing_toggle: Signal<bool>,
     /// Toggle to hide terminal surface Hydrogen passivants for uncluttered crystallographic inspection.
     pub hide_h_toggle: Signal<bool>,
+    /// Toggle to show/hide the 3D cutaway plane boundary wireframe overlay while slicing.
+    pub show_cutaway_frame_toggle: Signal<bool>,
     /// Active kinematic mate scalar slider value.
     pub mate_val: Signal<f32>,
     /// Active trajectory playback frame slider value.
@@ -1508,18 +1647,38 @@ impl WorkbenchUi {
     /// Initializes all UI signals synchronized with the default Heteroatomic Bearing preset.
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_preferences(UserPreferences::default())
+    }
+
+    /// Initializes all UI signals synchronized with persisted [`UserPreferences`].
+    #[must_use]
+    pub fn new_with_preferences(prefs: UserPreferences) -> Self {
+        let prefs = prefs.sanitized();
         let hetero = eutactic_cad::HeteroatomicBearingParams::default();
         let draft = ExportDraft::default();
+        let unit_idx = usize::from(prefs.length_unit == LengthUnit::Angstroms);
         Self {
-            dark_mode: Signal::new(true),
+            dark_mode: Signal::new(prefs.dark_mode),
             drawer_open: Signal::new(false),
             drawer_height: Signal::new(236.0_f32),
             drawer_tab: Signal::new(0),
             export_open: Signal::new(false),
+            prefs_open: Signal::new(false),
+            shortcuts_open: Signal::new(false),
+            prefs_dark_toggle: Signal::new(prefs.dark_mode),
+            prefs_unit_select: SelectState::new(Some(unit_idx)),
+            prefs_style_select: SelectState::new(Some(prefs.default_render_style as usize)),
+            prefs_force_select: SelectState::new(Some(prefs.default_force_model.index())),
+            prefs_gizmo_select: SelectState::new(Some(prefs.mate_gizmo_mode.index())),
+            prefs_cut_frame_toggle: Signal::new(prefs.show_cutaway_frame),
+            prefs_hide_h_toggle: Signal::new(prefs.hide_hydrogens),
+            prefs_cut_housing_toggle: Signal::new(prefs.cut_housing_only),
+            shortcuts_scroll: ScrollController::new(0.0, 0.0),
+            prefs_scroll: ScrollController::new(0.0, 0.0),
             scene_rev: Signal::new(0),
             hud_rev: Signal::new(0),
             preset_select: SelectState::new(Some(0)),
-            style_select: SelectState::new(Some(0)),
+            style_select: SelectState::new(Some(prefs.default_render_style as usize)),
             lens_select: SelectState::new(Some(0)),
             dfm_tooltip_select: SelectState::new(Some(0)),
             dfm_mode_select: SelectState::new(Some(0)),
@@ -1543,8 +1702,9 @@ impl WorkbenchUi {
             slice_x: Signal::new(1.0),
             slice_y: Signal::new(1.0),
             slice_z: Signal::new(1.0),
-            cut_housing_toggle: Signal::new(false),
-            hide_h_toggle: Signal::new(false),
+            cut_housing_toggle: Signal::new(prefs.cut_housing_only),
+            hide_h_toggle: Signal::new(prefs.hide_hydrogens),
+            show_cutaway_frame_toggle: Signal::new(prefs.show_cutaway_frame),
             mate_val: Signal::new(0.0),
             traj_frame_sig: Signal::new(0.0),
             num_outer_r: NumberInputState::new(hetero.outer_radius_angstrom as f32),
@@ -1561,13 +1721,166 @@ impl WorkbenchUi {
             o_stripes_toggle: Signal::new(hetero.oxygen_stripes),
             si_shell_toggle: Signal::new(hetero.silicon_shell),
             passivant_select: SelectState::new(Some(0)),
-            force_model_select: SelectState::new(Some(0)),
+            force_model_select: SelectState::new(Some(prefs.default_force_model.index())),
             transmute_select: SelectState::new(Some(0)),
             group_select: SelectState::new(Some(0)),
             mate_select: SelectState::new(Some(0)),
             caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
         }
+    }
+
+    /// Returns `true` when any modal dialog is currently open.
+    #[must_use]
+    pub fn any_modal_open(&self) -> bool {
+        self.export_open.get_untracked()
+            || self.prefs_open.get_untracked()
+            || self.shortcuts_open.get_untracked()
+    }
+
+    /// Syncs all workbench UI controls from a [`UserPreferences`] snapshot.
+    pub fn sync_from_preferences(&self, prefs: UserPreferences) {
+        let prefs = prefs.sanitized();
+        self.dark_mode.set(prefs.dark_mode);
+        lumina_ui::set_preference_overrides(PreferenceOverrides {
+            color_scheme: Some(if prefs.dark_mode {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            }),
+            ..Default::default()
+        });
+        self.style_select
+            .selected_signal()
+            .set(Some(prefs.default_render_style as usize));
+        self.force_model_select
+            .selected_signal()
+            .set(Some(prefs.default_force_model.index()));
+        self.show_cutaway_frame_toggle.set(prefs.show_cutaway_frame);
+        self.hide_h_toggle.set(prefs.hide_hydrogens);
+        self.cut_housing_toggle.set(prefs.cut_housing_only);
+        self.sync_prefs_draft_controls(prefs);
+    }
+
+    /// Syncs the Preferences modal's draft controls from `prefs`.
+    pub fn sync_prefs_draft_controls(&self, prefs: UserPreferences) {
+        let prefs = prefs.sanitized();
+        let unit_idx = usize::from(prefs.length_unit == LengthUnit::Angstroms);
+        self.prefs_dark_toggle.set(prefs.dark_mode);
+        self.prefs_unit_select.selected_signal().set(Some(unit_idx));
+        self.prefs_style_select
+            .selected_signal()
+            .set(Some(prefs.default_render_style as usize));
+        self.prefs_force_select
+            .selected_signal()
+            .set(Some(prefs.default_force_model.index()));
+        self.prefs_gizmo_select
+            .selected_signal()
+            .set(Some(prefs.mate_gizmo_mode.index()));
+        self.prefs_cut_frame_toggle.set(prefs.show_cutaway_frame);
+        self.prefs_hide_h_toggle.set(prefs.hide_hydrogens);
+        self.prefs_cut_housing_toggle.set(prefs.cut_housing_only);
+    }
+
+    /// Reads the current draft [`UserPreferences`] from the Preferences modal controls.
+    #[must_use]
+    pub fn draft_preferences(&self) -> UserPreferences {
+        let unit = match self
+            .prefs_unit_select
+            .selected_signal()
+            .get_untracked()
+            .unwrap_or(0)
+        {
+            1 => LengthUnit::Angstroms,
+            _ => LengthUnit::Nanometers,
+        };
+        let render_style = RenderStyle::from_index(
+            self.prefs_style_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+        );
+        let force_model = ForceModelKind::from_index(
+            self.prefs_force_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+        );
+        let gizmo_mode = MateGizmoMode::from_index(
+            self.prefs_gizmo_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(1),
+        );
+        UserPreferences {
+            dark_mode: self.prefs_dark_toggle.get_untracked(),
+            length_unit: unit,
+            default_render_style: render_style,
+            default_force_model: force_model,
+            mate_gizmo_mode: gizmo_mode,
+            show_cutaway_frame: self.prefs_cut_frame_toggle.get_untracked(),
+            hide_hydrogens: self.prefs_hide_h_toggle.get_untracked(),
+            cut_housing_only: self.prefs_cut_housing_toggle.get_untracked(),
+        }
+        .sanitized()
+    }
+
+    /// Opens the Preferences modal, capturing a snapshot for Cancel/Escape revert.
+    pub fn open_preferences_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if self.export_open.get_untracked() {
+            self.cancel_export_dialog(state);
+        }
+        self.shortcuts_open.set(false);
+        let current = {
+            let mut st = state.borrow_mut();
+            let snap = st.preferences;
+            st.prefs_snapshot = Some(snap);
+            snap
+        };
+        self.sync_prefs_draft_controls(current);
+        self.prefs_open.set(true);
+    }
+
+    /// Cancels the Preferences modal and restores the pre-open draft controls.
+    pub fn cancel_preferences_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if let Some(snap) = state.borrow_mut().prefs_snapshot.take() {
+            self.sync_prefs_draft_controls(snap);
+        }
+        self.prefs_open.set(false);
+    }
+
+    /// Commits the Preferences draft to live state and persists to disk.
+    pub fn save_preferences_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let next = self.draft_preferences();
+        {
+            let mut st = state.borrow_mut();
+            st.prefs_snapshot = None;
+            st.apply_preferences(next, true);
+        }
+        self.sync_from_preferences(next);
+        self.prefs_open.set(false);
+        let _ = self.toasts.success("Preferences saved.");
+        self.bump_scene();
+    }
+
+    /// Resets the Preferences modal draft controls to factory defaults (still reversible with Cancel).
+    pub fn reset_preferences_draft(&self) {
+        self.sync_prefs_draft_controls(UserPreferences::default());
+    }
+
+    /// Opens or toggles the Keyboard Shortcuts directory modal.
+    pub fn toggle_shortcuts_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if self.shortcuts_open.get_untracked() {
+            self.shortcuts_open.set(false);
+            return;
+        }
+        if self.export_open.get_untracked() {
+            self.cancel_export_dialog(state);
+        }
+        if self.prefs_open.get_untracked() {
+            self.cancel_preferences_dialog(state);
+        }
+        self.shortcuts_open.set(true);
     }
 
     /// Bumps the reactive scene revision signal.
@@ -1580,19 +1893,40 @@ impl WorkbenchUi {
         self.hud_rev.update(|v| *v = v.wrapping_add(1));
     }
 
-    /// Toggles dark/light appearance and updates `lumina-ui` preference overrides.
-    pub fn toggle_theme(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        let next = !self.dark_mode.get_untracked();
-        self.dark_mode.set(next);
+    /// Sets dark/light appearance, updates `lumina-ui` preference overrides, and persists.
+    pub fn set_dark_mode(&self, enabled: bool, state: &Rc<RefCell<WorkbenchState>>) {
+        self.dark_mode.set(enabled);
         lumina_ui::set_preference_overrides(PreferenceOverrides {
-            color_scheme: Some(if next {
+            color_scheme: Some(if enabled {
                 ColorScheme::Dark
             } else {
                 ColorScheme::Light
             }),
             ..Default::default()
         });
-        state.borrow_mut().view.is_dark = next;
+        {
+            let mut st = state.borrow_mut();
+            st.view.is_dark = enabled;
+            st.preferences.dark_mode = enabled;
+            st.save_preferences_if_enabled();
+        }
+        self.bump_scene();
+    }
+
+    /// Toggles dark/light appearance and updates `lumina-ui` preference overrides.
+    pub fn toggle_theme(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let next = !self.dark_mode.get_untracked();
+        self.set_dark_mode(next, state);
+    }
+
+    /// Sets the active length display unit (`nm` or `Å`) and persists the preference.
+    pub fn set_length_unit(&self, unit: LengthUnit, state: &Rc<RefCell<WorkbenchState>>) {
+        {
+            let mut st = state.borrow_mut();
+            st.length_unit = unit;
+            st.preferences.length_unit = unit;
+            st.save_preferences_if_enabled();
+        }
         self.bump_scene();
     }
 
@@ -1689,6 +2023,10 @@ impl WorkbenchUi {
 
     /// Opens the Export to LAMMPS modal, capturing a snapshot for Cancel/Escape revert.
     pub fn open_export_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if self.prefs_open.get_untracked() {
+            self.cancel_preferences_dialog(state);
+        }
+        self.shortcuts_open.set(false);
         let has_heteroatoms = state.borrow().assembly.atoms.iter().any(|a| {
             !matches!(
                 a.element,
@@ -1711,6 +2049,127 @@ impl WorkbenchUi {
         };
         state.borrow_mut().export_snapshot = Some(draft);
         self.export_open.set(true);
+    }
+
+    /// Fits the 3D viewport camera to the active assembly bounds.
+    pub fn fit_camera(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let mut st = state.borrow_mut();
+        if let Some(bb) = st.assembly.posed_bounds()
+            && let Some(r) = st.renderer.as_mut()
+        {
+            r.camera.fit_bounds(bb);
+        }
+    }
+
+    /// Opens a declarative recipe file via the native file picker.
+    pub fn open_recipe_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        match crate::platform_io::open_recipe_file() {
+            Ok(Some((path, text))) => {
+                let res = state.borrow_mut().load_recipe_text(&text, Some(path), true);
+                match res {
+                    Ok(rec) => {
+                        self.preset_select.selected_signal().set(None);
+                        self.sync_recipe_param_inputs(&rec);
+                        let _ = self.toasts.success(format!(
+                            "Opened recipe '{}' (live reload enabled).",
+                            rec.name
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = self.toasts.error(err);
+                    }
+                }
+                self.bump_scene();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+    }
+
+    /// Imports an external atomic structure file via the native file picker.
+    pub fn import_structure_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        match crate::platform_io::open_structure_file() {
+            Ok(Some((name, text))) => {
+                let res = state.borrow_mut().import_structure_text(&name, &text);
+                match res {
+                    Ok(sum) => {
+                        self.preset_select.selected_signal().set(None);
+                        let _ = self.toasts.success(format!(
+                            "Imported {} ({} atoms · {} bonds · {} part(s)).",
+                            sum.format.display_name(),
+                            format_count(sum.atom_count),
+                            format_count(sum.bond_count),
+                            sum.part_count,
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = self.toasts.error(err);
+                    }
+                }
+                self.bump_scene();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+    }
+
+    /// Loads an external molecular trajectory (`.xyz`, `.dump`, `.dcd`, `.gro`) and opens the Trajectory tab.
+    pub fn load_trajectory_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        match crate::platform_io::open_trajectory_file() {
+            Ok(Some((name, bytes))) => {
+                match eutactic_phys::parse_trajectory_bytes_auto(&name, &bytes) {
+                    Ok(traj) => {
+                        let n_frames = traj.frames.len();
+                        let atom_mismatch = traj.frames.first().is_some_and(|f| {
+                            f.positions.len() != state.borrow().assembly.atoms.len()
+                        });
+                        if atom_mismatch {
+                            let _ = self.toasts.error(format!(
+                                "Trajectory '{name}' atom count does not match the active assembly."
+                            ));
+                        } else {
+                            {
+                                let mut st = state.borrow_mut();
+                                st.trajectory = Some(traj);
+                                st.traj_playing = false;
+                                st.ref_dynamic_bonds.clear();
+                                st.apply_trajectory_frame(0);
+                            }
+                            self.traj_frame_sig.set(0.0);
+                            self.drawer_tab.set(2);
+                            self.drawer_open.set(true);
+                            let _ = self.toasts.success(format!(
+                                "Loaded trajectory '{name}' ({n_frames} frames)."
+                            ));
+                            self.bump_scene();
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self.toasts.error(err.to_string());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+    }
+
+    /// Toggles pinned mate axis gizmo visibility and emits a subtle toast.
+    pub fn toggle_mate_gizmo_with_toast(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let mode = state.borrow_mut().toggle_mate_gizmo();
+        let msg = match mode {
+            MateGizmoMode::Always => "Mate axis gizmo pinned on.",
+            MateGizmoMode::WhileScrubbing => "Mate axis gizmo set to show while scrubbing.",
+            MateGizmoMode::Off => "Mate axis gizmo hidden.",
+        };
+        let _ = self.toasts.info(msg);
+        self.bump_scene();
     }
 
     /// Cancels the Export modal and reverts draft controls to the captured snapshot.

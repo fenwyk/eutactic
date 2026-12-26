@@ -3,7 +3,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eutactic_phys::parse_trajectory_bytes_auto;
 use lumina::{AlignItems, JustifyContent, Overflow, Role, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::theme::{ThemeContext, tinted_surface};
@@ -13,7 +12,6 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
-use crate::platform_io;
 use crate::state::{WorkbenchState, WorkbenchUi};
 
 /// Builds the **Trajectory** tab body inside the bottom analysis drawer.
@@ -38,41 +36,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         .variant(ButtonVariant::Ghost)
         .icon(icons::FOLDER_OPEN)
         .on_click(clone!([state, ui], move || {
-            match platform_io::open_trajectory_file() {
-                Ok(Some((name, bytes))) => match parse_trajectory_bytes_auto(&name, &bytes) {
-                    Ok(traj) => {
-                        let n_frames = traj.frames.len();
-                        let atom_mismatch = traj.frames.first().is_some_and(|f| {
-                            f.positions.len() != state.borrow().assembly.atoms.len()
-                        });
-                        if atom_mismatch {
-                            let _ = ui.toasts.error(format!(
-                                "Trajectory '{name}' atom count does not match the active assembly."
-                            ));
-                        } else {
-                            {
-                                let mut st = state.borrow_mut();
-                                st.trajectory = Some(traj);
-                                st.traj_playing = false;
-                                st.ref_dynamic_bonds.clear();
-                                st.apply_trajectory_frame(0);
-                            }
-                            ui.traj_frame_sig.set(0.0);
-                            let _ = ui.toasts.success(format!(
-                                "Loaded trajectory '{name}' ({n_frames} frames)."
-                            ));
-                            ui.bump_scene();
-                        }
-                    }
-                    Err(err) => {
-                        let _ = ui.toasts.error(err.to_string());
-                    }
-                },
-                Ok(None) => {}
-                Err(err) => {
-                    let _ = ui.toasts.error(err);
-                }
-            }
+            ui.load_trajectory_via_dialog(&state);
         }))
         .build();
 

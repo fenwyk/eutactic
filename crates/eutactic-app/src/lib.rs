@@ -6,11 +6,15 @@ pub mod drc_panel;
 pub mod export_dialog;
 pub mod icons;
 pub mod inspector;
+pub mod menu;
 pub mod platform_io;
 pub mod pmf_panel;
+pub mod preferences;
+pub mod prefs_dialog;
 pub mod reactive_panel;
 pub mod recipe_inspector;
 pub mod renderer;
+pub mod shortcuts_dialog;
 pub mod state;
 pub mod theme;
 pub mod traj_panel;
@@ -21,9 +25,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use lumina::{ColorScheme, ForeignTextureId, Key, PreferenceOverrides, Shortcut, Signal, clone};
+use lumina::{
+    ColorScheme, ForeignTextureId, Key, Modifier, PreferenceOverrides, Shortcut, Signal,
+    StandardCommand, clone,
+};
 use web_time::Instant;
 
+use crate::preferences::UserPreferences;
 use crate::renderer::AtomicRenderer;
 use crate::state::{WorkbenchState, WorkbenchUi};
 use crate::theme::LatticeTheme;
@@ -31,8 +39,11 @@ use crate::workspace::{build_3d_viewport, build_workbench_shell};
 
 /// Launches the `eutactic` interactive 3D atomic CAD workbench.
 pub fn run() {
-    let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
-    let ui = WorkbenchUi::new();
+    let prefs = UserPreferences::load();
+    let state = Rc::new(RefCell::new(WorkbenchState::new_with_preferences(
+        prefs, true,
+    )));
+    let ui = WorkbenchUi::new_with_preferences(prefs);
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(delta_spec) = parse_startup_delta_arg() {
@@ -135,7 +146,11 @@ pub fn run() {
     // Unified Lattice visual identity (Light, Dark, and WCAG AAA High Contrast).
     LatticeTheme::install_context();
     lumina_ui::set_preference_overrides(PreferenceOverrides {
-        color_scheme: Some(ColorScheme::Dark),
+        color_scheme: Some(if prefs.dark_mode {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }),
         ..Default::default()
     });
 
@@ -143,78 +158,39 @@ pub fn run() {
         .size(1360, 840)
         .min_size(960, 600)
         .continuous_redraw()
-        .shortcut(
-            Shortcut::key_only(Key::R),
-            "Fit Camera to Assembly",
-            clone!([state, ui], move || {
-                if ui.export_open.get_untracked() {
-                    return;
+        .menu_bar(clone!([state, ui], move |_cx| {
+            menu::build_app_menu_bar(&state, &ui)
+        }))
+        .on_command(clone!([state, ui], move |cmd| match cmd {
+            StandardCommand::Undo => {
+                if ui.any_modal_open() {
+                    return false;
                 }
-                let mut st = state.borrow_mut();
-                if let Some(bb) = st.assembly.posed_bounds()
-                    && let Some(r) = st.renderer.as_mut()
-                {
-                    r.camera.fit_bounds(bb);
-                }
-            }),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::D),
-            "Toggle Analysis Drawer",
-            clone!([ui], move || {
-                if ui.export_open.get_untracked() {
-                    return;
-                }
-                ui.drawer_open.set(!ui.drawer_open.get_untracked());
-            }),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::F),
-            "Relax Geometry with FIRE",
-            clone!([state, ui], move || {
-                if ui.export_open.get_untracked() {
-                    return;
-                }
-                let mut st = state.borrow_mut();
-                if !st.worker.is_busy() {
-                    st.request_relax();
-                    drop(st);
+                let undone = state.borrow_mut().undo_direct_edit();
+                if undone {
+                    let _ = ui.toasts.info("Reverted last atomic edit.");
                     ui.bump_scene();
                 }
-            }),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::M),
-            "Run 300 K Thermal Dynamics (MD)",
-            clone!([state, ui], move || {
-                if ui.export_open.get_untracked() {
-                    return;
+                undone
+            }
+            StandardCommand::Redo => {
+                if ui.any_modal_open() {
+                    return false;
                 }
-                let mut st = state.borrow_mut();
-                if !st.worker.is_busy() {
-                    st.request_thermal_md();
-                    drop(st);
+                let redone = state.borrow_mut().redo_direct_edit();
+                if redone {
+                    let _ = ui.toasts.info("Re-applied atomic edit.");
                     ui.bump_scene();
                 }
-            }),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::C),
-            "Toggle 3D Caliper Mode",
-            clone!([ui], move || {
-                if ui.export_open.get_untracked() {
-                    return;
-                }
-                let next = !ui.caliper_mode.get_untracked();
-                ui.caliper_mode.set(next);
-                ui.bump_scene();
-            }),
-        )
+                redone
+            }
+            _ => false,
+        }))
         .shortcut(
             Shortcut::key_only(Key::Z),
             "Undo Last Direct Atomic Edit",
             clone!([state, ui], move || {
-                if ui.export_open.get_untracked() {
+                if ui.any_modal_open() {
                     return;
                 }
                 let undone = state.borrow_mut().undo_direct_edit();
@@ -228,7 +204,7 @@ pub fn run() {
             Shortcut::key_only(Key::Y),
             "Redo Last Direct Atomic Edit",
             clone!([state, ui], move || {
-                if ui.export_open.get_untracked() {
+                if ui.any_modal_open() {
                     return;
                 }
                 let redone = state.borrow_mut().redo_direct_edit();
@@ -238,12 +214,27 @@ pub fn run() {
                 }
             }),
         )
+        .shortcut(
+            Shortcut::new(Modifier::Shift, Key::Slash),
+            "Keyboard Shortcuts Directory",
+            clone!([state, ui], move || {
+                ui.toggle_shortcuts_dialog(&state);
+            }),
+        )
         .global_shortcut(
             Shortcut::key_only(Key::Escape),
             "Dismiss Modal / Clear Selection",
             clone!([state, ui], move || {
                 if ui.export_open.get_untracked() {
                     ui.cancel_export_dialog(&state);
+                    return;
+                }
+                if ui.prefs_open.get_untracked() {
+                    ui.cancel_preferences_dialog(&state);
+                    return;
+                }
+                if ui.shortcuts_open.get_untracked() {
+                    ui.shortcuts_open.set(false);
                     return;
                 }
                 let had_sel = {

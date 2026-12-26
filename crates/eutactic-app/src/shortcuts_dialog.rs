@@ -1,0 +1,166 @@
+//! Keyboard Shortcuts directory modal (`Help → Keyboard Shortcuts…`, `⌘/`, or `?`).
+
+use lumina::{AlignItems, Key, Modifier, Radius, Shortcut, Space, View, clone};
+use lumina_ui::layout::{divider, hstack, label, vstack};
+use lumina_ui::overlay::Modal;
+use lumina_ui::theme::ThemeContext;
+use lumina_ui::widgets::{ControlSize, dialog_shell, scroll_view, with_control_size};
+
+use crate::state::WorkbenchUi;
+
+/// Builds the Keyboard Shortcuts directory modal when `ui.shortcuts_open` is `true`.
+pub fn build_shortcuts_modal(ui: &WorkbenchUi) -> Option<View> {
+    if !ui.shortcuts_open.get() {
+        return None;
+    }
+
+    let shell = build_shortcuts_shell(ui);
+    let shell_cell = std::rc::Rc::new(std::cell::RefCell::new(Some(shell)));
+    let modal = Modal::new(&ui.shortcuts_open)
+        .dismiss_on_escape(true)
+        .dismiss_on_outside(true)
+        .on_cancel(clone!([ui], move || {
+            ui.shortcuts_open.set(false);
+        }))
+        .content(move || shell_cell.borrow_mut().take().unwrap_or_default())
+        .build();
+
+    Some(modal)
+}
+
+/// Builds the inner `dialog_shell` view for the Keyboard Shortcuts directory (exposed for headless tests).
+pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
+    let sc_open = Shortcut::open().display();
+    let sc_import =
+        Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::I).display();
+    let sc_traj = Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::T).display();
+    let sc_export = Shortcut::new(Modifier::Primary, Key::E).display();
+    let sc_prefs = Shortcut::new(Modifier::Primary, Key::Comma).display();
+    let sc_help = Shortcut::new(Modifier::Primary, Key::Slash).display();
+    let sc_undo = Shortcut::undo().display();
+    let sc_redo = Shortcut::redo().display();
+
+    let body = with_control_size(ControlSize::Small, || {
+        let viewport_section = shortcut_group(
+            "VIEWPORT & GIZMOS",
+            &[
+                ("Fit camera to assembly", "R"),
+                ("Toggle mate axis gizmo", "G"),
+                ("Toggle 3D caliper mode", "C"),
+                ("Toggle analysis drawer", "D"),
+                ("Orbit camera", "Drag"),
+                ("Pan camera", "Shift + Drag"),
+                ("Zoom camera", "Scroll / Pinch"),
+                ("Pick atom", "Click"),
+                ("Append atom to 3D caliper", "Shift + Click"),
+            ],
+        );
+
+        let files_section = shortcut_group(
+            "FILES & DIALOGS",
+            &[
+                ("Open assembly recipe", &sc_open),
+                ("Import atomic structure", &sc_import),
+                ("Load trajectory", &sc_traj),
+                ("Export deck or topology", &sc_export),
+                ("Open preferences", &sc_prefs),
+                ("Keyboard shortcuts directory", &format!("{sc_help}  or  ?")),
+            ],
+        );
+
+        let edit_section = shortcut_group(
+            "DIRECT ATOMIC EDITING",
+            &[
+                ("Undo last atomic edit", &format!("{sc_undo}  or  Z")),
+                ("Redo last atomic edit", &format!("{sc_redo}  or  Y")),
+                ("Dismiss modal or clear selection", "Esc"),
+            ],
+        );
+
+        let physics_section = shortcut_group(
+            "PHYSICS & SIMULATION",
+            &[
+                ("Relax geometry (FIRE)", "F"),
+                ("Run 300 K thermal dynamics (MD)", "M"),
+            ],
+        );
+
+        let left_col = vstack([viewport_section])
+            .gap(Space::Md)
+            .build()
+            .with_style(|s| s.flex(1.0).min_width(0.0));
+
+        let right_col = vstack([
+            files_section,
+            divider().build(),
+            edit_section,
+            divider().build(),
+            physics_section,
+        ])
+        .gap(Space::Md)
+        .build()
+        .with_style(|s| s.flex(1.0).min_width(0.0));
+
+        let grid = hstack([left_col, right_col])
+            .gap(Space::Lg)
+            .align(AlignItems::Start)
+            .build()
+            .fill_width()
+            .key("shortcuts-directory-grid");
+
+        scroll_view(grid)
+            .controller(&ui.shortcuts_scroll)
+            .key_prefix("shortcuts-scroll")
+            .fill()
+            .build()
+    });
+
+    dialog_shell("Keyboard Shortcuts", body)
+        .subtitle("Viewport navigation, direct atomic editing, physics solvers, and menu commands.")
+        .body_padding(Space::Md)
+        .size(680.0, 500.0)
+        .confirm_label("Done")
+        .on_confirm(clone!([ui], move || {
+            ui.shortcuts_open.set(false);
+        }))
+        .build()
+}
+
+fn shortcut_group(heading: &str, rows: &[(&str, &str)]) -> View {
+    let mut children = Vec::with_capacity(rows.len() + 1);
+    children.push(label(heading).caption().secondary().build());
+    for &(action, binding) in rows {
+        children.push(shortcut_row(action, binding));
+    }
+    vstack(children).gap(Space::Xs).build().fill_width()
+}
+
+fn shortcut_row(action: &str, binding: &str) -> View {
+    let tc = ThemeContext::current_theme().colors().clone();
+    let badge = View::new()
+        .with_style(move |s| {
+            s.background(tc.surface_elevated)
+                .border(1.0, tc.border)
+                .corner_radius(Radius::Sm)
+                .padding_edges(
+                    Space::Px(2.0),
+                    Space::Px(7.0),
+                    Space::Px(2.0),
+                    Space::Px(7.0),
+                )
+                .flex_shrink(0.0)
+        })
+        .child(label(binding).caption().monospace().build());
+
+    hstack([
+        label(action)
+            .caption()
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        badge,
+    ])
+    .gap(Space::Sm)
+    .align(AlignItems::Center)
+    .build()
+    .fill_width()
+}

@@ -79,7 +79,8 @@ impl ViewportLens {
 }
 
 /// 3D atomic geometry representation mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RenderStyle {
     /// Solid architectural spheres at full van der Waals radii (`0.95 × vdW`) with cavity AO.
     SpaceFilling = 0,
@@ -168,8 +169,10 @@ pub struct ViewportSettings {
     pub show_bonds: bool,
     /// Active kinematic mate index highlighted by the 3D axis gizmo overlay.
     pub active_mate_idx: usize,
-    /// Whether 3D kinematic mate axis & cutaway plane gizmo overlays are visible.
-    pub show_gizmos: bool,
+    /// Whether the 3D kinematic mate axis gizmo overlay is currently visible.
+    pub show_mate_gizmo: bool,
+    /// Whether the 3D cutaway plane boundary frame renders while a slice plane is active.
+    pub show_cutaway_frame: bool,
 }
 
 impl Default for ViewportSettings {
@@ -187,7 +190,8 @@ impl Default for ViewportSettings {
             is_dark: true,
             show_bonds: true,
             active_mate_idx: 0,
-            show_gizmos: true,
+            show_mate_gizmo: false,
+            show_cutaway_frame: true,
         }
     }
 }
@@ -843,7 +847,7 @@ impl AtomicRenderer {
         }
 
         // Render crisp 3D kinematic mate axis & cutaway plane gizmo overlays (`cut_exempt = 1.0`).
-        if settings.show_gizmos
+        if (settings.show_mate_gizmo || settings.show_cutaway_frame)
             && let Some(bb) = self.scene_bounds
         {
             let bb_min = Vec3::new(bb.min.x as f32, bb.min.y as f32, bb.min.z as f32);
@@ -852,10 +856,11 @@ impl AtomicRenderer {
             let gizmo_r = (diag * 0.0038).clamp(0.08, 0.35);
 
             // 1. Active kinematic mate axis gizmo (Optical Teal axis rod + directional ticks/ring).
-            if let Some(mate) = assembly
-                .mates
-                .get(settings.active_mate_idx)
-                .or_else(|| assembly.mates.first())
+            if settings.show_mate_gizmo
+                && let Some(mate) = assembly
+                    .mates
+                    .get(settings.active_mate_idx)
+                    .or_else(|| assembly.mates.first())
             {
                 let (origin, dir, is_rotary) = match *mate {
                     eutactic_core::KinematicMate::Revolute {
@@ -954,57 +959,59 @@ impl AtomicRenderer {
             }
 
             // 2. Cutaway plane boundary frame wire overlay when any slice plane is active.
-            let cmin = bb_min - Vec3::splat(2.0);
-            let cmax_full = bb_max + Vec3::splat(2.0);
-            let span = cmax_full - cmin;
-            let frame_r = (gizmo_r * 0.65).clamp(0.06, 0.22);
-            let frame_col = [0.46, 0.74, 0.98, 1.0];
-            let push_quad = |bonds: &mut Vec<GpuBond>, pts: [Vec3; 4]| {
-                for k in 0..4 {
-                    let a = pts[k];
-                    let b = pts[(k + 1) % 4];
-                    bonds.push(GpuBond {
-                        a_pos: [a.x, a.y, a.z, frame_r],
-                        b_pos: [b.x, b.y, b.z, 0.82],
-                        color: frame_col,
-                    });
+            if settings.show_cutaway_frame {
+                let cmin = bb_min - Vec3::splat(2.0);
+                let cmax_full = bb_max + Vec3::splat(2.0);
+                let span = cmax_full - cmin;
+                let frame_r = (gizmo_r * 0.65).clamp(0.06, 0.22);
+                let frame_col = [0.46, 0.74, 0.98, 1.0];
+                let push_quad = |bonds: &mut Vec<GpuBond>, pts: [Vec3; 4]| {
+                    for k in 0..4 {
+                        let a = pts[k];
+                        let b = pts[(k + 1) % 4];
+                        bonds.push(GpuBond {
+                            a_pos: [a.x, a.y, a.z, frame_r],
+                            b_pos: [b.x, b.y, b.z, 0.82],
+                            color: frame_col,
+                        });
+                    }
+                };
+                if settings.slice_x < 0.999 {
+                    let x = cmin.x + span.x * settings.slice_x.clamp(0.05, 1.0);
+                    push_quad(
+                        &mut gpu_bonds,
+                        [
+                            Vec3::new(x, cmin.y, cmin.z),
+                            Vec3::new(x, cmax_full.y, cmin.z),
+                            Vec3::new(x, cmax_full.y, cmax_full.z),
+                            Vec3::new(x, cmin.y, cmax_full.z),
+                        ],
+                    );
                 }
-            };
-            if settings.slice_x < 0.999 {
-                let x = cmin.x + span.x * settings.slice_x.clamp(0.05, 1.0);
-                push_quad(
-                    &mut gpu_bonds,
-                    [
-                        Vec3::new(x, cmin.y, cmin.z),
-                        Vec3::new(x, cmax_full.y, cmin.z),
-                        Vec3::new(x, cmax_full.y, cmax_full.z),
-                        Vec3::new(x, cmin.y, cmax_full.z),
-                    ],
-                );
-            }
-            if settings.slice_y < 0.999 {
-                let y = cmin.y + span.y * settings.slice_y.clamp(0.05, 1.0);
-                push_quad(
-                    &mut gpu_bonds,
-                    [
-                        Vec3::new(cmin.x, y, cmin.z),
-                        Vec3::new(cmax_full.x, y, cmin.z),
-                        Vec3::new(cmax_full.x, y, cmax_full.z),
-                        Vec3::new(cmin.x, y, cmax_full.z),
-                    ],
-                );
-            }
-            if settings.slice_z < 0.999 {
-                let z = cmin.z + span.z * settings.slice_z.clamp(0.05, 1.0);
-                push_quad(
-                    &mut gpu_bonds,
-                    [
-                        Vec3::new(cmin.x, cmin.y, z),
-                        Vec3::new(cmax_full.x, cmin.y, z),
-                        Vec3::new(cmax_full.x, cmax_full.y, z),
-                        Vec3::new(cmin.x, cmax_full.y, z),
-                    ],
-                );
+                if settings.slice_y < 0.999 {
+                    let y = cmin.y + span.y * settings.slice_y.clamp(0.05, 1.0);
+                    push_quad(
+                        &mut gpu_bonds,
+                        [
+                            Vec3::new(cmin.x, y, cmin.z),
+                            Vec3::new(cmax_full.x, y, cmin.z),
+                            Vec3::new(cmax_full.x, y, cmax_full.z),
+                            Vec3::new(cmin.x, y, cmax_full.z),
+                        ],
+                    );
+                }
+                if settings.slice_z < 0.999 {
+                    let z = cmin.z + span.z * settings.slice_z.clamp(0.05, 1.0);
+                    push_quad(
+                        &mut gpu_bonds,
+                        [
+                            Vec3::new(cmin.x, cmin.y, z),
+                            Vec3::new(cmax_full.x, cmin.y, z),
+                            Vec3::new(cmax_full.x, cmax_full.y, z),
+                            Vec3::new(cmin.x, cmax_full.y, z),
+                        ],
+                    );
+                }
             }
         }
 

@@ -1,0 +1,360 @@
+//! Native platform menu bar for `eutactic-app` (`MenuBarStyle::Platform`).
+//!
+//! On macOS, `lumina-ui` mounts these menus directly into the screen-top system
+//! menu bar (merging the standard App, Window, and Help roles automatically).
+//! On Windows, Linux, and the web, `lumina-ui` renders a standard top menu bar.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use lumina::{Key, Modifier, Shortcut, clone};
+use lumina_ui::widgets::{
+    MenuBarItem, MenuEntry, edit_menu_entries, menu_bar_item, menu_item, menu_separator,
+};
+
+use crate::preferences::MateGizmoMode;
+use crate::renderer::{RenderStyle, ViewportLens};
+use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi};
+
+/// Builds the reactive platform menu bar items from current workbench state & UI signals.
+pub fn build_app_menu_bar(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> Vec<MenuBarItem> {
+    // Subscribe to reactive signals so checkmarks & enabled states stay live.
+    let is_dark = ui.dark_mode.get();
+    let drawer_open = ui.drawer_open.get();
+    let caliper_on = ui.caliper_mode.get();
+    let _scene_rev = ui.scene_rev.get();
+    let _export_open = ui.export_open.get();
+    let _prefs_open = ui.prefs_open.get();
+    let _shortcuts_open = ui.shortcuts_open.get();
+
+    let (
+        unit,
+        style,
+        lens,
+        mate_gizmo_pinned,
+        show_cut_frame,
+        hide_h,
+        cut_housing,
+        has_selection,
+        is_busy,
+        has_mate,
+    ) = {
+        let st = state.borrow();
+        let has_sel = !st.caliper_atoms.is_empty()
+            || !st.batch_selected_atoms.is_empty()
+            || st.view.selected_atom.is_some();
+        (
+            st.length_unit,
+            st.view.render_style,
+            st.view.lens,
+            st.preferences.mate_gizmo_mode == MateGizmoMode::Always,
+            st.view.show_cutaway_frame,
+            st.view.hide_hydrogens,
+            st.view.cut_housing_only,
+            has_sel,
+            st.worker.is_busy(),
+            st.clamped_mate_index().is_some(),
+        )
+    };
+
+    // File menu
+    let file_menu = menu_bar_item(
+        "File",
+        vec![
+            menu_item("Open Recipe…")
+                .shortcut(Shortcut::open())
+                .action(clone!([state, ui], move || {
+                    ui.open_recipe_via_dialog(&state);
+                }))
+                .into(),
+            menu_item("Import Structure…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::I,
+                ))
+                .action(clone!([state, ui], move || {
+                    ui.import_structure_via_dialog(&state);
+                }))
+                .into(),
+            menu_item("Load Trajectory…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::T,
+                ))
+                .action(clone!([state, ui], move || {
+                    ui.load_trajectory_via_dialog(&state);
+                }))
+                .into(),
+            menu_separator(),
+            menu_item("Export…")
+                .shortcut(Shortcut::new(Modifier::Primary, Key::E))
+                .action(clone!([state, ui], move || {
+                    ui.open_export_dialog(&state);
+                }))
+                .into(),
+            menu_separator(),
+            menu_item("Preferences…")
+                .shortcut(Shortcut::new(Modifier::Primary, Key::Comma))
+                .action(clone!([state, ui], move || {
+                    ui.open_preferences_dialog(&state);
+                }))
+                .into(),
+        ],
+    );
+
+    // Edit menu: standard responder-chain items (text fields first, AppBuilder::on_command
+    // handles Undo/Redo fallback for direct atomic edits) + Clear Selection.
+    let mut edit_entries = edit_menu_entries();
+    edit_entries.push(menu_separator());
+    edit_entries.push(
+        menu_item("Clear Selection")
+            .disabled(!has_selection && !caliper_on)
+            .action(clone!([state, ui], move || {
+                state.borrow_mut().clear_caliper();
+                ui.caliper_mode.set(false);
+                ui.bump_scene();
+            }))
+            .into(),
+    );
+    let edit_menu = menu_bar_item("Edit", edit_entries);
+
+    // View menu
+    let style_entries: Vec<MenuEntry> = RenderStyle::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &cand)| {
+            menu_item(cand.display_name())
+                .checked(style == cand)
+                .action(clone!([state, ui], move || {
+                    ui.style_select.selected_signal().set(Some(idx));
+                    ui.select_render_style(idx, &state);
+                }))
+                .into()
+        })
+        .collect();
+
+    let lens_entries: Vec<MenuEntry> = ViewportLens::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &cand)| {
+            menu_item(cand.display_name())
+                .checked(lens == cand)
+                .action(clone!([state, ui], move || {
+                    ui.lens_select.selected_signal().set(Some(idx));
+                    ui.select_lens(idx, &state);
+                }))
+                .into()
+        })
+        .collect();
+
+    let view_menu = menu_bar_item(
+        "View",
+        vec![
+            menu_item("Dark Appearance")
+                .checked(is_dark)
+                .action(clone!([state, ui], move || {
+                    ui.toggle_theme(&state);
+                }))
+                .into(),
+            menu_item("Units")
+                .submenu(vec![
+                    menu_item("Nanometers (nm)")
+                        .checked(unit == LengthUnit::Nanometers)
+                        .action(clone!([state, ui], move || {
+                            ui.set_length_unit(LengthUnit::Nanometers, &state);
+                        }))
+                        .into(),
+                    menu_item("Ångströms (Å)")
+                        .checked(unit == LengthUnit::Angstroms)
+                        .action(clone!([state, ui], move || {
+                            ui.set_length_unit(LengthUnit::Angstroms, &state);
+                        }))
+                        .into(),
+                ])
+                .into(),
+            menu_separator(),
+            menu_item("Render Style").submenu(style_entries).into(),
+            menu_item("Color Lens").submenu(lens_entries).into(),
+            menu_separator(),
+            menu_item("Show Mate Axis Gizmo")
+                .shortcut(Shortcut::key_only(Key::G))
+                .checked(mate_gizmo_pinned)
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    ui.toggle_mate_gizmo_with_toast(&state);
+                }))
+                .into(),
+            menu_item("Show Cutaway Frame")
+                .checked(show_cut_frame)
+                .action(clone!([state, ui], move || {
+                    let next = !state.borrow().view.show_cutaway_frame;
+                    ui.show_cutaway_frame_toggle.set(next);
+                    state.borrow_mut().set_cutaway_frame(next);
+                    ui.bump_scene();
+                }))
+                .into(),
+            menu_item("Hide Surface Hydrogens")
+                .checked(hide_h)
+                .action(clone!([state, ui], move || {
+                    let next = !state.borrow().view.hide_hydrogens;
+                    ui.hide_h_toggle.set(next);
+                    {
+                        let mut st = state.borrow_mut();
+                        st.view.hide_hydrogens = next;
+                        st.preferences.hide_hydrogens = next;
+                        st.gpu_dirty = true;
+                        st.save_preferences_if_enabled();
+                    }
+                    ui.bump_scene();
+                }))
+                .into(),
+            menu_item("Slice Housing Only")
+                .checked(cut_housing)
+                .action(clone!([state, ui], move || {
+                    let next = !state.borrow().view.cut_housing_only;
+                    ui.cut_housing_toggle.set(next);
+                    {
+                        let mut st = state.borrow_mut();
+                        st.view.cut_housing_only = next;
+                        st.preferences.cut_housing_only = next;
+                        st.save_preferences_if_enabled();
+                    }
+                    ui.bump_scene();
+                }))
+                .into(),
+            menu_item("3D Caliper Mode")
+                .shortcut(Shortcut::key_only(Key::C))
+                .checked(caliper_on)
+                .action(clone!([ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    let next = !ui.caliper_mode.get_untracked();
+                    ui.caliper_mode.set(next);
+                    ui.bump_scene();
+                }))
+                .into(),
+            menu_separator(),
+            menu_item("Fit Camera to Assembly")
+                .shortcut(Shortcut::key_only(Key::R))
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    ui.fit_camera(&state);
+                }))
+                .into(),
+            menu_item("Analysis Drawer")
+                .shortcut(Shortcut::key_only(Key::D))
+                .checked(drawer_open)
+                .action(clone!([ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    ui.drawer_open.set(!ui.drawer_open.get_untracked());
+                }))
+                .into(),
+        ],
+    );
+
+    // Physics menu
+    let physics_menu = menu_bar_item(
+        "Physics",
+        vec![
+            menu_item("Relax Geometry (FIRE)")
+                .shortcut(Shortcut::key_only(Key::F))
+                .disabled(is_busy)
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    let mut st = state.borrow_mut();
+                    if !st.worker.is_busy() {
+                        st.request_relax();
+                        drop(st);
+                        ui.bump_scene();
+                    }
+                }))
+                .into(),
+            menu_item("Run 300 K Thermal MD")
+                .shortcut(Shortcut::key_only(Key::M))
+                .disabled(is_busy)
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    let mut st = state.borrow_mut();
+                    if !st.worker.is_busy() {
+                        st.request_thermal_md();
+                        drop(st);
+                        ui.bump_scene();
+                    }
+                }))
+                .into(),
+            menu_separator(),
+            menu_item("Measure 6×6 Stiffness")
+                .disabled(is_busy)
+                .action(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    if !st.worker.is_busy() {
+                        st.request_stiffness_probe();
+                        drop(st);
+                        ui.bump_scene();
+                    }
+                }))
+                .into(),
+            menu_item("Run Atomic DFM")
+                .disabled(is_busy)
+                .action(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    if !st.worker.is_busy() {
+                        st.request_dfm();
+                        drop(st);
+                        ui.drawer_tab.set(3);
+                        ui.drawer_open.set(true);
+                        ui.bump_scene();
+                    }
+                }))
+                .into(),
+            menu_item("Sweep Kinematic PMF")
+                .disabled(is_busy || !has_mate)
+                .action(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    if !st.worker.is_busy() {
+                        st.request_pmf_sweep(19);
+                        drop(st);
+                        ui.drawer_tab.set(1);
+                        ui.drawer_open.set(true);
+                        ui.bump_scene();
+                    }
+                }))
+                .into(),
+        ],
+    );
+
+    // Help menu (automatically paired with NSApp.helpMenu + macOS Window menu)
+    let help_menu = menu_bar_item(
+        "Help",
+        vec![
+            menu_item("Keyboard Shortcuts…")
+                .shortcut(Shortcut::new(Modifier::Primary, Key::Slash))
+                .action(clone!([state, ui], move || {
+                    ui.toggle_shortcuts_dialog(&state);
+                }))
+                .into(),
+            menu_separator(),
+            menu_item("Preferences…")
+                .action(clone!([state, ui], move || {
+                    ui.open_preferences_dialog(&state);
+                }))
+                .into(),
+        ],
+    );
+
+    vec![file_menu, edit_menu, view_menu, physics_menu, help_menu]
+}

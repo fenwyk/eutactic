@@ -1673,8 +1673,31 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
         // Section 2: Kinematic Mate Scrubber (supports multi-mate selection)
         if let Some((active_m_idx, mate_names, mate_name, val, min, max, unit_lbl)) = mate_info {
+            let axis_pinned = state.borrow().preferences.mate_gizmo_mode
+                == crate::preferences::MateGizmoMode::Always;
             sections.push(divider().build());
-            sections.push(section_heading("KINEMATIC MATE"));
+            sections.push(
+                hstack([
+                    section_heading("KINEMATIC MATE"),
+                    spacer().build(),
+                    Tooltip::new("Pin 3D mate axis gizmo on or auto-hide when idle (G)")
+                        .trigger(
+                            button(if axis_pinned { "Axis On" } else { "Axis" })
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::AXIS)
+                                .active(axis_pinned)
+                                .on_click(clone!([state, ui], move || {
+                                    ui.toggle_mate_gizmo_with_toast(&state);
+                                }))
+                                .build()
+                                .key("inspector-axis-gizmo-btn"),
+                        )
+                        .build(),
+                ])
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
             if mate_names.len() > 1 {
                 ui.mate_select.selected_signal().set(Some(active_m_idx));
                 let mate_opts: Vec<&str> = mate_names.iter().map(String::as_str).collect();
@@ -1685,6 +1708,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             st.active_mate_idx = idx;
                             st.view.active_mate_idx = idx;
                             st.pmf_curve = None;
+                            st.pulse_mate_gizmo();
                             st.gpu_dirty = true;
                             drop(st);
                             ui.bump_scene();
@@ -1711,6 +1735,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         let mut st = state.borrow_mut();
                         if let Some(m_idx) = st.clamped_mate_index() {
                             st.assembly.set_mate_scalar(m_idx, f64::from(v));
+                            st.pulse_mate_gizmo();
                             st.refresh_pose_and_drc();
                         }
                         drop(st);
@@ -1782,6 +1807,25 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         ));
         sections.push(
             hstack([
+                label("Show cutaway frame")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                toggle(&ui.show_cutaway_frame_toggle, "")
+                    .on_change(clone!([state, ui], move |enabled| {
+                        state.borrow_mut().set_cutaway_frame(enabled);
+                        ui.bump_scene();
+                    }))
+                    .build(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+        sections.push(
+            hstack([
                 label("Slice housing only")
                     .caption()
                     .secondary()
@@ -1789,7 +1833,12 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 toggle(&ui.cut_housing_toggle, "")
                     .on_change(clone!([state, ui], move |enabled| {
-                        state.borrow_mut().view.cut_housing_only = enabled;
+                        {
+                            let mut st = state.borrow_mut();
+                            st.view.cut_housing_only = enabled;
+                            st.preferences.cut_housing_only = enabled;
+                            st.save_preferences_if_enabled();
+                        }
                         ui.bump_scene();
                     }))
                     .build(),
@@ -1810,7 +1859,9 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     .on_change(clone!([state, ui], move |enabled| {
                         let mut st = state.borrow_mut();
                         st.view.hide_hydrogens = enabled;
+                        st.preferences.hide_hydrogens = enabled;
                         st.gpu_dirty = true;
+                        st.save_preferences_if_enabled();
                         drop(st);
                         ui.bump_scene();
                     }))

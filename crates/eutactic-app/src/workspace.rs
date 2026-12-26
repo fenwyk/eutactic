@@ -24,8 +24,9 @@ use crate::drc_panel::build_drc_drawer;
 use crate::export_dialog::build_export_modal;
 use crate::icons;
 use crate::inspector::build_inspector_pane;
-use crate::platform_io;
+use crate::prefs_dialog::build_preferences_modal;
 use crate::renderer::{RenderStyle, ViewportLens};
+use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi, format_count};
 
 const PRESET_LABELS: &[&str] = &[
@@ -164,7 +165,10 @@ pub fn build_workbench_shell(
         .with_style(move |s| s.background(tc.background).fill())
         .toasts(&ui.toasts);
 
-    if let Some(modal) = build_export_modal(state, ui) {
+    let modal = build_export_modal(state, ui)
+        .or_else(|| build_preferences_modal(state, ui))
+        .or_else(|| build_shortcuts_modal(ui));
+    if let Some(modal) = modal {
         View::new()
             .with_style(|s| s.position(Position::Relative).fill())
             .children(vec![root, modal])
@@ -363,77 +367,27 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .icon(icons::FILE_CODE)
                     .active(state.borrow().active_recipe.is_some())
                     .on_click(clone!([state, ui], move || {
-                        match platform_io::open_recipe_file() {
-                            Ok(Some((path, text))) => {
-                                let res = state.borrow_mut().load_recipe_text(
-                                    &text,
-                                    Some(path.clone()),
-                                    true,
-                                );
-                                match res {
-                                    Ok(rec) => {
-                                        ui.preset_select.selected_signal().set(None);
-                                        ui.sync_recipe_param_inputs(&rec);
-                                        let _ = ui.toasts.success(format!(
-                                            "Opened recipe '{}' (live reload enabled).",
-                                            rec.name
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        let _ = ui.toasts.error(err);
-                                    }
-                                }
-                                ui.bump_scene();
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        }
+                        ui.open_recipe_via_dialog(&state);
                     }))
                     .build(),
             )
             .build();
 
-        let import_btn =
-            Tooltip::new("Import atomic structure (.xyz, .pdb, NanoEngineer-1 .mmp, LAMMPS .data)")
-                .trigger(
-                    button("Import…")
-                        .variant(ButtonVariant::Ghost)
-                        .icon(icons::UPLOAD)
-                        .active(state.borrow().last_import_summary.is_some())
-                        .on_click(clone!([state, ui], move || {
-                            match platform_io::open_structure_file() {
-                                Ok(Some((name, text))) => {
-                                    let res =
-                                        state.borrow_mut().import_structure_text(&name, &text);
-                                    match res {
-                                        Ok(sum) => {
-                                            ui.preset_select.selected_signal().set(None);
-                                            let _ = ui.toasts.success(format!(
-                                                "Imported {} ({} atoms · {} bonds · {} part(s)).",
-                                                sum.format.display_name(),
-                                                format_count(sum.atom_count),
-                                                format_count(sum.bond_count),
-                                                sum.part_count,
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            let _ = ui.toasts.error(err);
-                                        }
-                                    }
-                                    ui.bump_scene();
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    let _ = ui.toasts.error(err);
-                                }
-                            }
-                        }))
-                        .build()
-                        .key("toolbar-import-btn"),
-                )
-                .build();
+        let import_btn = Tooltip::new(
+            "Import atomic structure (.xyz, .pdb, .cif, .gro, .mol, .sdf, .mol2, .mmp, LAMMPS)",
+        )
+        .trigger(
+            button("Import…")
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::UPLOAD)
+                .active(state.borrow().last_import_summary.is_some())
+                .on_click(clone!([state, ui], move || {
+                    ui.import_structure_via_dialog(&state);
+                }))
+                .build()
+                .key("toolbar-import-btn"),
+        )
+        .build();
 
         let style_picker = select_with_state(STYLE_LABELS, &ui.style_select)
             .in_toolbar()
@@ -452,13 +406,8 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         let fit_btn = Tooltip::new("Fit camera to assembly (R)")
             .trigger(
                 icon_button(icons::FIT_VIEW, "Fit camera to assembly")
-                    .on_click(clone!([state], move || {
-                        let mut st = state.borrow_mut();
-                        if let Some(bb) = st.assembly.posed_bounds()
-                            && let Some(r) = st.renderer.as_mut()
-                        {
-                            r.camera.fit_bounds(bb);
-                        }
+                    .on_click(clone!([state, ui], move || {
+                        ui.fit_camera(&state);
                     }))
                     .build(),
             )
@@ -529,6 +478,17 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
+        let prefs_btn = Tooltip::new("Preferences")
+            .trigger(
+                icon_button(icons::SETTINGS, "Open preferences")
+                    .on_click(clone!([state, ui], move || {
+                        ui.open_preferences_dialog(&state);
+                    }))
+                    .build()
+                    .key("toolbar-prefs-btn"),
+            )
+            .build();
+
         let theme_tip = if is_dark {
             "Switch to Lattice Light mode"
         } else {
@@ -572,6 +532,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ToolbarItem::custom(md_btn),
             ToolbarItem::custom(drc_btn),
             ToolbarItem::Spacer,
+            ToolbarItem::custom(prefs_btn),
             ToolbarItem::custom(theme_btn),
             ToolbarItem::custom(export_btn),
         ])
@@ -778,17 +739,30 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             };
             let fps_txt = format!("{fps:.0} fps");
 
+            let shortcuts_btn = with_control_size(ControlSize::Small, || {
+                Tooltip::new("Keyboard shortcuts directory (?)")
+                    .trigger(
+                        button("Shortcuts")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::KEYBOARD)
+                            .on_click(clone!([state, ui], move || {
+                                ui.toggle_shortcuts_dialog(&state);
+                            }))
+                            .build()
+                            .key("status-shortcuts-btn"),
+                    )
+                    .build()
+            });
+
             let unit_btn = with_control_size(ControlSize::Small, || {
                 button(unit.suffix())
                     .variant(ButtonVariant::Ghost)
                     .on_click(clone!([state, ui], move || {
-                        let mut st = state.borrow_mut();
-                        st.length_unit = match st.length_unit {
+                        let next = match state.borrow().length_unit {
                             LengthUnit::Nanometers => LengthUnit::Angstroms,
                             LengthUnit::Angstroms => LengthUnit::Nanometers,
                         };
-                        drop(st);
-                        ui.bump_scene();
+                        ui.set_length_unit(next, &state);
                     }))
                     .build()
             });
@@ -817,6 +791,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             status_bar()
                 .left(left_items)
                 .right(vec![
+                    shortcuts_btn,
                     unit_btn,
                     label(&fps_txt)
                         .caption()
@@ -1305,6 +1280,92 @@ mod headless_tests {
                 edit_card.width >= 160.0 && edit_card.height >= 64.0,
                 "direct edit card collapsed at {w}x{h}: {edit_card:?}"
             );
+            let prefs_btn = tree
+                .find_view_by_key("toolbar-prefs-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar Preferences button must have layout");
+            assert!(
+                prefs_btn.width >= 20.0 && prefs_btn.height >= 20.0,
+                "toolbar Preferences button collapsed at {w}x{h}: {prefs_btn:?}"
+            );
+            let sc_btn = tree
+                .find_view_by_key("status-shortcuts-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("status bar Shortcuts button must have layout");
+            assert!(
+                sc_btn.width >= 28.0 && sc_btn.height >= 16.0,
+                "status bar Shortcuts button collapsed at {w}x{h}: {sc_btn:?}"
+            );
         }
+    }
+
+    #[test]
+    fn preferences_dialog_shell_holds_layout_invariants() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.open_preferences_dialog(&state);
+
+        let shell = crate::prefs_dialog::build_preferences_shell(&state, &ui);
+        let mut tree = ViewTree::new(shell).expect("prefs dialog tree");
+        tree.compute_layout(560.0, 544.0)
+            .expect("prefs dialog layout");
+
+        let body = tree
+            .find_view_by_key("dialog-shell-body")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("prefs dialog body must have layout");
+        assert!(body.height >= 240.0, "prefs dialog body crushed: {body:?}");
+        let reset_btn = tree
+            .find_view_by_key("prefs-reset-btn")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("prefs dialog reset button must exist");
+        assert!(
+            reset_btn.width >= 20.0 && reset_btn.height >= 24.0,
+            "prefs-reset-btn collapsed: {reset_btn:?}"
+        );
+        let footer = tree
+            .find_view_by_key("dialog-shell-footer")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("prefs dialog footer must exist");
+        assert!(footer.height >= 36.0, "prefs footer collapsed: {footer:?}");
+    }
+
+    #[test]
+    fn shortcuts_dialog_shell_holds_layout_invariants() {
+        LatticeTheme::install_context();
+        let ui = WorkbenchUi::new();
+        ui.shortcuts_open.set(true);
+
+        let shell = crate::shortcuts_dialog::build_shortcuts_shell(&ui);
+        let mut tree = ViewTree::new(shell).expect("shortcuts dialog tree");
+        tree.compute_layout(680.0, 500.0)
+            .expect("shortcuts dialog layout");
+
+        let grid = tree
+            .find_view_by_key("shortcuts-directory-grid")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("shortcuts directory grid must have layout");
+        assert!(
+            grid.width >= 500.0 && grid.height >= 100.0,
+            "shortcuts directory grid collapsed: {grid:?}"
+        );
+        let footer = tree
+            .find_view_by_key("dialog-shell-footer")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("shortcuts dialog footer must exist");
+        assert!(
+            footer.height >= 36.0,
+            "shortcuts footer collapsed: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn app_menu_bar_populates_all_five_top_level_menus() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        let menus = crate::menu::build_app_menu_bar(&state, &ui);
+        assert_eq!(menus.len(), 5, "expected File, Edit, View, Physics, Help");
     }
 }
