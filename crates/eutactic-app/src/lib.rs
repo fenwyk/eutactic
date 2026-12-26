@@ -12,6 +12,7 @@ pub mod reactive_panel;
 pub mod recipe_inspector;
 pub mod renderer;
 pub mod state;
+pub mod theme;
 pub mod traj_panel;
 pub mod worker;
 pub mod workspace;
@@ -20,14 +21,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use lumina::{
-    Color, ColorScheme, ForeignTextureId, Key, PreferenceOverrides, Shortcut, Signal, clone,
-};
-use lumina_ui::theme::{FrostedTheme, ObsidianTheme, ThemeContext};
+use lumina::{ColorScheme, ForeignTextureId, Key, PreferenceOverrides, Shortcut, Signal, clone};
 use web_time::Instant;
 
 use crate::renderer::AtomicRenderer;
 use crate::state::{WorkbenchState, WorkbenchUi};
+use crate::theme::LatticeTheme;
 use crate::workspace::{build_3d_viewport, build_workbench_shell};
 
 /// Launches the `eutactic` interactive 3D atomic CAD workbench.
@@ -121,11 +120,8 @@ pub fn run() {
 
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
 
-    // Studio warm-amber accent over Lumina's Light / Dark themes.
-    ThemeContext::set_current(ThemeContext::new(
-        FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-        ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-    ));
+    // Unified Lattice visual identity (Light, Dark, and WCAG AAA High Contrast).
+    LatticeTheme::install_context();
     lumina_ui::set_preference_overrides(PreferenceOverrides {
         color_scheme: Some(ColorScheme::Dark),
         ..Default::default()

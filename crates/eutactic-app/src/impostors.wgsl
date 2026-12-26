@@ -133,9 +133,10 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
     let shade = base_amb * ao + (0.64 * ndl_key + 0.24 * ndl_fill) * mix(0.42, 1.0, ao);
     var col = in.base_color * shade + vec3<f32>(spec);
 
-    // Selection blue rim or DRC alert glow.
+    // Unified Lattice Optical Teal selection rim or DRC alert glow.
     if (in.state > 0.5 && in.state < 1.5) {
-        col = mix(col, vec3<f32>(0.22, 0.56, 1.0), clamp(rim * 0.9 + 0.15, 0.0, 1.0));
+        let sel_teal = select(vec3<f32>(0.04, 0.45, 0.51), vec3<f32>(0.22, 0.78, 0.83), u.params.y > 0.5);
+        col = mix(col, sel_teal, clamp(rim * 0.9 + 0.16, 0.0, 1.0));
     } else if (in.state >= 1.5 && in.state < 2.5) {
         col = mix(col, vec3<f32>(0.96, 0.24, 0.18), clamp(rim * 0.85 + 0.20, 0.0, 1.0));
     } else if (in.state >= 2.5) {

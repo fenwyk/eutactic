@@ -820,22 +820,8 @@ impl AtomicRenderer {
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        // Studio viewport backdrop distinct from chrome (`#302E2A` dark, `#FAF9F7` light).
-        let clear_color = if settings.is_dark {
-            wgpu::Color {
-                r: 0.030,
-                g: 0.028,
-                b: 0.024,
-                a: 1.0,
-            }
-        } else {
-            wgpu::Color {
-                r: 0.94,
-                g: 0.93,
-                b: 0.91,
-                a: 1.0,
-            }
-        };
+        // Calibrated Lattice optical-bench backdrop (`#0B0F14` dark, `#ECF1F6` light).
+        let clear_color = crate::theme::LatticeViewportPalette::clear_color(settings.is_dark);
 
         let mut encoder = self
             .device
@@ -1013,21 +999,9 @@ fn clearance_color(dist_angstrom: f32) -> [f32; 3] {
     }
 }
 
-/// Smooth perceptual thermal ramp (`0.0` = cool slate, `0.33` = teal, `0.66` = warm amber, `1.0` = crimson).
+/// Unified Lattice 4-stop Cryo-to-Thermal perceptual ramp (`#2C3B4E → #2B9EB3 → #EAB348 → #F25C54`).
 fn heat_ramp(t: f32) -> [f32; 3] {
-    let x = t.clamp(0.0, 1.0);
-    let (c0, c1, u) = if x < 0.33 {
-        ([0.24, 0.29, 0.36], [0.22, 0.68, 0.54], x / 0.33)
-    } else if x < 0.66 {
-        ([0.22, 0.68, 0.54], [0.92, 0.70, 0.22], (x - 0.33) / 0.33)
-    } else {
-        ([0.92, 0.70, 0.22], [0.92, 0.22, 0.18], (x - 0.66) / 0.34)
-    };
-    [
-        c0[0] + (c1[0] - c0[0]) * u,
-        c0[1] + (c1[1] - c0[1]) * u,
-        c0[2] + (c1[2] - c0[2]) * u,
-    ]
+    crate::theme::LatticeViewportPalette::heat_ramp(t)
 }
 
 fn create_targets(

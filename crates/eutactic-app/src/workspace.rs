@@ -1,4 +1,4 @@
-//! Top-level Studio workbench shell (`lumina-ui` + `wgpu 31` `foreign_viewport`)
+//! Top-level Lattice workbench shell (`lumina-ui` + `wgpu 31` `foreign_viewport`)
 //! plus headless `ViewTree::compute_layout` regression tests.
 
 use std::cell::RefCell;
@@ -16,8 +16,8 @@ use lumina_ui::overlay::{ToastLayerExt, Tooltip};
 use lumina_ui::prelude::*;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, ToolbarItem, button, icon_button, interactive_surface, scroll_view,
-    select_with_state, split_view, status_bar, toolbar, with_control_size,
+    ButtonVariant, ControlSize, ToolbarItem, button, icon, icon_button, interactive_surface,
+    scroll_view, select_with_state, split_view, status_bar, toolbar, with_control_size,
 };
 
 use crate::drc_panel::build_drc_drawer;
@@ -441,9 +441,9 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .build();
 
         let theme_tip = if is_dark {
-            "Switch to Studio Light mode"
+            "Switch to Lattice Light mode"
         } else {
-            "Switch to Studio Dark mode"
+            "Switch to Lattice Dark mode"
         };
         let theme_btn = Tooltip::new(theme_tip)
             .trigger(
@@ -461,8 +461,16 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }))
             .build();
 
+        let tc = ThemeContext::current_theme().colors().clone();
+        let brand_mark = hstack([
+            icon(icons::EMBLEM).size(16.0).color(tc.primary).build(),
+            label("eutactic").subheading().build(),
+        ])
+        .gap(Space::Xs)
+        .build();
+
         toolbar(vec![
-            ToolbarItem::custom(label("eutactic").subheading().build()),
+            ToolbarItem::custom(brand_mark),
             ToolbarItem::Separator,
             ToolbarItem::custom(preset_picker),
             ToolbarItem::custom(open_recipe_btn),
@@ -726,15 +734,12 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
 #[allow(clippy::expect_used)]
 mod headless_tests {
     use super::*;
+    use crate::theme::LatticeTheme;
     use eutactic_core::{DrcFinding, DrcRule, DrcSeverity};
-    use lumina::{Color, ViewTree};
-    use lumina_ui::theme::{FrostedTheme, ObsidianTheme};
+    use lumina::ViewTree;
 
     fn assert_layout_invariants(width: f32, height: f32, dark: bool, stressed: bool) {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let ui = WorkbenchUi::new();
         ui.dark_mode.set(dark);
@@ -789,10 +794,7 @@ mod headless_tests {
 
     #[test]
     fn export_dialog_shell_holds_stressed_warning_invariants() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         state.borrow_mut().drc.error_count = 3;
         let ui = WorkbenchUi::new();
@@ -837,10 +839,7 @@ mod headless_tests {
 
     #[test]
     fn kinematic_pmf_tab_lays_out_populated_curve_cleanly() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let curve = eutactic_phys::compute_mate_pmf(&state.borrow().assembly, 0, 11, 0);
         state.borrow_mut().pmf_curve = curve;
@@ -868,10 +867,7 @@ mod headless_tests {
 
     #[test]
     fn trajectory_tab_lays_out_recorded_frames_cleanly() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let pts = state.borrow().assembly.posed_positions();
         let traj = eutactic_phys::Trajectory::from_frames(
@@ -908,10 +904,7 @@ mod headless_tests {
 
     #[test]
     fn atomic_dfm_tab_lays_out_populated_report_cleanly() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let report = eutactic_core::run_atomic_dfm(
             &state.borrow().assembly,
@@ -942,10 +935,7 @@ mod headless_tests {
 
     #[test]
     fn reactive_subbox_tab_lays_out_calibrated_coupling_summary_cleanly() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let built = eutactic_cad::build_reactive_subbox_full(
             eutactic_cad::ReactiveSubboxParams::default(),
@@ -983,10 +973,7 @@ mod headless_tests {
 
     #[test]
     fn declarative_recipe_inspector_lays_out_dynamic_params_and_error_banner_cleanly() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let recipe = eutactic_cad::AssemblyRecipe::parse_str(
             eutactic_cad::RecipeTemplate::SleeveBearing.toml_source(),
@@ -1034,10 +1021,7 @@ mod headless_tests {
 
     #[test]
     fn force_model_selector_and_fallback_alert_lay_out_cleanly() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let ui = WorkbenchUi::new();
         // Default preset is Heteroatomic Bearing (contains Si/O/S/N/F), so selecting the bundled
@@ -1084,10 +1068,7 @@ mod headless_tests {
 
     #[test]
     fn stiffness_probe_card_and_thermal_md_toolbar_lay_out_cleanly() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         state.borrow_mut().stiffness_report = Some(eutactic_phys::PartStiffnessReport {
             part_id: 1,
@@ -1137,10 +1118,7 @@ mod headless_tests {
 
     #[test]
     fn caliper_and_direct_edit_inspector_cards_lay_out_cleanly() {
-        ThemeContext::set_current(ThemeContext::new(
-            FrostedTheme::with_accent(Color::hex(0xE2BA5A)),
-            ObsidianTheme::with_accent(Color::hex(0xF1CF88)),
-        ));
+        LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         {
             let mut st = state.borrow_mut();

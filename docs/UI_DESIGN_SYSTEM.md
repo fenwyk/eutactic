@@ -6,13 +6,14 @@ This document defines the visual language, interaction architecture, layout inva
 
 ## 1. Philosophy & Visual Identity
 
-1. **The 3D atomic viewport is the hero.** Chrome is a quiet, recessive workshop bench; the atoms, bonds, clearances, and crystal planes command attention.
-2. **Precision without coldness.** Adopt the **Studio Light** and **Studio Dark** warm-stone neutral palette from `lumina-builder` via a dedicated `StudioTheme` implementing `lumina_ui::Theme` (following OS color scheme by default with explicit Light / Dark override).
+1. **The 3D atomic viewport is the hero.** Chrome is a quiet, recessive metrology optical bench; the atoms, bonds, clearances, and crystal planes command attention.
+2. **Precision optical-bench identity (`LatticeTheme`).** Both `eutactic` and sibling `../steric` share the unified **Lattice** theme (`src/theme.rs`, implementing `lumina_ui::Theme` with **Lattice Dark**, **Lattice Light**, and WCAG AAA **High Contrast Dark/Light** variants wired into `ThemeContext::with_high_contrast`). Machined mineral graphite (`#11161D` / `#181F28` / `#10151C`) in Dark mode and cleanroom silica quartz (`#E4EBF1` / `#F4F7FA` / `#FFFFFF`) in Light mode keep the suite unmistakably distinct from `lumina-builder`'s warm stone/amber Studio theme and stock Frosted/Obsidian blue.
 3. **Color is punctuation, not prose.**
-   - **Chrome accent:** Warm Studio amber (`#E2BA5A` light / `#F1CF88` dark, `#9C7100` non-text UI indicators) appears *only* for primary actions (`Export to LAMMPS…`), active tab/lens states, focus rings, and toggles.
-   - **Why amber works especially well for atomic CAD:** CPK elements (carbon charcoal, hydrogen ivory, silicon tan, oxygen red, nitrogen blue, fluorine emerald), selection highlights (dedicated cool blue), and clearance/strain heatmaps (emerald → amber → crimson) sit cleanly in the 3D viewport without colliding with neutral stone chrome.
-   - **Semantic status colors** (`danger`, `warning`, `success`) are reserved exclusively for Atomic DRC findings, budget/circuit-breaker alerts, and export verification—never decoration.
-4. **Taste lives in defaults, not documentation.** Launching `eutactic-app` with zero arguments boots straight into a sunlit, DRC-clean **Diamondoid/CNT Sleeve Bearing** (~10k atoms) with sensible studio lighting, balanced 3-pane layout, tabular-numeral readouts, and immediate orbit/cutaway/rotation scrub.
+   - **Chrome & 3D selection accent:** **Optical Interferometer Teal** (`#38C6D4` dark / `#0A7382` light) appears *only* for primary actions (`Export…`), active tab/lens states, focus rings, toggles, etched suite emblems, and 3D atom/rod selection halos. In Light mode, `#0A7382` clears WCAG AA for both white button ink (`5.5:1`) and text/icons on quartz surfaces (`5.2:1`).
+   - **Why Optical Teal works cleanly for both `eutactic` and `steric`:** CPK elements (`C` charcoal, `H` ivory, `Si` tan, `O` crimson, `N` cobalt, `S` gold, `F` emerald), `steric` rod roles (brushed titanium, brass interlock knobs, emerald logic-HIGH, cobalt input-HIGH), and the unified 4-stop Cryo-to-Thermal strain/heat ramp (`#2C3B4E → #2B9EB3 → #EAB348 → #F25C54`) sit on the calibrated optical-bench stage (`#0B0F14` dark / `#ECF1F6` light) with zero chromatic collision.
+   - **Machined geometry & motion:** Chamfered `3px` controls (`ControlShape::Rounded { radius: 3.0 }`), `4px` panels, `2px` badges/chips, `ElevationStyle::Tonal` with crisp `1px` hairlines (`>= 3.3:1` control rims), recessed `Outlined` inputs, and critically damped `180ms` motion (`spring_bounce: 0.0`).
+   - **Semantic status colors** (`error`, `warning`, `success`) are reserved exclusively for Atomic DRC / DFM findings, budget/circuit-breaker alerts, and export verification—never decoration.
+4. **Taste lives in defaults, not documentation.** Launching `eutactic-app` with zero arguments boots straight into a sunlit, DRC-clean **Heteroatomic Strained-Shell Bearing** with Lattice Dark chrome, calibrated optical-bench lighting, balanced 3-pane layout, tabular-numeral readouts, and immediate orbit/cutaway/rotation scrub.
 
 ---
 
@@ -34,7 +35,7 @@ This document defines the visual language, interaction architecture, layout inva
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  Menu Bar (native macOS / drawn Linux & Windows)                        │
 ├─────────────────────────────────────────────────────────────────────────┤
-│  Studio Toolbar (Preset · Lenses · Cutaway · Reset View · Export)       │
+│  Lattice Toolbar (Emblem · Preset · Lenses · Relax · MD · Export)       │
 ├───────────────┬─────────────────────────────────────┬───────────────────┤
 │ Assembly Tree │                                     │ Inspector         │
 │ & Parts       │          3D Atomic Viewport         │  · Parameters     │

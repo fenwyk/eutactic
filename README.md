@@ -50,7 +50,7 @@ cargo check --target wasm32-unknown-unknown --workspace
 ## Documentation
 
 - [M1 Specification](docs/M1_SPEC.md) — Outside-in workflows, `Atom` memory layout, analytic crystal clipping, virtual-carbon passivation, Atomic DRC, impostor viewport, and M1 stopping-rule verification gates.
-- [UI Design System & UX Guide](docs/UI_DESIGN_SYSTEM.md) — Studio Light/Dark visual language, `lumina-ui` / `lumina-builder` layout and reactivity invariants, plain-language copy gate, `wasm32` rules, and headless + MCP verification gates.
+- [UI Design System & UX Guide](docs/UI_DESIGN_SYSTEM.md) — Unified **Lattice** visual identity (`Lattice Dark` / `Lattice Light` / WCAG AAA High Contrast shared with `steric`), `lumina-ui` layout and reactivity invariants, plain-language copy gate, `wasm32` rules, and headless + MCP verification gates.
 - [Roadmap (M1–M5)](docs/ROADMAP.md) — Phased execution plan from M1 through live WGSL minimization, `steric` PDK calibration bridge, a full 20–30 nm 6-DOF mechanical arm, and reactive MLIP tool-tip verification.
 - [Declarative Assembly Recipes](docs/RECIPES.md) — Schema v1 reference for authoring parametric `.eutactic.toml` / `.eutactic.json` assemblies with live file-watch reload and CLI `--set` sweeps.
 - [Pluggable MLIP HTTP/JSON Adapter](docs/MLIP_ADAPTER.md) — Localhost JSON protocol and reference Python/ASE/MACE server for quantum-grade reactive sub-box coupling.
