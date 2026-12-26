@@ -4,23 +4,33 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, PresetParams, ReactiveArmScale, ReactiveScenario,
-    ReactiveSubboxParams, build_preset, build_reactive_subbox_full, build_recipe,
+    AssemblyRecipe, BuildOutput, FactoryTargetKind, PresetParams, ReactiveArmScale,
+    ReactiveScenario, ReactiveSubboxParams, build_preset, build_reactive_subbox_full, build_recipe,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use eutactic_cad::{
+    FactoryTargetParams, StewartWorkstationParams, build_factory_target, build_stewart_workstation,
+    compile_and_execute_factory,
 };
 use eutactic_core::{
-    Assembly, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
+    Assembly, AtomicCamPlan, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
     MaterializeError, MechanosyntheticOp, SubboxConfig, SubboxShape, carve_reactive_subbox,
     run_atomic_dfm, run_drc, suggested_subbox_center,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use eutactic_core::{CamConfig, ComplianceClass};
+#[cfg(not(target_arch = "wasm32"))]
+use eutactic_phys::FactoryExecutionConfig;
 use eutactic_phys::{
-    BoundarySpringCalibration, FireConfig, ForceFieldTopology, GpuFireSolver, LammpsPotential,
-    LangevinConfig, LangevinResult, MechanosynthConfig, MechanosynthStrokeReport, MlipClientConfig,
-    MlipHttpClient, PartStiffnessReport, PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol,
-    ReactiveRunReport, RelaxationResult, StericCalibrationConfig, StiffnessProbeConfig, Trajectory,
-    TwoScaleDeltaPotential, calibrate_steric_cell, calibrate_steric_cell_with_delta,
-    compute_mate_pmf, compute_mate_pmf_with_delta, compute_part_stiffness_6x6,
-    compute_part_stiffness_6x6_with_delta, evaluate_forces, evaluate_forces_with_two_scale_delta,
-    execute_mechanosynthetic_stroke, export_reactive_subbox_lammps_deck, relax_fire_cpu_recorded,
+    BoundarySpringCalibration, FactoryExecutionReport, FireConfig, ForceFieldTopology,
+    GpuFireSolver, LammpsPotential, LangevinConfig, LangevinResult, MechanosynthConfig,
+    MechanosynthStrokeReport, MlipClientConfig, MlipHttpClient, MotifCache, PartStiffnessReport,
+    PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult,
+    StericCalibrationConfig, StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential,
+    calibrate_steric_cell, calibrate_steric_cell_with_delta, compute_mate_pmf,
+    compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
+    evaluate_forces, evaluate_forces_with_two_scale_delta, execute_mechanosynthetic_stroke,
+    export_reactive_subbox_lammps_deck, relax_fire_cpu_recorded,
     relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
     run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox,
 };
@@ -106,6 +116,17 @@ pub enum WorkerPayload {
     MechanosynthCompleted {
         /// Full stroke report including sub-box plan, trajectory, dynamic bond events, and outcome verdict.
         report: Box<MechanosynthStrokeReport>,
+    },
+    /// Completed live M12 Atomic CAM compilation + live reactive motif-cached nanofactory audit.
+    FactoryBuildCompleted {
+        /// Compiled layer-by-layer Atomic CAM plan.
+        plan: Box<AtomicCamPlan>,
+        /// Complete quantitative reliability, provenance, and 0-error DRC report.
+        report: Box<FactoryExecutionReport>,
+        /// Updated symmetry-hashed motif cache retaining all live-verified entries.
+        cache: Box<MotifCache>,
+        /// 16-part 6-DOF Stewart workstation hosting the live-growing diamondoid workpiece.
+        workstation: Box<Assembly>,
     },
     /// Completed background `steric` PDK calibration ready to save to disk or browser download.
     StericCalibrated {
@@ -739,6 +760,80 @@ impl BuildWorker {
                 stiffness_npm: report.material.steric_stiffness_npm,
                 r_squared,
             })
+        });
+        job_id
+    }
+
+    /// Submits a background M12 Atomic CAM compilation + live reactive motif-cache verification
+    /// (`lmp_serial` `CH.airebo` or localhost MLIP) + 6-DOF Stewart workstation assembly build.
+    pub fn submit_factory_build(
+        &mut self,
+        target_kind: FactoryTargetKind,
+        stiffness_scale: f64,
+        backend: ReactiveBackendKind,
+        mlip_url: String,
+        mut cache: MotifCache,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Verifying Factory (Live LAMMPS)…");
+        let budget = BuildBudget {
+            max_atoms: 120_000,
+            cancel: Some(cancel.clone()),
+        };
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (target_kind, stiffness_scale, backend, mlip_url, &mut cache, &budget);
+                return Err(MaterializeError::InvalidParameters(
+                    "Live reactive motif verification requires desktop LAMMPS AIREBO or a localhost MLIP server."
+                        .to_string(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let target_out = build_factory_target(
+                    FactoryTargetParams {
+                        kind: target_kind,
+                        ..FactoryTargetParams::default()
+                    },
+                    &budget,
+                )?;
+                let cam_cfg = CamConfig {
+                    compliance: ComplianceClass::from_stiffness_scale(stiffness_scale),
+                    check_dfm_reach: false,
+                    ..CamConfig::default()
+                };
+                let exec_cfg = FactoryExecutionConfig {
+                    backend,
+                    mlip_url,
+                    stiffness_scale,
+                    work_dir: std::env::temp_dir().join("eutactic_m12_app_factory"),
+                    ..FactoryExecutionConfig::default()
+                };
+                let (plan, report) = compile_and_execute_factory(
+                    &target_out.assembly,
+                    &cam_cfg,
+                    &exec_cfg,
+                    &mut cache,
+                )
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+
+                let ws_out =
+                    build_stewart_workstation(StewartWorkstationParams::default(), &budget)?;
+
+                Ok(WorkerPayload::FactoryBuildCompleted {
+                    plan: Box::new(plan),
+                    report: Box::new(report),
+                    cache: Box::new(cache),
+                    workstation: Box::new(ws_out.assembly),
+                })
+            }
         });
         job_id
     }

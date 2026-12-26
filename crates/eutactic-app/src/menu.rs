@@ -361,6 +361,13 @@ pub fn build_app_menu_bar(
                     ui.bump_scene();
                 }))
                 .into(),
+            menu_item("Additive Nanofactory (CAM)")
+                .action(clone!([ui], move || {
+                    ui.drawer_tab.set(8);
+                    ui.drawer_open.set(true);
+                    ui.bump_scene();
+                }))
+                .into(),
         ],
     );
 

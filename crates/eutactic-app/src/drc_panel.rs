@@ -14,6 +14,7 @@ use lumina_ui::widgets::{
 };
 
 use crate::dfm_panel::build_dfm_tab_body;
+use crate::factory_panel::build_factory_tab_body;
 use crate::icons;
 use crate::machine_panel::build_machine_tab_body;
 use crate::mechanosynth_panel::build_mechanosynth_tab_body;
@@ -122,6 +123,17 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .build()
             .key("drawer-tab-machine-sim");
 
+        let factory_tab = button("Factory")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::FACTORY)
+            .active(active_tab == 8)
+            .on_click(clone!([ui], move || {
+                ui.drawer_tab.set(8);
+                ui.bump_scene();
+            }))
+            .build()
+            .key("drawer-tab-factory");
+
         let err_badge = badge(format!("{errors} Errors"))
             .variant(if errors > 0 {
                 BadgeVariant::Error
@@ -156,6 +168,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             recipe_tab.no_shrink(),
             build_place_tab.no_shrink(),
             machine_tab.no_shrink(),
+            factory_tab.no_shrink(),
         ];
         if active_tab == 0 {
             tab_items.push(err_badge);
@@ -179,7 +192,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         );
 
         hstack(tab_items)
-            .gap(Space::Sm)
+            .gap(Space::Xs)
             .align(AlignItems::Center)
             .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
             .build()
@@ -211,6 +224,8 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         build_mechanosynth_tab_body(state, ui)
     } else if active_tab == 7 {
         build_machine_tab_body(state, ui)
+    } else if active_tab == 8 {
+        build_factory_tab_body(state, ui)
     } else {
         let rows: Vec<View> = if findings.is_empty() {
             vec![

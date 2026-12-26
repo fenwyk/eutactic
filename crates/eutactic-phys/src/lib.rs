@@ -11,6 +11,7 @@ pub mod gpu_fire;
 pub mod lammps;
 pub mod mechanosynthesis;
 pub mod mlip_client;
+pub mod motif_cache;
 pub mod multibody;
 pub mod reactive;
 pub mod steric_bridge;
@@ -62,6 +63,11 @@ pub use mechanosynthesis::{
 pub use mlip_client::{
     MlipClientConfig, MlipError, MlipEvaluateRequest, MlipEvaluateResponse, MlipEvaluator,
     MlipHealthResponse, MlipHttpClient,
+};
+pub use motif_cache::{
+    ExecutionProvenance, FactoryExecutionConfig, FactoryExecutionReport, MotifCache,
+    MotifCacheError, StepExecutionRecord, VerifiedMotifEntry, estimate_freitas_merkle_reliability,
+    execute_cam_plan_with_cache,
 };
 pub use multibody::{
     ANGSTROM_TO_M, EV_TO_J, FS_TO_S, JointTelemetry, MEV_TO_J, MachineDriveSpec, MachineJointSpec,

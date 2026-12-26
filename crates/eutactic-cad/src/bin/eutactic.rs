@@ -4,30 +4,32 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, PlanetaryReducerParams, PresetKind, PresetParams,
-    ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams, RecipeTemplate,
-    StewartPlatformParams, StewartWorkstationParams, build_preset, build_reactive_subbox_full,
-    build_recipe, build_stewart_platform, compile_recipe_machine, default_machine_spec_for_preset,
+    AssemblyRecipe, BuildOutput, FactoryTargetKind, FactoryTargetParams, PlanetaryReducerParams,
+    PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams,
+    RecipeTemplate, StewartPlatformParams, StewartWorkstationParams, build_factory_target,
+    build_preset, build_reactive_subbox_full, build_recipe, build_stewart_platform,
+    compile_recipe_machine, default_machine_spec_for_preset,
     generate_stewart_pick_and_place_trajectory,
 };
 use eutactic_core::{
-    BuildBudget, DfmBuildMode, DfmConfig, DrcConfig, ImportOptions, MechanosyntheticOp,
-    PassivationStats, SubboxConfig, SubboxShape, TooltipKind, TooltipRack, carve_reactive_subbox,
-    find_diamond_100_epitaxial_pairs, import_structure_str, resolve_dimer_partner, run_atomic_dfm,
-    run_drc, suggested_subbox_center,
+    AtomicCamPlan, BuildBudget, CamConfig, ComplianceClass, DfmBuildMode, DfmConfig, DrcConfig,
+    ImportOptions, MechanosyntheticOp, PassivationStats, SubboxConfig, SubboxShape, TooltipKind,
+    TooltipRack, carve_reactive_subbox, compile_atomic_cam, find_diamond_100_epitaxial_pairs,
+    import_structure_str, resolve_dimer_partner, run_atomic_dfm, run_drc, suggested_subbox_center,
 };
 use eutactic_phys::{
-    BoundarySpringCalibration, FireConfig, ForceFieldTopology, LammpsExportOptions,
-    LammpsPotential, LangevinConfig, MachineSpec, MechanosynthConfig, MlipClientConfig,
-    MlipHttpClient, MultibodySimulation, ReactiveBackendKind, ReactiveDriveProtocol,
-    StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
-    calibrate_steric_cell_with_delta, compute_mate_pmf, compute_mate_pmf_with_delta,
-    compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
-    execute_mechanosynthetic_stroke, export_extxyz, export_reactive_subbox_lammps_deck,
-    parse_trajectory_bytes_auto, relax_fire_cpu, relax_fire_cpu_with_delta,
-    run_lammps_reactive_subbox, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
-    run_mlip_reactive_subbox, write_gromacs_streaming, write_lammps_deck_streaming, write_mmp_file,
-    write_pdb_file, write_psf_pdb_streaming, write_reactive_lammps_deck,
+    BoundarySpringCalibration, FactoryExecutionConfig, FireConfig, ForceFieldTopology,
+    LammpsExportOptions, LammpsPotential, LangevinConfig, MachineSpec, MechanosynthConfig,
+    MlipClientConfig, MlipHttpClient, MotifCache, MultibodySimulation, ReactiveBackendKind,
+    ReactiveDriveProtocol, StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential,
+    calibrate_steric_cell, calibrate_steric_cell_with_delta, compute_mate_pmf,
+    compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
+    execute_cam_plan_with_cache, execute_mechanosynthetic_stroke, export_extxyz,
+    export_reactive_subbox_lammps_deck, parse_trajectory_bytes_auto, relax_fire_cpu,
+    relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
+    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
+    write_lammps_deck_streaming, write_mmp_file, write_pdb_file, write_psf_pdb_streaming,
+    write_reactive_lammps_deck,
 };
 
 fn main() -> ExitCode {
@@ -59,6 +61,8 @@ fn main() -> ExitCode {
         "reactive-subbox" => run_reactive_subbox_cli(&args[1..]),
         "mechanosynth" => run_mechanosynth_cli(&args[1..]),
         "machine" => run_machine_cli(&args[1..]),
+        "cam" => run_cam_cli(&args[1..]),
+        "factory" => run_factory_cli(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
         "export-gromacs" => run_export_gromacs(&args[1..]),
         "export-psf" => run_export_psf(&args[1..]),
@@ -120,6 +124,12 @@ fn print_usage() {
     );
     println!(
         "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file>] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--json]"
+    );
+    println!(
+        "  cam                [--target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--compliance 12nm|20nm|degraded] [--check-dfm] [--out <plan.eutactic-build.json>] [--json]"
+    );
+    println!(
+        "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend lammps|mlip] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
     );
     println!(
         "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
@@ -2310,6 +2320,320 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                 );
             }
         }
+    }
+
+    if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn build_cam_target_from_args(args: &[String]) -> Result<BuildOutput, String> {
+    if flag_value(args, "--input").is_some()
+        || flag_value(args, "--recipe").is_some()
+        || flag_value(args, "--preset").is_some()
+    {
+        return build_from_cli_source(args);
+    }
+    let slug = flag_value(args, "--target").unwrap_or("diamond-rod");
+    let Some(kind) = FactoryTargetKind::from_cli_slug(slug) else {
+        return Err(format!(
+            "Unknown factory target '{slug}'. Use diamond-rod or stepped-anvil."
+        ));
+    };
+    let budget = BuildBudget::default();
+    build_factory_target(
+        FactoryTargetParams {
+            kind,
+            ..FactoryTargetParams::default()
+        },
+        &budget,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn run_cam_cli(args: &[String]) -> ExitCode {
+    let built = match build_cam_target_from_args(args) {
+        Ok(b) => b,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(1);
+        }
+    };
+    let compliance = match flag_value(args, "--compliance").unwrap_or("12nm") {
+        "12nm" | "stiff" => ComplianceClass::StiffHexapod12nm,
+        "20nm" | "full" => ComplianceClass::FullScale20nm,
+        "degraded" | "soft" => ComplianceClass::DegradedArm,
+        other => {
+            eprintln!("Unknown compliance class '{other}'. Use 12nm, 20nm, or degraded.");
+            return ExitCode::from(2);
+        }
+    };
+    let cam_cfg = CamConfig {
+        compliance,
+        check_dfm_reach: has_flag(args, "--check-dfm"),
+        ..CamConfig::default()
+    };
+
+    let t0 = std::time::Instant::now();
+    let plan = match compile_atomic_cam(&built.assembly, &cam_cfg) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("Atomic CAM compilation failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    let seed_drc = run_drc(&plan.seed_assembly, &DrcConfig::default());
+
+    if let Some(out_path) = flag_value(args, "--out") {
+        let path = PathBuf::from(out_path);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("Failed to create directory {}: {e}", parent.display());
+            return ExitCode::from(1);
+        }
+        match serde_json::to_string_pretty(&plan) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(&path, json) {
+                    eprintln!("Failed to write {}: {e}", path.display());
+                    return ExitCode::from(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to serialize CAM plan: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let recharge_steps = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s.op, eutactic_core::CamStepOp::RechargeTooltip { .. }))
+        .count();
+    let reaction_steps = plan.steps.len().saturating_sub(recharge_steps);
+    let estimated_time_ns: f64 = plan.steps.iter().map(|s| s.estimated_time_ns).sum();
+
+    if has_flag(args, "--json") {
+        let payload = serde_json::json!({
+            "part_name": plan.part_name,
+            "seed_atoms": plan.seed_atom_count,
+            "target_atoms": plan.target_atom_count,
+            "seed_drc_errors": seed_drc.error_count,
+            "target_drc_errors": built.drc.error_count,
+            "additive_layers": plan.additive_layer_count,
+            "total_steps": plan.steps.len(),
+            "reaction_steps": reaction_steps,
+            "recharge_steps": recharge_steps,
+            "unique_motifs": plan.unique_motif_count,
+            "dfm_blocked_steps": plan.dfm_blocked_steps,
+            "estimated_time_ns": estimated_time_ns,
+            "compile_ms": elapsed_ms,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "Atomic CAM:   {} ({} seed → {} target atoms · {} layers)",
+            plan.part_name, plan.seed_atom_count, plan.target_atom_count, plan.additive_layer_count
+        );
+        println!(
+            "Schedule:     {} total steps ({} reactions · {} carousel recharges · {} unique 2-hop motifs · {:.1} ns)",
+            plan.steps.len(),
+            reaction_steps,
+            recharge_steps,
+            plan.unique_motif_count,
+            estimated_time_ns
+        );
+        println!(
+            "Validation:   seed DRC = {} errors · target DRC = {} errors · DFM blocked = {} · compiled in {:.1} ms",
+            seed_drc.error_count, built.drc.error_count, plan.dfm_blocked_steps, elapsed_ms
+        );
+        if let Some(out_path) = flag_value(args, "--out") {
+            println!("Saved Plan:   {out_path}");
+        }
+    }
+
+    if seed_drc.error_count == 0 && built.drc.error_count == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn run_factory_cli(args: &[String]) -> ExitCode {
+    let plan: AtomicCamPlan = if let Some(plan_path) = flag_value(args, "--plan") {
+        let text = match std::fs::read_to_string(plan_path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("Failed to read CAM plan '{plan_path}': {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match serde_json::from_str(&text) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Invalid .eutactic-build.json plan '{plan_path}': {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        let built = match build_cam_target_from_args(args) {
+            Ok(b) => b,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(1);
+            }
+        };
+        let cam_cfg = CamConfig {
+            check_dfm_reach: false,
+            ..CamConfig::default()
+        };
+        match compile_atomic_cam(&built.assembly, &cam_cfg) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Atomic CAM compilation failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    let backend = match flag_value(args, "--backend").unwrap_or("lammps") {
+        "lammps" | "airebo" => ReactiveBackendKind::LammpsAirebo,
+        "mlip" => ReactiveBackendKind::MlipHttp,
+        other => {
+            eprintln!("Unknown reactive backend '{other}'. Use lammps or mlip.");
+            return ExitCode::from(2);
+        }
+    };
+    let stiffness_scale = match parse_f64_flag(args, "--stiffness-scale", 1.0) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let temperature_k = match parse_f64_flag(args, "--temp", 300.0) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut cache = if let Some(cache_in) = flag_value(args, "--cache-in") {
+        match std::fs::read_to_string(cache_in)
+            .map_err(|e| e.to_string())
+            .and_then(|s| MotifCache::from_json_str(&s).map_err(|e| e.to_string()))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Failed to load motif cache '{cache_in}': {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        MotifCache::new()
+    };
+
+    let exec_cfg = FactoryExecutionConfig {
+        backend,
+        mlip_url: flag_value(args, "--mlip-url")
+            .unwrap_or("http://127.0.0.1:8765/evaluate")
+            .to_string(),
+        potential_dir: flag_value(args, "--potential-dir").map(PathBuf::from),
+        work_dir: flag_value(args, "--work-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("eutactic_m12_cli_factory")),
+        temperature_k,
+        stiffness_scale,
+        enable_kmc_defects: has_flag(args, "--kmc-defects"),
+        ..FactoryExecutionConfig::default()
+    };
+
+    let report = match execute_cam_plan_with_cache(&plan, &mut cache, &exec_cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Additive factory execution failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if let Some(out_xyz) = flag_value(args, "--out")
+        && let Some(ref grown) = report.grown_assembly
+    {
+        let drc = run_drc(grown, &DrcConfig::default());
+        let xyz = export_extxyz(grown, Some(&drc));
+        if let Err(e) = std::fs::write(out_xyz, xyz) {
+            eprintln!("Failed to write grown structure '{out_xyz}': {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(rep_path) = flag_value(args, "--report") {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => {
+                if let Err(e) = std::fs::write(rep_path, text) {
+                    eprintln!("Failed to write reliability report '{rep_path}': {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to serialize reliability report: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if let Some(cache_out) = flag_value(args, "--cache-out") {
+        match cache.to_json_string() {
+            Ok(text) => {
+                if let Err(e) = std::fs::write(cache_out, text) {
+                    eprintln!("Failed to write motif cache '{cache_out}': {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to serialize motif cache: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let passed = report.final_drc_errors == 0 && report.defect_count == 0;
+    if has_flag(args, "--json") {
+        if let Ok(text) = serde_json::to_string_pretty(&report) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "Factory Part: {} ({} seed → {} grown atoms · {} layers)",
+            report.part_name, report.seed_atoms, report.final_atoms, report.layers_completed
+        );
+        println!(
+            "Provenance:   {} Live Reactive · {} Cached Verified Motif ({:.1}% hit rate) · {} Carousel Recharges",
+            report.live_reactive_steps,
+            report.cached_motif_steps,
+            report.cache_hit_rate * 100.0,
+            report.recharge_steps
+        );
+        println!(
+            "Reliability:  max p_err = {:.3e} · expected yield = {:.6}% · defects = {}",
+            report.worst_step_error_prob,
+            report.expected_yield_fraction * 100.0,
+            report.defect_count
+        );
+        println!(
+            "Telemetry:    ΔE = {:.2} eV · sim time = {:.1} ns · wall = {:.0} ms · final DRC = {} errors, {} warnings",
+            report.total_energy_ev,
+            report.simulated_time_ns,
+            report.wall_ms,
+            report.final_drc_errors,
+            report.final_drc_warnings
+        );
     }
 
     if passed {

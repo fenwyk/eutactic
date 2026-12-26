@@ -7,24 +7,27 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario,
-    RecipeFormat, build_preset,
+    AssemblyRecipe, BuildOutput, FactoryTargetKind, PresetKind, PresetParams, ReactiveArmScale,
+    ReactiveScenario, RecipeFormat, StewartWorkstationParams, build_preset,
 };
 use eutactic_core::{
-    Assembly, AtomFlags, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget, CarvedSubbox,
-    DEFAULT_DYNAMIC_BOND_SCALE, DfmBuildMode, DfmConfig, DfmReport, DrcConfig, DrcReport,
-    DynamicBond, Element, ImportOptions, ImportSummary, MechanosyntheticOp, PassivationStats,
-    SiteApproachCone, TooltipKind, TooltipRack, apply_atomic_edit, diff_dynamic_bonds,
-    evaluate_site_approach, find_diamond_100_epitaxial_pairs, import_structure_str,
-    infer_dynamic_bonds, resolve_dimer_partner, resolve_mechanosynthetic_target, run_drc,
+    Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
+    CamStepOp, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmBuildMode, DfmConfig, DfmReport,
+    DrcConfig, DrcReport, DynamicBond, Element, ImportOptions, ImportSummary, InlineBond,
+    MechanosyntheticOp, PartMeta, PassivationStats, SiteApproachCone, TooltipKind, TooltipRack,
+    apply_atomic_edit, apply_cam_step, diff_dynamic_bonds, evaluate_site_approach,
+    find_diamond_100_epitaxial_pairs, import_structure_str, infer_dynamic_bonds,
+    resolve_dimer_partner, resolve_mechanosynthetic_target, run_drc,
 };
 use eutactic_phys::{
-    BoundarySpringCalibration, EnergyBreakdown, FireConfig, ForceFieldTopology, GpuFireSolver,
-    LammpsExportOptions, LammpsPotential, LangevinConfig, MechanosynthConfig,
-    MechanosynthStrokeReport, PartStiffnessReport, PmfCurve, ReactiveBackendKind,
-    ReactiveRunReport, StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential, evaluate_forces,
-    evaluate_forces_with_two_scale_delta,
+    BoundarySpringCalibration, EnergyBreakdown, FactoryExecutionReport, FireConfig,
+    ForceFieldTopology, GpuFireSolver, LammpsExportOptions, LammpsPotential, LangevinConfig,
+    MechanosynthConfig, MechanosynthStrokeReport, MotifCache, PartStiffnessReport, PmfCurve,
+    ReactiveBackendKind, ReactiveRunReport, StewartPose, StiffnessProbeConfig, Trajectory,
+    TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
+    solve_stewart_mechanics,
 };
+use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
 use lumina::{ColorScheme, PreferenceOverrides, Signal};
 use lumina_ui::widgets::{
     CodeEditorState, NumberInputState, ScrollController, SelectState, TextFieldState, ToastHost,
@@ -217,6 +220,30 @@ pub struct WorkbenchState {
     pub machine_part_transforms: Vec<[[f32; 4]; 4]>,
     /// Lightweight GPU-only dirty flag for pushing `machine_part_transforms` without rewriting `atom_buf`.
     pub machine_transforms_dirty: bool,
+    /// Selected M12 additive nanofactory target part (`DiamondRod` or `SteppedAnvil`).
+    pub factory_target_kind: FactoryTargetKind,
+    /// Selected M12 arm stiffness scale index (`0` = 12 nm 1.0×, `1` = 20 nm 0.35×, `2` = Degraded 0.002×).
+    pub factory_stiffness_idx: usize,
+    /// Selected M12 playback speed index (`0` = 1×, `1` = 10×, `2` = 50×).
+    pub factory_speed_idx: usize,
+    /// Active compiled M12 Atomic CAM build plan.
+    pub factory_plan: Option<AtomicCamPlan>,
+    /// Latest live-verified M12 factory execution & Freitas–Merkle reliability report.
+    pub factory_report: Option<FactoryExecutionReport>,
+    /// Persistent symmetry-hashed verified motif cache across factory builds.
+    pub factory_cache: MotifCache,
+    /// Base 16-part 6-DOF Stewart workstation hosting the live-growing diamondoid workpiece.
+    pub factory_workstation_base: Option<Assembly>,
+    /// Live-growing diamondoid workpiece at `factory_step_idx`.
+    pub factory_workpiece: Option<Assembly>,
+    /// Vertical Z offset placing the workpiece cleanly on top of the Central Workpiece Chuck (Å).
+    pub factory_workpiece_z_offset: f64,
+    /// Current playback step index (`0..=plan.steps.len()`).
+    pub factory_step_idx: usize,
+    /// Whether live M12 layer-by-layer factory playback is currently running.
+    pub factory_playing: bool,
+    /// Last M12 factory playback tick timestamp.
+    pub last_factory_tick: Instant,
     /// Selected M5b reactive scenario (`None` = carve from active assembly).
     pub reactive_scenario: Option<ReactiveScenario>,
     /// Selected M4 arm stiffness scale for M5b boundary spring calibration.
@@ -419,6 +446,18 @@ impl WorkbenchState {
             machine_telemetry: None,
             machine_part_transforms: Vec::new(),
             machine_transforms_dirty: false,
+            factory_target_kind: FactoryTargetKind::DiamondRod,
+            factory_stiffness_idx: 0,
+            factory_speed_idx: 1,
+            factory_plan: None,
+            factory_report: None,
+            factory_cache: MotifCache::new(),
+            factory_workstation_base: None,
+            factory_workpiece: None,
+            factory_workpiece_z_offset: 8.5,
+            factory_step_idx: 0,
+            factory_playing: false,
+            last_factory_tick: now,
             reactive_scenario: Some(ReactiveScenario::C2Deposition),
             reactive_arm_scale: ReactiveArmScale::Interactive12nm,
             reactive_backend: ReactiveBackendKind::LammpsAirebo,
@@ -1503,6 +1542,7 @@ impl WorkbenchState {
                     self.machine_telemetry = None;
                     self.machine_part_transforms.clear();
                     self.machine_transforms_dirty = false;
+                    self.factory_playing = false;
                     self.view.selected_atom = None;
                     self.caliper_atoms.clear();
                     self.view.caliper_atoms = [None; 4];
@@ -1746,6 +1786,60 @@ impl WorkbenchState {
                     self.pending_refit = true;
                     state_changed = true;
                 }
+                Ok(WorkerPayload::FactoryBuildCompleted {
+                    plan,
+                    report,
+                    cache,
+                    workstation,
+                }) => {
+                    let chuck_top_z = workstation
+                        .atoms
+                        .iter()
+                        .filter(|a| a.part_id == 15)
+                        .map(|a| a.pos[2])
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let seed_min_z = plan
+                        .seed_assembly
+                        .atoms
+                        .iter()
+                        .map(|a| a.pos[2])
+                        .fold(f64::INFINITY, f64::min);
+                    let z_offset = if chuck_top_z.is_finite() && seed_min_z.is_finite() {
+                        (chuck_top_z - seed_min_z) + 3.2
+                    } else {
+                        8.5
+                    };
+                    let part_name = plan.part_name.clone();
+                    let live_n = report.live_reactive_steps;
+                    let cached_n = report.cached_motif_steps;
+                    let hit_pct = report.cache_hit_rate * 100.0;
+                    let defects = report.defect_count;
+                    let drc_err = report.final_drc_errors;
+                    let final_atoms = report.final_atoms;
+
+                    self.factory_workpiece = Some(plan.seed_assembly.clone());
+                    self.factory_workpiece_z_offset = z_offset;
+                    self.factory_plan = Some(*plan);
+                    self.factory_report = Some(*report);
+                    self.factory_cache = *cache;
+                    self.factory_workstation_base = Some(*workstation);
+                    self.factory_step_idx = 0;
+                    self.factory_playing = false;
+                    self.machine_playing = false;
+                    self.machine_sim = None;
+                    self.traj_playing = false;
+                    self.trajectory = None;
+                    self.last_build_ms = res.elapsed_ms;
+                    self.build_error = None;
+                    self.mount_factory_scene(true);
+                    self.pending_toast = Some((
+                        defects > 0 || drc_err > 0,
+                        format!(
+                            "Factory verified '{part_name}' ({final_atoms} atoms · {live_n} Live / {cached_n} Cached [{hit_pct:.1}%] · {defects} defects · {drc_err} DRC)"
+                        ),
+                    ));
+                    state_changed = true;
+                }
                 Ok(WorkerPayload::StericCalibrated {
                     filename,
                     json,
@@ -1838,6 +1932,12 @@ impl WorkbenchState {
             self.apply_trajectory_frame(next_frame);
             state_changed = true;
         }
+        if self.factory_playing && (now - self.last_factory_tick).as_millis() >= 75 {
+            self.last_factory_tick = now;
+            let n = self.factory_steps_per_tick();
+            self.advance_factory_steps(n);
+            state_changed = true;
+        }
         if self.preferences.mate_gizmo_mode == MateGizmoMode::WhileScrubbing
             && let Some(until) = self.mate_gizmo_until
             && now >= until
@@ -1878,7 +1978,7 @@ impl WorkbenchState {
                         formed_bonds: formed_slice,
                         per_atom_strain: &self.per_atom_strain_ev,
                         per_atom_force: &self.per_atom_force_mag,
-                        reuse_cached_ao: self.traj_playing,
+                        reuse_cached_ao: self.traj_playing || self.factory_playing,
                     },
                     self.view,
                     self.pending_refit,
@@ -1984,6 +2084,249 @@ impl WorkbenchState {
             self.machine_telemetry = Some(sim.telemetry());
         }
     }
+
+    /// Returns the active M12 arm stiffness multiplier (`1.0`, `0.35`, or `0.002`).
+    #[must_use]
+    pub const fn factory_stiffness_scale(&self) -> f64 {
+        match self.factory_stiffness_idx {
+            1 => 0.35,
+            2 => 0.002,
+            _ => 1.0,
+        }
+    }
+
+    /// Returns the number of CAM steps applied per 75 ms animation tick (`1`, `12`, or `60`).
+    #[must_use]
+    pub const fn factory_steps_per_tick(&self) -> usize {
+        match self.factory_speed_idx {
+            0 => 1,
+            2 => 60,
+            _ => 12,
+        }
+    }
+
+    /// Submits a background M12 Atomic CAM compile + live LAMMPS/MLIP motif verification job.
+    pub fn request_factory_build(&mut self) {
+        self.build_error = None;
+        self.factory_playing = false;
+        self.machine_playing = false;
+        self.worker.submit_factory_build(
+            self.factory_target_kind,
+            self.factory_stiffness_scale(),
+            self.mechanosynth_backend,
+            self.mlip_endpoint_url.clone(),
+            self.factory_cache.clone(),
+        );
+    }
+
+    /// Resets M12 factory playback to the starting passivated seed crystal (`step 0`).
+    pub fn reset_factory_to_seed(&mut self) {
+        self.factory_playing = false;
+        self.factory_step_idx = 0;
+        if let Some(ref plan) = self.factory_plan {
+            self.factory_workpiece = Some(plan.seed_assembly.clone());
+        }
+        self.mount_factory_scene(false);
+    }
+
+    /// Advances M12 additive nanofactory playback by `count` CAM steps and updates the 3D scene.
+    pub fn advance_factory_steps(&mut self, count: usize) {
+        let Some(ref plan) = self.factory_plan else {
+            self.factory_playing = false;
+            return;
+        };
+        let total = plan.steps.len();
+        if self.factory_step_idx >= total {
+            self.factory_playing = false;
+            return;
+        }
+        let target_idx = (self.factory_step_idx + count).min(total);
+        let records = self
+            .factory_report
+            .as_ref()
+            .map(|r| r.step_records.as_slice());
+        if let Some(ref mut wp) = self.factory_workpiece {
+            for idx in self.factory_step_idx..target_idx {
+                let succeeded = records
+                    .and_then(|recs| recs.get(idx))
+                    .is_none_or(|rec| rec.succeeded);
+                if succeeded && let Some(step) = plan.steps.get(idx) {
+                    let _ = apply_cam_step(wp, step);
+                }
+            }
+        }
+        self.factory_step_idx = target_idx;
+        if self.factory_step_idx >= total {
+            self.factory_playing = false;
+        }
+        self.mount_factory_scene(false);
+    }
+
+    /// Fast-forwards the growing workpiece to the final verified part and refreshes Atomic DRC.
+    pub fn jump_factory_to_end(&mut self) {
+        self.factory_playing = false;
+        let total = self.factory_plan.as_ref().map_or(0, |p| p.steps.len());
+        if let Some(ref rep) = self.factory_report
+            && let Some(ref grown) = rep.grown_assembly
+        {
+            self.factory_workpiece = Some(grown.clone());
+            self.factory_step_idx = total;
+            self.mount_factory_scene(false);
+            return;
+        }
+        let remaining = total.saturating_sub(self.factory_step_idx);
+        if remaining > 0 {
+            self.advance_factory_steps(remaining);
+        }
+    }
+
+    /// Composes the 16-part 6-DOF Stewart workstation + live growing diamondoid workpiece (Part 16)
+    /// and solves real 6-DOF Stewart IK `Mat4` transforms slewing between carousel and active site.
+    pub fn mount_factory_scene(&mut self, refit: bool) {
+        let (Some(ws_base), Some(wp)) = (
+            self.factory_workstation_base.as_ref(),
+            self.factory_workpiece.as_ref(),
+        ) else {
+            return;
+        };
+
+        let mut combined = ws_base.clone();
+        let wp_part_id = u16::try_from(combined.parts.len()).unwrap_or(16);
+        let atom_offset = combined.atoms.len();
+        let z_off = self.factory_workpiece_z_offset;
+
+        for a in &wp.atoms {
+            let mut copy = a.clone();
+            copy.part_id = wp_part_id;
+            copy.pos[2] += z_off;
+            copy.bonds = a
+                .bonds
+                .iter()
+                .filter_map(|b| {
+                    u32::try_from(b.target() + atom_offset)
+                        .ok()
+                        .and_then(|t| InlineBond::new(t, b.order()))
+                })
+                .collect();
+            combined.atoms.push(copy);
+        }
+        combined.parts.push(PartMeta {
+            id: wp_part_id,
+            name: format!("Growing Workpiece ({} atoms)", wp.atoms.len()),
+            material_summary: "Additive Diamondoid (M12 CAM)".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        combined.name = format!(
+            "Additive Nanofactory — {}",
+            self.factory_plan
+                .as_ref()
+                .map_or("Diamondoid Part", |p| p.part_name.as_str())
+        );
+
+        // Compute live 6-DOF Stewart IK + Rotary Carousel GPU Mat4 transforms for the active CAM step.
+        let num_parts = combined.parts.len();
+        let mut transforms = vec![Mat4::IDENTITY.to_cols_array_2d(); num_parts];
+        let sp = StewartWorkstationParams::default().stewart_params();
+        let geom = sp.geometry();
+        let home_ik = solve_stewart_mechanics(&geom, StewartPose::default(), 300.0);
+
+        let active_step = self.factory_plan.as_ref().and_then(|p| {
+            if self.factory_step_idx == 0 {
+                p.steps.first()
+            } else {
+                p.steps.get(self.factory_step_idx.saturating_sub(1))
+            }
+        });
+
+        let (pose, carousel_angle_rad) = if let Some(step) = active_step {
+            match step.op {
+                CamStepOp::RechargeTooltip { carousel_pocket } => {
+                    let pocket_ang = std::f64::consts::TAU * ((carousel_pocket % 6) as f64) / 6.0;
+                    let pose = StewartPose {
+                        tx_angstrom: 13.5 * pocket_ang.cos(),
+                        ty_angstrom: 13.5 * pocket_ang.sin(),
+                        tz_angstrom: -4.2,
+                        rx_deg: -3.2 * pocket_ang.sin(),
+                        ry_deg: 3.2 * pocket_ang.cos(),
+                        rz_deg: 6.0,
+                    };
+                    (pose, -pocket_ang)
+                }
+                _ => {
+                    let tx = step.target_pos_a[0].clamp(-13.0, 13.0);
+                    let ty = step.target_pos_a[1].clamp(-13.0, 13.0);
+                    let tz = (step.target_pos_a[2] * 0.28 - 5.2).clamp(-6.5, 4.5);
+                    let phase = (step.step_index as f64) * 0.08;
+                    let pose = StewartPose {
+                        tx_angstrom: tx,
+                        ty_angstrom: ty,
+                        tz_angstrom: tz,
+                        rx_deg: (ty * 0.18).clamp(-3.5, 3.5),
+                        ry_deg: (-tx * 0.18).clamp(-3.5, 3.5),
+                        rz_deg: 2.5 * phase.sin(),
+                    };
+                    (pose, phase * 0.15)
+                }
+            }
+        } else {
+            (StewartPose::default(), 0.0)
+        };
+
+        let live_ik = solve_stewart_mechanics(&geom, pose, 300.0);
+        let home_p = DVec3::new(0.0, 0.0, geom.nominal_height_angstrom);
+        let live_rot = pose.rotation();
+        let live_p = home_p + DVec3::new(pose.tx_angstrom, pose.ty_angstrom, pose.tz_angstrom);
+        let plat_t = live_p - live_rot * home_p;
+        if transforms.len() > 1 {
+            transforms[1] = rigid_to_mat4(plat_t, live_rot);
+        }
+        for s in 0..6 {
+            let base_a = home_ik.struts[s].base_anchor;
+            let dir_home = home_ik.struts[s].axis;
+            let dir_live = live_ik.struts[s].axis;
+            let rot_strut = DQuat::from_rotation_arc(dir_home, dir_live);
+            let outer_t = base_a - rot_strut * base_a;
+            if 2 + s < transforms.len() {
+                transforms[2 + s] = rigid_to_mat4(outer_t, rot_strut);
+            }
+            let stroke_a = live_ik.struts[s].stroke_delta_angstrom;
+            let inner_t = outer_t + dir_live * stroke_a;
+            if 8 + s < transforms.len() {
+                transforms[8 + s] = rigid_to_mat4(inner_t, rot_strut);
+            }
+        }
+        if transforms.len() > 14 {
+            transforms[14] = rigid_to_mat4(DVec3::ZERO, DQuat::from_rotation_z(carousel_angle_rad));
+        }
+
+        let n_atoms = combined.atoms.len();
+        self.assembly = combined;
+        self.per_atom_strain_ev = vec![0.0; n_atoms];
+        self.per_atom_force_mag = vec![0.0; n_atoms];
+        self.drc = run_drc(wp, &DrcConfig::default());
+        self.machine_part_transforms = transforms;
+        self.machine_transforms_dirty = true;
+        self.gpu_dirty = true;
+        if refit {
+            self.pending_refit = true;
+        }
+    }
+}
+
+fn rigid_to_mat4(translation: DVec3, rotation: DQuat) -> [[f32; 4]; 4] {
+    let q = Quat::from_xyzw(
+        rotation.x as f32,
+        rotation.y as f32,
+        rotation.z as f32,
+        rotation.w as f32,
+    );
+    let t = Vec3::new(
+        translation.x as f32,
+        translation.y as f32,
+        translation.z as f32,
+    );
+    Mat4::from_rotation_translation(q, t).to_cols_array_2d()
 }
 
 /// Reactive UI signal bundle driving `lumina-ui` components cleanly without duplicating state.
@@ -2059,6 +2402,12 @@ pub struct WorkbenchUi {
     pub machine_temp_select: SelectState,
     /// Machine Sim (M11) drive effort multiplier selector (`0` = 0× Coast, `1` = 0.5×, `2` = 1.0× Nominal, `3` = 2.0× High).
     pub machine_drive_select: SelectState,
+    /// Additive Nanofactory (M12) target part selector (`0` = Diamondoid Rod, `1` = Stepped Anvil).
+    pub factory_target_select: SelectState,
+    /// Additive Nanofactory (M12) arm stiffness selector (`0` = 12 nm 1.0×, `1` = 20 nm 0.35×, `2` = Degraded 0.002×).
+    pub factory_stiffness_select: SelectState,
+    /// Additive Nanofactory (M12) playback speed selector (`0` = 1×, `1` = 10×, `2` = 50×).
+    pub factory_speed_select: SelectState,
     /// Trajectory drawer toggle for dynamic per-frame covalent bond inference.
     pub dynamic_bonds_toggle: Signal<bool>,
     /// Localhost MLIP server URL input state.
@@ -2091,6 +2440,8 @@ pub struct WorkbenchUi {
     pub mechanosynth_scroll: ScrollController,
     /// Persistent scroll controller for the Machine Sim multibody co-simulator drawer body.
     pub machine_scroll: ScrollController,
+    /// Persistent scroll controller for the Additive Nanofactory drawer body.
+    pub factory_scroll: ScrollController,
     /// Cutaway X/Y/Z normalized sliders (`0.05..=1.0`).
     pub slice_x: Signal<f32>,
     /// Cutaway Y normalized slider (`0.05..=1.0`).
@@ -2202,6 +2553,9 @@ impl WorkbenchUi {
             mechanosynth_backend_select: SelectState::new(Some(0)),
             machine_temp_select: SelectState::new(Some(0)),
             machine_drive_select: SelectState::new(Some(2)),
+            factory_target_select: SelectState::new(Some(0)),
+            factory_stiffness_select: SelectState::new(Some(0)),
+            factory_speed_select: SelectState::new(Some(1)),
             dynamic_bonds_toggle: Signal::new(true),
             mlip_url_state: TextFieldState::new("http://127.0.0.1:8765/evaluate"),
             recipe_watch_toggle: Signal::new(true),
@@ -2218,6 +2572,7 @@ impl WorkbenchUi {
             reactive_scroll: ScrollController::new(0.0, 0.0),
             mechanosynth_scroll: ScrollController::new(0.0, 0.0),
             machine_scroll: ScrollController::new(0.0, 0.0),
+            factory_scroll: ScrollController::new(0.0, 0.0),
             slice_x: Signal::new(1.0),
             slice_y: Signal::new(1.0),
             slice_z: Signal::new(1.0),

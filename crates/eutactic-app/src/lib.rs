@@ -4,6 +4,7 @@ pub mod camera;
 pub mod dfm_panel;
 pub mod drc_panel;
 pub mod export_dialog;
+pub mod factory_panel;
 pub mod icons;
 pub mod inspector;
 pub mod machine_panel;

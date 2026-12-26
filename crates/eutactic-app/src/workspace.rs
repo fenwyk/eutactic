@@ -1552,4 +1552,49 @@ mod headless_tests {
             );
         }
     }
+
+    #[test]
+    fn factory_drawer_tab_lays_out_cleanly() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(8);
+
+        for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("factory view tree");
+            tree.compute_layout(w, h).expect("factory layout");
+
+            let tab_btn = tree
+                .find_view_by_key("drawer-tab-factory")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("drawer-tab-factory must have layout");
+            assert!(
+                tab_btn.width >= 32.0 && tab_btn.height >= 24.0,
+                "Factory tab collapsed at {w}x{h}: {tab_btn:?}"
+            );
+
+            let controls = tree
+                .find_view_by_key("factory-controls-bar")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("factory controls bar must have layout");
+            assert!(
+                controls.width >= 500.0 && controls.height >= 28.0,
+                "factory controls bar collapsed at {w}x{h}: {controls:?}"
+            );
+
+            let summary = tree
+                .find_view_by_key("factory-summary-row")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("factory summary row must have layout");
+            assert!(
+                summary.width >= 500.0 && summary.height >= 64.0,
+                "factory summary row collapsed at {w}x{h}: {summary:?}"
+            );
+        }
+    }
 }

@@ -1,5 +1,6 @@
 //! Code-first parametric nanomechanical assembly builders and standard parts for `eutactic`.
 
+pub mod factory;
 pub mod heteroatomic;
 pub mod machine_presets;
 pub mod presets;
@@ -9,6 +10,10 @@ pub mod recipe_expr;
 pub mod standard_parts;
 pub mod stewart_platform;
 
+pub use factory::{
+    FactoryBuildError, FactoryTargetKind, FactoryTargetParams, build_factory_target,
+    compile_and_execute_factory,
+};
 pub use heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
 pub use machine_presets::{
     PlanetaryReducerParams, StewartWorkstationParams, build_planetary_reducer,

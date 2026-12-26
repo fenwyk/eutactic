@@ -2,6 +2,7 @@
 //! kinematic subassemblies, and Atomic DRC for `eutactic`.
 
 pub mod assembly;
+pub mod cam;
 pub mod dfm;
 pub mod drc;
 pub mod edit;
@@ -15,6 +16,11 @@ pub mod subbox;
 pub mod volume;
 
 pub use assembly::{Assembly, KinematicMate, MateCoupling, PartMeta};
+pub use cam::{
+    AtomicCamPlan, CAM_SCHEMA_VERSION, CamAddedAtom, CamConfig, CamError, CamGeometryDelta,
+    CamStep, CamStepOp, ComplianceClass, MotifSignature, SurfaceMotifClass, apply_cam_step,
+    compile_atomic_cam, compute_motif_signature,
+};
 pub use dfm::{
     DfmBuildMode, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus, SiteApproachCone,
     TooltipEnvelope, TooltipKind, evaluate_site_approach, run_atomic_dfm,
