@@ -14,6 +14,7 @@ pub mod reactive;
 pub mod steric_bridge;
 pub mod stewart_ik;
 pub mod stiffness;
+pub mod topology_export;
 pub mod trajectory;
 
 pub use delta_mlp::{
@@ -36,14 +37,16 @@ pub use fire::{
     shifted_force_lj,
 };
 pub use forcefield::{
-    AngleRole, AngleTerm, BondTerm, CsrAngleEntry, CsrBondEntry, ForceFieldTopology,
-    LJ_CUTOFF_ANGSTROM, angle_params, bond_params, lj_params_for_element,
+    AngleRole, AngleTerm, BondTerm, CsrAngleEntry, CsrBondEntry, DihedralTerm, ForceFieldTopology,
+    LJ_CUTOFF_ANGSTROM, TopologyCounts, angle_params, bond_params, count_topology_terms,
+    dihedral_params, extract_dihedrals, for_each_angle, for_each_bond, for_each_dihedral,
+    lj_params_for_element,
 };
 #[cfg(feature = "gpu")]
 pub use gpu_fire::GpuFireSolver;
 pub use lammps::{
-    LammpsDeck, LammpsExportOptions, LammpsPotential, PhysError, ThermoSample, export_lammps_deck,
-    parse_thermo_log, write_lammps_deck,
+    LammpsDeck, LammpsExportOptions, LammpsPotential, LammpsWriteReport, PhysError, ThermoSample,
+    export_lammps_deck, parse_thermo_log, write_lammps_deck, write_lammps_deck_streaming,
 };
 pub use mlip_client::{
     MlipClientConfig, MlipError, MlipEvaluateRequest, MlipEvaluateResponse, MlipEvaluator,
@@ -70,6 +73,11 @@ pub use stewart_ik::{
 pub use stiffness::{
     PartStiffnessReport, StiffnessProbeConfig, StiffnessProbeError, compute_part_stiffness_6x6,
     compute_part_stiffness_6x6_with_delta,
+};
+pub use topology_export::{
+    EV_TO_KJ_MOL, TopologyExportReport, export_gromacs_strings, export_psf_pdb_strings,
+    write_gro_to, write_gromacs_streaming, write_pdb_to, write_psf_pdb_streaming, write_psf_to,
+    write_top_to,
 };
 pub use trajectory::{
     Trajectory, TrajectoryError, TrajectoryFrame, TrajectorySummary, parse_extxyz_trajectory,

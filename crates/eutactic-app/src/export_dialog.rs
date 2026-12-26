@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use eutactic_phys::{
     LammpsPotential, StericCalibrationConfig, calibrate_steric_cell,
-    calibrate_steric_cell_with_delta, export_extxyz, export_lammps_deck,
+    calibrate_steric_cell_with_delta, export_extxyz,
 };
 use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{hstack, label, vstack};
@@ -131,6 +131,81 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .fill_width(),
         );
 
+        let gromacs_btn = button("GROMACS (.gro + .top)…")
+            .variant(ButtonVariant::Secondary)
+            .on_click(clone!([state, ui], move || {
+                let res = {
+                    let st = state.borrow();
+                    platform_io::save_gromacs_streaming(&st.assembly)
+                };
+                match res {
+                    Ok(Some((dest, rep))) => {
+                        state.borrow_mut().export_snapshot = None;
+                        ui.export_open.set(false);
+                        let _ = ui.toasts.success(format!(
+                            "Exported GROMACS ({} atoms · {} bonds · {} angles · {} dihedrals) to {dest}",
+                            format_count(rep.atoms),
+                            format_count(rep.bonds),
+                            format_count(rep.angles),
+                            format_count(rep.dihedrals),
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+            }))
+            .build()
+            .with_style(|s| s.flex_grow(1.0))
+            .key("export-gromacs-btn");
+
+        let psf_btn = button("OpenMM / NAMD (.psf + .pdb)…")
+            .variant(ButtonVariant::Secondary)
+            .on_click(clone!([state, ui], move || {
+                let res = {
+                    let st = state.borrow();
+                    platform_io::save_psf_pdb_streaming(&st.assembly)
+                };
+                match res {
+                    Ok(Some((dest, rep))) => {
+                        state.borrow_mut().export_snapshot = None;
+                        ui.export_open.set(false);
+                        let _ = ui.toasts.success(format!(
+                            "Exported X-PLOR PSF ({} atoms · {} bonds · {} angles · {} dihedrals) to {dest}",
+                            format_count(rep.atoms),
+                            format_count(rep.bonds),
+                            format_count(rep.angles),
+                            format_count(rep.dihedrals),
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+            }))
+            .build()
+            .with_style(|s| s.flex_grow(1.0))
+            .key("export-psf-btn");
+
+        rows.push(
+            vstack([
+                label("Streaming MD Topologies (Bonds · Angles · Dihedrals)")
+                    .caption()
+                    .secondary()
+                    .build(),
+                hstack([gromacs_btn, psf_btn])
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+            ])
+            .gap(Space::Xs)
+            .build()
+            .fill_width(),
+        );
+
         vstack(rows).gap(Space::Md).build().fill_width()
     });
 
@@ -227,8 +302,10 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .build();
 
     dialog_shell("Export Assembly", body)
-        .subtitle("Generates LAMMPS decks, Extended XYZ coordinates, or calibrated steric PDK JSON")
-        .size(560.0, 390.0)
+        .subtitle(
+            "Streams LAMMPS, GROMACS, and OpenMM/NAMD topologies, Extended XYZ, or steric PDK JSON",
+        )
+        .size(580.0, 450.0)
         .footer_leading(leading_actions)
         .cancel_label("Cancel")
         .confirm_label("Export LAMMPS…")
@@ -248,22 +325,30 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             let opts = draft.to_options();
             let result = {
                 let st = state.borrow();
-                export_lammps_deck(&st.assembly, &opts)
+                platform_io::save_lammps_deck_streaming(&st.assembly, &opts)
             };
             match result {
-                Ok(deck) => match platform_io::save_lammps_deck(&deck) {
-                    Ok(Some(dest)) => {
-                        state.borrow_mut().export_snapshot = None;
-                        ui.export_open.set(false);
-                        let _ = ui.toasts.success(format!("Exported LAMMPS deck to {dest}"));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        let _ = ui.toasts.error(err);
-                    }
-                },
+                Ok(Some((dest, rep))) => {
+                    state.borrow_mut().export_snapshot = None;
+                    ui.export_open.set(false);
+                    let detail = if rep.bonds > 0 {
+                        format!(
+                            " ({} atoms · {} bonds · {} angles · {} dihedrals)",
+                            format_count(rep.atoms),
+                            format_count(rep.bonds),
+                            format_count(rep.angles),
+                            format_count(rep.dihedrals),
+                        )
+                    } else {
+                        format!(" ({} atoms)", format_count(rep.atoms))
+                    };
+                    let _ = ui
+                        .toasts
+                        .success(format!("Exported LAMMPS deck{detail} to {dest}"));
+                }
+                Ok(None) => {}
                 Err(err) => {
-                    let _ = ui.toasts.error(err.to_string());
+                    let _ = ui.toasts.error(err);
                 }
             }
         }))

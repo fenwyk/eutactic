@@ -20,10 +20,10 @@ use eutactic_phys::{
     StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
     calibrate_steric_cell_with_delta, compute_mate_pmf, compute_mate_pmf_with_delta,
     compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta, export_extxyz,
-    export_lammps_deck, export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
+    export_reactive_subbox_lammps_deck, parse_trajectory_auto, relax_fire_cpu,
     relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
-    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_lammps_deck,
-    write_reactive_lammps_deck,
+    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
+    write_lammps_deck_streaming, write_psf_pdb_streaming, write_reactive_lammps_deck,
 };
 
 fn main() -> ExitCode {
@@ -54,6 +54,8 @@ fn main() -> ExitCode {
         "stewart-report" => run_stewart_report(&args[1..]),
         "reactive-subbox" => run_reactive_subbox_cli(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
+        "export-gromacs" => run_export_gromacs(&args[1..]),
+        "export-psf" => run_export_psf(&args[1..]),
         "export-xyz" => run_export_xyz(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
@@ -106,7 +108,13 @@ fn print_usage() {
         "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
     );
     println!(
-        "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>]"
+        "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
+    );
+    println!(
+        "  export-gromacs     (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--skip-drc] [--max-atoms <n>] [--json]"
+    );
+    println!(
+        "  export-psf         (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--skip-drc] [--max-atoms <n>] [--json]"
     );
     println!(
         "  export-xyz         (--preset <slug> | --recipe <file> | --input <file>) --out <file.xyz>"
@@ -154,6 +162,13 @@ fn parse_set_overrides(args: &[String]) -> Result<Vec<(String, f64)>, String> {
 }
 
 fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
+    let max_atoms = flag_value(args, "--max-atoms")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_else(|| BuildBudget::default().max_atoms);
+    let budget = BuildBudget {
+        max_atoms,
+        ..BuildBudget::default()
+    };
     if let Some(input_path) = flag_value(args, "--input") {
         let path = PathBuf::from(input_path);
         let text = std::fs::read_to_string(&path)
@@ -166,7 +181,18 @@ fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
         let (assembly, _summary) =
             import_structure_str(&stem, filename.as_deref(), &text, &ImportOptions::default())
                 .map_err(|e| e.to_string())?;
-        let drc = run_drc(&assembly, &DrcConfig::default());
+        let drc = if has_flag(args, "--skip-drc") {
+            eutactic_core::DrcReport {
+                findings: Vec::new(),
+                error_count: 0,
+                warning_count: 0,
+                advisory_count: 0,
+                min_inter_part_clearance_angstrom: None,
+                per_atom_clearance_angstrom: Vec::new(),
+            }
+        } else {
+            run_drc(&assembly, &DrcConfig::default())
+        };
         return Ok(BuildOutput {
             assembly,
             drc,
@@ -180,10 +206,10 @@ fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
         recipe
             .apply_param_overrides(&overrides)
             .map_err(|e| e.to_string())?;
-        return build_recipe(&recipe, &BuildBudget::default()).map_err(|e| e.to_string());
+        return build_recipe(&recipe, &budget).map_err(|e| e.to_string());
     }
     let params = parse_preset(args)?;
-    build_preset(&params, &BuildBudget::default()).map_err(|e| e.to_string())
+    build_preset(&params, &budget).map_err(|e| e.to_string())
 }
 
 fn run_import_info(args: &[String]) -> ExitCode {
@@ -470,16 +496,98 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
         ..LammpsExportOptions::default()
     };
 
-    match export_lammps_deck(&out.assembly, &opts)
-        .and_then(|deck| write_lammps_deck(&deck, &out_dir))
-    {
-        Ok(()) => {
-            println!(
-                "Exported {} ({} atoms) to {}",
-                out.assembly.name,
-                out.assembly.atoms.len(),
-                out_dir.display()
-            );
+    match write_lammps_deck_streaming(&out.assembly, &opts, &out_dir) {
+        Ok(rep) => {
+            if has_flag(args, "--json") {
+                if let Ok(text) = serde_json::to_string_pretty(&rep) {
+                    println!("{text}");
+                }
+            } else {
+                println!(
+                    "Exported {} ({} atoms · {} bonds · {} angles · {} dihedrals · {:.2} MiB) to {}",
+                    out.assembly.name,
+                    rep.atoms,
+                    rep.bonds,
+                    rep.angles,
+                    rep.dihedrals,
+                    rep.data_bytes as f64 / (1024.0 * 1024.0),
+                    out_dir.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_export_gromacs(args: &[String]) -> ExitCode {
+    let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("./gromacs_topology"));
+    let out = match build_from_cli_source(args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    match write_gromacs_streaming(&out.assembly, &out_dir) {
+        Ok(rep) => {
+            if has_flag(args, "--json") {
+                if let Ok(text) = serde_json::to_string_pretty(&rep) {
+                    println!("{text}");
+                }
+            } else {
+                println!(
+                    "Exported {} [{}] ({} atoms · {} bonds · {} angles · {} dihedrals · {:.2} MiB) to {}",
+                    out.assembly.name,
+                    rep.format,
+                    rep.atoms,
+                    rep.bonds,
+                    rep.angles,
+                    rep.dihedrals,
+                    rep.total_bytes as f64 / (1024.0 * 1024.0),
+                    out_dir.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_export_psf(args: &[String]) -> ExitCode {
+    let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("./psf_topology"));
+    let out = match build_from_cli_source(args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    match write_psf_pdb_streaming(&out.assembly, &out_dir) {
+        Ok(rep) => {
+            if has_flag(args, "--json") {
+                if let Ok(text) = serde_json::to_string_pretty(&rep) {
+                    println!("{text}");
+                }
+            } else {
+                println!(
+                    "Exported {} [{}] ({} atoms · {} bonds · {} angles · {} dihedrals · {:.2} MiB) to {}",
+                    out.assembly.name,
+                    rep.format,
+                    rep.atoms,
+                    rep.bonds,
+                    rep.angles,
+                    rep.dihedrals,
+                    rep.total_bytes as f64 / (1024.0 * 1024.0),
+                    out_dir.display()
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {

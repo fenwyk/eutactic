@@ -1,14 +1,19 @@
-//! LAMMPS data/input deck generation and thermo log parsing for ground-truth MD verification.
+//! LAMMPS data/input deck generation (with zero-allocation multi-million-atom streaming)
+//! and thermo log parsing for ground-truth MD verification.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::{BufWriter, Write as IoWrite};
 use std::path::Path;
 
-use eutactic_core::{Assembly, AtomFlags, Element};
+use eutactic_core::{Aabb, Assembly, AtomFlags, Element, RigidTransform};
+use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::forcefield::{ForceFieldTopology, lj_params_for_element};
+use crate::forcefield::{
+    TopologyCounts, for_each_angle, for_each_bond, for_each_dihedral, lj_params_for_element,
+};
 
 /// Supported LAMMPS interatomic potential templates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -94,7 +99,8 @@ impl Default for LammpsExportOptions {
     }
 }
 
-/// Rendered LAMMPS `atoms.data` and `in.lmp` text pair.
+/// Rendered LAMMPS `atoms.data` and `in.lmp` text pair (in-memory, ideal for small/medium
+/// assemblies and `wasm32` downloads; prefer [`write_lammps_deck_streaming`] for 1M+ atoms).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LammpsDeck {
     /// Contents of `atoms.data`.
@@ -103,6 +109,23 @@ pub struct LammpsDeck {
     pub input_script: String,
     /// Ordered chemical elements mapped to LAMMPS atom types `1..=K`.
     pub species_order: Vec<Element>,
+}
+
+/// Summary metrics returned by [`write_lammps_deck_streaming`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LammpsWriteReport {
+    /// Number of exported atoms.
+    pub atoms: usize,
+    /// Number of exported covalent bonds (`0` for reactive atomic decks).
+    pub bonds: usize,
+    /// Number of exported covalent angles (`0` for reactive atomic decks).
+    pub angles: usize,
+    /// Number of exported proper covalent dihedrals (`0` for reactive atomic decks).
+    pub dihedrals: usize,
+    /// Ordered chemical elements mapped to LAMMPS atom types `1..=K`.
+    pub species_order: Vec<Element>,
+    /// Total bytes written to `atoms.data`.
+    pub data_bytes: u64,
 }
 
 /// Errors returned during physics export or file I/O.
@@ -124,11 +147,164 @@ pub enum PhysError {
     Io(#[from] std::io::Error),
 }
 
-/// Generates a runnable LAMMPS `atoms.data` + `in.lmp` deck from `assembly` at its posed coordinates.
-pub fn export_lammps_deck(
+/// Computes a compact per-part rigid transform table (`O(parts)` memory) so streaming
+/// multi-million-atom exporters never need to allocate a `Vec<DVec3>` copy of all coordinates.
+pub(crate) fn part_transforms_for_assembly(assembly: &Assembly) -> Vec<RigidTransform> {
+    let max_part = assembly
+        .parts
+        .iter()
+        .map(|p| usize::from(p.id))
+        .chain(assembly.atoms.iter().map(|a| usize::from(a.part_id)))
+        .max()
+        .unwrap_or(0);
+    let mut transforms = vec![RigidTransform::IDENTITY; max_part + 1];
+    for mate in &assembly.mates {
+        let pid = usize::from(mate.part_id());
+        if let Some(slot) = transforms.get_mut(pid) {
+            *slot = mate.rigid_transform();
+        }
+    }
+    transforms
+}
+
+/// Computes the posed bounding box of `assembly` in `O(N)` with zero heap allocation.
+pub(crate) fn posed_bounds_streaming(
+    assembly: &Assembly,
+    transforms: &[RigidTransform],
+) -> Option<Aabb> {
+    if assembly.atoms.is_empty() {
+        return None;
+    }
+    let mut min_p = DVec3::splat(f64::INFINITY);
+    let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+    for atom in &assembly.atoms {
+        let tf = transforms
+            .get(usize::from(atom.part_id))
+            .copied()
+            .unwrap_or(RigidTransform::IDENTITY);
+        let p = tf.rotation * atom.position() + tf.translation;
+        min_p = min_p.min(p);
+        max_p = max_p.max(p);
+    }
+    Some(Aabb {
+        min: min_p,
+        max: max_p,
+    })
+}
+
+struct MolecularTypeTables {
+    counts: TopologyCounts,
+    bond_lookup: BTreeMap<(i64, i64), usize>,
+    bond_types: Vec<(usize, f64, f64)>,
+    angle_lookup: BTreeMap<(i64, i64), usize>,
+    angle_types: Vec<(usize, f64, f64)>,
+    dihedral_lookup: BTreeMap<(i64, i8, u8), usize>,
+    dihedral_types: Vec<(usize, f64, i8, u8)>,
+}
+
+impl MolecularTypeTables {
+    fn build(assembly: &Assembly) -> Self {
+        let mut counts = TopologyCounts {
+            atoms: assembly.atoms.len(),
+            ..TopologyCounts::default()
+        };
+        let mut bond_lookup: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        let mut bond_types: Vec<(usize, f64, f64)> = Vec::new();
+        let mut angle_lookup: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        let mut angle_types: Vec<(usize, f64, f64)> = Vec::new();
+        let mut dihedral_lookup: BTreeMap<(i64, i8, u8), usize> = BTreeMap::new();
+        let mut dihedral_types: Vec<(usize, f64, i8, u8)> = Vec::new();
+
+        let _ = for_each_bond::<()>(assembly, |b| {
+            counts.bonds += 1;
+            let k_lmp = 0.5 * b.k_ev_per_a2;
+            let key = bond_type_key(k_lmp, b.r0_angstrom);
+            bond_lookup.entry(key).or_insert_with(|| {
+                let id = bond_types.len() + 1;
+                bond_types.push((id, k_lmp, b.r0_angstrom));
+                id
+            });
+            Ok(())
+        });
+
+        let _ = for_each_angle::<()>(assembly, |a| {
+            counts.angles += 1;
+            let k_lmp = 0.5 * a.k_ev;
+            let theta0_deg = a.cos_theta0.clamp(-1.0, 1.0).acos().to_degrees();
+            let key = angle_type_key(k_lmp, theta0_deg);
+            angle_lookup.entry(key).or_insert_with(|| {
+                let id = angle_types.len() + 1;
+                angle_types.push((id, k_lmp, theta0_deg));
+                id
+            });
+            Ok(())
+        });
+
+        let _ = for_each_dihedral::<()>(assembly, |d| {
+            counts.dihedrals += 1;
+            let key = dihedral_type_key(d.k_ev, d.d_sign, d.multiplicity);
+            dihedral_lookup.entry(key).or_insert_with(|| {
+                let id = dihedral_types.len() + 1;
+                dihedral_types.push((id, d.k_ev, d.d_sign, d.multiplicity));
+                id
+            });
+            Ok(())
+        });
+
+        Self {
+            counts,
+            bond_lookup,
+            bond_types,
+            angle_lookup,
+            angle_types,
+            dihedral_lookup,
+            dihedral_types,
+        }
+    }
+}
+
+fn bond_type_key(k_lmp: f64, r0: f64) -> (i64, i64) {
+    (
+        (k_lmp * 1_000.0).round() as i64,
+        (r0 * 10_000.0).round() as i64,
+    )
+}
+
+fn angle_type_key(k_lmp: f64, theta0_deg: f64) -> (i64, i64) {
+    (
+        (k_lmp * 1_000.0).round() as i64,
+        (theta0_deg * 1_000.0).round() as i64,
+    )
+}
+
+fn dihedral_type_key(k_ev: f64, d_sign: i8, mult: u8) -> (i64, i8, u8) {
+    ((k_ev * 100_000.0).round() as i64, d_sign, mult)
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: IoWrite> IoWrite for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Streams a LAMMPS `atoms.data` file directly into `writer` using constant `O(1)` extra RAM
+/// (safe for 6.4M+ atom mechanisms) and returns the companion `in.lmp` script plus exact counts.
+fn write_lammps_data_and_script<W: IoWrite>(
     assembly: &Assembly,
     opts: &LammpsExportOptions,
-) -> Result<LammpsDeck, PhysError> {
+    writer: W,
+) -> Result<(String, LammpsWriteReport), PhysError> {
     if assembly.atoms.is_empty() {
         return Err(PhysError::EmptyAssembly);
     }
@@ -145,191 +321,208 @@ pub fn export_lammps_deck(
         }
     }
 
-    let positions = assembly.posed_positions();
-    let bounds = assembly.posed_bounds().ok_or(PhysError::EmptyAssembly)?;
+    let transforms = part_transforms_for_assembly(assembly);
+    let bounds = posed_bounds_streaming(assembly, &transforms).ok_or(PhysError::EmptyAssembly)?;
     let pad = opts.box_padding_angstrom.max(4.0);
-    let lo = bounds.min - glam::DVec3::splat(pad);
-    let hi = bounds.max + glam::DVec3::splat(pad);
+    let lo = bounds.min - DVec3::splat(pad);
+    let hi = bounds.max + DVec3::splat(pad);
 
     let is_molecular = opts.potential == LammpsPotential::BondedMolecular;
-    let topo = is_molecular.then(|| ForceFieldTopology::from_assembly(assembly, &[]));
+    let mol_tables = is_molecular.then(|| MolecularTypeTables::build(assembly));
 
-    // Deduplicate bond & angle types deterministically for molecular topology decks.
-    let mut bond_type_lookup: BTreeMap<(i64, i64), (usize, f64, f64)> = BTreeMap::new();
-    let mut bond_types: Vec<(usize, f64, f64)> = Vec::new();
-    let mut bond_type_ids: Vec<usize> = Vec::new();
+    let mut out = CountingWriter {
+        inner: writer,
+        bytes: 0,
+    };
 
-    let mut angle_type_lookup: BTreeMap<(i64, i64), (usize, f64, f64)> = BTreeMap::new();
-    let mut angle_types: Vec<(usize, f64, f64)> = Vec::new();
-    let mut angle_type_ids: Vec<usize> = Vec::new();
-
-    if let Some(ref ff) = topo {
-        bond_type_ids.reserve(ff.bonds.len());
-        for b in &ff.bonds {
-            let k_lmp = 0.5 * b.k_ev_per_a2;
-            let key = (
-                (k_lmp * 1_000.0).round() as i64,
-                (b.r0_angstrom * 10_000.0).round() as i64,
-            );
-            let tid = if let Some(&(id, _, _)) = bond_type_lookup.get(&key) {
-                id
-            } else {
-                let id = bond_types.len() + 1;
-                bond_type_lookup.insert(key, (id, k_lmp, b.r0_angstrom));
-                bond_types.push((id, k_lmp, b.r0_angstrom));
-                id
-            };
-            bond_type_ids.push(tid);
+    writeln!(out, "# Generated by eutactic ({})", assembly.name)?;
+    writeln!(out)?;
+    writeln!(out, "{} atoms", assembly.atoms.len())?;
+    if let Some(ref mt) = mol_tables {
+        if mt.counts.bonds > 0 {
+            writeln!(out, "{} bonds", mt.counts.bonds)?;
         }
-
-        angle_type_ids.reserve(ff.angles.len());
-        for a in &ff.angles {
-            let k_lmp = 0.5 * a.k_ev;
-            let theta0_deg = a.cos_theta0.clamp(-1.0, 1.0).acos().to_degrees();
-            let key = (
-                (k_lmp * 1_000.0).round() as i64,
-                (theta0_deg * 1_000.0).round() as i64,
-            );
-            let tid = if let Some(&(id, _, _)) = angle_type_lookup.get(&key) {
-                id
-            } else {
-                let id = angle_types.len() + 1;
-                angle_type_lookup.insert(key, (id, k_lmp, theta0_deg));
-                angle_types.push((id, k_lmp, theta0_deg));
-                id
-            };
-            angle_type_ids.push(tid);
+        if mt.counts.angles > 0 {
+            writeln!(out, "{} angles", mt.counts.angles)?;
+        }
+        if mt.counts.dihedrals > 0 {
+            writeln!(out, "{} dihedrals", mt.counts.dihedrals)?;
         }
     }
-
-    let mut data = String::with_capacity(assembly.atoms.len() * 64 + 1024);
-    let _ = writeln!(data, "# Generated by eutactic ({})", assembly.name);
-    let _ = writeln!(data);
-    let _ = writeln!(data, "{} atoms", assembly.atoms.len());
-    if let Some(ref ff) = topo {
-        if !ff.bonds.is_empty() {
-            let _ = writeln!(data, "{} bonds", ff.bonds.len());
+    writeln!(out, "{} atom types", species_order.len())?;
+    if let Some(ref mt) = mol_tables {
+        if !mt.bond_types.is_empty() {
+            writeln!(out, "{} bond types", mt.bond_types.len())?;
         }
-        if !ff.angles.is_empty() {
-            let _ = writeln!(data, "{} angles", ff.angles.len());
+        if !mt.angle_types.is_empty() {
+            writeln!(out, "{} angle types", mt.angle_types.len())?;
+        }
+        if !mt.dihedral_types.is_empty() {
+            writeln!(out, "{} dihedral types", mt.dihedral_types.len())?;
         }
     }
-    let _ = writeln!(data, "{} atom types", species_order.len());
-    if !bond_types.is_empty() {
-        let _ = writeln!(data, "{} bond types", bond_types.len());
-    }
-    if !angle_types.is_empty() {
-        let _ = writeln!(data, "{} angle types", angle_types.len());
-    }
-    let _ = writeln!(data);
-    let _ = writeln!(data, "{:.6} {:.6} xlo xhi", lo.x, hi.x);
-    let _ = writeln!(data, "{:.6} {:.6} ylo yhi", lo.y, hi.y);
-    let _ = writeln!(data, "{:.6} {:.6} zlo zhi", lo.z, hi.z);
-    let _ = writeln!(data);
-    let _ = writeln!(data, "Masses");
-    let _ = writeln!(data);
+    writeln!(out)?;
+    writeln!(out, "{:.6} {:.6} xlo xhi", lo.x, hi.x)?;
+    writeln!(out, "{:.6} {:.6} ylo yhi", lo.y, hi.y)?;
+    writeln!(out, "{:.6} {:.6} zlo zhi", lo.z, hi.z)?;
+    writeln!(out)?;
+    writeln!(out, "Masses")?;
+    writeln!(out)?;
     for (idx, elem) in species_order.iter().enumerate() {
-        let _ = writeln!(
-            data,
+        writeln!(
+            out,
             "{} {:.6} # {}",
             idx + 1,
             elem.mass_amu(),
             elem.symbol()
-        );
+        )?;
     }
 
-    if is_molecular {
-        let _ = writeln!(data);
-        let _ = writeln!(data, "Pair Coeffs # lj/cut");
-        let _ = writeln!(data);
+    if let Some(ref mt) = mol_tables {
+        writeln!(out)?;
+        writeln!(out, "Pair Coeffs # lj/cut")?;
+        writeln!(out)?;
         for (idx, elem) in species_order.iter().enumerate() {
             let (sigma, eps) = lj_params_for_element(*elem);
-            let _ = writeln!(
-                data,
+            writeln!(
+                out,
                 "{} {:.6} {:.6} # {} (eV, A)",
                 idx + 1,
                 eps,
                 sigma,
                 elem.symbol()
-            );
+            )?;
         }
 
-        if !bond_types.is_empty() {
-            let _ = writeln!(data);
-            let _ = writeln!(data, "Bond Coeffs # harmonic");
-            let _ = writeln!(data);
-            for &(tid, k_lmp, r0) in &bond_types {
-                let _ = writeln!(data, "{tid} {k_lmp:.6} {r0:.6}");
+        if !mt.bond_types.is_empty() {
+            writeln!(out)?;
+            writeln!(out, "Bond Coeffs # harmonic")?;
+            writeln!(out)?;
+            for &(tid, k_lmp, r0) in &mt.bond_types {
+                writeln!(out, "{tid} {k_lmp:.6} {r0:.6}")?;
             }
         }
 
-        if !angle_types.is_empty() {
-            let _ = writeln!(data);
-            let _ = writeln!(data, "Angle Coeffs # cosine/squared");
-            let _ = writeln!(data);
-            for &(tid, k_lmp, theta0_deg) in &angle_types {
-                let _ = writeln!(data, "{tid} {k_lmp:.6} {theta0_deg:.4}");
+        if !mt.angle_types.is_empty() {
+            writeln!(out)?;
+            writeln!(out, "Angle Coeffs # cosine/squared")?;
+            writeln!(out)?;
+            for &(tid, k_lmp, theta0_deg) in &mt.angle_types {
+                writeln!(out, "{tid} {k_lmp:.6} {theta0_deg:.4}")?;
+            }
+        }
+
+        if !mt.dihedral_types.is_empty() {
+            writeln!(out)?;
+            writeln!(out, "Dihedral Coeffs # harmonic")?;
+            writeln!(out)?;
+            for &(tid, k_ev, d_sign, mult) in &mt.dihedral_types {
+                writeln!(out, "{tid} {k_ev:.6} {d_sign} {mult}")?;
             }
         }
     }
 
-    let _ = writeln!(data);
+    writeln!(out)?;
     if is_molecular {
-        let _ = writeln!(data, "Atoms # molecular");
+        writeln!(out, "Atoms # molecular")?;
     } else {
-        let _ = writeln!(data, "Atoms # atomic");
+        writeln!(out, "Atoms # atomic")?;
     }
-    let _ = writeln!(data);
+    writeln!(out)?;
 
-    let mut frozen_ids: Vec<usize> = Vec::new();
-    for (idx, (atom, pos)) in assembly.atoms.iter().zip(positions.iter()).enumerate() {
+    // Track frozen ID ranges inline with O(contiguous-ranges) memory rather than O(N).
+    let mut frozen_ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, atom) in assembly.atoms.iter().enumerate() {
         let lmp_id = idx + 1;
         let type_id = species_map.get(&atom.element).copied().unwrap_or(1);
+        let tf = transforms
+            .get(usize::from(atom.part_id))
+            .copied()
+            .unwrap_or(RigidTransform::IDENTITY);
+        let pos = tf.rotation * atom.position() + tf.translation;
         if is_molecular {
             let mol_id = usize::from(atom.part_id) + 1;
-            let _ = writeln!(
-                data,
+            writeln!(
+                out,
                 "{} {} {} {:.6} {:.6} {:.6}",
                 lmp_id, mol_id, type_id, pos.x, pos.y, pos.z
-            );
+            )?;
         } else {
-            let _ = writeln!(
-                data,
+            writeln!(
+                out,
                 "{} {} {:.6} {:.6} {:.6}",
                 lmp_id, type_id, pos.x, pos.y, pos.z
-            );
+            )?;
         }
         if atom.flags.contains(AtomFlags::FROZEN) {
-            frozen_ids.push(lmp_id);
+            if let Some(last) = frozen_ranges.last_mut()
+                && last.1 + 1 == lmp_id
+            {
+                last.1 = lmp_id;
+            } else {
+                frozen_ranges.push((lmp_id, lmp_id));
+            }
         }
     }
 
-    if let Some(ref ff) = topo {
-        if !ff.bonds.is_empty() {
-            let _ = writeln!(data);
-            let _ = writeln!(data, "Bonds");
-            let _ = writeln!(data);
-            for (idx, (b, &tid)) in ff.bonds.iter().zip(bond_type_ids.iter()).enumerate() {
-                let _ = writeln!(data, "{} {} {} {}", idx + 1, tid, b.i + 1, b.j + 1);
-            }
+    if let Some(ref mt) = mol_tables {
+        if mt.counts.bonds > 0 {
+            writeln!(out)?;
+            writeln!(out, "Bonds")?;
+            writeln!(out)?;
+            let mut b_idx = 0usize;
+            for_each_bond(assembly, |b| -> Result<(), std::io::Error> {
+                b_idx += 1;
+                let tid = mt
+                    .bond_lookup
+                    .get(&bond_type_key(0.5 * b.k_ev_per_a2, b.r0_angstrom))
+                    .copied()
+                    .unwrap_or(1);
+                writeln!(out, "{} {} {} {}", b_idx, tid, b.i + 1, b.j + 1)
+            })?;
         }
-        if !ff.angles.is_empty() {
-            let _ = writeln!(data);
-            let _ = writeln!(data, "Angles");
-            let _ = writeln!(data);
-            for (idx, (a, &tid)) in ff.angles.iter().zip(angle_type_ids.iter()).enumerate() {
-                let _ = writeln!(
-                    data,
-                    "{} {} {} {} {}",
-                    idx + 1,
+        if mt.counts.angles > 0 {
+            writeln!(out)?;
+            writeln!(out, "Angles")?;
+            writeln!(out)?;
+            let mut a_idx = 0usize;
+            for_each_angle(assembly, |a| -> Result<(), std::io::Error> {
+                a_idx += 1;
+                let theta0_deg = a.cos_theta0.clamp(-1.0, 1.0).acos().to_degrees();
+                let tid = mt
+                    .angle_lookup
+                    .get(&angle_type_key(0.5 * a.k_ev, theta0_deg))
+                    .copied()
+                    .unwrap_or(1);
+                writeln!(out, "{} {} {} {} {}", a_idx, tid, a.i + 1, a.j + 1, a.k + 1)
+            })?;
+        }
+        if mt.counts.dihedrals > 0 {
+            writeln!(out)?;
+            writeln!(out, "Dihedrals")?;
+            writeln!(out)?;
+            let mut d_idx = 0usize;
+            for_each_dihedral(assembly, |d| -> Result<(), std::io::Error> {
+                d_idx += 1;
+                let tid = mt
+                    .dihedral_lookup
+                    .get(&dihedral_type_key(d.k_ev, d.d_sign, d.multiplicity))
+                    .copied()
+                    .unwrap_or(1);
+                writeln!(
+                    out,
+                    "{} {} {} {} {} {}",
+                    d_idx,
                     tid,
-                    a.i + 1,
-                    a.j + 1,
-                    a.k + 1
-                );
-            }
+                    d.i + 1,
+                    d.j + 1,
+                    d.k + 1,
+                    d.l + 1
+                )
+            })?;
         }
     }
+    out.flush()?;
 
     let mut script = String::with_capacity(2048);
     let _ = writeln!(script, "# LAMMPS input deck generated by eutactic");
@@ -337,24 +530,27 @@ pub fn export_lammps_deck(
     let _ = writeln!(script, "units           metal");
     let _ = writeln!(script, "dimension       3");
     let _ = writeln!(script, "boundary        f f f");
-    if is_molecular {
+    if let Some(ref mt) = mol_tables {
         let _ = writeln!(script, "atom_style      molecular");
         let _ = writeln!(script);
         let _ = writeln!(
             script,
-            "# Self-contained UFF/MM3-class bonded topology (swap in external ND2/PCFF/OpenMM"
+            "# Self-contained UFF/MM3-class bonded topology (Bonds + Angles + Dihedrals;"
         );
         let _ = writeln!(
             script,
-            "# bond_style table / angle_style table / pair_style table without rebuilding topology)."
+            "# swap in external ND2/PCFF/OpenMM tables without rebuilding the covalent graph)."
         );
         let _ = writeln!(script, "{}", opts.potential.pair_style_line());
         let _ = writeln!(script, "pair_modify     mix arithmetic");
-        if !bond_types.is_empty() {
+        if !mt.bond_types.is_empty() {
             let _ = writeln!(script, "bond_style      harmonic");
         }
-        if !angle_types.is_empty() {
+        if !mt.angle_types.is_empty() {
             let _ = writeln!(script, "angle_style     cosine/squared");
+        }
+        if !mt.dihedral_types.is_empty() {
+            let _ = writeln!(script, "dihedral_style  harmonic");
         }
         let _ = writeln!(script, "special_bonds   lj 0.0 0.0 0.5");
         let _ = writeln!(script);
@@ -387,25 +583,20 @@ pub fn export_lammps_deck(
     let _ = writeln!(script, "neigh_modify    every 1 delay 0 check yes");
     let _ = writeln!(script);
 
-    if !frozen_ids.is_empty() {
-        // Emit compact contiguous ranges (`a:b`) so group commands stay short even for large anchors.
-        let mut ranges: Vec<String> = Vec::new();
-        let mut idx = 0usize;
-        while idx < frozen_ids.len() {
-            let start = frozen_ids.get(idx).copied().unwrap_or(1);
-            let mut end = start;
-            while idx + 1 < frozen_ids.len() && frozen_ids.get(idx + 1).copied() == Some(end + 1) {
-                idx += 1;
-                end += 1;
+    if !frozen_ranges.is_empty() {
+        // Chunk long range lists across multiple `group frozen id ...` lines so LAMMPS
+        // never hits its line-length limit even on complex multi-million-atom anchors.
+        for chunk in frozen_ranges.chunks(32) {
+            let mut line = String::from("group           frozen id");
+            for &(a, b) in chunk {
+                if a == b {
+                    let _ = write!(line, " {a}");
+                } else {
+                    let _ = write!(line, " {a}:{b}");
+                }
             }
-            if start == end {
-                ranges.push(format!("{start}"));
-            } else {
-                ranges.push(format!("{start}:{end}"));
-            }
-            idx += 1;
+            let _ = writeln!(script, "{line}");
         }
-        let _ = writeln!(script, "group           frozen id {}", ranges.join(" "));
         let _ = writeln!(script, "group           mobile subtract all frozen");
         let _ = writeln!(script, "fix             pin frozen setforce 0.0 0.0 0.0");
         let _ = writeln!(script);
@@ -461,14 +652,67 @@ pub fn export_lammps_deck(
         let _ = writeln!(script, "unfix           prod");
     }
 
-    Ok(LammpsDeck {
-        data_file: data,
-        input_script: script,
+    let (bonds, angles, dihedrals) = mol_tables
+        .map(|mt| (mt.counts.bonds, mt.counts.angles, mt.counts.dihedrals))
+        .unwrap_or((0, 0, 0));
+
+    let report = LammpsWriteReport {
+        atoms: assembly.atoms.len(),
+        bonds,
+        angles,
+        dihedrals,
         species_order,
+        data_bytes: out.bytes,
+    };
+
+    Ok((script, report))
+}
+
+/// Generates a runnable LAMMPS `atoms.data` + `in.lmp` deck in memory from `assembly`.
+///
+/// For multi-million-atom mechanisms, prefer [`write_lammps_deck_streaming`] to stream directly
+/// to disk with constant memory overhead.
+pub fn export_lammps_deck(
+    assembly: &Assembly,
+    opts: &LammpsExportOptions,
+) -> Result<LammpsDeck, PhysError> {
+    let mut buf = Vec::with_capacity(
+        assembly
+            .atoms
+            .len()
+            .saturating_mul(64)
+            .min(64 * 1024 * 1024),
+    );
+    let (script, report) = write_lammps_data_and_script(assembly, opts, &mut buf)?;
+    let data_file = String::from_utf8(buf).map_err(|e| {
+        PhysError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            e.to_string(),
+        ))
+    })?;
+    Ok(LammpsDeck {
+        data_file,
+        input_script: script,
+        species_order: report.species_order,
     })
 }
 
-/// Writes `atoms.data` and `in.lmp` into `dir` (creating the directory if needed).
+/// Streams `atoms.data` and `in.lmp` directly to `dir` through a `1 MiB` buffered writer with
+/// `O(1)` extra RAM beyond `assembly` — capable of exporting 1M–10M+ atom mechanisms cleanly.
+pub fn write_lammps_deck_streaming(
+    assembly: &Assembly,
+    opts: &LammpsExportOptions,
+    dir: &Path,
+) -> Result<LammpsWriteReport, PhysError> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::File::create(dir.join("atoms.data"))?;
+    let writer = BufWriter::with_capacity(1024 * 1024, file);
+    let (script, report) = write_lammps_data_and_script(assembly, opts, writer)?;
+    std::fs::write(dir.join("in.lmp"), script)?;
+    Ok(report)
+}
+
+/// Writes an in-memory [`LammpsDeck`] (`atoms.data` and `in.lmp`) into `dir`.
 pub fn write_lammps_deck(deck: &LammpsDeck, dir: &Path) -> Result<(), PhysError> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("atoms.data"), &deck.data_file)?;
@@ -614,13 +858,17 @@ mod tests {
         assert!(deck.input_script.contains("atom_style      molecular"));
         assert!(deck.input_script.contains("bond_style      harmonic"));
         assert!(deck.input_script.contains("angle_style     cosine/squared"));
+        assert!(deck.input_script.contains("dihedral_style  harmonic"));
         assert!(deck.input_script.contains("special_bonds   lj 0.0 0.0 0.5"));
         assert!(deck.data_file.contains("7 atoms"));
         assert!(deck.data_file.contains("6 bonds"));
+        assert!(deck.data_file.contains("4 dihedrals"));
         assert!(deck.data_file.contains("Atoms # molecular"));
         assert!(deck.data_file.contains("Bond Coeffs # harmonic"));
         assert!(deck.data_file.contains("Angle Coeffs # cosine/squared"));
+        assert!(deck.data_file.contains("Dihedral Coeffs # harmonic"));
         assert!(deck.data_file.contains("Bonds\n"));
         assert!(deck.data_file.contains("Angles\n"));
+        assert!(deck.data_file.contains("Dihedrals\n"));
     }
 }

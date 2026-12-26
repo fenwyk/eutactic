@@ -1,7 +1,10 @@
 //! Cross-platform file export helpers (native `rfd` dialogs + `wasm32` Blob downloads).
 
+use eutactic_core::Assembly;
 use eutactic_phys::{
-    LammpsDeck, ReactiveLammpsDeck, write_lammps_deck, write_reactive_lammps_deck,
+    LammpsDeck, LammpsExportOptions, LammpsWriteReport, ReactiveLammpsDeck, TopologyExportReport,
+    write_gromacs_streaming, write_lammps_deck, write_lammps_deck_streaming,
+    write_psf_pdb_streaming, write_reactive_lammps_deck,
 };
 
 /// Saves a calibrated M5b reactive sub-box LAMMPS deck (`atoms.data`, `in.lmp`, `coupling.json`).
@@ -48,6 +51,112 @@ pub fn save_lammps_deck(deck: &LammpsDeck) -> Result<Option<String>, String> {
     download_text("atoms.data", &deck.data_file)?;
     download_text("in.lmp", &deck.input_script)?;
     Ok(Some("atoms.data & in.lmp".to_string()))
+}
+
+/// Streams a LAMMPS deck (`atoms.data` + `in.lmp`) directly to a chosen folder on desktop
+/// (zero multi-GB allocations even for 1M+ atom assemblies), or downloads Blobs on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_lammps_deck_streaming(
+    assembly: &Assembly,
+    opts: &LammpsExportOptions,
+) -> Result<Option<(String, LammpsWriteReport)>, String> {
+    let Some(dir) = rfd::FileDialog::new()
+        .set_title("Export LAMMPS Deck Folder")
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    let rep = write_lammps_deck_streaming(assembly, opts, &dir).map_err(|e| e.to_string())?;
+    Ok(Some((dir.display().to_string(), rep)))
+}
+
+/// Downloads a LAMMPS deck via browser Blobs on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_lammps_deck_streaming(
+    assembly: &Assembly,
+    opts: &LammpsExportOptions,
+) -> Result<Option<(String, LammpsWriteReport)>, String> {
+    let _ = write_lammps_deck_streaming;
+    let deck = eutactic_phys::export_lammps_deck(assembly, opts).map_err(|e| e.to_string())?;
+    let counts = eutactic_phys::count_topology_terms(assembly);
+    let data_bytes = deck.data_file.len() as u64;
+    download_text("atoms.data", &deck.data_file)?;
+    download_text("in.lmp", &deck.input_script)?;
+    let (bonds, angles, dihedrals) =
+        if opts.potential == eutactic_phys::LammpsPotential::BondedMolecular {
+            (counts.bonds, counts.angles, counts.dihedrals)
+        } else {
+            (0, 0, 0)
+        };
+    Ok(Some((
+        "atoms.data & in.lmp".to_string(),
+        LammpsWriteReport {
+            atoms: counts.atoms,
+            bonds,
+            angles,
+            dihedrals,
+            species_order: deck.species_order,
+            data_bytes,
+        },
+    )))
+}
+
+/// Streams a GROMACS (`system.gro` + `topol.top`) topology directly to a chosen folder on desktop,
+/// or downloads Blobs on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_gromacs_streaming(
+    assembly: &Assembly,
+) -> Result<Option<(String, TopologyExportReport)>, String> {
+    let Some(dir) = rfd::FileDialog::new()
+        .set_title("Export GROMACS Topology (.gro + .top)")
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    let rep = write_gromacs_streaming(assembly, &dir).map_err(|e| e.to_string())?;
+    Ok(Some((dir.display().to_string(), rep)))
+}
+
+/// Downloads GROMACS `system.gro` and `topol.top` via browser Blobs on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_gromacs_streaming(
+    assembly: &Assembly,
+) -> Result<Option<(String, TopologyExportReport)>, String> {
+    let _ = write_gromacs_streaming;
+    let (gro, top, rep) =
+        eutactic_phys::export_gromacs_strings(assembly).map_err(|e| e.to_string())?;
+    download_text("system.gro", &gro)?;
+    download_text("topol.top", &top)?;
+    Ok(Some(("system.gro & topol.top".to_string(), rep)))
+}
+
+/// Streams an OpenMM / NAMD X-PLOR (`system.psf` + `system.pdb`) topology directly to a chosen
+/// folder on desktop, or downloads Blobs on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_psf_pdb_streaming(
+    assembly: &Assembly,
+) -> Result<Option<(String, TopologyExportReport)>, String> {
+    let Some(dir) = rfd::FileDialog::new()
+        .set_title("Export OpenMM / NAMD Topology (.psf + .pdb)")
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    let rep = write_psf_pdb_streaming(assembly, &dir).map_err(|e| e.to_string())?;
+    Ok(Some((dir.display().to_string(), rep)))
+}
+
+/// Downloads OpenMM / NAMD `system.psf` and `system.pdb` via browser Blobs on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_psf_pdb_streaming(
+    assembly: &Assembly,
+) -> Result<Option<(String, TopologyExportReport)>, String> {
+    let _ = write_psf_pdb_streaming;
+    let (psf, pdb, rep) =
+        eutactic_phys::export_psf_pdb_strings(assembly).map_err(|e| e.to_string())?;
+    download_text("system.psf", &psf)?;
+    download_text("system.pdb", &pdb)?;
+    Ok(Some(("system.psf & system.pdb".to_string(), rep)))
 }
 
 /// Saves an Extended XYZ file on desktop or downloads it on `wasm32`.

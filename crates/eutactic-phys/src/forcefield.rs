@@ -78,6 +78,238 @@ pub struct CsrAngleEntry {
     pub k_ev: f64,
 }
 
+/// Single periodic proper dihedral / torsion term for `i - j - k - l`:
+/// `U(phi) = k_ev * (1 + d_sign * cos(multiplicity * phi))`.
+///
+/// Matches both LAMMPS `dihedral_style harmonic` (`K d n`) and GROMACS `[ dihedrals ]` `funct = 1`
+/// (`phi_s = 0°` for `d_sign = +1`, `phi_s = 180°` for `d_sign = -1`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DihedralTerm {
+    /// First terminal atom index `i`.
+    pub i: u32,
+    /// Central bond atom index `j` (`j < k`).
+    pub j: u32,
+    /// Central bond atom index `k` (`j < k`).
+    pub k: u32,
+    /// Second terminal atom index `l`.
+    pub l: u32,
+    /// Torsion energy amplitude `K` in `eV` (`>= 0`).
+    pub k_ev: f64,
+    /// Phase sign `d` (`+1` for `0°` phase / staggered minima; `-1` for `180°` phase / planar minima).
+    pub d_sign: i8,
+    /// Rotational periodicity `n` (`2`, `3`, or `6`).
+    pub multiplicity: u8,
+}
+
+/// Exact topology term counts across an [`Assembly`] computed in `O(N)` with zero heap allocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyCounts {
+    /// Number of atoms.
+    pub atoms: usize,
+    /// Number of unique covalent bonds (`i < j`).
+    pub bonds: usize,
+    /// Number of unique covalent angles (`i < k` around `j`).
+    pub angles: usize,
+    /// Number of unique proper covalent dihedrals (`j < k`).
+    pub dihedrals: usize,
+}
+
+/// Zero-allocation streaming iterator over all unique covalent bonds (`i < j`) in `assembly`.
+pub fn for_each_bond<E>(
+    assembly: &Assembly,
+    mut f: impl FnMut(BondTerm) -> Result<(), E>,
+) -> Result<(), E> {
+    for (i, atom) in assembly.atoms.iter().enumerate() {
+        let Ok(i_u32) = u32::try_from(i) else {
+            continue;
+        };
+        for b in &atom.bonds {
+            let j = b.target();
+            if j <= i {
+                continue;
+            }
+            let Some(aj) = assembly.atoms.get(j) else {
+                continue;
+            };
+            let Ok(j_u32) = u32::try_from(j) else {
+                continue;
+            };
+            let (r0, k) = bond_params(
+                atom.element,
+                atom.hybridization,
+                aj.element,
+                aj.hybridization,
+                b.order(),
+            );
+            f(BondTerm {
+                i: i_u32,
+                j: j_u32,
+                r0_angstrom: r0,
+                k_ev_per_a2: k,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation streaming iterator over all unique covalent angles (`i < k` around `j`).
+pub fn for_each_angle<E>(
+    assembly: &Assembly,
+    mut f: impl FnMut(AngleTerm) -> Result<(), E>,
+) -> Result<(), E> {
+    for (j, atom) in assembly.atoms.iter().enumerate() {
+        let deg = atom.bonds.len();
+        if deg < 2 {
+            continue;
+        }
+        let Ok(j_u32) = u32::try_from(j) else {
+            continue;
+        };
+        for a_pos in 0..deg {
+            let n1 = atom.bonds[a_pos].target();
+            let Some(a1) = assembly.atoms.get(n1) else {
+                continue;
+            };
+            for b_pos in (a_pos + 1)..deg {
+                let n2 = atom.bonds[b_pos].target();
+                let Some(a2) = assembly.atoms.get(n2) else {
+                    continue;
+                };
+                let (Ok(u1), Ok(u2)) = (u32::try_from(n1), u32::try_from(n2)) else {
+                    continue;
+                };
+                let (lo, hi) = if u1 < u2 { (u1, u2) } else { (u2, u1) };
+                let (cos_t0, k_ang) =
+                    angle_params(atom.element, atom.hybridization, a1.element, a2.element);
+                f(AngleTerm {
+                    i: lo,
+                    j: j_u32,
+                    k: hi,
+                    cos_theta0: cos_t0,
+                    k_ev: k_ang,
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation streaming iterator over all unique proper covalent dihedrals (`j < k`).
+pub fn for_each_dihedral<E>(
+    assembly: &Assembly,
+    mut f: impl FnMut(DihedralTerm) -> Result<(), E>,
+) -> Result<(), E> {
+    for (j, aj) in assembly.atoms.iter().enumerate() {
+        if aj.bonds.len() < 2 {
+            continue;
+        }
+        let Ok(j_u32) = u32::try_from(j) else {
+            continue;
+        };
+        for bond_jk in &aj.bonds {
+            let k = bond_jk.target();
+            if k <= j {
+                continue;
+            }
+            let Some(ak) = assembly.atoms.get(k) else {
+                continue;
+            };
+            if ak.bonds.len() < 2 {
+                continue;
+            }
+            let Ok(k_u32) = u32::try_from(k) else {
+                continue;
+            };
+            // Count valid `(i, l)` proper torsion pairs around central bond `j - k`.
+            let mut n_torsions = 0usize;
+            for bi in &aj.bonds {
+                let i = bi.target();
+                if i == k {
+                    continue;
+                }
+                for bl in &ak.bonds {
+                    let l = bl.target();
+                    if l != j && l != i {
+                        n_torsions += 1;
+                    }
+                }
+            }
+            let Some((k_ev, d_sign, multiplicity)) = dihedral_params(
+                aj.element,
+                aj.hybridization,
+                ak.element,
+                ak.hybridization,
+                bond_jk.order(),
+                n_torsions,
+            ) else {
+                continue;
+            };
+            for bi in &aj.bonds {
+                let i = bi.target();
+                if i == k {
+                    continue;
+                }
+                let Ok(i_u32) = u32::try_from(i) else {
+                    continue;
+                };
+                for bl in &ak.bonds {
+                    let l = bl.target();
+                    if l == j || l == i {
+                        continue;
+                    }
+                    let Ok(l_u32) = u32::try_from(l) else {
+                        continue;
+                    };
+                    f(DihedralTerm {
+                        i: i_u32,
+                        j: j_u32,
+                        k: k_u32,
+                        l: l_u32,
+                        k_ev,
+                        d_sign,
+                        multiplicity,
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Counts exact bond, angle, and proper dihedral terms in `assembly` with zero heap allocation.
+#[must_use]
+pub fn count_topology_terms(assembly: &Assembly) -> TopologyCounts {
+    let mut counts = TopologyCounts {
+        atoms: assembly.atoms.len(),
+        ..TopologyCounts::default()
+    };
+    let _ = for_each_bond::<()>(assembly, |_| {
+        counts.bonds += 1;
+        Ok(())
+    });
+    let _ = for_each_angle::<()>(assembly, |_| {
+        counts.angles += 1;
+        Ok(())
+    });
+    let _ = for_each_dihedral::<()>(assembly, |_| {
+        counts.dihedrals += 1;
+        Ok(())
+    });
+    counts
+}
+
+/// Collects all proper dihedral terms into a vector (intended for tests and small assemblies;
+/// prefer [`for_each_dihedral`] for million-atom streaming exports).
+#[must_use]
+pub fn extract_dihedrals(assembly: &Assembly) -> Vec<DihedralTerm> {
+    let mut out = Vec::new();
+    let _ = for_each_dihedral::<()>(assembly, |d| {
+        out.push(d);
+        Ok(())
+    });
+    out
+}
+
 /// Typed fixed-topology force field compiled from an [`Assembly`].
 #[derive(Debug, Clone)]
 pub struct ForceFieldTopology {
@@ -374,4 +606,66 @@ pub fn angle_params(center: Element, hyb: Hybridization, e1: Element, e2: Elemen
         _ => 3.2,
     };
     (cos_t0, k)
+}
+
+/// UFF-calibrated elemental `sp3` torsion barrier `V_i` in `kcal/mol` (Rappé et al., 1992).
+const fn uff_sp3_torsion_barrier_kcal(elem: Element) -> f64 {
+    match elem {
+        Element::C => 2.119,
+        Element::Si => 1.225,
+        Element::Ge => 0.701,
+        Element::N => 0.450,
+        Element::O => 0.018,
+        Element::S => 0.484,
+        Element::P => 2.400,
+        Element::Al | Element::B | Element::H | Element::F => 0.0,
+    }
+}
+
+/// UFF/MM3-calibrated proper dihedral parameters `(k_ev, d_sign, multiplicity)` per torsion
+/// around central covalent bond `ej - ek` shared by `n_torsions_on_bond` proper quadruplets.
+///
+/// Returns `None` for linear `sp` central bonds or zero-barrier element pairs.
+#[must_use]
+pub fn dihedral_params(
+    ej: Element,
+    hj: Hybridization,
+    ek: Element,
+    hk: Hybridization,
+    order: BondOrder,
+    n_torsions_on_bond: usize,
+) -> Option<(f64, i8, u8)> {
+    const KCAL_MOL_PER_EV: f64 = 23.060_548;
+    if n_torsions_on_bond == 0 || hj == Hybridization::Sp || hk == Hybridization::Sp {
+        return None;
+    }
+    let denom = n_torsions_on_bond as f64;
+    let is_sp2_j = hj == Hybridization::Sp2;
+    let is_sp2_k = hk == Hybridization::Sp2;
+
+    if order == BondOrder::Double {
+        let v_kcal = 25.0;
+        let k_ev = (0.5 * v_kcal / KCAL_MOL_PER_EV) / denom;
+        return Some((k_ev, -1, 2));
+    }
+    if order == BondOrder::Aromatic || (is_sp2_j && is_sp2_k) {
+        let v_kcal = 10.0;
+        let k_ev = (0.5 * v_kcal / KCAL_MOL_PER_EV) / denom;
+        return Some((k_ev, -1, 2));
+    }
+    if is_sp2_j != is_sp2_k {
+        let v_kcal = 1.0;
+        let k_ev = (0.5 * v_kcal / KCAL_MOL_PER_EV) / denom;
+        return Some((k_ev, 1, 6));
+    }
+
+    // Standard sp3-sp3 staggered torsion (minimum at ±60° and 180°, n = 3, d = +1).
+    let vj = uff_sp3_torsion_barrier_kcal(ej);
+    let vk = uff_sp3_torsion_barrier_kcal(ek);
+    let v_kcal = (vj * vk).sqrt();
+    if v_kcal < 1e-4 {
+        return None;
+    }
+    let k_ev = (0.5 * v_kcal / KCAL_MOL_PER_EV) / denom;
+    Some((k_ev, 1, 3))
 }

@@ -802,7 +802,7 @@ mod headless_tests {
 
         let shell = crate::export_dialog::build_export_shell(&state, &ui);
         let mut tree = ViewTree::new(shell).expect("dialog tree");
-        tree.compute_layout(560.0, 390.0).expect("dialog layout");
+        tree.compute_layout(580.0, 450.0).expect("dialog layout");
 
         let modal_body = tree
             .find_view_by_key("dialog-shell-body")
@@ -812,6 +812,16 @@ mod headless_tests {
             modal_body.height >= 120.0,
             "export dialog body crushed: {modal_body:?}"
         );
+        for key in ["export-gromacs-btn", "export-psf-btn"] {
+            let btn = tree
+                .find_view_by_key(key)
+                .and_then(|id| tree.get_bounds(id))
+                .expect("streaming topology export button must have layout");
+            assert!(
+                btn.width >= 120.0 && btn.height >= 24.0,
+                "{key} collapsed: {btn:?}"
+            );
+        }
         let top_sep = tree
             .find_view_by_key("dialog-shell-top-sep")
             .and_then(|id| tree.get_bounds(id))
