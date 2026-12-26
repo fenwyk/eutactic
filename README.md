@@ -6,6 +6,8 @@
 
 Pure Rust (`edition = "2024"`, `unsafe_code = "forbid"`), compiling cleanly to native desktop, headless CLI/CI, and browser WebGPU (`wasm32-unknown-unknown`).
 
+**[Try the Live WebGPU Workbench →](https://fenwyk.github.io/eutactic/)** *(zero-install Chrome / Edge / Safari 26+ WebGPU — includes Guided Tour stops: [Strained-Shell Bearing](https://fenwyk.github.io/eutactic/?tour=bearing) · [6-DOF Stewart Arm](https://fenwyk.github.io/eutactic/?tour=stewart) · [Atomic DFM](https://fenwyk.github.io/eutactic/?tour=dfm) · [Reactive Sub-Box](https://fenwyk.github.io/eutactic/?tour=reactive) · [Live Recipe Editor](https://fenwyk.github.io/eutactic/?tour=recipe))*
+
 ![eutactic Lattice Dark workbench showing a cutaway 10,801-atom Heteroatomic Strained-Shell Bearing](docs/assets/workbench.png)
 
 ## Why `eutactic`?
