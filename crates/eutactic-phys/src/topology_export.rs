@@ -76,6 +76,7 @@ fn atom_type_tag(el: Element, hyb: Hybridization) -> &'static str {
         (Element::Al, _) => "AL3",
         (Element::B, Hybridization::Sp2) => "B2",
         (Element::B, _) => "B3",
+        (Element::Cl, _) => "CL1",
     }
 }
 

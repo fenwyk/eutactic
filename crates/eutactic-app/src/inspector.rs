@@ -47,6 +47,7 @@ const TRANSMUTE_ELEMENT_OPTIONS: &[&str] = &[
     "Phosphorus (P)",
     "Aluminum (Al)",
     "Boron (B)",
+    "Chlorine (Cl)",
 ];
 
 /// Builds the right-hand parametric inspector, cutaway controls, kinematic mate scrubber,

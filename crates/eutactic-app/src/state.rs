@@ -479,6 +479,10 @@ impl WorkbenchState {
         if self.assembly.atoms.len() > 50_000 {
             let (_, notice) = self.active_delta_for_assembly(&self.assembly);
             self.force_model_notice = notice;
+            self.energy = EnergyBreakdown::default();
+            self.per_atom_strain_ev.clear();
+            self.per_atom_force_mag.clear();
+            self.is_relaxed = false;
             return;
         }
         let topo = ForceFieldTopology::from_assembly(&self.assembly, &[]);
@@ -753,7 +757,11 @@ impl WorkbenchState {
 
     /// Recomputes dynamic covalent bonds and frame-0 bond diff for the active trajectory frame.
     pub fn refresh_dynamic_bonds_for_active_frame(&mut self) {
-        if !self.dynamic_bonds_enabled || self.assembly.atoms.len() > 20_000 {
+        if !self.dynamic_bonds_enabled
+            || self.assembly.atoms.len() > 20_000
+            || (self.view.render_style == RenderStyle::SpaceFilling
+                && self.assembly.atoms.len() > 4_000)
+        {
             self.frame_dynamic_bonds.clear();
             self.frame_bond_diff = None;
             return;
@@ -1179,6 +1187,7 @@ impl WorkbenchState {
                         formed_bonds: formed_slice,
                         per_atom_strain: &self.per_atom_strain_ev,
                         per_atom_force: &self.per_atom_force_mag,
+                        reuse_cached_ao: self.traj_playing,
                     },
                     self.view,
                     self.pending_refit,

@@ -398,6 +398,16 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                     None => dist,
                 });
 
+                // Scale inter-part clash/drag cutoffs by the element pair's vdW contact sum
+                // relative to C–C (3.40 Å) so normal H–H bearing contacts (~2.1–2.4 Å) are not
+                // falsely flagged as hard clashes while C–C retains exact configured thresholds.
+                let pair_scale = ((atom.element.vdw_radius_angstrom()
+                    + aj.element.vdw_radius_angstrom())
+                    / 3.40)
+                    .clamp(0.65, 1.35);
+                let pair_hard_clash = config.hard_clash_angstrom * pair_scale;
+                let pair_high_drag = config.high_drag_angstrom * pair_scale;
+
                 let mid = (pi + pj) * 0.5;
                 if atom.flags.contains(AtomFlags::ACTIVE_SITE)
                     && aj.flags.contains(AtomFlags::ACTIVE_SITE)
@@ -417,7 +427,7 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                         ),
                         remediation: "Passivate at least one opposing sliding surface.".to_string(),
                     });
-                } else if dist < config.hard_clash_angstrom {
+                } else if dist < pair_hard_clash {
                     push_finding(DrcFinding {
                         rule: DrcRule::InterPartHardClash,
                         severity: DrcSeverity::Error,
@@ -425,8 +435,10 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                         secondary_atom: Some(j),
                         focus_pos: [mid.x, mid.y, mid.z],
                         summary: format!(
-                            "Inter-part clash ({:.2} nm) between {} and {}",
+                            "Inter-part clash ({:.2} nm, {}–{}) between {} and {}",
                             dist * 0.1,
+                            atom.element.symbol(),
+                            aj.element.symbol(),
                             assembly.part_name(atom.part_id),
                             assembly.part_name(aj.part_id)
                         ),
@@ -434,7 +446,7 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                             "Increase radial or axial clearance toward the 0.32–0.38 nm sliding band."
                                 .to_string(),
                     });
-                } else if dist < config.high_drag_angstrom {
+                } else if dist < pair_high_drag {
                     push_finding(DrcFinding {
                         rule: DrcRule::InterPartHighDrag,
                         severity: DrcSeverity::Warning,
@@ -442,8 +454,10 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                         secondary_atom: Some(j),
                         focus_pos: [mid.x, mid.y, mid.z],
                         summary: format!(
-                            "Tight sliding clearance ({:.2} nm) between {} and {}",
+                            "Tight sliding clearance ({:.2} nm, {}–{}) between {} and {}",
                             dist * 0.1,
+                            atom.element.symbol(),
+                            aj.element.symbol(),
                             assembly.part_name(atom.part_id),
                             assembly.part_name(aj.part_id)
                         ),

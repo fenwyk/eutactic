@@ -552,6 +552,7 @@ pub const fn lj_params_for_element(elem: Element) -> (f64, f64) {
         Element::P => (3.695, 0.013_22),
         Element::Al => (4.008, 0.021_90),
         Element::B => (3.638, 0.007_81),
+        Element::Cl => (3.516, 0.009_84),
     }
 }
 
@@ -578,6 +579,7 @@ pub fn bond_params(
         }
         (Element::C, Element::H, _) | (Element::H, Element::C, _) => (1.090, 31.0),
         (Element::C, Element::F, _) | (Element::F, Element::C, _) => (1.350, 34.0),
+        (Element::C, Element::Cl, _) | (Element::Cl, Element::C, _) => (1.768, 22.0),
         (Element::Si, Element::Si, _) => (2.352, 14.5),
         (Element::Si, Element::C, _) | (Element::C, Element::Si, _) => (1.888, 21.0),
         (Element::Si, Element::H, _) | (Element::H, Element::Si, _) => (1.480, 18.0),
@@ -618,7 +620,7 @@ const fn uff_sp3_torsion_barrier_kcal(elem: Element) -> f64 {
         Element::O => 0.018,
         Element::S => 0.484,
         Element::P => 2.400,
-        Element::Al | Element::B | Element::H | Element::F => 0.0,
+        Element::Al | Element::B | Element::H | Element::F | Element::Cl => 0.0,
     }
 }
 

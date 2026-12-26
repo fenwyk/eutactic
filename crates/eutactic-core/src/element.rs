@@ -32,11 +32,13 @@ pub enum Element {
     Al = 13,
     /// Boron (`B`, Z = 5).
     B = 5,
+    /// Chlorine (`Cl`, Z = 17).
+    Cl = 17,
 }
 
 impl Element {
     /// Complete ordered nanomechanics element palette.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::C,
         Self::H,
         Self::Si,
@@ -48,6 +50,7 @@ impl Element {
         Self::P,
         Self::Al,
         Self::B,
+        Self::Cl,
     ];
 
     /// Parses a chemical element symbol (case-insensitive, e.g. `"C"`, `"Si"`, `"ge"`).
@@ -76,6 +79,8 @@ impl Element {
             Some(Self::Al)
         } else if s.eq_ignore_ascii_case("b") {
             Some(Self::B)
+        } else if s.eq_ignore_ascii_case("cl") {
+            Some(Self::Cl)
         } else {
             None
         }
@@ -96,6 +101,7 @@ impl Element {
             15 => Some(Self::P),
             13 => Some(Self::Al),
             5 => Some(Self::B),
+            17 => Some(Self::Cl),
             _ => None,
         }
     }
@@ -128,6 +134,7 @@ impl Element {
             Self::P => "P",
             Self::Al => "Al",
             Self::B => "B",
+            Self::Cl => "Cl",
         }
     }
 
@@ -146,6 +153,7 @@ impl Element {
             Self::P => "Phosphorus",
             Self::Al => "Aluminum",
             Self::B => "Boron",
+            Self::Cl => "Chlorine",
         }
     }
 
@@ -170,6 +178,7 @@ impl Element {
             Self::P => 30.9738,
             Self::Al => 26.9815,
             Self::B => 10.811,
+            Self::Cl => 35.453,
         }
     }
 
@@ -188,6 +197,7 @@ impl Element {
             Self::P => 1.07,
             Self::Al => 1.21,
             Self::B => 0.84,
+            Self::Cl => 0.99,
         }
     }
 
@@ -206,6 +216,7 @@ impl Element {
             Self::P => 1.80,
             Self::Al => 1.84,
             Self::B => 1.92,
+            Self::Cl => 1.75,
         }
     }
 
@@ -213,7 +224,7 @@ impl Element {
     #[must_use]
     pub const fn target_valence(self, hybridization: Hybridization) -> u8 {
         match (self, hybridization) {
-            (Self::H | Self::F, _) => 1,
+            (Self::H | Self::F | Self::Cl, _) => 1,
             (Self::O | Self::S, _) => 2,
             (Self::N | Self::P | Self::B | Self::Al, _) => 3,
             (Self::C | Self::Si | Self::Ge, Hybridization::Sp2) => 3,
@@ -237,6 +248,7 @@ impl Element {
             Self::P => [0.92, 0.52, 0.16],
             Self::Al => [0.68, 0.66, 0.70],
             Self::B => [0.92, 0.64, 0.64],
+            Self::Cl => [0.16, 0.80, 0.24],
         }
     }
 
@@ -247,6 +259,7 @@ impl Element {
             Self::H => 0.34,
             Self::F | Self::O | Self::N => 0.46,
             Self::C | Self::B => 0.52,
+            Self::Cl => 0.56,
             Self::Si | Self::Ge | Self::S | Self::P | Self::Al => 0.62,
         }
     }

@@ -135,6 +135,9 @@ pub struct SceneDiagnostics<'a> {
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
     pub per_atom_force: &'a [f32],
+    /// When `true` (e.g. during live trajectory playback), reuse cached cavity AO and
+    /// bulk-interior occlusion tags instead of rebuilding the spatial hash every frame.
+    pub reuse_cached_ao: bool,
 }
 
 /// Per-frame viewport shading and cutaway configuration.
@@ -282,6 +285,9 @@ pub struct AtomicRenderer {
     scene_bounds: Option<Aabb>,
     cached_positions: Vec<Vec3>,
     cached_radii: Vec<f32>,
+    cached_ao: Vec<f32>,
+    cached_bulk_interior: Vec<bool>,
+    cached_ao_key: Option<(usize, bool, Vec<bool>)>,
     upload_rev: u64,
     last_render_key: Option<RenderStateKey>,
 }
@@ -464,6 +470,9 @@ impl AtomicRenderer {
             scene_bounds: None,
             cached_positions: Vec::new(),
             cached_radii: Vec::new(),
+            cached_ao: Vec::new(),
+            cached_bulk_interior: Vec::new(),
+            cached_ao_key: None,
             upload_rev: 0,
             last_render_key: None,
         }
@@ -543,13 +552,26 @@ impl AtomicRenderer {
             }
         }
 
-        // Fast spatial-hash baked per-atom cavity Ambient Occlusion + bulk-interior occlusion tags.
-        let (ao_values, bulk_interior) = compute_baked_cavity_ao_and_interior(
-            assembly,
-            &positions,
-            &visible_parts,
-            settings.hide_hydrogens,
-        );
+        // Fast spatial-hash baked per-atom cavity Ambient Occlusion + bulk-interior occlusion tags
+        // (reused across trajectory playback frames so playback stays locked at display refresh).
+        let ao_key = (n, settings.hide_hydrogens, visible_parts.clone());
+        let can_reuse_ao = diag.reuse_cached_ao
+            && self.cached_ao.len() == n
+            && self.cached_bulk_interior.len() == n
+            && self.cached_ao_key.as_ref() == Some(&ao_key);
+        if !can_reuse_ao {
+            let (ao_vals, interior_flags) = compute_baked_cavity_ao_and_interior(
+                assembly,
+                &positions,
+                &visible_parts,
+                settings.hide_hydrogens,
+            );
+            self.cached_ao = ao_vals;
+            self.cached_bulk_interior = interior_flags;
+            self.cached_ao_key = Some(ao_key);
+        }
+        let ao_values = &self.cached_ao;
+        let bulk_interior = &self.cached_bulk_interior;
 
         let mut surface_atoms = Vec::with_capacity(n);
         let mut interior_atoms = Vec::new();

@@ -140,7 +140,7 @@ pub enum ImportError {
     EmptyStructure(&'static str),
     /// Encountered a chemical element outside `eutactic`'s 11-element nanomechanics palette.
     #[error(
-        "Unsupported element '{0}' on line {1} (supported: C, H, Si, Ge, N, O, F, S, P, Al, B)."
+        "Unsupported element '{0}' on line {1} (supported: C, H, Si, Ge, N, O, F, S, P, Al, B, Cl)."
     )]
     UnsupportedElement(String, usize),
     /// Malformed numeric or structural record.
@@ -321,7 +321,7 @@ fn detect_extxyz_extra_columns(comment: &str) -> (Option<usize>, Option<usize>) 
 
 fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), ImportError> {
     let mut asm = Assembly::new(name);
-    let mut serial_to_idx: HashMap<i32, usize> = HashMap::new();
+    let mut serial_to_idx: HashMap<i64, usize> = HashMap::new();
     let mut chain_to_part: BTreeMap<char, u16> = BTreeMap::new();
     let mut explicit_bonds: Vec<(usize, usize)> = Vec::new();
     let mut next_uid = 1u32;
@@ -335,10 +335,10 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
                     detail: "ATOM/HETATM record shorter than 54 columns".to_string(),
                 });
             }
-            let serial: i32 = line
+            let serial: i64 = line
                 .get(6..11)
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or_else(|| i32::try_from(asm.atoms.len() + 1).unwrap_or(i32::MAX));
+                .and_then(parse_pdb_hybrid36)
+                .unwrap_or_else(|| i64::try_from(asm.atoms.len() + 1).unwrap_or(i64::MAX));
             let atom_name = line.get(12..16).unwrap_or("").trim();
             let chain_ch = line
                 .as_bytes()
@@ -398,7 +398,7 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
             let mut pos = 6usize;
             while pos + 5 <= line.len() {
                 if let Some(tok) = line.get(pos..pos + 5)
-                    && let Ok(s) = tok.trim().parse::<i32>()
+                    && let Some(s) = parse_pdb_hybrid36(tok)
                 {
                     serials.push(s);
                 }
@@ -406,7 +406,7 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
             }
             if serials.is_empty() {
                 for tok in line.get(6..).unwrap_or("").split_whitespace() {
-                    if let Ok(s) = tok.parse::<i32>() {
+                    if let Some(s) = parse_pdb_hybrid36(tok) {
                         serials.push(s);
                     }
                 }
@@ -442,11 +442,56 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
     Ok((asm, has_explicit, 0))
 }
 
+/// Decodes a standard 5-column PDB decimal or Hybrid-36 atom serial (`1..=99_999`,
+/// `A0000..=ZZZZZ` for `100_000..=43_770_655`, `a0000..=zzzzz` for `43_770_656..=87_441_311`).
+fn parse_pdb_hybrid36(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dec) = s.parse::<i64>() {
+        return Some(dec);
+    }
+    let bytes = s.as_bytes();
+    let first = *bytes.first()?;
+    if bytes.len() != 5 {
+        return None;
+    }
+    const BASE36_4: i64 = 36 * 36 * 36 * 36; // 1_679_616
+    const UPPER_OFFSET: i64 = 100_000;
+    const LOWER_OFFSET: i64 = UPPER_OFFSET + 26 * BASE36_4;
+    if first.is_ascii_uppercase() {
+        let mut acc: i64 = 0;
+        for &b in bytes {
+            let d = match b {
+                b'0'..=b'9' => i64::from(b - b'0'),
+                b'A'..=b'Z' => i64::from(b - b'A') + 10,
+                _ => return None,
+            };
+            acc = acc * 36 + d;
+        }
+        return Some(UPPER_OFFSET + (acc - 10 * BASE36_4));
+    }
+    if first.is_ascii_lowercase() {
+        let mut acc: i64 = 0;
+        for &b in bytes {
+            let d = match b {
+                b'0'..=b'9' => i64::from(b - b'0'),
+                b'a'..=b'z' => i64::from(b - b'a') + 10,
+                _ => return None,
+            };
+            acc = acc * 36 + d;
+        }
+        return Some(LOWER_OFFSET + (acc - 10 * BASE36_4));
+    }
+    None
+}
+
 fn infer_pdb_element(elem_field: &str, atom_name: &str) -> Option<Element> {
-    if !elem_field.is_empty()
-        && let Some(el) = Element::from_symbol(elem_field)
-    {
-        return Some(el);
+    // When columns 77-78 explicitly declare an element symbol, honor it strictly rather than
+    // falling back to the atom name (which could silently misparse e.g. `Fe` as `F`).
+    if !elem_field.is_empty() {
+        return Element::from_symbol(elem_field);
     }
     let letters: String = atom_name
         .chars()
@@ -887,7 +932,7 @@ fn assign_inferred_hybridizations(atoms: &mut [Atom]) {
             continue;
         }
         a.hybridization = match a.element {
-            Element::H | Element::F => Hybridization::Terminal,
+            Element::H | Element::F | Element::Cl => Hybridization::Terminal,
             Element::C | Element::Si | Element::Ge => {
                 let has_double_or_arom = a
                     .bonds
@@ -1109,5 +1154,39 @@ Bonds
         assert!(!sum_lmp.bonds_inferred);
         assert_eq!(asm_lmp.atoms[0].element, Element::C);
         assert_eq!(asm_lmp.atoms[1].element, Element::H);
+    }
+
+    #[test]
+    fn parses_pdb_hybrid36_serials_chlorine_and_rejects_unknown_explicit_elements() {
+        assert_eq!(parse_pdb_hybrid36("99999"), Some(99_999));
+        assert_eq!(parse_pdb_hybrid36("A0000"), Some(100_000));
+        assert_eq!(parse_pdb_hybrid36("A0001"), Some(100_001));
+        assert_eq!(parse_pdb_hybrid36("a0000"), Some(43_770_016));
+
+        let pdb_h36 = "\
+HETATMA0000  C   MOL A   1       0.000   0.000   0.000  1.00  0.00           C
+HETATMA0001  Cl  MOL A   1       1.770   0.000   0.000  1.00  0.00          Cl
+CONECTA0000A0001
+END
+";
+        let (asm, sum) = import_structure_str(
+            "Hybrid36 Cl",
+            Some("h36.pdb"),
+            pdb_h36,
+            &ImportOptions::default(),
+        )
+        .expect("hybrid36 chlorine pdb import");
+        assert_eq!(sum.atom_count, 2);
+        assert_eq!(sum.bond_count, 1);
+        assert_eq!(asm.atoms[1].element, Element::Cl);
+
+        // Explicit unsupported element in cols 77-78 must fail rather than fall back to 'F'.
+        let pdb_fe = "\
+HETATM    1 Fe   MOL A   1       0.000   0.000   0.000  1.00  0.00          Fe
+END
+";
+        let err = import_structure_str("Iron", Some("fe.pdb"), pdb_fe, &ImportOptions::default())
+            .expect_err("explicit Fe must be rejected");
+        assert!(matches!(err, ImportError::UnsupportedElement(ref s, 1) if s == "Fe"));
     }
 }
