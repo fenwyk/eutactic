@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, wasm32 & Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop GUI headers (rfd / winit)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy (strict, workspace + GPU compute)
+        run: cargo clippy --workspace --all-targets --features eutactic-phys/gpu -- -D warnings
+      - name: Check WebGPU wasm32 build (zero warnings)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --target wasm32-unknown-unknown --workspace
+      - name: Run workspace, WGSL naga & headless UI layout tests (release)
+        run: cargo test --release --workspace --features eutactic-app/headless
+      - name: Validate shipped declarative recipes & CLI smoke checks
+        run: |
+          for recipe in examples/recipes/*.eutactic.toml; do
+            cargo run --release -p eutactic-cad --bin eutactic -- validate-recipe --recipe "$recipe"
+          done
+          cargo run --release -p eutactic-cad --bin eutactic -- dfm --preset sleeve-bearing --tooltip dcb6ge --mode layer-z
+          cargo run --release -p eutactic-cad --bin eutactic -- stiffness --preset telescoping-strut --delta-potential bundled --json
+
+  macos-gpu-parity:
+    name: Apple Metal WGSL Compute Parity (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify WGSL UFF & Two-Scale Δ-NN GPU forces vs. f64 CPU oracle
+        run: |
+          cargo test --release -p eutactic-phys --features gpu gpu_forces_match_cpu_f64_oracle -- --nocapture
+          cargo test --release -p eutactic-phys --features gpu gpu_two_scale_delta_forces_match_cpu_f64_oracle -- --nocapture
+
+  license-and-advisories:
+    name: License & Security Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features

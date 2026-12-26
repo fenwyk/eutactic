@@ -17,9 +17,9 @@ headless = ["lumina-ui/headless"]
 
 [dependencies]
 bytemuck.workspace = true
-eutactic-cad = { path = "../eutactic-cad" }
-eutactic-core = { path = "../eutactic-core" }
-eutactic-phys = { path = "../eutactic-phys", features = ["gpu"] }
+eutactic-cad = { version = "0.1.0", path = "../eutactic-cad" }
+eutactic-core = { version = "0.1.0", path = "../eutactic-core" }
+eutactic-phys = { version = "0.1.0", path = "../eutactic-phys", features = ["gpu"] }
 glam.workspace = true
 lumina.workspace = true
 lumina-ui.workspace = true

@@ -22,8 +22,23 @@ use eutactic_phys::{
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
-const AIREBO_POTENTIAL_PATH: &str = "/opt/homebrew/share/lammps/potentials/CH.airebo";
-const LAMMPS_BIN: &str = "/opt/homebrew/bin/lmp_serial";
+const DEFAULT_AIREBO_POTENTIAL_PATH: &str = "/opt/homebrew/share/lammps/potentials/CH.airebo";
+const DEFAULT_LAMMPS_BIN: &str = "lmp_serial";
+
+fn airebo_potential_path() -> String {
+    std::env::var("EUTACTIC_AIREBO_PATH")
+        .unwrap_or_else(|_| DEFAULT_AIREBO_POTENTIAL_PATH.to_string())
+}
+
+fn lammps_bin() -> String {
+    std::env::var("EUTACTIC_LAMMPS_BIN").unwrap_or_else(|_| {
+        if Path::new("/opt/homebrew/bin/lmp_serial").exists() {
+            "/opt/homebrew/bin/lmp_serial".to_string()
+        } else {
+            DEFAULT_LAMMPS_BIN.to_string()
+        }
+    })
+}
 
 /// Deterministic PRNG (xorshift64*) for reproducible dataset generation.
 struct Rng(u64);
@@ -416,14 +431,14 @@ fn write_lammps_and_eval_airebo(
          dump_modify     fout sort id format float %.10f\n\
          rerun           {} dump x y z box no\n",
         data_path.display(),
-        AIREBO_POTENTIAL_PATH,
+        airebo_potential_path(),
         out_dump_path.display(),
         in_dump_path.display(),
     );
     fs::write(&script_path, script).map_err(|e| format!("write script: {e}"))?;
 
     // 4. Invoke lmp_serial.
-    let output = Command::new(LAMMPS_BIN)
+    let output = Command::new(lammps_bin())
         .arg("-in")
         .arg(&script_path)
         .arg("-log")
@@ -736,7 +751,7 @@ fn sample_airebo_nvt_frames(
          dump_modify     mdout sort id format float %.8f\n\
          run             {}\n",
         data_path.display(),
-        AIREBO_POTENTIAL_PATH,
+        airebo_potential_path(),
         temp_k,
         vel_seed,
         temp_k,
@@ -748,7 +763,7 @@ fn sample_airebo_nvt_frames(
     );
     fs::write(&script_path, script).map_err(|e| format!("write md script: {e}"))?;
 
-    let output = Command::new(LAMMPS_BIN)
+    let output = Command::new(lammps_bin())
         .arg("-in")
         .arg(&script_path)
         .arg("-log")
