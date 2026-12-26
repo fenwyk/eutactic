@@ -561,6 +561,7 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
     ])
     .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
     .build()
+    .fill_width()
     .no_shrink();
 
     let rows: Vec<View> = with_control_size(ControlSize::Small, || {
@@ -629,6 +630,7 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                         ui.bump_scene();
                     }))
                     .build()
+                    .fill_width()
             })
             .collect()
     });
@@ -643,6 +645,8 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
     let list_wrap = View::new()
         .with_style(|s| {
             s.column()
+                .align(AlignItems::Stretch)
+                .width_percent(100.0)
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .min_height(0.0)
@@ -675,9 +679,12 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
 
     vstack([header, divider().build(), list_wrap])
         .gap(Space::Px(0.0))
+        .align(AlignItems::Stretch)
         .build()
+        .key("eutactic-assembly-panel")
         .with_style(move |s| {
             s.background(tc.surface)
+                .width_percent(100.0)
                 .height_percent(100.0)
                 .min_width(0.0)
                 .overflow(Overflow::Hidden)
@@ -894,6 +901,39 @@ mod headless_tests {
         assert_layout_invariants(1360.0, 840.0, true, false);
         assert_layout_invariants(1360.0, 840.0, false, true);
         assert_layout_invariants(960.0, 600.0, true, true);
+    }
+
+    #[test]
+    fn widened_left_assembly_sidebar_fills_split_pane_without_gap() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.left_split.set(0.32);
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("widened sidebar tree");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("widened sidebar layout");
+
+        let panel = tree
+            .find_view_by_key("eutactic-assembly-panel")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("assembly panel must have layout");
+        let row0 = tree
+            .find_view_by_key("part-row-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("part row 0 must have layout");
+        assert!(
+            panel.width >= 420.0,
+            "widened left sidebar failed to fill split pane: {panel:?}"
+        );
+        assert!(
+            (row0.width - panel.width).abs() <= 2.0,
+            "part row failed to stretch to widened sidebar width: row={row0:?} panel={panel:?}"
+        );
     }
 
     #[test]
