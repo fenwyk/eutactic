@@ -410,7 +410,12 @@ pub fn build_selected_part_properties_section(
     if is_crystal {
         card_rows.push(divider().build());
         let align_row = hstack([
-            label("Lattice Z").caption().secondary().build().no_shrink(),
+            Tooltip::new(
+                "Crystal lattice plane aligned along +Z: (001) standard cubic face, (110) grooved channel face, (111) ultra-smooth close-packed diamond plane.",
+            )
+            .trigger(label("Lattice Z").caption().secondary().build())
+            .build()
+            .no_shrink(),
             select_with_state(MILLER_ALIGN_OPTIONS, &ui.part_miller_select)
                 .on_change(clone!([state, ui], move |idx, _| {
                     let miller = match idx {
@@ -444,11 +449,12 @@ pub fn build_selected_part_properties_section(
     }
 
     let polar_row = hstack([
-        label("Polar Array (×)")
-            .caption()
-            .secondary()
-            .build()
-            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        Tooltip::new(
+            "Repeat this part evenly around the Z axis (e.g. 3× or 6× planet gears, spokes, or struts around the origin).",
+        )
+        .trigger(label("Polar Array (×)").caption().secondary().build())
+        .build()
+        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         number_input(&ui.part_polar_count)
             .key("part-polar-count")
             .range(1.0, 12.0)
@@ -488,7 +494,11 @@ pub fn build_selected_part_properties_section(
     card_rows.push(divider().build());
     card_rows.push(
         hstack([
-            label("TRANSFORM (Å / °)").caption().secondary().build(),
+            Tooltip::new(
+                "World-space position in Ångströms (10 Å = 1 nm) and XYZ rotation in degrees.",
+            )
+            .trigger(label("TRANSFORM (Å / °)").caption().secondary().build())
+            .build(),
             spacer().build(),
             button("Apply")
                 .variant(ButtonVariant::Ghost)
@@ -584,7 +594,13 @@ pub fn build_selected_part_properties_section(
     // 4. CSG Feature Stack (History)
     if !snap.csg_features.is_empty() {
         card_rows.push(divider().build());
-        card_rows.push(label("CSG FEATURE STACK").caption().secondary().build());
+        card_rows.push(
+            Tooltip::new(
+                "Ordered history of solid boolean cuts, unions, and covalent welds on this part. Click × to unwrap any layer.",
+            )
+            .trigger(label("CSG FEATURE STACK").caption().secondary().build())
+            .build(),
+        );
         for feat in &snap.csg_features {
             let depth = feat.depth;
             let row = hstack([

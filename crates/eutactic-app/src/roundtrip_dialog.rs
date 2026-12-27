@@ -10,7 +10,7 @@ use std::rc::Rc;
 use eutactic_phys::RoundTripVerdict;
 use lumina::{AlignItems, Radius, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
-use lumina_ui::overlay::Modal;
+use lumina_ui::overlay::{Modal, Tooltip};
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     BadgeVariant, ButtonVariant, ControlSize, badge, button, dialog_shell, scroll_view,
@@ -106,18 +106,21 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             metric_tile(
                 "Overall RMSD",
                 unit.format_angstrom(rep.overall_rmsd_a),
+                "Root-Mean-Square Deviation: average atomic displacement from ideal CAD geometry after LAMMPS/SAMSON relaxation.",
                 tc.surface_elevated,
                 tc.border,
             ),
             metric_tile(
                 "p95 Drift",
                 unit.format_angstrom(rep.p95_disp_a),
+                "95th-percentile atomic displacement: shows bulk structural distortion without being skewed by a few corner atoms.",
                 tc.surface_elevated,
                 tc.border,
             ),
             metric_tile(
                 format!("Max Drift (#{})", worst_idx + 1),
                 unit.format_angstrom(rep.max_disp_a),
+                "Largest single-atom displacement in the assembly. Click 'Inspect Worst Atom' below to focus the 3D camera on it.",
                 tc.surface_elevated,
                 tc.border,
             ),
@@ -134,18 +137,21 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
                     "+{} formed / -{} broken",
                     rep.bonds_formed, rep.bonds_broken
                 ),
+                "Covalent bonds created (+) or broken (-) during relaxation. Non-zero values warn of unintended cold-welding or bond fracture.",
                 tc.surface_elevated,
                 tc.border,
             ),
             metric_tile(
                 "Atomic DRC Errors",
                 format!("{} → {}", rep.cad_drc_errors, rep.relaxed_drc_errors),
+                "Hard design-rule violations (steric clashes, dangling bonds, over-coordination) before vs. after relaxation.",
                 tc.surface_elevated,
                 tc.border,
             ),
             metric_tile(
                 "Min Inter-Part Gap",
                 format!("{clr_before} → {clr_after}"),
+                "Closest surface-to-surface gap between separate moving parts before vs. after relaxation (ideal sliding band: 3.2–3.8 Å).",
                 tc.surface_elevated,
                 tc.border,
             ),
@@ -241,20 +247,26 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             .build()
     });
 
-    let inspect_btn = button(format!("Inspect Worst Atom (#{})", worst_idx + 1))
-        .variant(ButtonVariant::Ghost)
-        .icon(icons::CROSSHAIR)
-        .on_click(clone!([state, ui], move || {
-            {
-                let mut st = state.borrow_mut();
-                st.select_atom_for_caliper(Some(worst_idx), false);
-                st.focus_atom(worst_idx);
-            }
-            ui.roundtrip_open.set(false);
-            ui.bump_scene();
-        }))
-        .build()
-        .key("roundtrip-inspect-worst-btn");
+    let inspect_btn = Tooltip::new(
+        "Close this dialog, select the highest-drift atom, and focus the 3D camera directly on it.",
+    )
+    .trigger(
+        button(format!("Inspect Worst Atom (#{})", worst_idx + 1))
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::CROSSHAIR)
+            .on_click(clone!([state, ui], move || {
+                {
+                    let mut st = state.borrow_mut();
+                    st.select_atom_for_caliper(Some(worst_idx), false);
+                    st.focus_atom(worst_idx);
+                }
+                ui.roundtrip_open.set(false);
+                ui.bump_scene();
+            }))
+            .build()
+            .key("roundtrip-inspect-worst-btn"),
+    )
+    .build();
 
     dialog_shell("Relaxed-Structure Verification", body)
         .subtitle(
@@ -287,21 +299,26 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
 fn metric_tile(
     title: impl Into<String>,
     val: impl Into<String>,
+    tip: &'static str,
     bg: lumina::Color,
     border: lumina::Color,
 ) -> View {
-    vstack([
-        label(title.into()).caption().secondary().build(),
-        label(val.into()).body().monospace().tabular_nums().build(),
-    ])
-    .gap(Space::Px(2.0))
-    .build()
-    .with_style(move |s| {
-        s.flex(1.0)
-            .min_width(0.0)
-            .background(bg)
-            .border(1.0, border)
-            .corner_radius(Radius::Sm)
-            .padding_edges(Space::Sm, Space::Sm, Space::Sm, Space::Sm)
-    })
+    Tooltip::new(tip)
+        .trigger(
+            vstack([
+                label(title.into()).caption().secondary().build(),
+                label(val.into()).body().monospace().tabular_nums().build(),
+            ])
+            .gap(Space::Px(2.0))
+            .build()
+            .fill_width()
+            .with_style(move |s| {
+                s.background(bg)
+                    .border(1.0, border)
+                    .corner_radius(Radius::Sm)
+                    .padding_edges(Space::Sm, Space::Sm, Space::Sm, Space::Sm)
+            }),
+        )
+        .build()
+        .with_style(|s| s.flex(1.0).min_width(0.0))
 }

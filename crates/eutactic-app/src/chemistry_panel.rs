@@ -82,10 +82,16 @@ pub fn build_chemistry_weld_and_links_section(
 
     // 1. Surface Region Passivation & Heteroatomic Doping
     rows.push(
-        label(format!("SURFACE CHEMISTRY & DOPING · {}", snap.name))
-            .caption()
-            .secondary()
-            .build(),
+        Tooltip::new(
+            "Coat specific surface zones with passivating atoms (to prevent cold-welding) or swap carbons for valence-matched dopants.",
+        )
+        .trigger(
+            label(format!("SURFACE CHEMISTRY & DOPING · {}", snap.name))
+                .caption()
+                .secondary()
+                .build(),
+        )
+        .build(),
     );
 
     let zone_idx = ui.chem_zone_select.selected_signal().get().unwrap_or(0);
@@ -96,75 +102,36 @@ pub fn build_chemistry_weld_and_links_section(
     };
     rows.push(
         hstack([
-            select_with_state(SURFACE_ZONE_OPTIONS, &ui.chem_zone_select)
-                .on_change(clone!([ui], move |idx, _| {
-                    let default_val = match idx {
-                        1 => 14.5_f32,
-                        2 => 4.0,
-                        3 => -4.0,
-                        _ => 12.5,
-                    };
-                    ui.chem_zone_value.sync(default_val);
-                }))
+            Tooltip::new(
+                "Spatial zone to modify: inner bearing bore (≤ R), outer rim (≥ R), or top/bottom end caps (z threshold in Å).",
+            )
+            .trigger(
+                select_with_state(SURFACE_ZONE_OPTIONS, &ui.chem_zone_select)
+                    .on_change(clone!([ui], move |idx, _| {
+                        let default_val = match idx {
+                            1 => 14.5_f32,
+                            2 => 4.0,
+                            3 => -4.0,
+                            _ => 12.5,
+                        };
+                        ui.chem_zone_value.sync(default_val);
+                    }))
+                    .build()
+                    .key("chem-zone-select")
+                    .fill_width(),
+            )
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            Tooltip::new("Zone radial or axial boundary in Ångströms (10 Å = 1 nm)")
+                .trigger(
+                    number_input(&ui.chem_zone_value)
+                        .key("chem-zone-value")
+                        .range(z_min, z_max)
+                        .step(0.5)
+                        .build()
+                        .with_style(|s| s.width(74.0).flex_shrink(0.0)),
+                )
                 .build()
-                .key("chem-zone-select")
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            number_input(&ui.chem_zone_value)
-                .key("chem-zone-value")
-                .range(z_min, z_max)
-                .step(0.5)
-                .build()
-                .with_style(|s| s.width(74.0).flex_shrink(0.0)),
-        ])
-        .gap(Space::Xs)
-        .align(AlignItems::Center)
-        .build()
-        .fill_width(),
-    );
-
-    rows.push(
-        hstack([
-            select_with_state(REGION_PASSIVANT_OPTIONS, &ui.chem_passivant_select)
-                .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            button("Passivate")
-                .variant(ButtonVariant::Secondary)
-                .disabled(is_busy)
-                .on_click(clone!([state, ui], move || {
-                    let z_idx = ui
-                        .chem_zone_select
-                        .selected_signal()
-                        .get_untracked()
-                        .unwrap_or(0);
-                    let z_val = f64::from(ui.chem_zone_value.get_untracked());
-                    let zone = VisualSurfaceZone::from_index(z_idx, z_val);
-                    let p_idx = ui
-                        .chem_passivant_select
-                        .selected_signal()
-                        .get_untracked()
-                        .unwrap_or(0);
-                    let pass = match p_idx {
-                        1 => RecipePassivantKind::Chlorine,
-                        2 => RecipePassivantKind::Hydrogen,
-                        3 => RecipePassivantKind::Bare,
-                        _ => RecipePassivantKind::Fluorine,
-                    };
-                    let res = state
-                        .borrow_mut()
-                        .visual_add_passivation_region(part_idx, zone, pass);
-                    match res {
-                        Ok((desc, toml)) => {
-                            ui.sync_recipe_editor_text(&toml);
-                            let _ = ui.toasts.success(desc);
-                        }
-                        Err(err) => {
-                            let _ = ui.toasts.error(err);
-                        }
-                    }
-                    ui.bump_scene();
-                }))
-                .build()
-                .key("chem-add-passivation-btn")
                 .no_shrink(),
         ])
         .gap(Space::Xs)
@@ -175,43 +142,120 @@ pub fn build_chemistry_weld_and_links_section(
 
     rows.push(
         hstack([
-            select_with_state(DOPING_PRESET_OPTIONS, &ui.chem_doping_select)
-                .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            button("Dope")
-                .variant(ButtonVariant::Secondary)
-                .disabled(is_busy)
-                .on_click(clone!([state, ui], move || {
-                    let z_idx = ui
-                        .chem_zone_select
-                        .selected_signal()
-                        .get_untracked()
-                        .unwrap_or(0);
-                    let z_val = f64::from(ui.chem_zone_value.get_untracked());
-                    let zone = VisualSurfaceZone::from_index(z_idx, z_val);
-                    let d_idx = ui
-                        .chem_doping_select
-                        .selected_signal()
-                        .get_untracked()
-                        .unwrap_or(0);
-                    let preset = VisualDopingPreset::from_index(d_idx);
-                    let res = state
-                        .borrow_mut()
-                        .visual_add_substitution(part_idx, zone, preset);
-                    match res {
-                        Ok((desc, toml)) => {
-                            ui.sync_recipe_editor_text(&toml);
-                            let _ = ui.toasts.success(desc);
+            Tooltip::new(
+                "Surface passivant caps dangling carbon bonds so parts glide instead of cold-welding: H (compact), F (Teflon-like low friction), Cl (bulky stop), Bare (reactive site).",
+            )
+            .trigger(
+                select_with_state(REGION_PASSIVANT_OPTIONS, &ui.chem_passivant_select)
+                    .build()
+                    .fill_width(),
+            )
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            Tooltip::new(
+                "Apply this surface passivation coating to all cut ('dangling') bonds inside the selected zone.",
+            )
+            .trigger(
+                button("Passivate")
+                    .variant(ButtonVariant::Secondary)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        let z_idx = ui
+                            .chem_zone_select
+                            .selected_signal()
+                            .get_untracked()
+                            .unwrap_or(0);
+                        let z_val = f64::from(ui.chem_zone_value.get_untracked());
+                        let zone = VisualSurfaceZone::from_index(z_idx, z_val);
+                        let p_idx = ui
+                            .chem_passivant_select
+                            .selected_signal()
+                            .get_untracked()
+                            .unwrap_or(0);
+                        let pass = match p_idx {
+                            1 => RecipePassivantKind::Chlorine,
+                            2 => RecipePassivantKind::Hydrogen,
+                            3 => RecipePassivantKind::Bare,
+                            _ => RecipePassivantKind::Fluorine,
+                        };
+                        let res = state
+                            .borrow_mut()
+                            .visual_add_passivation_region(part_idx, zone, pass);
+                        match res {
+                            Ok((desc, toml)) => {
+                                ui.sync_recipe_editor_text(&toml);
+                                let _ = ui.toasts.success(desc);
+                            }
+                            Err(err) => {
+                                let _ = ui.toasts.error(err);
+                            }
                         }
-                        Err(err) => {
-                            let _ = ui.toasts.error(err);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("chem-add-passivation-btn"),
+            )
+            .build()
+            .no_shrink(),
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build()
+        .fill_width(),
+    );
+
+    rows.push(
+        hstack([
+            Tooltip::new(
+                "Valence-safe heteroatomic dopant: swaps lattice carbons for Si/Ge (4-bond strain/core), O/S (2-bond bridges), or N (3-bond splines) without creating dangling-bond errors.",
+            )
+            .trigger(
+                select_with_state(DOPING_PRESET_OPTIONS, &ui.chem_doping_select)
+                    .build()
+                    .fill_width(),
+            )
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            Tooltip::new(
+                "Substitute matching lattice carbons inside the selected zone with this heteroatomic dopant.",
+            )
+            .trigger(
+                button("Dope")
+                    .variant(ButtonVariant::Secondary)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        let z_idx = ui
+                            .chem_zone_select
+                            .selected_signal()
+                            .get_untracked()
+                            .unwrap_or(0);
+                        let z_val = f64::from(ui.chem_zone_value.get_untracked());
+                        let zone = VisualSurfaceZone::from_index(z_idx, z_val);
+                        let d_idx = ui
+                            .chem_doping_select
+                            .selected_signal()
+                            .get_untracked()
+                            .unwrap_or(0);
+                        let preset = VisualDopingPreset::from_index(d_idx);
+                        let res = state
+                            .borrow_mut()
+                            .visual_add_substitution(part_idx, zone, preset);
+                        match res {
+                            Ok((desc, toml)) => {
+                                ui.sync_recipe_editor_text(&toml);
+                                let _ = ui.toasts.success(desc);
+                            }
+                            Err(err) => {
+                                let _ = ui.toasts.error(err);
+                            }
                         }
-                    }
-                    ui.bump_scene();
-                }))
-                .build()
-                .key("chem-add-doping-btn")
-                .no_shrink(),
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("chem-add-doping-btn"),
+            )
+            .build()
+            .no_shrink(),
         ])
         .gap(Space::Xs)
         .align(AlignItems::Center)
@@ -354,38 +398,45 @@ pub fn build_chemistry_weld_and_links_section(
                     )
                     .build()
                     .no_shrink(),
-                button("Weld")
-                    .variant(ButtonVariant::Secondary)
-                    .icon(icons::LINK)
-                    .disabled(is_busy)
-                    .on_click(clone!([state, ui, weld_indices], move || {
-                        let w_sel = ui
-                            .chem_weld_part_select
-                            .selected_signal()
-                            .get_untracked()
-                            .unwrap_or(0);
-                        let Some(&src_idx) = weld_indices.get(w_sel) else {
-                            return;
-                        };
-                        let fillet = f64::from(ui.chem_weld_fillet.get_untracked());
-                        let res = state
-                            .borrow_mut()
-                            .visual_weld_crystal_parts(part_idx, src_idx, fillet);
-                        match res {
-                            Ok((desc, toml)) => {
-                                ui.sync_recipe_editor_text(&toml);
-                                ui.sync_selected_part_inputs(&state.borrow());
-                                let _ = ui.toasts.success(desc);
+                Tooltip::new(
+                    "Covalently fuse two overlapping crystals into one continuous lattice with a smooth filleted joint (undoable via CSG Feature Stack).",
+                )
+                .trigger(
+                    button("Weld")
+                        .variant(ButtonVariant::Secondary)
+                        .icon(icons::LINK)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui, weld_indices], move || {
+                            let w_sel = ui
+                                .chem_weld_part_select
+                                .selected_signal()
+                                .get_untracked()
+                                .unwrap_or(0);
+                            let Some(&src_idx) = weld_indices.get(w_sel) else {
+                                return;
+                            };
+                            let fillet = f64::from(ui.chem_weld_fillet.get_untracked());
+                            let res = state
+                                .borrow_mut()
+                                .visual_weld_crystal_parts(part_idx, src_idx, fillet);
+                            match res {
+                                Ok((desc, toml)) => {
+                                    ui.sync_recipe_editor_text(&toml);
+                                    ui.sync_selected_part_inputs(&state.borrow());
+                                    let _ = ui.toasts.success(desc);
+                                }
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
                             }
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        }
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("chem-weld-parts-btn")
-                    .with_style(|s| s.flex_grow(1.0)),
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("chem-weld-parts-btn")
+                        .fill_width(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0)),
             ])
             .gap(Space::Xs)
             .align(AlignItems::Center)
@@ -442,42 +493,49 @@ pub fn build_chemistry_weld_and_links_section(
                 )
                 .build()
                 .no_shrink(),
-                button("Link Gap")
-                    .variant(ButtonVariant::Secondary)
-                    .disabled(is_busy)
-                    .on_click(clone!([state, ui, link_indices], move || {
-                        let l_sel = ui
-                            .chem_link_part_select
-                            .selected_signal()
-                            .get_untracked()
-                            .unwrap_or(0);
-                        let Some(&partner_idx) = link_indices.get(l_sel) else {
-                            return;
-                        };
-                        let gap = f64::from(ui.chem_link_gap.get_untracked());
-                        let res = state.borrow_mut().visual_link_concentric_clearance(
-                            part_idx,
-                            partner_idx,
-                            gap,
-                        );
-                        match res {
-                            Ok((desc, toml)) => {
-                                ui.sync_recipe_editor_text(&toml);
-                                if let Some(ref rec) = state.borrow().active_recipe {
-                                    ui.sync_recipe_param_inputs(rec);
+                Tooltip::new(
+                    "Link housing bore and concentric rotor via shared [params] so resizing automatically maintains a DRC-clean van der Waals gap (accounting for H/F/Cl passivant protrusion).",
+                )
+                .trigger(
+                    button("Link Gap")
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui, link_indices], move || {
+                            let l_sel = ui
+                                .chem_link_part_select
+                                .selected_signal()
+                                .get_untracked()
+                                .unwrap_or(0);
+                            let Some(&partner_idx) = link_indices.get(l_sel) else {
+                                return;
+                            };
+                            let gap = f64::from(ui.chem_link_gap.get_untracked());
+                            let res = state.borrow_mut().visual_link_concentric_clearance(
+                                part_idx,
+                                partner_idx,
+                                gap,
+                            );
+                            match res {
+                                Ok((desc, toml)) => {
+                                    ui.sync_recipe_editor_text(&toml);
+                                    if let Some(ref rec) = state.borrow().active_recipe {
+                                        ui.sync_recipe_param_inputs(rec);
+                                    }
+                                    ui.sync_selected_part_inputs(&state.borrow());
+                                    let _ = ui.toasts.success(desc);
                                 }
-                                ui.sync_selected_part_inputs(&state.borrow());
-                                let _ = ui.toasts.success(desc);
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
                             }
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        }
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("chem-link-gap-btn")
-                    .with_style(|s| s.flex_grow(1.0)),
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("chem-link-gap-btn")
+                        .fill_width(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0)),
             ])
             .gap(Space::Xs)
             .align(AlignItems::Center)

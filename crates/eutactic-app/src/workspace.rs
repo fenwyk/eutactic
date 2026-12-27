@@ -781,7 +781,9 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
-        let relax_btn = Tooltip::new("Relax geometry with FIRE minimizer (F)")
+        let relax_btn = Tooltip::new(
+            "Relax geometry (F): run GPU FIRE energy minimization to relieve bond strain and settle atoms into equilibrium",
+        )
             .trigger(
                 button(if is_busy {
                     busy_label.unwrap_or("Working…")
@@ -802,7 +804,9 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
-        let md_btn = Tooltip::new("Run 300 K BAOAB Langevin thermal dynamics (M)")
+        let md_btn = Tooltip::new(
+            "Thermal MD (M): run 300 K room-temperature Langevin molecular dynamics to test thermal stability and vibration",
+        )
             .trigger(
                 button("MD")
                     .variant(ButtonVariant::Ghost)
@@ -833,7 +837,9 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         } else {
             icons::CHECK_CIRCLE
         };
-        let drc_btn = Tooltip::new("Toggle Atomic DRC diagnostics panel (D)")
+        let drc_btn = Tooltip::new(
+            "Atomic Design Rule Check (D): inspect steric clashes, dangling bonds, over-coordination, and bond-strain diagnostics",
+        )
             .trigger(
                 button(&drc_label)
                     .variant(ButtonVariant::Ghost)

@@ -223,36 +223,42 @@ pub fn build_visual_cad_and_mate_sections(
         select_with_state(PART_TEMPLATE_OPTIONS, &ui.cad_part_template_select)
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-        button("Add")
-            .variant(ButtonVariant::Primary)
-            .disabled(is_busy)
-            .on_click(clone!([state, ui], move || {
-                let idx = ui
-                    .cad_part_template_select
-                    .selected_signal()
-                    .get_untracked()
-                    .unwrap_or(0);
-                let tmpl = VisualPartTemplate::from_index(idx);
-                let res = state.borrow_mut().visual_add_part(tmpl);
-                match res {
-                    Ok((desc, toml)) => {
-                        ui.preset_select.selected_signal().set(None);
-                        ui.sync_recipe_editor_text(&toml);
-                        if let Some(ref rec) = state.borrow().active_recipe {
-                            ui.sync_recipe_param_inputs(rec);
+        Tooltip::new(
+            "Insert the selected diamondoid or carbon-nanotube primitive into this recipe with automatic non-clashing clearance.",
+        )
+        .trigger(
+            button("Add")
+                .variant(ButtonVariant::Primary)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    let idx = ui
+                        .cad_part_template_select
+                        .selected_signal()
+                        .get_untracked()
+                        .unwrap_or(0);
+                    let tmpl = VisualPartTemplate::from_index(idx);
+                    let res = state.borrow_mut().visual_add_part(tmpl);
+                    match res {
+                        Ok((desc, toml)) => {
+                            ui.preset_select.selected_signal().set(None);
+                            ui.sync_recipe_editor_text(&toml);
+                            if let Some(ref rec) = state.borrow().active_recipe {
+                                ui.sync_recipe_param_inputs(rec);
+                            }
+                            ui.sync_selected_part_inputs(&state.borrow());
+                            let _ = ui.toasts.success(desc);
                         }
-                        ui.sync_selected_part_inputs(&state.borrow());
-                        let _ = ui.toasts.success(desc);
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
                     }
-                    Err(err) => {
-                        let _ = ui.toasts.error(err);
-                    }
-                }
-                ui.bump_scene();
-            }))
-            .build()
-            .key("cad-add-part-btn")
-            .no_shrink(),
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("cad-add-part-btn"),
+        )
+        .build()
+        .no_shrink(),
         Tooltip::new("Import an external structure file as a new part in this recipe")
             .trigger(
                 button("Import…")
@@ -325,51 +331,57 @@ pub fn build_visual_cad_and_mate_sections(
                 .step(b_step)
                 .build()
                 .with_style(|s| s.width(72.0).flex_shrink(0.0)),
-            button("Apply")
-                .variant(ButtonVariant::Secondary)
-                .disabled(is_busy)
-                .on_click(clone!([state, ui], move || {
-                    let idx = ui
-                        .cad_boolean_select
-                        .selected_signal()
-                        .get_untracked()
-                        .unwrap_or(0);
-                    let val = f64::from(ui.cad_bool_param.get_untracked());
-                    let op = match idx {
-                        1 => VisualBooleanOp::MillerPlaneCut {
-                            miller: [1, 1, 1],
-                            offset_d: val,
-                        },
-                        2 => VisualBooleanOp::PolarHoleArray {
-                            count: val.round().clamp(2.0, 16.0) as u32,
-                            orbit_r: 13.5,
-                            hole_r: 2.2,
-                        },
-                        3 => VisualBooleanOp::UnionFlange {
-                            outer_r: val.clamp(8.0, 50.0),
-                            half_h: 4.5,
-                        },
-                        _ => VisualBooleanOp::ConcentricBore {
-                            radius_a: val.clamp(2.5, 40.0),
-                        },
-                    };
-                    let res = state.borrow_mut().visual_apply_boolean(part_idx, op);
-                    match res {
-                        Ok((desc, toml)) => {
-                            ui.preset_select.selected_signal().set(None);
-                            ui.sync_recipe_editor_text(&toml);
-                            ui.sync_selected_part_inputs(&state.borrow());
-                            let _ = ui.toasts.success(desc);
+            Tooltip::new(
+                "Apply a solid boolean operation (bore hole, crystal facet cut, bolt-hole ring, or collar flange) to this crystal part.",
+            )
+            .trigger(
+                button("Apply")
+                    .variant(ButtonVariant::Secondary)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        let idx = ui
+                            .cad_boolean_select
+                            .selected_signal()
+                            .get_untracked()
+                            .unwrap_or(0);
+                        let val = f64::from(ui.cad_bool_param.get_untracked());
+                        let op = match idx {
+                            1 => VisualBooleanOp::MillerPlaneCut {
+                                miller: [1, 1, 1],
+                                offset_d: val,
+                            },
+                            2 => VisualBooleanOp::PolarHoleArray {
+                                count: val.round().clamp(2.0, 16.0) as u32,
+                                orbit_r: 13.5,
+                                hole_r: 2.2,
+                            },
+                            3 => VisualBooleanOp::UnionFlange {
+                                outer_r: val.clamp(8.0, 50.0),
+                                half_h: 4.5,
+                            },
+                            _ => VisualBooleanOp::ConcentricBore {
+                                radius_a: val.clamp(2.5, 40.0),
+                            },
+                        };
+                        let res = state.borrow_mut().visual_apply_boolean(part_idx, op);
+                        match res {
+                            Ok((desc, toml)) => {
+                                ui.preset_select.selected_signal().set(None);
+                                ui.sync_recipe_editor_text(&toml);
+                                ui.sync_selected_part_inputs(&state.borrow());
+                                let _ = ui.toasts.success(desc);
+                            }
+                            Err(err) => {
+                                let _ = ui.toasts.error(err);
+                            }
                         }
-                        Err(err) => {
-                            let _ = ui.toasts.error(err);
-                        }
-                    }
-                    ui.bump_scene();
-                }))
-                .build()
-                .key("cad-boolean-apply-btn")
-                .no_shrink(),
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("cad-boolean-apply-btn"),
+            )
+            .build()
+            .no_shrink(),
         ])
         .gap(Space::Xs)
         .align(AlignItems::Center)
@@ -386,37 +398,84 @@ pub fn build_visual_cad_and_mate_sections(
         select_with_state(PART_PASSIVANT_OPTIONS, &ui.cad_part_passivant_select)
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-        button("Apply")
+        Tooltip::new(
+            "Update bulk crystal material and default surface passivation (caps cut surface bonds with H, F, or Cl so separate parts slide smoothly instead of cold-welding).",
+        )
+        .trigger(
+            button("Apply")
+                .variant(ButtonVariant::Ghost)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    let m_idx = ui
+                        .cad_motif_select
+                        .selected_signal()
+                        .get_untracked()
+                        .unwrap_or(0);
+                    let p_idx = ui
+                        .cad_part_passivant_select
+                        .selected_signal()
+                        .get_untracked()
+                        .unwrap_or(0);
+                    let motif = match m_idx {
+                        1 => RecipeMotif::Silicon { a: None },
+                        2 => RecipeMotif::Sic3c { a: None },
+                        3 => RecipeMotif::Lonsdaleite,
+                        _ => RecipeMotif::CubicDiamond { a: None },
+                    };
+                    let pass = match p_idx {
+                        1 => RecipePassivantKind::Fluorine,
+                        2 => RecipePassivantKind::Chlorine,
+                        3 => RecipePassivantKind::Bare,
+                        _ => RecipePassivantKind::Hydrogen,
+                    };
+                    let res = state.borrow_mut().visual_update_part_material(
+                        part_idx,
+                        Some(motif),
+                        Some(pass),
+                        None,
+                    );
+                    match res {
+                        Ok((desc, toml)) => {
+                            ui.preset_select.selected_signal().set(None);
+                            ui.sync_recipe_editor_text(&toml);
+                            let _ = ui.toasts.success(desc);
+                        }
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    }
+                    ui.bump_scene();
+                }))
+                .build(),
+        )
+        .build()
+        .no_shrink(),
+    ])
+    .gap(Space::Xs)
+    .align(AlignItems::Center)
+    .build()
+    .fill_width();
+    sections.push(mat_row);
+
+    let part_ops_row = hstack([
+        Tooltip::new(
+            "Pin all atoms in this part fixed in space as a stationary frame/stator during relaxation, 300 K MD, and LAMMPS/SAMSON exports.",
+        )
+        .trigger(
+            button(if selected_part_frozen {
+                "Unfreeze Part"
+            } else {
+                "Freeze Anchor"
+            })
             .variant(ButtonVariant::Ghost)
+            .icon(icons::PIN)
             .disabled(is_busy)
             .on_click(clone!([state, ui], move || {
-                let m_idx = ui
-                    .cad_motif_select
-                    .selected_signal()
-                    .get_untracked()
-                    .unwrap_or(0);
-                let p_idx = ui
-                    .cad_part_passivant_select
-                    .selected_signal()
-                    .get_untracked()
-                    .unwrap_or(0);
-                let motif = match m_idx {
-                    1 => RecipeMotif::Silicon { a: None },
-                    2 => RecipeMotif::Sic3c { a: None },
-                    3 => RecipeMotif::Lonsdaleite,
-                    _ => RecipeMotif::CubicDiamond { a: None },
-                };
-                let pass = match p_idx {
-                    1 => RecipePassivantKind::Fluorine,
-                    2 => RecipePassivantKind::Chlorine,
-                    3 => RecipePassivantKind::Bare,
-                    _ => RecipePassivantKind::Hydrogen,
-                };
                 let res = state.borrow_mut().visual_update_part_material(
                     part_idx,
-                    Some(motif),
-                    Some(pass),
                     None,
+                    None,
+                    Some(!selected_part_frozen),
                 );
                 match res {
                     Ok((desc, toml)) => {
@@ -431,42 +490,8 @@ pub fn build_visual_cad_and_mate_sections(
                 ui.bump_scene();
             }))
             .build()
-            .no_shrink(),
-    ])
-    .gap(Space::Xs)
-    .align(AlignItems::Center)
-    .build()
-    .fill_width();
-    sections.push(mat_row);
-
-    let part_ops_row = hstack([
-        button(if selected_part_frozen {
-            "Unfreeze Part"
-        } else {
-            "Freeze Anchor"
-        })
-        .variant(ButtonVariant::Ghost)
-        .icon(icons::PIN)
-        .disabled(is_busy)
-        .on_click(clone!([state, ui], move || {
-            let res = state.borrow_mut().visual_update_part_material(
-                part_idx,
-                None,
-                None,
-                Some(!selected_part_frozen),
-            );
-            match res {
-                Ok((desc, toml)) => {
-                    ui.preset_select.selected_signal().set(None);
-                    ui.sync_recipe_editor_text(&toml);
-                    let _ = ui.toasts.success(desc);
-                }
-                Err(err) => {
-                    let _ = ui.toasts.error(err);
-                }
-            }
-            ui.bump_scene();
-        }))
+            .fill_width(),
+        )
         .build()
         .with_style(|s| s.flex_grow(1.0)),
         button("Delete Part")
@@ -499,7 +524,13 @@ pub fn build_visual_cad_and_mate_sections(
 
     // Click-to-Mate, Custom Axis/Ratio/Clearance & Active Mates Management
     sections.push(divider().build());
-    sections.push(label("CLICK-TO-MATE").caption().secondary().build());
+    sections.push(
+        Tooltip::new(
+            "Define mechanical joints (bearing rotation, linear slide, helical screw, or coupled gear mesh) to scrub motion, check swept clearances, and emit LAMMPS drives.",
+        )
+        .trigger(label("CLICK-TO-MATE").caption().secondary().build())
+        .build(),
+    );
 
     let mut ref_labels: Vec<String> = vec!["Ground (Fixed Frame)".to_string()];
     let mut ref_ids: Vec<Option<u16>> = vec![None];
@@ -665,45 +696,51 @@ pub fn build_visual_cad_and_mate_sections(
                 )
                 .build()
                 .with_style(|s| s.flex_grow(1.0)),
-            button("Add Mate")
-                .variant(ButtonVariant::Primary)
-                .icon(icons::AXIS)
-                .disabled(is_busy)
-                .on_click(clone!([state, ui, ref_ids, read_mate_options], move || {
-                    let ref_idx = ui
-                        .mate_ref_part_select
-                        .selected_signal()
-                        .get_untracked()
-                        .unwrap_or(0);
-                    let ref_pid = ref_ids.get(ref_idx).copied().flatten();
-                    let kind_idx = ui
-                        .mate_kind_select
-                        .selected_signal()
-                        .get_untracked()
-                        .unwrap_or(0);
-                    let kind = VisualMateKind::from_index(kind_idx);
-                    let opts = read_mate_options();
-                    let res = state.borrow_mut().visual_add_mate_with_options(
-                        selected_part_id,
-                        ref_pid,
-                        kind,
-                        opts,
-                    );
-                    match res {
-                        Ok((desc, toml)) => {
-                            ui.preset_select.selected_signal().set(None);
-                            ui.sync_recipe_editor_text(&toml);
-                            let _ = ui.toasts.success(desc);
+            Tooltip::new(
+                "Attach this kinematic joint to the recipe, unlocking the motion scrubber, 3D axis gizmo, Simulate mode, and LAMMPS drive export.",
+            )
+            .trigger(
+                button("Add Mate")
+                    .variant(ButtonVariant::Primary)
+                    .icon(icons::AXIS)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui, ref_ids, read_mate_options], move || {
+                        let ref_idx = ui
+                            .mate_ref_part_select
+                            .selected_signal()
+                            .get_untracked()
+                            .unwrap_or(0);
+                        let ref_pid = ref_ids.get(ref_idx).copied().flatten();
+                        let kind_idx = ui
+                            .mate_kind_select
+                            .selected_signal()
+                            .get_untracked()
+                            .unwrap_or(0);
+                        let kind = VisualMateKind::from_index(kind_idx);
+                        let opts = read_mate_options();
+                        let res = state.borrow_mut().visual_add_mate_with_options(
+                            selected_part_id,
+                            ref_pid,
+                            kind,
+                            opts,
+                        );
+                        match res {
+                            Ok((desc, toml)) => {
+                                ui.preset_select.selected_signal().set(None);
+                                ui.sync_recipe_editor_text(&toml);
+                                let _ = ui.toasts.success(desc);
+                            }
+                            Err(err) => {
+                                let _ = ui.toasts.error(err);
+                            }
                         }
-                        Err(err) => {
-                            let _ = ui.toasts.error(err);
-                        }
-                    }
-                    ui.bump_scene();
-                }))
-                .build()
-                .key("cad-add-mate-btn")
-                .no_shrink(),
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("cad-add-mate-btn"),
+            )
+            .build()
+            .no_shrink(),
         ])
         .gap(Space::Xs)
         .align(AlignItems::Center)

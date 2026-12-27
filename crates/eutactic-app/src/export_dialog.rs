@@ -6,7 +6,7 @@ use std::rc::Rc;
 use eutactic_phys::{LammpsPotential, export_extxyz};
 use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{hstack, label, vstack};
-use lumina_ui::overlay::Modal;
+use lumina_ui::overlay::{Modal, Tooltip};
 use lumina_ui::widgets::{
     ButtonVariant, ControlSize, button, dialog_shell, number_input, scroll_view, select_with_state,
     toggle, with_control_size,
@@ -83,10 +83,16 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         rows.push(
             vstack([
-                label("LAMMPS interatomic potential")
-                    .caption()
-                    .secondary()
-                    .build(),
+                Tooltip::new(
+                    "Force field for LAMMPS: AIREBO/AIREBO-M (C/H hydrocarbons), Tersoff (C/Si/Ge), Bonded Molecular (12-element fixed bonds), ReaxFF (reactive chemistry), MLIP / MACE-MP (DFT-class neural potential).",
+                )
+                .trigger(
+                    label("LAMMPS interatomic potential")
+                        .caption()
+                        .secondary()
+                        .build(),
+                )
+                .build(),
                 select_with_state(POTENTIAL_OPTIONS, &ui.export_pot_select)
                     .build()
                     .fill_width(),
@@ -98,11 +104,17 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         rows.push(
             hstack([
-                label("Equilibration temperature (K)")
-                    .caption()
-                    .secondary()
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                Tooltip::new(
+                    "Target thermal bath temperature in Kelvin (300 K = room temperature) for NVT thermostat equilibration.",
+                )
+                .trigger(
+                    label("Equilibration temperature (K)")
+                        .caption()
+                        .secondary()
+                        .build(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 number_input(&ui.export_temp_input)
                     .key("export-temp")
                     .range(1.0, 3_000.0)
@@ -118,11 +130,17 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         rows.push(
             hstack([
-                label("NVT & NVE verification steps")
-                    .caption()
-                    .secondary()
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                Tooltip::new(
+                    "Simulation timesteps for constant-temperature (NVT) warm-up followed by constant-energy (NVE) stability check.",
+                )
+                .trigger(
+                    label("NVT & NVE verification steps")
+                        .caption()
+                        .secondary()
+                        .build(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 number_input(&ui.export_steps_input)
                     .key("export-steps")
                     .range(0.0, 500_000.0)
@@ -138,11 +156,17 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         rows.push(
             hstack([
-                label("Emit per-part groups, COM/force computes & mate drives")
-                    .caption()
-                    .secondary()
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                Tooltip::new(
+                    "Emit named LAMMPS groups per part, center-of-mass/force telemetry, and fix move rotation/linear drive blocks for every authored mate.",
+                )
+                .trigger(
+                    label("Emit per-part groups, COM/force computes & mate drives")
+                        .caption()
+                        .secondary()
+                        .build(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 toggle(&ui.export_part_groups_toggle, "")
                     .build()
                     .key("export-part-groups-toggle"),
@@ -155,11 +179,17 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         rows.push(
             hstack([
-                label("Driven mate actuation steps (0 = commented template)")
-                    .caption()
-                    .secondary()
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                Tooltip::new(
+                    "Run active driven motion (fix move rotate/linear) for this many steps in LAMMPS; 0 writes a ready-to-uncomment drive template.",
+                )
+                .trigger(
+                    label("Driven mate actuation steps (0 = commented template)")
+                        .caption()
+                        .secondary()
+                        .build(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 number_input(&ui.export_actuation_input)
                     .key("export-actuation-steps")
                     .range(0.0, 500_000.0)
@@ -173,35 +203,42 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .fill_width(),
         );
 
-        let samson_btn = button("SAMSON Bundle (.mol2 + .pdb + .py)…")
-            .variant(ButtonVariant::Secondary)
-            .on_click(clone!([state, ui], move || {
-                let res = {
-                    let st = state.borrow();
-                    let slug = st.active_export_slug();
-                    platform_io::save_samson_bundle_streaming(&st.assembly, &slug)
-                };
-                match res {
-                    Ok(Some((dest, rep))) => {
-                        state.borrow_mut().export_snapshot = None;
-                        ui.export_open.set(false);
-                        let _ = ui.toasts.success(format!(
-                            "Exported SAMSON bundle ({} atoms · {} bonds · {} parts · {} frozen) to {dest}",
-                            format_count(rep.atoms),
-                            format_count(rep.bonds),
-                            rep.parts,
-                            format_count(rep.frozen_atoms),
-                        ));
+        let samson_btn = Tooltip::new(
+            "Export TRIPOS .mol2 (SYBYL atom types, explicit bond orders, named part substructures), .pdb, and a SAMSON Python script that locks frozen anchor atoms.",
+        )
+        .trigger(
+            button("SAMSON Bundle (.mol2 + .pdb + .py)…")
+                .variant(ButtonVariant::Secondary)
+                .on_click(clone!([state, ui], move || {
+                    let res = {
+                        let st = state.borrow();
+                        let slug = st.active_export_slug();
+                        platform_io::save_samson_bundle_streaming(&st.assembly, &slug)
+                    };
+                    match res {
+                        Ok(Some((dest, rep))) => {
+                            state.borrow_mut().export_snapshot = None;
+                            ui.export_open.set(false);
+                            let _ = ui.toasts.success(format!(
+                                "Exported SAMSON bundle ({} atoms · {} bonds · {} parts · {} frozen) to {dest}",
+                                format_count(rep.atoms),
+                                format_count(rep.bonds),
+                                rep.parts,
+                                format_count(rep.frozen_atoms),
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        let _ = ui.toasts.error(err);
-                    }
-                }
-            }))
-            .build()
-            .fill_width()
-            .key("export-samson-btn");
+                }))
+                .build()
+                .fill_width()
+                .key("export-samson-btn"),
+        )
+        .build()
+        .fill_width();
 
         let gromacs_btn = button("GROMACS (.gro + .top)…")
             .variant(ButtonVariant::Secondary)
