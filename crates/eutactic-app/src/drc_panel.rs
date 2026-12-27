@@ -7,6 +7,7 @@ use eutactic_core::DrcSeverity;
 use lumina::{AlignItems, Overflow, Role, Space, View, clone};
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     BadgeVariant, ButtonVariant, ControlSize, badge, button, icon_button, interactive_surface,
@@ -452,12 +453,62 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 };
                 let focus_pos = finding.focus_pos;
                 let primary_atom = finding.primary_atom;
+                let rule = finding.rule;
+                let (fix_label, fix_tip) = match rule {
+                    eutactic_core::DrcRule::DanglingValence
+                    | eutactic_core::DrcRule::ColdWeldHazard => (
+                        "Passivate",
+                        "Cap dangling surface bonds on this part with Hydrogen to prevent cold-welding",
+                    ),
+                    eutactic_core::DrcRule::BondLengthStrain
+                    | eutactic_core::DrcRule::BondAngleStrain
+                    | eutactic_core::DrcRule::SmallRingStrain
+                    | eutactic_core::DrcRule::IntraPartStericClash => (
+                        "Relax",
+                        "Run GPU FIRE energy minimization to settle strained bonds into equilibrium",
+                    ),
+                    eutactic_core::DrcRule::InterPartHardClash
+                    | eutactic_core::DrcRule::InterPartHighDrag
+                    | eutactic_core::DrcRule::SlidingClearanceLoose => (
+                        "Move Clear",
+                        "Select this part with the 3D Move gizmo so you can drag it into the 0.32–0.38 nm sliding band",
+                    ),
+                    eutactic_core::DrcRule::OverCoordinated => (
+                        "Inspect",
+                        "Focus the camera directly on this over-coordinated atom",
+                    ),
+                };
                 let spoken = format!(
                     "{}: {}. {}",
                     finding.severity.display_name(),
                     finding.summary,
                     finding.remediation
                 );
+
+                let fix_btn = Tooltip::new(fix_tip)
+                    .trigger(
+                        button(fix_label)
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(clone!([state, ui], move || {
+                                let res =
+                                    state.borrow_mut().auto_fix_drc_finding(rule, primary_atom);
+                                match res {
+                                    Ok(msg) => {
+                                        ui.sync_selected_part_inputs(&state.borrow());
+                                        let _ = ui.toasts.success(msg);
+                                    }
+                                    Err(err) => {
+                                        let _ = ui.toasts.error(err);
+                                    }
+                                }
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key(format!("drc-fix-btn-{row_idx}"))
+                            .with_style(|s| s.min_width(78.0)),
+                    )
+                    .build()
+                    .no_shrink();
 
                 let row_inner = hstack([
                     lumina_ui::widgets::icon(sev_icon)
@@ -468,7 +519,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     label(finding.rule.display_title())
                         .caption()
                         .build()
-                        .with_style(|s| s.width(148.0).flex_shrink(0.0)),
+                        .with_style(|s| s.width(142.0).flex_shrink(0.0)),
                     label(&finding.summary)
                         .caption()
                         .build()
@@ -477,7 +528,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         .caption()
                         .secondary()
                         .build()
-                        .with_style(|s| s.width(280.0).flex_shrink(0.0)),
+                        .with_style(|s| s.width(240.0).flex_shrink(0.0)),
                 ])
                 .gap(Space::Sm)
                 .align(AlignItems::Center)
@@ -485,21 +536,29 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 .build()
                 .fill_width();
 
+                let clickable_row = interactive_surface(row_inner)
+                    .key(format!("drc-row-{row_idx}"))
+                    .role(Role::Button)
+                    .label(spoken)
+                    .on_click(clone!([state, ui], move || {
+                        let mut st = state.borrow_mut();
+                        st.select_atom_for_caliper(Some(primary_atom), false);
+                        if let Some(r) = st.renderer.as_mut() {
+                            r.camera.focus_point(focus_pos, 18.0);
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0));
+
                 rows.push(
-                    interactive_surface(row_inner)
-                        .key(format!("drc-row-{row_idx}"))
-                        .role(Role::Button)
-                        .label(spoken)
-                        .on_click(clone!([state, ui], move || {
-                            let mut st = state.borrow_mut();
-                            st.select_atom_for_caliper(Some(primary_atom), false);
-                            if let Some(r) = st.renderer.as_mut() {
-                                r.camera.focus_point(focus_pos, 18.0);
-                            }
-                            drop(st);
-                            ui.bump_scene();
-                        }))
-                        .build(),
+                    hstack([clickable_row, fix_btn])
+                        .gap(Space::Sm)
+                        .align(AlignItems::Center)
+                        .padding_edges(Space::Px(0.0), Space::Md, Space::Px(0.0), Space::Px(0.0))
+                        .build()
+                        .fill_width(),
                 );
             }
         }

@@ -29,6 +29,7 @@ pub fn build_shortcuts_modal(ui: &WorkbenchUi) -> Option<View> {
 
 /// Builds the inner `dialog_shell` view for the Keyboard Shortcuts directory (exposed for headless tests).
 pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
+    let sc_cmd_palette = Shortcut::new(Modifier::Primary, Key::K).display();
     let sc_new_machine = Shortcut::new(Modifier::Primary, Key::N).display();
     let sc_save_proj = Shortcut::new(Modifier::Primary, Key::S).display();
     let sc_save_proj_as =
@@ -56,6 +57,11 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
         let viewport_section = shortcut_group(
             "VIEWPORT & GIZMOS",
             &[
+                ("Open universal Command Palette", &sc_cmd_palette),
+                (
+                    "Right-click 3D part menu (Isolate/Focus/Edit)",
+                    "Right-Click",
+                ),
                 ("Fit camera to assembly", "R"),
                 ("Toggle 3D move part gizmo", "W"),
                 ("Toggle 3D rotate part gizmo", "E"),

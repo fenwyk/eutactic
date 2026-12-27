@@ -236,3 +236,8 @@ pub const CHEVRON_DOWN: IconSource = IconSource::Svg(
 pub const CHEVRON_RIGHT: IconSource = IconSource::Svg(
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>"##,
 );
+
+/// Command palette search (magnifying glass) icon.
+pub const SEARCH: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4"/></svg>"##,
+);

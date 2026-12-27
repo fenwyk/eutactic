@@ -3,6 +3,7 @@
 pub mod cad_author_panel;
 pub mod camera;
 pub mod chemistry_panel;
+pub mod command_palette;
 pub mod dfm_panel;
 pub mod drc_panel;
 pub mod export_dialog;
@@ -27,6 +28,7 @@ pub mod shortcuts_dialog;
 pub mod state;
 pub mod theme;
 pub mod traj_panel;
+pub mod viewport_hud;
 pub mod worker;
 pub mod workspace;
 
@@ -357,6 +359,14 @@ pub fn run() {
             Shortcut::key_only(Key::Escape),
             "Dismiss Modal / Clear Selection",
             clone!([state, ui], move || {
+                if ui.part_context_menu.get_untracked().is_some() {
+                    ui.part_context_menu.set(None);
+                    return;
+                }
+                if ui.cmd_palette_open.get_untracked() {
+                    ui.cmd_palette_open.set(false);
+                    return;
+                }
                 if ui.roundtrip_open.get_untracked() {
                     ui.roundtrip_open.set(false);
                     return;

@@ -181,6 +181,14 @@ pub fn build_app_menu_bar(
     let mut edit_entries = edit_menu_entries();
     edit_entries.push(menu_separator());
     edit_entries.push(
+        menu_item("Command Palette…")
+            .shortcut(Shortcut::new(Modifier::Primary, Key::K))
+            .action(clone!([ui], move || {
+                ui.open_command_palette();
+            }))
+            .into(),
+    );
+    edit_entries.push(
         menu_item("Clear Selection")
             .disabled(!has_selection && !caliper_on)
             .action(clone!([state, ui], move || {

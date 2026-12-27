@@ -20,6 +20,7 @@ use lumina_ui::widgets::{
     scroll_view, select_with_state, split_view, status_bar, toolbar, with_control_size,
 };
 
+use crate::command_palette::build_command_palette_modal;
 use crate::drc_panel::build_drc_drawer;
 use crate::export_dialog::build_export_modal;
 use crate::icons;
@@ -30,6 +31,7 @@ use crate::renderer::{RenderStyle, ViewportLens};
 use crate::roundtrip_dialog::build_roundtrip_modal;
 use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
+use crate::viewport_hud::{build_viewport_lens_legend_hud, build_viewport_part_context_menu};
 
 const PRESET_LABELS: &[&str] = &[
     PresetKind::HeteroatomicBearing.display_name(),
@@ -86,6 +88,8 @@ pub fn build_workbench_shell(
 
     let overlay_chip = build_viewport_overlay_chip(state, ui);
     let gizmo_chip = build_viewport_transform_gizmo_chip(state, ui);
+    let lens_legend = build_viewport_lens_legend_hud(state, ui);
+    let part_ctx_menu = build_viewport_part_context_menu(state, ui);
     let center_host = View::new()
         .key("eutactic-viewport-host")
         .with_style(|s| {
@@ -96,7 +100,13 @@ pub fn build_workbench_shell(
                 .min_height(0.0)
                 .overflow(Overflow::Hidden)
         })
-        .children(vec![viewport_view, gizmo_chip, overlay_chip]);
+        .children(vec![
+            viewport_view,
+            gizmo_chip,
+            overlay_chip,
+            lens_legend,
+            part_ctx_menu,
+        ]);
 
     let center_and_right = split_view(center_host, right_insp)
         .key("eutactic-right-split")
@@ -173,7 +183,8 @@ pub fn build_workbench_shell(
         .with_style(move |s| s.background(tc.background).fill())
         .toasts(&ui.toasts);
 
-    let modal = build_new_machine_modal(state, ui)
+    let modal = build_command_palette_modal(state, ui)
+        .or_else(|| build_new_machine_modal(state, ui))
         .or_else(|| build_roundtrip_modal(state, ui))
         .or_else(|| build_export_modal(state, ui))
         .or_else(|| build_preferences_modal(state, ui))
@@ -219,9 +230,11 @@ pub fn build_3d_viewport(
                         EventResult::Consume
                     }
                     ViewportEvent::PointerDown(e) => {
+                        ui.part_context_menu.set(None);
                         let mut st = state.borrow_mut();
                         st.pointer_down = true;
-                        st.pan_mode = e.modifiers.shift || (e.buttons_down & 2) != 0;
+                        st.right_button_down = (e.buttons_down & 2) != 0;
+                        st.pan_mode = e.modifiers.shift || st.right_button_down;
                         st.last_pos = [e.local_x, e.local_y];
                         st.drag_distance = 0.0;
                         if (e.buttons_down & 1) != 0
@@ -305,7 +318,9 @@ pub fn build_3d_viewport(
                             st.pointer_down = true;
                         }
                         let was_click = st.pointer_down && st.drag_distance < 5.0;
+                        let was_right = st.right_button_down;
                         st.pointer_down = false;
+                        st.right_button_down = false;
                         if was_click && e.view_width > 0.0 && e.view_height > 0.0 {
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
@@ -314,6 +329,22 @@ pub fn build_3d_viewport(
                                 .renderer
                                 .as_ref()
                                 .and_then(|r| r.pick_atom_at_uv(u, v, view_settings));
+                            if was_right {
+                                if let Some(atom_idx) = picked
+                                    && let Some(atom) = st.assembly.atoms.get(atom_idx)
+                                {
+                                    let pid = atom.part_id;
+                                    st.selected_part = Some(pid);
+                                    ui.sync_selected_part_inputs(&st);
+                                    let mx = e.local_x.clamp(8.0, (e.view_width - 224.0).max(8.0));
+                                    let my = e.local_y.clamp(8.0, (e.view_height - 260.0).max(8.0));
+                                    drop(st);
+                                    ui.sync_chemistry_preview(&state);
+                                    ui.part_context_menu.set(Some((pid, mx, my)));
+                                    ui.bump_scene();
+                                }
+                                return EventResult::Consume;
+                            }
                             let extend_caliper = picked.is_some()
                                 && (e.modifiers.shift || ui.caliper_mode.get_untracked())
                                 || (picked.is_none() && e.modifiers.shift);
@@ -876,6 +907,19 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
+        let cmd_palette_btn = Tooltip::new(
+            "Command Palette (⌘K): search any tool, surface chemistry, lens, or export",
+        )
+        .trigger(
+            icon_button(icons::SEARCH, "Command Palette")
+                .on_click(clone!([ui], move || {
+                    ui.open_command_palette();
+                }))
+                .build()
+                .key("toolbar-cmd-palette-btn"),
+        )
+        .build();
+
         let prefs_btn = Tooltip::new("Preferences")
             .trigger(
                 icon_button(icons::SETTINGS, "Open preferences")
@@ -932,6 +976,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ToolbarItem::custom(md_btn),
             ToolbarItem::custom(drc_btn),
             ToolbarItem::Spacer,
+            ToolbarItem::custom(cmd_palette_btn),
             ToolbarItem::custom(prefs_btn),
             ToolbarItem::custom(theme_btn),
             ToolbarItem::custom(export_btn),
@@ -2804,5 +2849,104 @@ mod headless_tests {
                 "{key} collapsed: {b:?}"
             );
         }
+    }
+
+    #[test]
+    fn pro_ux_command_palette_lens_legend_context_menu_and_drc_autofix() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        {
+            let mut st = state.borrow_mut();
+            let _ = st
+                .create_new_machine(eutactic_cad::NewMachineTemplate::RotaryBearing, None)
+                .expect("create rotary bearing");
+            let rec = st.active_recipe.clone().expect("active recipe");
+            let built = eutactic_cad::build_recipe(&rec, &eutactic_core::BuildBudget::default())
+                .expect("build bearing");
+            st.assembly = built.assembly;
+            st.drc = built.drc;
+
+            // 1. Isolate Part hides all other parts, second toggle restores all.
+            let iso_msg = st.toggle_isolate_part(1);
+            assert!(iso_msg.contains("Isolated"));
+            assert!(st.is_part_isolated(1));
+            assert!(!st.assembly.parts[0].visible && st.assembly.parts[1].visible);
+            let restore_msg = st.toggle_isolate_part(1);
+            assert!(restore_msg.contains("Showing all"));
+            assert!(st.assembly.parts[0].visible && st.assembly.parts[1].visible);
+
+            // 2. Switch lens to ClearanceMap to trigger the in-viewport Lens Legend HUD.
+            st.view.lens = ViewportLens::ClearanceMap;
+
+            // 3. Inject a DRC finding to verify one-click Auto-Fix button layout & execution.
+            st.drc.error_count = 1;
+            st.drc.findings.push(DrcFinding {
+                rule: DrcRule::InterPartHardClash,
+                severity: DrcSeverity::Error,
+                primary_atom: 0,
+                secondary_atom: Some(1),
+                focus_pos: [0.0, 0.0, 0.0],
+                summary: "Test clash".to_string(),
+                remediation: "Slide clear".to_string(),
+            });
+            let fix_msg = st
+                .auto_fix_drc_finding(DrcRule::InterPartHardClash, 0)
+                .expect("auto fix clash");
+            assert!(fix_msg.contains("Move gizmo"));
+            assert_eq!(
+                st.transform_gizmo_mode,
+                crate::renderer::TransformGizmoMode::Translate
+            );
+        }
+
+        // 4. Intent-based Command Palette fuzzy search ("teflon" -> Fluorine passivation!).
+        let teflon_hits = crate::command_palette::filter_palette_commands("teflon");
+        assert!(
+            teflon_hits
+                .iter()
+                .any(|c| c.id == crate::command_palette::CommandId::FluorinateInnerBore),
+            "searching 'teflon' must surface Fluorinate Inner Bore"
+        );
+        ui.cmd_palette_open.set(true);
+        let pal_shell = crate::command_palette::build_command_palette_shell(&state, &ui);
+        let mut pal_tree = ViewTree::new(pal_shell).expect("palette tree");
+        pal_tree
+            .compute_layout(560.0, 440.0)
+            .expect("palette layout");
+        let row0 = pal_tree
+            .find_view_by_key("cmd-palette-row-0")
+            .and_then(|id| pal_tree.get_bounds(id))
+            .expect("cmd-palette-row-0 must have layout");
+        assert!(row0.width >= 300.0 && row0.height >= 28.0);
+        ui.cmd_palette_open.set(false);
+
+        // 5. Verify Lens Legend HUD, Right-Click Part Context Menu, and DRC Auto-Fix button layout!
+        ui.drawer_open.set(true);
+        ui.part_context_menu.set(Some((1, 220.0, 180.0)));
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("pro ux tree");
+        tree.compute_layout(1360.0, 840.0).expect("pro ux layout");
+
+        let legend = tree
+            .find_view_by_key("viewport-lens-legend-card")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("viewport-lens-legend-card must have layout");
+        assert!(legend.width >= 120.0 && legend.height >= 20.0);
+
+        let ctx_menu = tree
+            .find_view_by_key("viewport-part-context-menu")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("viewport-part-context-menu must have layout");
+        assert!(ctx_menu.width >= 180.0 && ctx_menu.height >= 100.0);
+
+        let drc_fix = tree
+            .find_view_by_key("drc-fix-btn-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("drc-fix-btn-0 must have layout");
+        assert!(drc_fix.width >= 40.0 && drc_fix.height >= 20.0);
     }
 }

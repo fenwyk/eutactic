@@ -1,0 +1,811 @@
+//! Universal `⌘K` Command Palette with plain-language intent search across creation, editing,
+//! surface chemistry, live GPU physics, diagnostic lenses, and LAMMPS/SAMSON handoff.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use eutactic_cad::{
+    NewMachineTemplate, RecipePassivantKind, VisualDopingPreset, VisualPartTemplate,
+    VisualSurfaceZone,
+};
+use lumina::{AlignItems, EventResult, Key, KeyEvent, Overflow, Radius, Role, Space, View, clone};
+use lumina_ui::layout::{divider, hstack, label, vstack};
+use lumina_ui::overlay::Modal;
+use lumina_ui::theme::ThemeContext;
+use lumina_ui::widgets::{
+    ControlSize, badge, icon, interactive_surface, scroll_view, text_input, with_control_size,
+};
+
+use crate::icons;
+use crate::renderer::{TransformGizmoMode, ViewportLens};
+use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi};
+
+/// Identifier for each executable Command Palette action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandId {
+    /// Open the New Machine starter wizard (`⌘N`).
+    NewMachineWizard,
+    /// Create a DRC-clean Rotary Sleeve Bearing.
+    NewRotaryBearing,
+    /// Create a DRC-clean Meshing Spur Gear Train.
+    NewSpurGearTrain,
+    /// Create a DRC-clean Compliant Flexure Stage.
+    NewCompliantFlexure,
+    /// Fork the active built-in preset into an editable `.eutactic.toml` recipe.
+    ForkPresetToRecipe,
+    /// Insert an auto-fitted `0.34 nm` concentric CNT sleeve.
+    AddAutoFitCnt,
+    /// Duplicate the selected recipe part with a clean clearance offset.
+    DuplicatePart,
+    /// Toggle solo visibility on the selected part.
+    IsolatePart,
+    /// Frame the 3D camera around the selected part.
+    FocusSelectedPart,
+    /// Toggle the 3D Move part transform gizmo (`W`).
+    ToggleMoveGizmo,
+    /// Toggle the 3D Rotate part transform gizmo (`E`).
+    ToggleRotateGizmo,
+    /// Passivate the inner bore (`≤ 12.5 Å`) with Fluorine (`F`).
+    FluorinateInnerBore,
+    /// Apply a valence-safe Silicon (`Si`) tension band on the outer rim (`≥ 14.5 Å`).
+    DopeSiliconTensionBand,
+    /// Link housing bore and concentric rotor via shared `[params]` at `3.4 Å`.
+    LinkConcentricClearance,
+    /// Scale assembly geometry and chemistry zones by `1.25×` with invariant vdW gaps.
+    ScaleUp125,
+    /// Scale assembly geometry and chemistry zones by `0.75×` with invariant vdW gaps.
+    ScaleDown075,
+    /// Expand the Surface Chemistry accordion and activate live 3D zone preview.
+    OpenSurfaceChemistry,
+    /// Run GPU FIRE energy minimization (`F`).
+    RelaxFire,
+    /// Run 300 K BAOAB Langevin thermal MD (`M`).
+    ThermalMd300K,
+    /// Toggle the Atomic DRC diagnostics drawer (`D`).
+    ToggleDrcDrawer,
+    /// Switch 3D lens to standard CPK element colors.
+    LensElementCpk,
+    /// Switch 3D lens to inter-part Clearance Map.
+    LensClearanceMap,
+    /// Switch 3D lens to Atomic DRC violation highlighting.
+    LensAtomicDrc,
+    /// Switch 3D lens to per-atom Strain Energy heatmap.
+    LensStrainEnergy,
+    /// Switch 3D lens to 3D Relaxed Drift displacement heatmap.
+    LensRelaxedDrift,
+    /// Toggle the Cutaway Planes Inspector section.
+    ToggleCutaways,
+    /// Open the Export modal (`⌘E`).
+    ExportModal,
+    /// Open Compare Relaxed Structure (`⇧⌘L`).
+    CompareRelaxed,
+    /// Save unified `.eutactic` project bundle (`⌘S`).
+    SaveProject,
+    /// Open Keyboard Shortcuts directory (`?`).
+    OpenShortcuts,
+}
+
+/// Static descriptor for a searchable Command Palette entry.
+#[derive(Debug, Clone, Copy)]
+pub struct PaletteCommand {
+    /// Action enum executed on click / Enter.
+    pub id: CommandId,
+    /// Primary plain-language title.
+    pub title: &'static str,
+    /// Short helpful description explaining what the command does.
+    pub subtitle: &'static str,
+    /// Category tag shown on the right.
+    pub category: &'static str,
+    /// Optional shortcut hint badge.
+    pub shortcut: &'static str,
+    /// Plain-language intent & domain keywords matched during fuzzy search.
+    pub keywords: &'static str,
+}
+
+/// Complete ordered catalog of Command Palette actions.
+pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand {
+        id: CommandId::NewMachineWizard,
+        title: "New Machine Wizard…",
+        subtitle: "Start a DRC-clean nanomechanical assembly from 5 starter architectures",
+        category: "Create",
+        shortcut: "⌘N",
+        keywords: "new machine starter wizard create blank block bearing gear flexure",
+    },
+    PaletteCommand {
+        id: CommandId::NewRotaryBearing,
+        title: "Create Rotary Sleeve Bearing",
+        subtitle: "Diamondoid housing + concentric CNT rotor shaft at 0.34 nm clearance",
+        category: "Create",
+        shortcut: "",
+        keywords: "bearing rotary shaft sleeve tube create new",
+    },
+    PaletteCommand {
+        id: CommandId::NewSpurGearTrain,
+        title: "Create Meshing Spur Gear Train",
+        subtitle: "Two coupled 8-tooth diamondoid spur gears at exact vdW clearance",
+        category: "Create",
+        shortcut: "",
+        keywords: "gear spur train tooth mesh rotation create new",
+    },
+    PaletteCommand {
+        id: CommandId::NewCompliantFlexure,
+        title: "Create Compliant Flexure Stage",
+        subtitle: "Anchored diamondoid guide rail + compliant linear flexure shuttle",
+        category: "Create",
+        shortcut: "",
+        keywords: "flexure stage linear guide compliant spring create new",
+    },
+    PaletteCommand {
+        id: CommandId::ForkPresetToRecipe,
+        title: "Fork Current Preset as Editable Recipe",
+        subtitle: "Convert read-only showcase preset into editable .eutactic.toml CAD",
+        category: "Edit",
+        shortcut: "",
+        keywords: "fork recipe toml edit unlock preset",
+    },
+    PaletteCommand {
+        id: CommandId::AddAutoFitCnt,
+        title: "Insert Auto-Fit Concentric CNT (0.34 nm)",
+        subtitle: "Add an armchair carbon nanotube sized automatically for the selected bore",
+        category: "Parts",
+        shortcut: "",
+        keywords: "cnt nanotube shaft sleeve autofit clearance bore concentric",
+    },
+    PaletteCommand {
+        id: CommandId::DuplicatePart,
+        title: "Duplicate Selected Part",
+        subtitle: "Clone the selected part with an automatic non-clashing clearance offset",
+        category: "Parts",
+        shortcut: "",
+        keywords: "duplicate clone copy part",
+    },
+    PaletteCommand {
+        id: CommandId::IsolatePart,
+        title: "Isolate Selected Part / Show All Parts",
+        subtitle: "Hide every other part to inspect buried shafts or teeth, or restore all",
+        category: "View",
+        shortcut: "",
+        keywords: "isolate solo hide show all parts visibility focus",
+    },
+    PaletteCommand {
+        id: CommandId::FocusSelectedPart,
+        title: "Focus Camera on Selected Part",
+        subtitle: "Frame the 3D viewport camera squarely around the selected part",
+        category: "View",
+        shortcut: "",
+        keywords: "focus camera frame center zoom part",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleMoveGizmo,
+        title: "Toggle 3D Move Gizmo",
+        subtitle: "Drag X/Y/Z axis arrows with real-time Min Inter-Part Clearance readout",
+        category: "Parts",
+        shortcut: "W",
+        keywords: "move translate gizmo arrows position drag",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleRotateGizmo,
+        title: "Toggle 3D Rotate Gizmo",
+        subtitle: "Drag X/Y/Z rotation rings with live clearance feedback",
+        category: "Parts",
+        shortcut: "E",
+        keywords: "rotate spin gizmo rings angle orientation",
+    },
+    PaletteCommand {
+        id: CommandId::FluorinateInnerBore,
+        title: "Passivate Inner Bore with Fluorine (F)",
+        subtitle: "Apply low-friction Teflon-like C–F coating on Inner Bore ≤ 12.5 Å",
+        category: "Chemistry",
+        shortcut: "",
+        keywords: "passivate fluorine teflon ptfe bore raceway friction cold weld dangling",
+    },
+    PaletteCommand {
+        id: CommandId::DopeSiliconTensionBand,
+        title: "Dope Outer Rim with Silicon (Si) Tension Band",
+        subtitle: "Valence-safe 4-bond Si substitution on Outer Rim ≥ 14.5 Å (0 DRC errors)",
+        category: "Chemistry",
+        shortcut: "",
+        keywords: "dope silicon si heteroatomic strain tension band rim",
+    },
+    PaletteCommand {
+        id: CommandId::LinkConcentricClearance,
+        title: "Link Concentric Clearance (3.4 Å Shared Params)",
+        subtitle: "Bind housing bore and inner rotor via [params] with passivant protrusion compensation",
+        category: "Chemistry",
+        shortcut: "",
+        keywords: "link gap clearance parametric params bore vdw shaft",
+    },
+    PaletteCommand {
+        id: CommandId::ScaleUp125,
+        title: "Scale Assembly 1.25× (Invariant vdW Gap)",
+        subtitle: "Grow machine geometry and chemistry zones 1.25× while locking 3.4 Å gap",
+        category: "Chemistry",
+        shortcut: "",
+        keywords: "scale resize bigger larger 1.25 multi-scale invariant gap",
+    },
+    PaletteCommand {
+        id: CommandId::ScaleDown075,
+        title: "Scale Assembly 0.75× (Invariant vdW Gap)",
+        subtitle: "Shrink machine geometry and chemistry zones 0.75× while locking 3.4 Å gap",
+        category: "Chemistry",
+        shortcut: "",
+        keywords: "scale resize smaller shrink 0.75 multi-scale invariant gap",
+    },
+    PaletteCommand {
+        id: CommandId::OpenSurfaceChemistry,
+        title: "Open Surface Chemistry, Weld & Scale (3D Zone Preview)",
+        subtitle: "Expand chemistry accordion and show live glowing 3D zone boundary ring",
+        category: "Chemistry",
+        shortcut: "",
+        keywords: "surface chemistry weld smoothunion preview ring zone passivate dope",
+    },
+    PaletteCommand {
+        id: CommandId::RelaxFire,
+        title: "Relax Geometry (GPU FIRE Minimization)",
+        subtitle: "Relieve covalent bond strain and settle atoms into equilibrium",
+        category: "Physics",
+        shortcut: "F",
+        keywords: "relax fire minimize energy strain equilibrium optimize",
+    },
+    PaletteCommand {
+        id: CommandId::ThermalMd300K,
+        title: "Run 300 K Thermal MD (Langevin Dynamics)",
+        subtitle: "Simulate room-temperature thermal vibration on the GPU",
+        category: "Physics",
+        shortcut: "M",
+        keywords: "md molecular dynamics 300k thermal temperature heat langevin",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleDrcDrawer,
+        title: "Toggle Atomic DRC Diagnostics Drawer",
+        subtitle: "Inspect clashes, dangling bonds, bond strain, and one-click Auto-Fix actions",
+        category: "Physics",
+        shortcut: "D",
+        keywords: "drc design rule check clash dangling error warning fix",
+    },
+    PaletteCommand {
+        id: CommandId::LensElementCpk,
+        title: "Lens: Element (CPK Colors)",
+        subtitle: "Standard chemical element coloring (C gray, H white, F emerald, Si tan)",
+        category: "View",
+        shortcut: "",
+        keywords: "lens color cpk element default",
+    },
+    PaletteCommand {
+        id: CommandId::LensClearanceMap,
+        title: "Lens: Inter-Part Clearance Map",
+        subtitle: "Highlight bearing & gear gaps (< 2.6 Å clash, 3.2–3.8 Å ideal emerald)",
+        category: "View",
+        shortcut: "",
+        keywords: "lens clearance gap clash bearing color map heatmap",
+    },
+    PaletteCommand {
+        id: CommandId::LensAtomicDrc,
+        title: "Lens: Atomic DRC Violations",
+        subtitle: "Dim healthy atoms and highlight errors (red) and warnings (amber)",
+        category: "View",
+        shortcut: "",
+        keywords: "lens drc error warning violation highlight",
+    },
+    PaletteCommand {
+        id: CommandId::LensStrainEnergy,
+        title: "Lens: Strain Energy Heatmap",
+        subtitle: "Color every atom by covalent and steric strain energy (eV/atom)",
+        category: "View",
+        shortcut: "",
+        keywords: "lens strain stress energy heatmap",
+    },
+    PaletteCommand {
+        id: CommandId::LensRelaxedDrift,
+        title: "Lens: 3D Relaxed Drift Heatmap",
+        subtitle: "Color atoms by LAMMPS/SAMSON displacement vs. ideal CAD (0 → 0.55 Å)",
+        category: "View",
+        shortcut: "",
+        keywords: "lens drift rmsd relaxed lammps samson heatmap displacement",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleCutaways,
+        title: "Toggle Cutaway Planes Section",
+        subtitle: "Expand cross-section X/Y/Z slice sliders and Hide Surface Hydrogens",
+        category: "View",
+        shortcut: "",
+        keywords: "cutaway slice cross section hydrogens hide",
+    },
+    PaletteCommand {
+        id: CommandId::ExportModal,
+        title: "Export to LAMMPS, SAMSON, GROMACS, OpenMM…",
+        subtitle: "Stream simulation-ready LAMMPS decks, SAMSON .mol2 + .py bundles & review packages",
+        category: "Export",
+        shortcut: "⌘E",
+        keywords: "export lammps samson mol2 pdb gromacs openmm reaxff mace mlip",
+    },
+    PaletteCommand {
+        id: CommandId::CompareRelaxed,
+        title: "Compare Relaxed Structure (LAMMPS / SAMSON)…",
+        subtitle: "Import relaxed .mol2/.pdb/.xyz/.lammpstrj and audit RMSD, bond diffs & DRC",
+        category: "Export",
+        shortcut: "⇧⌘L",
+        keywords: "compare relaxed roundtrip verify rmsd lammps samson drift",
+    },
+    PaletteCommand {
+        id: CommandId::SaveProject,
+        title: "Save Project Bundle (.eutactic)…",
+        subtitle: "Persist recipe, edits, calipers, camera views, and verified MotifCache",
+        category: "Export",
+        shortcut: "⌘S",
+        keywords: "save project bundle file archive",
+    },
+    PaletteCommand {
+        id: CommandId::OpenShortcuts,
+        title: "Keyboard Shortcuts Directory",
+        subtitle: "Browse all navigation, physics, editing, and authoring shortcuts",
+        category: "View",
+        shortcut: "?",
+        keywords: "shortcuts keys hotkeys help reference",
+    },
+];
+
+/// Filters [`PALETTE_COMMANDS`] by whitespace-separated case-insensitive query tokens.
+#[must_use]
+pub fn filter_palette_commands(query: &str) -> Vec<&'static PaletteCommand> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return PALETTE_COMMANDS.iter().collect();
+    }
+    PALETTE_COMMANDS
+        .iter()
+        .filter(|cmd| {
+            let haystack = format!(
+                "{} {} {} {}",
+                cmd.title, cmd.subtitle, cmd.category, cmd.keywords
+            )
+            .to_ascii_lowercase();
+            tokens.iter().all(|t| haystack.contains(t.as_str()))
+        })
+        .collect()
+}
+
+/// Executes a [`CommandId`] and closes the Command Palette.
+pub fn execute_palette_command(
+    id: CommandId,
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) {
+    ui.cmd_palette_open.set(false);
+    match id {
+        CommandId::NewMachineWizard => ui.open_new_machine_dialog(state),
+        CommandId::NewRotaryBearing => {
+            create_template_cmd(NewMachineTemplate::RotaryBearing, state, ui);
+        }
+        CommandId::NewSpurGearTrain => {
+            create_template_cmd(NewMachineTemplate::SpurGearTrain, state, ui);
+        }
+        CommandId::NewCompliantFlexure => {
+            create_template_cmd(NewMachineTemplate::CompliantFlexure, state, ui);
+        }
+        CommandId::ForkPresetToRecipe => {
+            let res = state.borrow_mut().fork_preset_as_editable_recipe();
+            match res {
+                Ok((name, toml)) => {
+                    ui.preset_select.selected_signal().set(None);
+                    ui.sync_recipe_editor_text(&toml);
+                    if let Some(ref rec) = state.borrow().active_recipe {
+                        ui.sync_recipe_param_inputs(rec);
+                    }
+                    ui.sync_selected_part_inputs(&state.borrow());
+                    let _ = ui
+                        .toasts
+                        .success(format!("Forked '{name}' as editable recipe"));
+                }
+                Err(err) => {
+                    let _ = ui.toasts.error(err);
+                }
+            }
+            ui.bump_scene();
+        }
+        CommandId::AddAutoFitCnt => {
+            let res = state
+                .borrow_mut()
+                .visual_add_part(VisualPartTemplate::AutoFitCntSleeve);
+            report_visual_result(res, state, ui);
+        }
+        CommandId::DuplicatePart => {
+            let idx = selected_part_idx(state);
+            let res = state.borrow_mut().visual_duplicate_part(idx);
+            report_visual_result(res, state, ui);
+        }
+        CommandId::IsolatePart => {
+            let pid = selected_part_id(state);
+            let msg = state.borrow_mut().toggle_isolate_part(pid);
+            let _ = ui.toasts.info(msg);
+            ui.bump_scene();
+        }
+        CommandId::FocusSelectedPart => {
+            let pid = selected_part_id(state);
+            state.borrow_mut().focus_part(pid);
+            ui.bump_scene();
+        }
+        CommandId::ToggleMoveGizmo => {
+            let mut st = state.borrow_mut();
+            let next = if st.transform_gizmo_mode == TransformGizmoMode::Translate {
+                TransformGizmoMode::Off
+            } else {
+                TransformGizmoMode::Translate
+            };
+            st.set_transform_gizmo_mode(next);
+            drop(st);
+            ui.bump_scene();
+        }
+        CommandId::ToggleRotateGizmo => {
+            let mut st = state.borrow_mut();
+            let next = if st.transform_gizmo_mode == TransformGizmoMode::Rotate {
+                TransformGizmoMode::Off
+            } else {
+                TransformGizmoMode::Rotate
+            };
+            st.set_transform_gizmo_mode(next);
+            drop(st);
+            ui.bump_scene();
+        }
+        CommandId::FluorinateInnerBore => {
+            let idx = selected_part_idx(state);
+            let res = state.borrow_mut().visual_add_passivation_region(
+                idx,
+                VisualSurfaceZone::InnerBoreRaceway { radius_a: 12.5 },
+                RecipePassivantKind::Fluorine,
+            );
+            report_visual_result(res, state, ui);
+        }
+        CommandId::DopeSiliconTensionBand => {
+            let idx = selected_part_idx(state);
+            let res = state.borrow_mut().visual_add_substitution(
+                idx,
+                VisualSurfaceZone::OuterRimBand {
+                    inner_radius_a: 14.5,
+                },
+                VisualDopingPreset::SiliconTensionBand,
+            );
+            report_visual_result(res, state, ui);
+        }
+        CommandId::LinkConcentricClearance => {
+            let idx = selected_part_idx(state);
+            let partner = if idx == 0 { 1 } else { 0 };
+            let res = state
+                .borrow_mut()
+                .visual_link_concentric_clearance(idx, partner, 3.4);
+            report_visual_result(res, state, ui);
+        }
+        CommandId::ScaleUp125 => {
+            let res = state.borrow_mut().visual_scale_assembly(1.25);
+            report_visual_result(res, state, ui);
+        }
+        CommandId::ScaleDown075 => {
+            let res = state.borrow_mut().visual_scale_assembly(0.75);
+            report_visual_result(res, state, ui);
+        }
+        CommandId::OpenSurfaceChemistry => {
+            ui.sec_chemistry_open.set(true);
+            ui.sync_chemistry_preview(state);
+            ui.bump_scene();
+        }
+        CommandId::RelaxFire => {
+            state.borrow_mut().request_relax();
+            ui.bump_scene();
+        }
+        CommandId::ThermalMd300K => {
+            state.borrow_mut().request_thermal_md();
+            ui.bump_scene();
+        }
+        CommandId::ToggleDrcDrawer => {
+            let next = !ui.drawer_open.get_untracked();
+            ui.drawer_open.set(next);
+            if next {
+                ui.drawer_tab.set(0);
+            }
+        }
+        CommandId::LensElementCpk => set_lens(ViewportLens::ElementCpk, state, ui),
+        CommandId::LensClearanceMap => set_lens(ViewportLens::ClearanceMap, state, ui),
+        CommandId::LensAtomicDrc => set_lens(ViewportLens::AtomicDrc, state, ui),
+        CommandId::LensStrainEnergy => set_lens(ViewportLens::StrainEnergy, state, ui),
+        CommandId::LensRelaxedDrift => set_lens(ViewportLens::RelaxedDrift, state, ui),
+        CommandId::ToggleCutaways => {
+            ui.sec_cutaway_open
+                .set(!ui.sec_cutaway_open.get_untracked());
+        }
+        CommandId::ExportModal => ui.open_export_dialog(state),
+        CommandId::CompareRelaxed => ui.compare_relaxed_structure_via_dialog(state),
+        CommandId::SaveProject => ui.save_project_via_dialog(state),
+        CommandId::OpenShortcuts => ui.shortcuts_open.set(true),
+    }
+}
+
+fn selected_part_id(state: &Rc<RefCell<WorkbenchState>>) -> u16 {
+    let st = state.borrow();
+    st.selected_part
+        .or_else(|| st.assembly.parts.first().map(|p| p.id))
+        .unwrap_or(0)
+}
+
+fn selected_part_idx(state: &Rc<RefCell<WorkbenchState>>) -> usize {
+    usize::from(selected_part_id(state))
+}
+
+fn create_template_cmd(
+    template: NewMachineTemplate,
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) {
+    let res = state.borrow_mut().create_new_machine(template, None);
+    match res {
+        Ok((name, toml)) => {
+            ui.preset_select.selected_signal().set(None);
+            ui.sync_recipe_editor_text(&toml);
+            if let Some(ref rec) = state.borrow().active_recipe {
+                ui.sync_recipe_param_inputs(rec);
+            }
+            ui.sync_selected_part_inputs(&state.borrow());
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
+            let _ = ui.toasts.success(format!("Created '{name}'"));
+        }
+        Err(err) => {
+            let _ = ui.toasts.error(err);
+        }
+    }
+    ui.bump_scene();
+}
+
+fn report_visual_result(
+    res: Result<(String, String), String>,
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) {
+    match res {
+        Ok((desc, toml)) => {
+            ui.preset_select.selected_signal().set(None);
+            ui.sync_recipe_editor_text(&toml);
+            if let Some(ref rec) = state.borrow().active_recipe {
+                ui.sync_recipe_param_inputs(rec);
+            }
+            ui.sync_selected_part_inputs(&state.borrow());
+            let _ = ui.toasts.success(desc);
+        }
+        Err(err) => {
+            let _ = ui.toasts.error(err);
+        }
+    }
+    ui.bump_scene();
+}
+
+fn set_lens(lens: ViewportLens, state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    {
+        let mut st = state.borrow_mut();
+        st.view.lens = lens;
+        st.gpu_dirty = true;
+    }
+    ui.lens_select.selected_signal().set(Some(lens as usize));
+    ui.bump_scene();
+}
+
+/// Builds the Command Palette modal overlay when `ui.cmd_palette_open` is `true`.
+pub fn build_command_palette_modal(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> Option<View> {
+    if !ui.cmd_palette_open.get() {
+        return None;
+    }
+    let modal = Modal::new(&ui.cmd_palette_open)
+        .key("command-palette-modal")
+        .dismiss_on_escape(true)
+        .dismiss_on_outside(true)
+        .on_cancel(clone!([ui], move || {
+            ui.cmd_palette_open.set(false);
+        }))
+        .content(clone!([state, ui], move || {
+            build_command_palette_shell(&state, &ui)
+        }))
+        .build();
+    Some(modal)
+}
+
+/// Builds the inner Command Palette panel (exposed directly for headless layout tests).
+pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let tc = ThemeContext::current_theme().colors().clone();
+    let query = ui.cmd_palette_query.get();
+    let matches = filter_palette_commands(&query);
+    let sel_idx = ui
+        .cmd_palette_idx
+        .get()
+        .min(matches.len().saturating_sub(1));
+
+    let match_ids: Vec<CommandId> = matches.iter().map(|c| c.id).collect();
+    let match_len = matches.len();
+
+    let search_bar = hstack([
+        icon(icons::SEARCH)
+            .size(16.0)
+            .color(tc.text_secondary)
+            .build()
+            .no_shrink(),
+        text_input(&ui.cmd_palette_query)
+            .placeholder("Type a command or goal (e.g. teflon, weld, isolate, samson, drift)…")
+            .on_change(clone!([ui], move |_| {
+                ui.cmd_palette_idx.set(0);
+            }))
+            .build()
+            .key("cmd-palette-search-input")
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        badge("Esc").build().no_shrink(),
+    ])
+    .gap(Space::Sm)
+    .align(AlignItems::Center)
+    .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+    .build()
+    .fill_width();
+
+    let list_body = with_control_size(ControlSize::Small, || {
+        let mut rows: Vec<View> = Vec::with_capacity(matches.len().max(1));
+        if matches.is_empty() {
+            rows.push(
+                label("No matching commands. Try 'passivate', 'gear', 'samson', 'relax', or 'isolate'.")
+                    .body()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.padding(Space::Md)),
+            );
+        } else {
+            for (idx, cmd) in matches.iter().enumerate() {
+                let is_sel = idx == sel_idx;
+                let cmd_id = cmd.id;
+                let row_bg = if is_sel {
+                    tc.primary.with_alpha(0.16)
+                } else {
+                    tc.surface
+                };
+                let mut right_badges: Vec<View> = vec![badge(cmd.category).build().no_shrink()];
+                if !cmd.shortcut.is_empty() {
+                    right_badges.push(
+                        label(cmd.shortcut)
+                            .caption()
+                            .monospace()
+                            .secondary()
+                            .build()
+                            .no_shrink(),
+                    );
+                }
+                let inner = hstack([
+                    vstack([
+                        label(cmd.title).body().build(),
+                        label(cmd.subtitle).caption().secondary().build(),
+                    ])
+                    .gap(Space::Px(2.0))
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    hstack(right_badges)
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .no_shrink(),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+                .build()
+                .fill_width()
+                .with_style(move |s| {
+                    s.background(row_bg)
+                        .corner_radius(Radius::Sm)
+                        .min_height(44.0)
+                });
+
+                rows.push(
+                    interactive_surface(inner)
+                        .key(format!("cmd-palette-row-{idx}"))
+                        .role(Role::ListItem)
+                        .label(format!("{} — {}", cmd.title, cmd.subtitle))
+                        .selected(is_sel)
+                        .on_click(clone!([state, ui], move || {
+                            execute_palette_command(cmd_id, &state, &ui);
+                        }))
+                        .build()
+                        .fill_width(),
+                );
+            }
+        }
+        let content = vstack(rows)
+            .gap(Space::Px(2.0))
+            .align(AlignItems::Stretch)
+            .padding(Space::Xs)
+            .build()
+            .fill_width();
+        scroll_view(content)
+            .controller(&ui.cmd_palette_scroll)
+            .key_prefix("cmd-palette-scroll")
+            .fill()
+            .build()
+    });
+
+    let footer = hstack([
+        label(format!("{} commands", matches.len()))
+            .caption()
+            .tertiary()
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        label("↑↓ navigate · Enter run · Esc close")
+            .caption()
+            .tertiary()
+            .build()
+            .no_shrink(),
+    ])
+    .gap(Space::Sm)
+    .align(AlignItems::Center)
+    .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+    .build()
+    .fill_width();
+
+    vstack([
+        search_bar,
+        divider().build(),
+        View::new()
+            .with_style(|s| {
+                s.column()
+                    .align(AlignItems::Stretch)
+                    .flex_grow(1.0)
+                    .min_width(0.0)
+                    .min_height(0.0)
+                    .overflow(Overflow::Hidden)
+            })
+            .fill_width()
+            .child(list_body),
+        divider().build(),
+        footer,
+    ])
+    .gap(Space::Px(0.0))
+    .align(AlignItems::Stretch)
+    .build()
+    .key("command-palette-shell")
+    .with_style(move |s| {
+        s.width(560.0)
+            .height(440.0)
+            .background(tc.surface)
+            .border(1.0, tc.border)
+            .corner_radius(Radius::Md)
+            .overflow(Overflow::Hidden)
+    })
+    .on_key_down(clone!([state, ui, match_ids], move |e: &KeyEvent| {
+        let Some(key) = e.key() else {
+            return EventResult::Propagate;
+        };
+        match key {
+            Key::Down => {
+                if match_len > 0 {
+                    let cur = ui.cmd_palette_idx.get_untracked();
+                    ui.cmd_palette_idx.set((cur + 1).min(match_len - 1));
+                }
+                EventResult::Consume
+            }
+            Key::Up => {
+                let cur = ui.cmd_palette_idx.get_untracked();
+                ui.cmd_palette_idx.set(cur.saturating_sub(1));
+                EventResult::Consume
+            }
+            Key::Enter => {
+                let cur = ui.cmd_palette_idx.get_untracked();
+                if let Some(&cid) = match_ids.get(cur) {
+                    execute_palette_command(cid, &state, &ui);
+                }
+                EventResult::Consume
+            }
+            Key::Escape => {
+                ui.cmd_palette_open.set(false);
+                EventResult::Consume
+            }
+            _ => EventResult::Propagate,
+        }
+    }))
+}

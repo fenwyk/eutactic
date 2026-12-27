@@ -519,6 +519,8 @@ pub struct WorkbenchState {
     pub pointer_down: bool,
     /// Whether the current drag is panning (`Shift` or secondary mouse button).
     pub pan_mode: bool,
+    /// Whether the current viewport pointer gesture started with the secondary (right) mouse button.
+    pub right_button_down: bool,
     /// Last pointer position in viewport-local logical pixels.
     pub last_pos: [f32; 2],
     /// Cumulative drag distance to distinguish clicks from orbits.
@@ -723,6 +725,7 @@ impl WorkbenchState {
             pending_refit: true,
             pointer_down: false,
             pan_mode: false,
+            right_button_down: false,
             last_pos: [0.0, 0.0],
             drag_distance: 0.0,
             fps: 60.0,
@@ -1658,6 +1661,120 @@ impl WorkbenchState {
             && let Some(r) = self.renderer.as_mut()
         {
             r.camera.target = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+        }
+    }
+
+    /// Returns `true` when `part_id` is currently the only visible part in a multi-part assembly.
+    #[must_use]
+    pub fn is_part_isolated(&self, part_id: u16) -> bool {
+        self.assembly.parts.len() > 1
+            && self
+                .assembly
+                .parts
+                .iter()
+                .all(|p| p.visible == (p.id == part_id))
+    }
+
+    /// Toggles solo visibility on `part_id` (hides all other parts, or restores all parts if already isolated).
+    pub fn toggle_isolate_part(&mut self, part_id: u16) -> String {
+        if self.assembly.parts.len() <= 1 {
+            return "Single-part assembly (nothing else to isolate).".to_string();
+        }
+        let already_isolated = self.is_part_isolated(part_id);
+        let part_name = self
+            .assembly
+            .parts
+            .iter()
+            .find(|p| p.id == part_id)
+            .map_or_else(|| format!("Part {part_id}"), |p| p.name.clone());
+        for p in &mut self.assembly.parts {
+            p.visible = already_isolated || p.id == part_id;
+        }
+        self.gpu_dirty = true;
+        if already_isolated {
+            format!("Showing all {} parts", self.assembly.parts.len())
+        } else {
+            format!("Isolated '{part_name}' (right-click → Show All Parts to restore)")
+        }
+    }
+
+    /// Smoothly frames the 3D viewport camera around `part_id`'s bounding sphere.
+    pub fn focus_part(&mut self, part_id: u16) {
+        let posed = self.assembly.posed_positions();
+        let mut min_p = DVec3::splat(f64::INFINITY);
+        let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+        let mut count = 0usize;
+        for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+            if a.part_id == part_id {
+                min_p = min_p.min(p);
+                max_p = max_p.max(p);
+                count += 1;
+            }
+        }
+        if count > 0
+            && let Some(r) = self.renderer.as_mut()
+        {
+            let c = 0.5 * (min_p + max_p);
+            let rad = (0.5 * (max_p - min_p).length()).max(8.0) as f32;
+            r.camera
+                .focus_point([c.x, c.y, c.z], (rad * 2.8).clamp(18.0, 260.0));
+        }
+    }
+
+    /// Applies a one-click automated remediation for an Atomic DRC finding.
+    pub fn auto_fix_drc_finding(
+        &mut self,
+        rule: eutactic_core::DrcRule,
+        primary_atom: usize,
+    ) -> Result<String, String> {
+        use eutactic_core::{AtomicEditOp, DrcRule, Passivant};
+        let part_id = self
+            .assembly
+            .atoms
+            .get(primary_atom)
+            .map_or(0, |a| a.part_id);
+        let part_name = self
+            .assembly
+            .parts
+            .iter()
+            .find(|p| p.id == part_id)
+            .map_or_else(|| format!("Part {part_id}"), |p| p.name.clone());
+
+        match rule {
+            DrcRule::DanglingValence | DrcRule::ColdWeldHazard => {
+                let sum = self.apply_direct_edit(&AtomicEditOp::RePassivatePart {
+                    part_id,
+                    passivant: Passivant::Hydrogen,
+                });
+                Ok(format!("Passivated '{part_name}' ({})", sum.description))
+            }
+            DrcRule::BondLengthStrain
+            | DrcRule::BondAngleStrain
+            | DrcRule::SmallRingStrain
+            | DrcRule::IntraPartStericClash => {
+                self.request_relax();
+                Ok(format!(
+                    "Running GPU FIRE relaxation to relieve strain on '{part_name}'"
+                ))
+            }
+            DrcRule::InterPartHardClash
+            | DrcRule::InterPartHighDrag
+            | DrcRule::SlidingClearanceLoose => {
+                self.select_atom_for_caliper(Some(primary_atom), false);
+                self.focus_atom(primary_atom);
+                self.set_transform_gizmo_mode(TransformGizmoMode::Translate);
+                Ok(format!(
+                    "Selected '{part_name}' with Move gizmo — drag arrows to dial clearance into 0.32–0.38 nm"
+                ))
+            }
+            DrcRule::OverCoordinated => {
+                self.select_atom_for_caliper(Some(primary_atom), false);
+                self.focus_atom(primary_atom);
+                Ok(format!(
+                    "Focused over-coordinated atom #{} on '{part_name}' for inspection",
+                    primary_atom + 1
+                ))
+            }
         }
     }
 
@@ -5209,6 +5326,16 @@ pub struct WorkbenchUi {
     pub sec_chemistry_open: Signal<bool>,
     /// Collapsible Inspector accordion state: Cutaway Planes.
     pub sec_cutaway_open: Signal<bool>,
+    /// Universal `⌘K` Command Palette modal visibility.
+    pub cmd_palette_open: Signal<bool>,
+    /// Command Palette live fuzzy search input state.
+    pub cmd_palette_query: TextFieldState,
+    /// Highlighted row index inside the Command Palette list.
+    pub cmd_palette_idx: Signal<usize>,
+    /// Scroll controller for the Command Palette results list.
+    pub cmd_palette_scroll: ScrollController,
+    /// Active floating 3D right-click part context menu `(part_id, x_px, y_px)` inside viewport host.
+    pub part_context_menu: Signal<Option<(u16, f32, f32)>>,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
     pub caliper_mode: Signal<bool>,
     /// Toast notification host.
@@ -5359,6 +5486,11 @@ impl WorkbenchUi {
             sec_mate_open: Signal::new(false),
             sec_chemistry_open: Signal::new(false),
             sec_cutaway_open: Signal::new(false),
+            cmd_palette_open: Signal::new(false),
+            cmd_palette_query: TextFieldState::new(""),
+            cmd_palette_idx: Signal::new(0),
+            cmd_palette_scroll: ScrollController::new(0.0, 0.0),
+            part_context_menu: Signal::new(None),
             caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
         }
@@ -5378,6 +5510,14 @@ impl WorkbenchUi {
             .sync_chemistry_zone_preview(open, z_idx, z_val);
     }
 
+    /// Opens the universal `⌘K` Command Palette with a fresh query.
+    pub fn open_command_palette(&self) {
+        self.part_context_menu.set(None);
+        self.cmd_palette_query.set("");
+        self.cmd_palette_idx.set(0);
+        self.cmd_palette_open.set(true);
+    }
+
     /// Returns `true` when any modal dialog is currently open.
     #[must_use]
     pub fn any_modal_open(&self) -> bool {
@@ -5386,6 +5526,7 @@ impl WorkbenchUi {
             || self.shortcuts_open.get_untracked()
             || self.new_machine_open.get_untracked()
             || self.roundtrip_open.get_untracked()
+            || self.cmd_palette_open.get_untracked()
     }
 
     /// Prompts for an external LAMMPS/SAMSON relaxed structure and opens the verification modal.
