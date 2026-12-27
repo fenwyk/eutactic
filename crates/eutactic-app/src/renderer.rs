@@ -119,6 +119,23 @@ impl RenderStyle {
     }
 }
 
+/// 3D torque/thrust directional indicator rendered on actively driven machine joints in `Simulate`.
+#[derive(Debug, Clone, Copy)]
+pub struct JointDriveOverlay {
+    /// World-space joint axis origin (Ångströms).
+    pub origin: Vec3,
+    /// Unit joint axis direction.
+    pub dir: Vec3,
+    /// Visual ring/arrow scale radius (Ångströms).
+    pub radius: f32,
+    /// `true` = rotary torque arc + tangent arrowhead, `false` = axial linear thrust arrow.
+    pub is_rotational: bool,
+    /// Sign of active drive torque/velocity (`+1.0` or `-1.0`).
+    pub direction_sign: f32,
+    /// Normalized effort intensity `[0.0, 1.0]` modulating accent brightness.
+    pub intensity: f32,
+}
+
 /// Borrowed per-atom diagnostics uploaded alongside an [`Assembly`] for active lens coloring.
 #[derive(Clone, Copy)]
 pub struct SceneDiagnostics<'a> {
@@ -132,6 +149,10 @@ pub struct SceneDiagnostics<'a> {
     pub dynamic_bonds: Option<&'a [DynamicBond]>,
     /// Sorted list of newly formed `(a, b)` covalent bonds vs. trajectory frame 0 (highlighted emerald).
     pub formed_bonds: Option<&'a [(usize, usize)]>,
+    /// Sorted list of broken `(a, b)` covalent bonds vs. trajectory frame 0 (highlighted crimson-amber).
+    pub broken_bonds: Option<&'a [(usize, usize)]>,
+    /// Active 3D joint drive / torque arrows for `Simulate` mode.
+    pub joint_drives: &'a [JointDriveOverlay],
     /// Per-atom strain energy (`eV/atom`).
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
@@ -173,6 +194,13 @@ pub struct ViewportSettings {
     pub show_mate_gizmo: bool,
     /// Whether the 3D cutaway plane boundary frame renders while a slice plane is active.
     pub show_cutaway_frame: bool,
+    /// Live viewport overlay: highlight inter-part bearing interface atoms `< 4.0 Å`
+    /// (emerald `3.2–3.8 Å`, amber `2.6–3.2 Å`, crimson `< 2.6 Å`).
+    pub overlay_bearing_clearance: bool,
+    /// Live viewport overlay: render 3D directional torque/thrust arrows on driven joints in `Simulate`.
+    pub overlay_joint_drives: bool,
+    /// Live viewport overlay: highlight newly formed/broken covalent bonds during `Place` and `Factory`.
+    pub overlay_reactive_events: bool,
 }
 
 impl Default for ViewportSettings {
@@ -192,6 +220,9 @@ impl Default for ViewportSettings {
             active_mate_idx: 0,
             show_mate_gizmo: false,
             show_cutaway_frame: true,
+            overlay_bearing_clearance: false,
+            overlay_joint_drives: true,
+            overlay_reactive_events: true,
         }
     }
 }
@@ -240,7 +271,7 @@ struct RenderStateKey {
     height: u32,
     upload_rev: u64,
     cam_bits: [u32; 7],
-    settings_bits: [u32; 6],
+    settings_bits: [u32; 7],
 }
 
 impl RenderStateKey {
@@ -251,6 +282,9 @@ impl RenderStateKey {
         camera: &OrbitCamera,
         settings: ViewportSettings,
     ) -> Self {
+        let overlay_mask = u32::from(settings.overlay_bearing_clearance)
+            | (u32::from(settings.overlay_joint_drives) << 1)
+            | (u32::from(settings.overlay_reactive_events) << 2);
         Self {
             width,
             height,
@@ -271,6 +305,7 @@ impl RenderStateKey {
                 settings.slice_x.to_bits(),
                 settings.slice_y.to_bits(),
                 settings.slice_z.to_bits(),
+                overlay_mask,
             ],
         }
     }
@@ -638,6 +673,30 @@ impl AtomicRenderer {
         let ao_values = &self.cached_ao;
         let bulk_interior = &self.cached_bulk_interior;
 
+        let mut reactive_atom_mark = vec![false; n];
+        if settings.overlay_reactive_events {
+            if let Some(formed) = diag.formed_bonds {
+                for &(a, b) in formed {
+                    if let Some(s) = reactive_atom_mark.get_mut(a) {
+                        *s = true;
+                    }
+                    if let Some(s) = reactive_atom_mark.get_mut(b) {
+                        *s = true;
+                    }
+                }
+            }
+            if let Some(broken) = diag.broken_bonds {
+                for &(a, b) in broken {
+                    if let Some(s) = reactive_atom_mark.get_mut(a) {
+                        *s = true;
+                    }
+                    if let Some(s) = reactive_atom_mark.get_mut(b) {
+                        *s = true;
+                    }
+                }
+            }
+        }
+
         let mut surface_atoms = Vec::with_capacity(n);
         let mut interior_atoms = Vec::new();
         self.cached_positions.clear();
@@ -717,6 +776,7 @@ impl AtomicRenderer {
             };
 
             let is_caliper = settings.caliper_atoms.contains(&Some(idx));
+            let is_reactive_evt = reactive_atom_mark.get(idx).copied().unwrap_or(false);
             let state = if settings.selected_atom == Some(idx) || is_caliper {
                 1u32
             } else if (settings.lens == ViewportLens::AtomicDrc && drc_lvl == 2)
@@ -728,6 +788,17 @@ impl AtomicRenderer {
                 || (settings.lens == ViewportLens::AtomicDfm && dfm_status == DfmSiteStatus::Tight)
             {
                 3u32
+            } else if is_reactive_evt {
+                7u32
+            } else if settings.overlay_bearing_clearance && clearance.is_finite() && clearance < 4.0
+            {
+                if clearance < 2.6 {
+                    6u32
+                } else if clearance < 3.2 {
+                    5u32
+                } else {
+                    4u32
+                }
             } else {
                 0u32
             };
@@ -900,6 +971,66 @@ impl AtomicRenderer {
                     }
                 }
             }
+        }
+
+        // Always render reactive event bond markers (newly formed emerald / broken crimson-amber)
+        // when the Reactive Event Markers overlay is enabled, even in Space-Filling mode.
+        if settings.overlay_reactive_events {
+            if let Some(formed) = diag.formed_bonds {
+                for &(a, b) in formed {
+                    if let (Some(&pa), Some(&pb)) =
+                        (self.cached_positions.get(a), self.cached_positions.get(b))
+                    {
+                        let pa_part = self
+                            .cached_part_ids
+                            .get(a)
+                            .map_or(WORLD_OVERLAY_PART, |&p| u32::from(p));
+                        let pb_part = self
+                            .cached_part_ids
+                            .get(b)
+                            .map_or(WORLD_OVERLAY_PART, |&p| u32::from(p));
+                        gpu_bonds.push(GpuBond {
+                            a_pos: [pa.x, pa.y, pa.z, 0.23],
+                            b_pos: [pb.x, pb.y, pb.z, 1.0],
+                            color: [0.16, 0.94, 0.58, 1.0],
+                            part_ids: [pa_part, pb_part, 0, 0],
+                        });
+                    }
+                }
+            }
+            if let Some(broken) = diag.broken_bonds {
+                for &(a, b) in broken {
+                    if let (Some(&pa), Some(&pb)) =
+                        (self.cached_positions.get(a), self.cached_positions.get(b))
+                    {
+                        let pa_part = self
+                            .cached_part_ids
+                            .get(a)
+                            .map_or(WORLD_OVERLAY_PART, |&p| u32::from(p));
+                        let pb_part = self
+                            .cached_part_ids
+                            .get(b)
+                            .map_or(WORLD_OVERLAY_PART, |&p| u32::from(p));
+                        // Render two short separated cleavage ticks near the endpoints to show bond cleavage.
+                        let d = pb - pa;
+                        let p_mid_a = pa + d * 0.34;
+                        let p_mid_b = pb - d * 0.34;
+                        for (s, e) in [(pa, p_mid_a), (p_mid_b, pb)] {
+                            gpu_bonds.push(GpuBond {
+                                a_pos: [s.x, s.y, s.z, 0.17],
+                                b_pos: [e.x, e.y, e.z, 0.95],
+                                color: [0.96, 0.34, 0.22, 1.0],
+                                part_ids: [pa_part, pb_part, 0, 0],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Render 3D directional torque/thrust drive indicators on actively driven joints in `Simulate`.
+        if settings.overlay_joint_drives && !diag.joint_drives.is_empty() {
+            append_joint_drive_overlay_bonds(&mut gpu_bonds, diag.joint_drives);
         }
 
         // Always render bright warm-gold 3D caliper measurement struts between selected caliper atoms.
@@ -1648,6 +1779,94 @@ fn part_palette(part_id: u16) -> [f32; 3] {
     }
 }
 
+/// Appends crisp 3D directional torque arcs (revolute/helical) and axial thrust arrows (prismatic)
+/// for actively driven machine joints directly into `gpu_bonds` (`WORLD_OVERLAY_PART`).
+fn append_joint_drive_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, drives: &[JointDriveOverlay]) {
+    for d in drives {
+        let axis = d.dir.normalize_or(Vec3::Z);
+        let sign = if d.direction_sign < 0.0 { -1.0 } else { 1.0 };
+        let r = d.radius.clamp(4.0, 40.0);
+        let tube_r = (r * 0.042).clamp(0.14, 0.65);
+        // Optical Interferometer Teal blended toward warm amber at high drive intensity.
+        let t = d.intensity.clamp(0.0, 1.0);
+        let col = [
+            0.22 + (0.96 - 0.22) * t * 0.65,
+            0.84 + (0.72 - 0.84) * t * 0.65,
+            0.88 + (0.20 - 0.88) * t * 0.65,
+            1.0,
+        ];
+
+        let ref_v = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u = axis.cross(ref_v).normalize_or(Vec3::Y);
+        let v = axis.cross(u).normalize_or(Vec3::X);
+
+        if d.is_rotational {
+            // Draw two symmetric 120° directional torque arcs with arrowheads around the joint axis.
+            let segs = 10usize;
+            let arc_span = 2.1_f32;
+            for arc_idx in 0..2 {
+                let base_ang = (arc_idx as f32) * std::f32::consts::PI;
+                for k in 0..segs {
+                    let f0 = (k as f32) / (segs as f32);
+                    let f1 = ((k + 1) as f32) / (segs as f32);
+                    let a0 = base_ang + sign * arc_span * f0;
+                    let a1 = base_ang + sign * arc_span * f1;
+                    let p0 = d.origin + (u * a0.cos() + v * a0.sin()) * r;
+                    let p1 = d.origin + (u * a1.cos() + v * a1.sin()) * r;
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [p0.x, p0.y, p0.z, tube_r],
+                        b_pos: [p1.x, p1.y, p1.z, 0.98],
+                        color: col,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                    });
+                }
+                let tip_ang = base_ang + sign * arc_span;
+                let radial = (u * tip_ang.cos() + v * tip_ang.sin()).normalize_or(u);
+                let tangent = (axis.cross(radial) * sign).normalize_or(v);
+                let tip = d.origin + radial * r;
+                let head_len = (r * 0.24).clamp(1.2, 5.5);
+                let head_w = head_len * 0.55;
+                for wing in [
+                    radial * head_w,
+                    -radial * head_w,
+                    axis * head_w,
+                    -axis * head_w,
+                ] {
+                    let base = tip - tangent * head_len + wing;
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [tip.x, tip.y, tip.z, tube_r * 0.9],
+                        b_pos: [base.x, base.y, base.z, 1.0],
+                        color: col,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                    });
+                }
+            }
+        } else {
+            // Draw directional axial thrust arrow along `axis * sign`.
+            let dir_s = axis * sign;
+            let p0 = d.origin - dir_s * (r * 0.65);
+            let p1 = d.origin + dir_s * (r * 0.85);
+            gpu_bonds.push(GpuBond {
+                a_pos: [p0.x, p0.y, p0.z, tube_r * 1.1],
+                b_pos: [p1.x, p1.y, p1.z, 1.0],
+                color: col,
+                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+            });
+            let head_len = (r * 0.30).clamp(1.5, 6.0);
+            let head_w = head_len * 0.55;
+            for side in [u, -u, v, -v] {
+                let base = p1 - dir_s * head_len + side * head_w;
+                gpu_bonds.push(GpuBond {
+                    a_pos: [p1.x, p1.y, p1.z, tube_r * 0.95],
+                    b_pos: [base.x, base.y, base.z, 1.0],
+                    color: col,
+                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                });
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_factory_workpiece_gpu_atoms(
     workpiece: &Assembly,
@@ -1683,7 +1902,9 @@ fn build_factory_workpiece_gpu_atoms(
         cached_cut_exempt.push(true);
 
         let is_highlighted = highlight_sids.contains(&atom.stable_id);
-        let rgb = if is_highlighted {
+        let rgb = if is_highlighted && settings.overlay_reactive_events {
+            [0.18, 0.94, 0.68]
+        } else if is_highlighted {
             [0.20, 0.90, 0.80]
         } else {
             match settings.lens {
@@ -1691,7 +1912,15 @@ fn build_factory_workpiece_gpu_atoms(
                 _ => atom.element.cpk_rgb(),
             }
         };
-        let state = u32::from(is_highlighted);
+        let state = if is_highlighted {
+            if settings.overlay_reactive_events {
+                7
+            } else {
+                1
+            }
+        } else {
+            0
+        };
         let ao = if is_highlighted {
             1.0
         } else if atom.element == Element::H {

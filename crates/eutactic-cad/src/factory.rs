@@ -154,18 +154,20 @@ pub fn attach_factory_downward_tooltip(
     workstation: &mut Assembly,
     budget: &BuildBudget,
 ) -> Result<(u16, f64), MaterializeError> {
+    // Measure the underside of the central End-Effector chuck (ignoring the perimeter
+    // spherical socket bosses that hang lower around the ring rim).
     let plat_min_z = workstation
         .atoms
         .iter()
-        .filter(|a| a.part_id == 1)
+        .filter(|a| a.part_id == 1 && a.pos[0].hypot(a.pos[1]) <= 12.0)
         .map(|a| a.pos[2])
         .fold(f64::INFINITY, f64::min);
     let top_z = if plat_min_z.is_finite() {
         plat_min_z - 1.2
     } else {
-        60.5
+        66.0
     };
-    let tip_base_z = (top_z - 25.0).max(32.5);
+    let tip_base_z = (top_z - 32.0).max(32.5);
     let probe_height = (top_z - tip_base_z).max(16.0);
 
     let probe_part_id = u16::try_from(workstation.parts.len()).unwrap_or(16);

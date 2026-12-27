@@ -2,7 +2,10 @@
 //! multi-frame GROMACS `.gro`, and binary CHARMM/NAMD/OpenMM/LAMMPS `.dcd`),
 //! FIRE relaxation frame storage, per-frame RMSD structural diffing, and per-atom thermal RMS jitter.
 
-use eutactic_core::{BondDiff, Element, diff_dynamic_bonds, infer_dynamic_bonds};
+use eutactic_core::{
+    Assembly, BondDiff, DrcConfig, Element, SweptDrcReport, SweptPoseSource, SweptPositionFrame,
+    diff_dynamic_bonds, infer_dynamic_bonds, run_swept_drc,
+};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -174,6 +177,41 @@ impl Trajectory {
             max_atom_jitter_angstrom: self.max_atom_jitter_angstrom,
             mean_atom_jitter_angstrom: self.mean_atom_jitter_angstrom,
         }
+    }
+
+    /// Evaluates dynamic swept-envelope inter-part clearances across up to `max_samples` evenly
+    /// spaced frames of this trajectory.
+    #[must_use]
+    pub fn run_swept_drc(
+        &self,
+        assembly: &Assembly,
+        max_samples: usize,
+        config: &DrcConfig,
+    ) -> SweptDrcReport {
+        let total = self.frames.len();
+        let cap = max_samples.clamp(2, 64).min(total.max(1));
+        let mut sampled: Vec<SweptPositionFrame> = Vec::with_capacity(cap);
+        if total > 0 {
+            for k in 0..cap {
+                let fi = if cap <= 1 || total <= 1 {
+                    0
+                } else {
+                    (k * (total - 1)) / (cap - 1)
+                };
+                if let Some(frame) = self.frames.get(fi) {
+                    sampled.push(SweptPositionFrame {
+                        frame_index: fi,
+                        pose_label: format!("Frame {} (step {})", fi + 1, frame.step),
+                        positions: frame.positions.clone(),
+                    });
+                }
+            }
+        }
+        let source = SweptPoseSource::ExplicitPositions {
+            source_label: format!("{} ({} sampled frames)", self.source, sampled.len()),
+            frames: &sampled,
+        };
+        run_swept_drc(assembly, &source, config)
     }
 
     /// Computes dynamic per-frame covalent bond diffs against frame 0 using `elements`.

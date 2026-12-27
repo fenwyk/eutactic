@@ -206,3 +206,13 @@ pub const MACHINE: IconSource = IconSource::Svg(
 pub const FACTORY: IconSource = IconSource::Svg(
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 21 7.8 12 12.6 3 7.8 12 3"/><polyline points="3 12.4 12 17.2 21 12.4"/><polyline points="3 17 12 21.8 21 17"/></svg>"##,
 );
+
+/// Dynamic swept-envelope collision audit shield-check icon.
+pub const SHIELD_CHECK: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>"##,
+);
+
+/// Bearing clearance concentric-interface overlay icon.
+pub const CLEARANCE_GLOW: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" stroke-dasharray="3 2"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>"##,
+);

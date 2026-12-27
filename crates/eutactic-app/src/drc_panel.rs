@@ -31,14 +31,20 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
     let mode = ui.workbench_mode.get();
     let active_tab = ui.drawer_tab.get();
 
-    let (errors, warnings, build_ms, pass_stats, findings) = {
+    let (errors, warnings, build_ms, pass_stats, findings, swept_drc, can_check_env, is_busy, unit) = {
         let st = state.borrow();
+        let can_env = st.clamped_mate_index().is_some()
+            || st.trajectory.as_ref().is_some_and(|t| t.frames.len() >= 2);
         (
             st.drc.error_count,
             st.drc.warning_count,
             st.last_build_ms,
             st.passivation,
             st.drc.findings.clone(),
+            st.swept_drc.clone(),
+            can_env,
+            st.worker.is_busy(),
+            st.length_unit,
         )
     };
 
@@ -132,6 +138,20 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 if active_tab == 0 {
                     items.push(err_badge);
                     items.push(warn_badge);
+                    if can_check_env {
+                        let env_btn = button("Check Motion Envelope")
+                            .variant(ButtonVariant::Secondary)
+                            .icon(icons::SHIELD_CHECK)
+                            .disabled(is_busy)
+                            .on_click(clone!([state, ui], move || {
+                                state.borrow_mut().request_swept_drc_design();
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("drc-check-envelope-btn")
+                            .no_shrink();
+                        items.push(env_btn);
+                    }
                 }
                 items
             }
@@ -295,8 +315,114 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 .overflow(Overflow::Hidden)
         })
     } else {
-        let rows: Vec<View> = if findings.is_empty() {
-            vec![
+        let mut rows: Vec<View> = Vec::new();
+        if let Some(ref env) = swept_drc {
+            let env_ok = env.is_clean();
+            let gap_txt = env
+                .worst_clearance_angstrom
+                .map_or_else(|| "n/a".to_string(), |g| unit.format_angstrom(g));
+            let env_banner = hstack([
+                lumina_ui::widgets::icon(if env_ok {
+                    icons::SHIELD_CHECK
+                } else {
+                    icons::ALERT_OCTAGON
+                })
+                .size(15.0)
+                .color(if env_ok { tc.success } else { tc.error })
+                .build()
+                .no_shrink(),
+                badge(if env_ok {
+                    "Motion Envelope Clean".to_string()
+                } else {
+                    format!("{} Dynamic Clash(es)", env.error_count)
+                })
+                .variant(if env_ok {
+                    BadgeVariant::Success
+                } else {
+                    BadgeVariant::Error
+                })
+                .build()
+                .no_shrink(),
+                label(format!(
+                    "{} · min clearance {gap_txt}{}",
+                    env.source_label,
+                    env.worst_pose_label
+                        .as_deref()
+                        .map(|p| format!(" at {p}"))
+                        .unwrap_or_default()
+                ))
+                .caption()
+                .secondary()
+                .monospace()
+                .tabular_nums()
+                .build(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+            .build()
+            .key("drc-swept-banner")
+            .fill_width()
+            .with_style(move |s| s.background(tc.surface_elevated));
+            rows.push(env_banner);
+
+            for (f_idx, sf) in env.findings.iter().take(6).enumerate() {
+                let sev_color = match sf.severity {
+                    DrcSeverity::Error => tc.error,
+                    DrcSeverity::Warning => tc.warning,
+                    DrcSeverity::Advisory => tc.text_secondary,
+                };
+                let sev_icon = match sf.severity {
+                    DrcSeverity::Error => icons::ALERT_OCTAGON,
+                    DrcSeverity::Warning => icons::ALERT_TRIANGLE,
+                    DrcSeverity::Advisory => icons::CHECK_CIRCLE,
+                };
+                let finding_clone = sf.clone();
+                let spoken = format!("Dynamic {}: {}", sf.severity.display_name(), sf.summary);
+                let row_inner = hstack([
+                    lumina_ui::widgets::icon(sev_icon)
+                        .size(15.0)
+                        .color(sev_color)
+                        .build()
+                        .no_shrink(),
+                    label("Motion Envelope")
+                        .caption()
+                        .build()
+                        .with_style(|s| s.width(148.0).flex_shrink(0.0)),
+                    label(&sf.summary)
+                        .caption()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    label(&sf.pose_label)
+                        .caption()
+                        .secondary()
+                        .monospace()
+                        .tabular_nums()
+                        .build()
+                        .with_style(|s| s.width(180.0).flex_shrink(0.0)),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+                .build()
+                .fill_width();
+
+                rows.push(
+                    interactive_surface(row_inner)
+                        .key(format!("swept-drc-row-{f_idx}"))
+                        .role(Role::Button)
+                        .label(spoken)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().jump_to_swept_finding(&finding_clone);
+                            ui.bump_scene();
+                        }))
+                        .build(),
+                );
+            }
+        }
+
+        if findings.is_empty() && swept_drc.as_ref().is_none_or(|e| e.findings.is_empty()) {
+            rows.push(
                 hstack([
                     lumina_ui::widgets::icon(icons::CHECK_CIRCLE)
                         .size(16.0)
@@ -311,57 +437,55 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 .align(AlignItems::Center)
                 .padding(Space::Md)
                 .build(),
-            ]
+            );
         } else {
-            findings
-                .into_iter()
-                .enumerate()
-                .map(|(row_idx, finding)| {
-                    let sev_color = match finding.severity {
-                        DrcSeverity::Error => tc.error,
-                        DrcSeverity::Warning => tc.warning,
-                        DrcSeverity::Advisory => tc.text_secondary,
-                    };
-                    let sev_icon = match finding.severity {
-                        DrcSeverity::Error => icons::ALERT_OCTAGON,
-                        DrcSeverity::Warning => icons::ALERT_TRIANGLE,
-                        DrcSeverity::Advisory => icons::CHECK_CIRCLE,
-                    };
-                    let focus_pos = finding.focus_pos;
-                    let primary_atom = finding.primary_atom;
-                    let spoken = format!(
-                        "{}: {}. {}",
-                        finding.severity.display_name(),
-                        finding.summary,
-                        finding.remediation
-                    );
+            for (row_idx, finding) in findings.into_iter().enumerate() {
+                let sev_color = match finding.severity {
+                    DrcSeverity::Error => tc.error,
+                    DrcSeverity::Warning => tc.warning,
+                    DrcSeverity::Advisory => tc.text_secondary,
+                };
+                let sev_icon = match finding.severity {
+                    DrcSeverity::Error => icons::ALERT_OCTAGON,
+                    DrcSeverity::Warning => icons::ALERT_TRIANGLE,
+                    DrcSeverity::Advisory => icons::CHECK_CIRCLE,
+                };
+                let focus_pos = finding.focus_pos;
+                let primary_atom = finding.primary_atom;
+                let spoken = format!(
+                    "{}: {}. {}",
+                    finding.severity.display_name(),
+                    finding.summary,
+                    finding.remediation
+                );
 
-                    let row_inner = hstack([
-                        lumina_ui::widgets::icon(sev_icon)
-                            .size(15.0)
-                            .color(sev_color)
-                            .build()
-                            .no_shrink(),
-                        label(finding.rule.display_title())
-                            .caption()
-                            .build()
-                            .with_style(|s| s.width(148.0).flex_shrink(0.0)),
-                        label(&finding.summary)
-                            .caption()
-                            .build()
-                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                        label(&finding.remediation)
-                            .caption()
-                            .secondary()
-                            .build()
-                            .with_style(|s| s.width(280.0).flex_shrink(0.0)),
-                    ])
-                    .gap(Space::Sm)
-                    .align(AlignItems::Center)
-                    .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
-                    .build()
-                    .fill_width();
+                let row_inner = hstack([
+                    lumina_ui::widgets::icon(sev_icon)
+                        .size(15.0)
+                        .color(sev_color)
+                        .build()
+                        .no_shrink(),
+                    label(finding.rule.display_title())
+                        .caption()
+                        .build()
+                        .with_style(|s| s.width(148.0).flex_shrink(0.0)),
+                    label(&finding.summary)
+                        .caption()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    label(&finding.remediation)
+                        .caption()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.width(280.0).flex_shrink(0.0)),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+                .build()
+                .fill_width();
 
+                rows.push(
                     interactive_surface(row_inner)
                         .key(format!("drc-row-{row_idx}"))
                         .role(Role::Button)
@@ -375,10 +499,10 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                             drop(st);
                             ui.bump_scene();
                         }))
-                        .build()
-                })
-                .collect()
-        };
+                        .build(),
+                );
+            }
+        }
 
         let list_view = scroll_view(vstack(rows).gap(Space::Px(1.0)).build().fill_width())
             .controller(&ui.drc_scroll)

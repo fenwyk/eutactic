@@ -38,6 +38,9 @@ pub fn build_app_menu_bar(
         show_cut_frame,
         hide_h,
         cut_housing,
+        overlay_clearance,
+        overlay_drives,
+        overlay_reactive,
         has_selection,
         is_busy,
         has_mate,
@@ -54,6 +57,9 @@ pub fn build_app_menu_bar(
             st.view.show_cutaway_frame,
             st.view.hide_hydrogens,
             st.view.cut_housing_only,
+            st.view.overlay_bearing_clearance,
+            st.view.overlay_joint_drives,
+            st.view.overlay_reactive_events,
             has_sel,
             st.worker.is_busy(),
             st.clamped_mate_index().is_some(),
@@ -190,6 +196,40 @@ pub fn build_app_menu_bar(
             menu_separator(),
             menu_item("Render Style").submenu(style_entries).into(),
             menu_item("Color Lens").submenu(lens_entries).into(),
+            menu_item("Physics Overlays")
+                .submenu(vec![
+                    menu_item("Bearing Clearance Glow")
+                        .checked(overlay_clearance)
+                        .action(clone!([state, ui], move || {
+                            let mut st = state.borrow_mut();
+                            st.view.overlay_bearing_clearance = !st.view.overlay_bearing_clearance;
+                            st.gpu_dirty = true;
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .into(),
+                    menu_item("Joint Drive Indicators")
+                        .checked(overlay_drives)
+                        .action(clone!([state, ui], move || {
+                            let mut st = state.borrow_mut();
+                            st.view.overlay_joint_drives = !st.view.overlay_joint_drives;
+                            st.gpu_dirty = true;
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .into(),
+                    menu_item("Reactive Event Markers")
+                        .checked(overlay_reactive)
+                        .action(clone!([state, ui], move || {
+                            let mut st = state.borrow_mut();
+                            st.view.overlay_reactive_events = !st.view.overlay_reactive_events;
+                            st.gpu_dirty = true;
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .into(),
+                ])
+                .into(),
             menu_separator(),
             menu_item("Show Mate Axis Gizmo")
                 .shortcut(Shortcut::key_only(Key::G))

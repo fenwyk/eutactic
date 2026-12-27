@@ -14,8 +14,9 @@ use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
     CamStepOp, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmBuildMode, DfmConfig, DfmReport,
     DrcConfig, DrcReport, DynamicBond, Element, ImportOptions, ImportSummary, MechanosyntheticOp,
-    PartMeta, PassivationStats, SiteApproachCone, TooltipKind, TooltipRack, apply_atomic_edit,
-    apply_cam_step, diff_dynamic_bonds, evaluate_site_approach, find_diamond_100_epitaxial_pairs,
+    PartMeta, PartPairClearance, PassivationStats, SiteApproachCone, SweptDrcFinding,
+    SweptDrcReport, TooltipKind, TooltipRack, apply_atomic_edit, apply_cam_step,
+    diff_dynamic_bonds, evaluate_site_approach, find_diamond_100_epitaxial_pairs,
     import_structure_str, infer_dynamic_bonds, resolve_dimer_partner,
     resolve_mechanosynthetic_target, run_drc,
 };
@@ -38,7 +39,8 @@ use web_time::{Duration, Instant};
 use crate::preferences::{MateGizmoMode, UserPreferences};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
-    AtomicRenderer, RenderStyle, SceneDiagnostics, ViewportLens, ViewportSettings,
+    AtomicRenderer, JointDriveOverlay, RenderStyle, SceneDiagnostics, ViewportLens,
+    ViewportSettings,
 };
 use crate::worker::{BuildWorker, WorkerPayload};
 
@@ -249,6 +251,8 @@ pub struct WorkbenchState {
     pub assembly: Assembly,
     /// Latest Atomic DRC report for `assembly` at its active mate pose.
     pub drc: DrcReport,
+    /// Latest dynamic swept-envelope collision & clearance audit report, if run.
+    pub swept_drc: Option<SweptDrcReport>,
     /// Active Atomic DFM tooltip/build-mode configuration.
     pub dfm_config: DfmConfig,
     /// Latest Atomic DFM 5-axis tooltip reachability report, if run.
@@ -511,6 +515,7 @@ impl WorkbenchState {
             last_recipe_fingerprint: None,
             assembly: initial.assembly,
             drc: initial.drc,
+            swept_drc: None,
             dfm_config: DfmConfig::default(),
             dfm: None,
             active_subbox: None,
@@ -822,6 +827,7 @@ impl WorkbenchState {
         self.pending_refit = self.pending_refit || refit;
         self.build_error = None;
         self.is_relaxed = false;
+        self.swept_drc = None;
         self.dfm = None;
         self.active_subbox = None;
         self.subbox_calibration = None;
@@ -1041,6 +1047,7 @@ impl WorkbenchState {
         self.recipe_error = None;
         self.build_error = None;
         self.is_relaxed = false;
+        self.swept_drc = None;
         self.dfm = None;
         self.active_subbox = None;
         self.subbox_calibration = None;
@@ -1772,6 +1779,27 @@ impl WorkbenchState {
                     self.gpu_dirty = true;
                     state_changed = true;
                 }
+                Ok(WorkerPayload::SweptDrc(report)) => {
+                    let gap_str = report.worst_clearance_angstrom.map_or_else(
+                        || "n/a".to_string(),
+                        |g| self.length_unit.format_angstrom(g),
+                    );
+                    self.pending_toast = Some((
+                        !report.is_clean(),
+                        format!(
+                            "Motion envelope ({:.0} ms · {} poses): {} · min clearance {gap_str}",
+                            res.elapsed_ms,
+                            report.sample_count,
+                            if report.is_clean() {
+                                "Clean".to_string()
+                            } else {
+                                format!("{} clash(es)", report.error_count)
+                            }
+                        ),
+                    ));
+                    self.swept_drc = Some(*report);
+                    state_changed = true;
+                }
                 Ok(WorkerPayload::ReactiveSubboxCarved {
                     subbox,
                     calibration,
@@ -2063,6 +2091,11 @@ impl WorkbenchState {
             self.tick_factory_animation(dt_s);
         }
 
+        let drive_overlays = if self.gpu_dirty && !self.factory_scene_mounted {
+            self.active_joint_drive_overlays()
+        } else {
+            Vec::new()
+        };
         let cmd = if let Some(r) = self.renderer.as_mut() {
             if self.gpu_dirty {
                 if self.factory_scene_mounted
@@ -2090,6 +2123,7 @@ impl WorkbenchState {
                             None
                         };
                     let formed_slice = self.frame_bond_diff.as_ref().map(|d| d.formed.as_slice());
+                    let broken_slice = self.frame_bond_diff.as_ref().map(|d| d.broken.as_slice());
                     let roles_slice = self.active_subbox.as_ref().and_then(|sb| {
                         (sb.roles.len() == self.assembly.atoms.len()).then_some(sb.roles.as_slice())
                     });
@@ -2101,6 +2135,8 @@ impl WorkbenchState {
                             subbox_roles: roles_slice,
                             dynamic_bonds: dyn_bonds_slice,
                             formed_bonds: formed_slice,
+                            broken_bonds: broken_slice,
+                            joint_drives: &drive_overlays,
                             per_atom_strain: &self.per_atom_strain_ev,
                             per_atom_force: &self.per_atom_force_mag,
                             reuse_cached_ao: self.traj_playing || self.factory_playing,
@@ -2174,6 +2210,9 @@ impl WorkbenchState {
                 self.machine_telemetry = Some(sim.telemetry());
                 self.machine_sim = Some(sim);
                 self.machine_transforms_dirty = true;
+                if self.view.overlay_joint_drives {
+                    self.gpu_dirty = true;
+                }
             }
             Err(err) => {
                 self.machine_playing = false;
@@ -2234,7 +2273,239 @@ impl WorkbenchState {
         if let Some(ref mut sim) = self.machine_sim {
             sim.drive_scale = scale;
             self.machine_telemetry = Some(sim.telemetry());
+            if self.view.overlay_joint_drives {
+                self.gpu_dirty = true;
+            }
         }
+    }
+
+    /// Submits a background dynamic swept-envelope DRC audit from `Design` (active trajectory if
+    /// loaded, otherwise sweeping the active movable mate across its full travel range).
+    pub fn request_swept_drc_design(&mut self) {
+        if let Some(ref traj) = self.trajectory
+            && traj.frames.len() >= 2
+        {
+            self.worker
+                .submit_swept_drc_trajectory(self.assembly.clone(), traj.clone(), 16);
+            return;
+        }
+        if let Some(mate_idx) = self.clamped_mate_index() {
+            self.worker
+                .submit_swept_drc_mate(self.assembly.clone(), mate_idx, 17);
+        }
+    }
+
+    /// Submits a background dynamic swept-envelope DRC audit across a 1,000-step multibody rollout
+    /// of the active machine in `Simulate`.
+    pub fn request_swept_drc_machine(&mut self) {
+        if self.machine_sim.is_none() {
+            self.init_machine_sim();
+        }
+        if let Some(ref sim) = self.machine_sim {
+            self.worker
+                .submit_swept_drc_machine(self.assembly.clone(), sim.clone(), 1_000, 12);
+        }
+    }
+
+    /// Jumps the 3D viewport directly to a dynamic swept-envelope DRC finding's worst pose,
+    /// highlights the clashing atom pair with the 2-atom 3D caliper, and frames the clash midpoint.
+    pub fn jump_to_swept_finding(&mut self, finding: &SweptDrcFinding) {
+        self.machine_playing = false;
+        self.traj_playing = false;
+        if let Some((mate_idx, val)) = finding.mate_value {
+            self.assembly.set_mate_scalar(mate_idx, val);
+            self.refresh_pose_and_drc();
+        } else if let Some(ref tfs) = finding.part_transforms {
+            self.machine_part_transforms = tfs
+                .iter()
+                .copied()
+                .map(eutactic_phys::rigid_to_mat4_f32)
+                .collect();
+            self.machine_transforms_dirty = true;
+        } else if self.trajectory.is_some() {
+            self.apply_trajectory_frame(finding.frame_index);
+        }
+        self.caliper_atoms.clear();
+        self.caliper_atoms.push(finding.primary_atom);
+        self.caliper_atoms.push(finding.secondary_atom);
+        self.sync_caliper_to_view();
+        if let Some(r) = self.renderer.as_mut() {
+            r.camera.focus_point(finding.focus_pos, 18.0);
+        }
+    }
+
+    /// Jumps the 3D viewport to the worst-clearance pose and closest atom pair of a
+    /// [`PartPairClearance`] row from the latest swept-envelope audit.
+    pub fn jump_to_swept_pair(&mut self, pair: &PartPairClearance) {
+        self.machine_playing = false;
+        self.traj_playing = false;
+        if let Some(ref rep) = self.swept_drc {
+            if let Some(matching) = rep.findings.iter().find(|f| {
+                (f.primary_atom == pair.atom_a && f.secondary_atom == pair.atom_b)
+                    || (f.primary_atom == pair.atom_b && f.secondary_atom == pair.atom_a)
+            }) {
+                let cloned = matching.clone();
+                self.jump_to_swept_finding(&cloned);
+                return;
+            }
+            if let Some((mate_idx, val)) = rep.worst_mate_value
+                && rep.worst_frame_index == Some(pair.worst_frame_index)
+            {
+                self.assembly.set_mate_scalar(mate_idx, val);
+                self.refresh_pose_and_drc();
+            } else if let Some(ref tfs) = rep.worst_part_transforms
+                && rep.worst_frame_index == Some(pair.worst_frame_index)
+            {
+                self.machine_part_transforms = tfs
+                    .iter()
+                    .copied()
+                    .map(eutactic_phys::rigid_to_mat4_f32)
+                    .collect();
+                self.machine_transforms_dirty = true;
+            } else if self.trajectory.is_some() {
+                self.apply_trajectory_frame(pair.worst_frame_index);
+            }
+        }
+        self.caliper_atoms.clear();
+        self.caliper_atoms.push(pair.atom_a);
+        self.caliper_atoms.push(pair.atom_b);
+        self.sync_caliper_to_view();
+        if let Some(r) = self.renderer.as_mut() {
+            r.camera.focus_point(pair.focus_pos, 20.0);
+        }
+    }
+
+    /// Builds 3D directional torque/thrust indicator overlays for actively driven joints when
+    /// `Machine Sim` has an active multibody simulation.
+    #[must_use]
+    pub fn active_joint_drive_overlays(&self) -> Vec<JointDriveOverlay> {
+        if !self.view.overlay_joint_drives {
+            return Vec::new();
+        }
+        let Some(ref sim) = self.machine_sim else {
+            return Vec::new();
+        };
+        if sim.drive_scale.abs() < 1e-6 || sim.spec.drives.is_empty() {
+            return Vec::new();
+        }
+        let bb = self.assembly.posed_bounds();
+        let diag = bb.map_or(40.0_f32, |b| {
+            let ext = b.max - b.min;
+            Vec3::new(ext.x as f32, ext.y as f32, ext.z as f32)
+                .length()
+                .max(12.0)
+        });
+        let z_top = bb.map_or(14.0_f32, |b| b.max.z as f32 + 4.0);
+        let intensity = (sim.drive_scale.abs() as f32 / 2.0).clamp(0.25, 1.0);
+        let mut overlays = Vec::new();
+
+        for drive in &sim.spec.drives {
+            let j_idx = drive.target_joint();
+            let Some(joint) = sim.spec.joints.get(j_idx) else {
+                continue;
+            };
+            let sign_raw = match drive {
+                eutactic_phys::MachineDriveSpec::ConstantTorque { effort_si, .. } => {
+                    *effort_si * sim.drive_scale
+                }
+                eutactic_phys::MachineDriveSpec::VelocityServo { target_vel_si, .. } => {
+                    *target_vel_si * sim.drive_scale
+                }
+                eutactic_phys::MachineDriveSpec::HarmonicOscillator { amplitude_si, .. } => {
+                    *amplitude_si * sim.drive_scale
+                }
+            };
+            let direction_sign = if sign_raw < 0.0 { -1.0 } else { 1.0 };
+
+            match joint {
+                eutactic_phys::MachineJointSpec::RevoluteBearing {
+                    part_id,
+                    axis_origin_a,
+                    axis_dir,
+                    ..
+                }
+                | eutactic_phys::MachineJointSpec::HelicalScrew {
+                    part_id,
+                    axis_origin_a,
+                    axis_dir,
+                    ..
+                } => {
+                    let dir = Vec3::new(axis_dir[0] as f32, axis_dir[1] as f32, axis_dir[2] as f32)
+                        .normalize_or(Vec3::Z);
+                    let mut origin = Vec3::new(
+                        axis_origin_a[0] as f32,
+                        axis_origin_a[1] as f32,
+                        axis_origin_a[2] as f32,
+                    );
+                    let mut part_max_z = f32::NEG_INFINITY;
+                    let mut part_max_r = 0.0_f32;
+                    for a in &self.assembly.atoms {
+                        if a.part_id == *part_id {
+                            let az = a.pos[2] as f32;
+                            if az > part_max_z {
+                                part_max_z = az;
+                            }
+                            let dx = a.pos[0] as f32 - origin.x;
+                            let dy = a.pos[1] as f32 - origin.y;
+                            let r = dx.hypot(dy);
+                            if r > part_max_r {
+                                part_max_r = r;
+                            }
+                        }
+                    }
+                    // Place Z-axis rotary indicator cleanly just above the driven part itself.
+                    if dir.z.abs() > 0.85 {
+                        origin.z = if part_max_z.is_finite() {
+                            part_max_z + 3.5
+                        } else {
+                            z_top
+                        };
+                    }
+                    let ring_r = if part_max_r > 3.0 {
+                        (part_max_r * 0.82).clamp(8.0, 30.0)
+                    } else {
+                        (diag * 0.16).clamp(8.0, 26.0)
+                    };
+                    overlays.push(JointDriveOverlay {
+                        origin,
+                        dir,
+                        radius: ring_r,
+                        is_rotational: true,
+                        direction_sign,
+                        intensity,
+                    });
+                }
+                eutactic_phys::MachineJointSpec::PrismaticSlide {
+                    part_id, axis_dir, ..
+                } => {
+                    let dir = Vec3::new(axis_dir[0] as f32, axis_dir[1] as f32, axis_dir[2] as f32)
+                        .normalize_or(Vec3::Z);
+                    let mut sum = Vec3::ZERO;
+                    let mut cnt = 0usize;
+                    for a in &self.assembly.atoms {
+                        if a.part_id == *part_id {
+                            sum += Vec3::new(a.pos[0] as f32, a.pos[1] as f32, a.pos[2] as f32);
+                            cnt += 1;
+                        }
+                    }
+                    let origin = if cnt > 0 {
+                        sum / (cnt as f32)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    overlays.push(JointDriveOverlay {
+                        origin,
+                        dir,
+                        radius: (diag * 0.22).clamp(8.0, 28.0),
+                        is_rotational: false,
+                        direction_sign,
+                        intensity,
+                    });
+                }
+                _ => {}
+            }
+        }
+        overlays
     }
 
     /// Returns the active M12 arm stiffness multiplier (`1.0`, `0.35`, or `0.002`).

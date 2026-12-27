@@ -17,7 +17,10 @@
 
 use std::f64::consts::TAU;
 
-use eutactic_core::{Assembly, KinematicMate, RigidTransform};
+use eutactic_core::{
+    Assembly, DrcConfig, KinematicMate, RigidTransform, SweptDrcReport, SweptPartTransformFrame,
+    SweptPoseSource, run_swept_drc,
+};
 use glam::{DMat4, DQuat, DVec3, Mat4};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1703,6 +1706,44 @@ impl MultibodySimulation {
             .into_iter()
             .map(rigid_to_mat4_f32)
             .collect()
+    }
+
+    /// Non-destructively rolls out a clone of this multibody machine for `total_steps`, capturing
+    /// `sample_count` evenly spaced per-part rigid-transform poses and auditing dynamic inter-part
+    /// clearances via [`run_swept_drc`].
+    pub fn sample_swept_envelope(
+        &self,
+        assembly: &Assembly,
+        total_steps: usize,
+        sample_count: usize,
+        config: &DrcConfig,
+    ) -> Result<SweptDrcReport, MultibodyError> {
+        let samples = sample_count.clamp(2, 64);
+        let steps_per_sample = (total_steps / (samples - 1)).max(1);
+        let mut sim_clone = self.clone();
+        let mut frames = Vec::with_capacity(samples);
+
+        for idx in 0..samples {
+            if idx > 0 {
+                sim_clone.step_n(steps_per_sample)?;
+            }
+            let t_ps = sim_clone.time_s * 1.0e12;
+            frames.push(SweptPartTransformFrame {
+                frame_index: idx,
+                pose_label: format!("t = {t_ps:.2} ps ({}/{samples})", idx + 1),
+                part_transforms: sim_clone.compute_part_rigid_transforms(),
+            });
+        }
+
+        let source = SweptPoseSource::PartTransforms {
+            source_label: format!(
+                "{} motion envelope ({samples} poses across {} steps)",
+                self.spec.name,
+                steps_per_sample * (samples - 1)
+            ),
+            frames: &frames,
+        };
+        Ok(run_swept_drc(assembly, &source, config))
     }
 
     /// Captures a complete thermodynamic, First-Law, and per-joint telemetry snapshot.

@@ -14,8 +14,9 @@ use eutactic_cad::{
 };
 use eutactic_core::{
     Assembly, AtomicCamPlan, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
-    MaterializeError, MechanosyntheticOp, SubboxConfig, SubboxShape, carve_reactive_subbox,
-    run_atomic_dfm, run_drc, suggested_subbox_center,
+    MaterializeError, MechanosyntheticOp, SubboxConfig, SubboxShape, SweptDrcReport,
+    SweptPoseSource, carve_reactive_subbox, run_atomic_dfm, run_drc, run_swept_drc,
+    suggested_subbox_center,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use eutactic_core::{CamConfig, ComplianceClass};
@@ -94,6 +95,8 @@ pub enum WorkerPayload {
     },
     /// Completed Atomic DFM 5-axis tooltip accessibility report.
     Dfm(DfmReport),
+    /// Completed dynamic swept-envelope collision & clearance audit report.
+    SweptDrc(Box<SweptDrcReport>),
     /// Carved and spring-calibrated M5b reactive sub-box ready to inspect or run.
     ReactiveSubboxCarved {
         /// Carved sub-box with boundary roles and H caps.
@@ -842,6 +845,67 @@ impl BuildWorker {
                     tooltip_apex_z,
                 })
             }
+        });
+        job_id
+    }
+
+    /// Submits a background dynamic swept-envelope DRC check across a kinematic mate sweep.
+    pub fn submit_swept_drc_mate(
+        &mut self,
+        assembly: Assembly,
+        mate_idx: usize,
+        samples: usize,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Checking Motion Envelope…");
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let report = run_swept_drc(
+                &assembly,
+                &SweptPoseSource::MateSweep { mate_idx, samples },
+                &DrcConfig::default(),
+            );
+            Ok(WorkerPayload::SweptDrc(Box::new(report)))
+        });
+        job_id
+    }
+
+    /// Submits a background dynamic swept-envelope DRC check over a coupled multibody rollout.
+    pub fn submit_swept_drc_machine(
+        &mut self,
+        assembly: Assembly,
+        sim: eutactic_phys::MultibodySimulation,
+        total_steps: usize,
+        samples: usize,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Checking Motion Envelope…");
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let report = sim
+                .sample_swept_envelope(&assembly, total_steps, samples, &DrcConfig::default())
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+            Ok(WorkerPayload::SweptDrc(Box::new(report)))
+        });
+        job_id
+    }
+
+    /// Submits a background dynamic swept-envelope DRC check over an active trajectory.
+    pub fn submit_swept_drc_trajectory(
+        &mut self,
+        assembly: Assembly,
+        trajectory: Trajectory,
+        max_samples: usize,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Checking Motion Envelope…");
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let report = trajectory.run_swept_drc(&assembly, max_samples, &DrcConfig::default());
+            Ok(WorkerPayload::SweptDrc(Box::new(report)))
         });
         job_id
     }

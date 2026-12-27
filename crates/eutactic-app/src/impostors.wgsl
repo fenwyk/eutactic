@@ -186,14 +186,27 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
     let shade = base_amb * ao + (0.64 * ndl_key + 0.24 * ndl_fill) * mix(0.42, 1.0, ao);
     var col = in.base_color * shade + vec3<f32>(spec);
 
-    // Unified Lattice Optical Teal selection rim or DRC alert glow.
+    // Unified Lattice Optical Teal selection rim, DRC alert glow, bearing clearance glow,
+    // or live reactive bond event marker.
     if (in.state > 0.5 && in.state < 1.5) {
         let sel_teal = select(vec3<f32>(0.04, 0.45, 0.51), vec3<f32>(0.22, 0.78, 0.83), u.params.y > 0.5);
         col = mix(col, sel_teal, clamp(rim * 0.9 + 0.16, 0.0, 1.0));
     } else if (in.state >= 1.5 && in.state < 2.5) {
         col = mix(col, vec3<f32>(0.96, 0.24, 0.18), clamp(rim * 0.85 + 0.20, 0.0, 1.0));
-    } else if (in.state >= 2.5) {
+    } else if (in.state >= 2.5 && in.state < 3.5) {
         col = mix(col, vec3<f32>(0.95, 0.70, 0.15), clamp(rim * 0.75 + 0.15, 0.0, 1.0));
+    } else if (in.state >= 3.5 && in.state < 4.5) {
+        // Bearing clearance ideal vdW band (3.2–3.8 Å): crisp emerald interface glow.
+        col = mix(col, vec3<f32>(0.18, 0.86, 0.54), clamp(rim * 0.82 + 0.22, 0.0, 1.0));
+    } else if (in.state >= 4.5 && in.state < 5.5) {
+        // Bearing clearance tight band (2.6–3.2 Å): amber warning interface glow.
+        col = mix(col, vec3<f32>(0.96, 0.68, 0.14), clamp(rim * 0.85 + 0.26, 0.0, 1.0));
+    } else if (in.state >= 5.5 && in.state < 6.5) {
+        // Bearing clearance hard clash (< 2.6 Å): crimson interface alert glow.
+        col = mix(col, vec3<f32>(0.98, 0.20, 0.18), clamp(rim * 0.90 + 0.30, 0.0, 1.0));
+    } else if (in.state >= 6.5) {
+        // Reactive covalent bond event marker (Place / Factory active transfer glow).
+        col = mix(col, vec3<f32>(0.16, 0.94, 0.68), clamp(rim * 0.88 + 0.28, 0.0, 1.0));
     } else {
         // Crisp Goodsell / ChimeraX silhouette contour for sculptural clarity on dense vdW assemblies.
         let contour = select(0.22, 0.34, is_space_fill);

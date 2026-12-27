@@ -596,6 +596,131 @@ pub fn passivate_part(
         }
     }
 
+    // Step 2b: Close any enclosed >=3-host single-atom vacancy pinholes formed between original
+    // surface atoms and newly inserted concave bridges (e.g. inside curved spherical sockets),
+    // without touching 2-host surfaces or shrinking cavity walls.
+    if let ConcavePolicy::FillWith(bridge_elem) = opts.concave_policy {
+        let mut p_grid = SpatialHash::new(1.0);
+        for (vi, vs) in virtual_sites.iter().enumerate() {
+            if !vs.resolved {
+                p_grid.insert(vi, vs.v_pos);
+            }
+        }
+        let mut p_visited = vec![false; virtual_sites.len()];
+        let mut pinhole_clusters: Vec<Vec<usize>> = Vec::new();
+        for vi in 0..virtual_sites.len() {
+            let Some(seed) = virtual_sites.get(vi) else {
+                continue;
+            };
+            if seed.resolved || p_visited.get(vi).copied().unwrap_or(true) {
+                continue;
+            }
+            let mut cluster = vec![vi];
+            p_grid.for_each_in_radius(seed.v_pos, 0.55, |vj| {
+                if vj != vi
+                    && !p_visited.get(vj).copied().unwrap_or(true)
+                    && let Some(other) = virtual_sites.get(vj)
+                    && !other.resolved
+                    && other.host_idx != seed.host_idx
+                    && other.v_pos.distance_squared(seed.v_pos) < 0.55 * 0.55
+                {
+                    cluster.push(vj);
+                }
+            });
+            if cluster.len() >= 3 {
+                for &member in &cluster {
+                    if let Some(slot) = p_visited.get_mut(member) {
+                        *slot = true;
+                    }
+                }
+                pinhole_clusters.push(cluster);
+            }
+        }
+        for cluster in pinhole_clusters {
+            let mut sum = DVec3::ZERO;
+            let mut count = 0.0;
+            for &vi in &cluster {
+                if let Some(vs) = virtual_sites.get(vi) {
+                    sum += vs.v_pos;
+                    count += 1.0;
+                }
+            }
+            if count < 3.0 {
+                continue;
+            }
+            let bridge_pos = sum / count;
+            let too_close = atoms.iter().any(|a| {
+                a.part_id == part_id && a.position().distance_squared(bridge_pos) < 1.1 * 1.1
+            });
+            if too_close {
+                continue;
+            }
+            budget.check_count(atoms.len() + 1)?;
+            let bridge_idx = atoms.len();
+            let hyb = match bridge_elem {
+                Element::C | Element::Si | Element::Ge => Hybridization::Sp3,
+                _ => Hybridization::Unassigned,
+            };
+            let mut bridge_atom = Atom::new(
+                [bridge_pos.x, bridge_pos.y, bridge_pos.z],
+                bridge_elem,
+                hyb,
+                part_id,
+                *next_stable_id,
+            );
+            *next_stable_id = next_stable_id.wrapping_add(1);
+            bridge_atom.flags = AtomFlags::CONCAVE_BRIDGE.with(AtomFlags::SURFACE);
+
+            let max_val = bridge_atom.target_valence();
+            let mut hosts: Vec<usize> = Vec::new();
+            for &vi in &cluster {
+                if let Some(vs) = virtual_sites.get_mut(vi) {
+                    let h_idx = vs.host_idx;
+                    let can_host = atoms
+                        .get(h_idx)
+                        .is_some_and(|h| h.bond_count() < h.target_valence());
+                    if can_host && !hosts.contains(&h_idx) && hosts.len() < max_val {
+                        vs.resolved = true;
+                        hosts.push(h_idx);
+                    }
+                }
+            }
+            if hosts.len() < 3 {
+                continue;
+            }
+            for &host_idx in &hosts {
+                bridge_atom.add_bond(host_idx, BondOrder::Single);
+            }
+            atoms.push(bridge_atom);
+            for host_idx in &hosts {
+                if let Some(host) = atoms.get_mut(*host_idx) {
+                    host.add_bond(bridge_idx, BondOrder::Single);
+                }
+            }
+            stats.concave_bridges_inserted += 1;
+
+            if let Some(ba) = atoms.get(bridge_idx) {
+                let rem = ba.target_valence().saturating_sub(ba.bond_count());
+                if rem > 0 {
+                    let ndirs: Vec<DVec3> = ba
+                        .bonds
+                        .iter()
+                        .filter_map(|b| atoms.get(b.target()))
+                        .map(|n| (n.position() - bridge_pos).normalize_or(DVec3::Z))
+                        .collect();
+                    for dir in compute_missing_bond_dirs(ba.hybridization, &ndirs, rem) {
+                        virtual_sites.push(VirtualSite {
+                            host_idx: bridge_idx,
+                            dir,
+                            v_pos: bridge_pos + dir * 1.544,
+                            resolved: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // Step 3: Place region-scoped passivants on all remaining open valences.
     let mut placed_passivants: Vec<(usize, usize, f64)> = Vec::new();
 

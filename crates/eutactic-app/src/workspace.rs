@@ -81,6 +81,7 @@ pub fn build_workbench_shell(
     let left_tree = build_assembly_tree(state, ui);
     let right_insp = build_inspector_pane(state, ui);
 
+    let overlay_chip = build_viewport_overlay_chip(state, ui);
     let center_host = View::new()
         .key("eutactic-viewport-host")
         .with_style(|s| {
@@ -91,7 +92,7 @@ pub fn build_workbench_shell(
                 .min_height(0.0)
                 .overflow(Overflow::Hidden)
         })
-        .child(viewport_view);
+        .children(vec![viewport_view, overlay_chip]);
 
     let center_and_right = split_view(center_host, right_insp)
         .key("eutactic-right-split")
@@ -313,6 +314,114 @@ fn truncate_toolbar_label(text: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+/// Compact floating Lattice chip anchored at the top-right corner of the 3D viewport
+/// toggling live physics overlays (Bearing Clearance Glow, Joint Drive Indicators, Reactive Markers).
+fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors().clone();
+    let inset = theme.spacing().sm;
+    let (clr_on, drv_on, rxn_on) = {
+        let st = state.borrow();
+        (
+            st.view.overlay_bearing_clearance,
+            st.view.overlay_joint_drives,
+            st.view.overlay_reactive_events,
+        )
+    };
+
+    with_control_size(ControlSize::Small, || {
+        let clearance_btn = Tooltip::new(
+            "Bearing Clearance Glow: highlight inter-part interface atoms < 4.0 Å (emerald 3.2–3.8 Å, amber 2.6–3.2 Å, red < 2.6 Å)",
+        )
+        .trigger(
+            button("Clearance")
+                .variant(if clr_on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::CLEARANCE_GLOW)
+                .active(clr_on)
+                .on_click(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    st.view.overlay_bearing_clearance = !st.view.overlay_bearing_clearance;
+                    st.gpu_dirty = true;
+                    drop(st);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("viewport-overlay-clearance")
+                .no_shrink(),
+        )
+        .build();
+
+        let drives_btn = Tooltip::new(
+            "Joint Drive Indicators: show 3D directional torque and thrust arrows on driven joints in Simulate",
+        )
+        .trigger(
+            button("Drives")
+                .variant(if drv_on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::ROTATE_CW)
+                .active(drv_on)
+                .on_click(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    st.view.overlay_joint_drives = !st.view.overlay_joint_drives;
+                    st.gpu_dirty = true;
+                    drop(st);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("viewport-overlay-drives")
+                .no_shrink(),
+        )
+        .build();
+
+        let reactive_btn = Tooltip::new(
+            "Reactive Event Markers: highlight newly formed and cleaved covalent bonds during Place and Factory strokes",
+        )
+        .trigger(
+            button("Events")
+                .variant(if rxn_on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::REACTIVE)
+                .active(rxn_on)
+                .on_click(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    st.view.overlay_reactive_events = !st.view.overlay_reactive_events;
+                    st.gpu_dirty = true;
+                    drop(st);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("viewport-overlay-reactive")
+                .no_shrink(),
+        )
+        .build();
+
+        hstack([clearance_btn, drives_btn, reactive_btn])
+            .gap(Space::Px(2.0))
+            .align(AlignItems::Center)
+            .padding(Space::Px(3.0))
+            .build()
+            .key("viewport-physics-overlays-chip")
+            .with_style(move |s| {
+                s.position(Position::Absolute)
+                    .top(inset)
+                    .right(inset)
+                    .background(tc.surface.with_alpha(0.90))
+                    .corner_radius(lumina::Radius::Sm)
+                    .border(1.0, tc.border)
+            })
+    })
 }
 
 fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
@@ -1626,6 +1735,24 @@ mod headless_tests {
             assert!(
                 summary.width >= 500.0 && summary.height >= 64.0,
                 "machine summary row collapsed at {w}x{h}: {summary:?}"
+            );
+
+            let env_btn = tree
+                .find_view_by_key("machine-check-envelope-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("machine-check-envelope-btn must have layout");
+            assert!(
+                env_btn.width >= 32.0 && env_btn.height >= 20.0,
+                "Check Motion Envelope button collapsed at {w}x{h}: {env_btn:?}"
+            );
+
+            let overlay_chip = tree
+                .find_view_by_key("viewport-physics-overlays-chip")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("viewport-physics-overlays-chip must have layout");
+            assert!(
+                overlay_chip.width >= 90.0 && overlay_chip.height >= 24.0,
+                "Viewport physics overlays chip collapsed at {w}x{h}: {overlay_chip:?}"
             );
         }
     }

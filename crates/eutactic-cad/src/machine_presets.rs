@@ -498,6 +498,8 @@ pub fn build_stewart_workstation(
     let wall = (r_base * 0.095 + 0.5).clamp(4.8, 13.0);
     let ring_hh = (r_base * 0.08 + 0.4).clamp(4.0, 11.5);
     let inner_base_r = r_base - wall;
+    let j_dims = crate::stewart_platform::joint_dims(r_base);
+    let boss_inner_clear = r_base - j_dims.r_boss_base - 6.0;
 
     let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
     let opts = PassivationOptions {
@@ -507,19 +509,20 @@ pub fn build_stewart_workstation(
         ..PassivationOptions::default()
     };
 
-    // Part 14: Rotary Feedstock Carousel ring nested cleanly inside the base opening.
-    let carousel_outer = (inner_base_r - 7.5).max(20.0);
-    let carousel_inner = (carousel_outer - (r_base * 0.16).clamp(7.5, 16.0)).max(11.0);
+    // Part 14: Rotary Feedstock Carousel ring nested cleanly inside the base spherical-socket ring.
+    let carousel_outer = (inner_base_r - 7.5).min(boss_inner_clear).max(20.0);
+    let carousel_inner = (carousel_outer - (r_base * 0.15).clamp(7.5, 16.0)).max(11.0);
     let carousel_hz = (ring_hh * 0.72).clamp(3.0, 8.0);
+    let carousel_z_mid = j_dims.base_ring_z_center;
     let mut carousel_vol = VolumeExpr::tube(
-        DVec3::ZERO,
+        DVec3::new(0.0, 0.0, carousel_z_mid),
         DVec3::Z,
         carousel_inner,
         carousel_outer,
         carousel_hz,
     );
     let pockets = p.carousel_pockets.clamp(4, 8);
-    let boss_r = (r_base * 0.055).clamp(2.8, 5.8);
+    let boss_r = (r_base * 0.052).clamp(2.6, 5.6);
     let boss_orbit = 0.5 * (carousel_inner + carousel_outer);
     for k in 0..pockets {
         let ang = TAU * f64::from(k) / f64::from(pockets);
@@ -527,7 +530,7 @@ pub fn build_stewart_workstation(
             DVec3::new(
                 boss_orbit * ang.cos(),
                 boss_orbit * ang.sin(),
-                carousel_hz + boss_r * 0.55,
+                carousel_z_mid + carousel_hz + boss_r * 0.55,
             ),
             DVec3::Z,
             boss_r,
@@ -570,7 +573,12 @@ pub fn build_stewart_workstation(
 
     // Part 15: Stationary Central Workpiece Chuck inside the carousel bore.
     let chuck_r = (carousel_inner - 6.8).max(4.5);
-    let chuck_vol = VolumeExpr::cylinder(DVec3::ZERO, DVec3::Z, chuck_r, carousel_hz);
+    let chuck_vol = VolumeExpr::cylinder(
+        DVec3::new(0.0, 0.0, carousel_z_mid),
+        DVec3::Z,
+        chuck_r,
+        carousel_hz,
+    );
     let chuck_pid = u16::try_from(out.assembly.parts.len()).unwrap_or(15);
     let mut chuck_atoms = materialize_crystal(
         &frame,
@@ -585,7 +593,7 @@ pub fn build_stewart_workstation(
         .wrapping_add(u32::try_from(chuck_atoms.len()).unwrap_or(0));
     prune_undercoordinated_stubs(&mut chuck_atoms, chuck_pid, 2);
     for a in &mut chuck_atoms {
-        if a.pos[2] <= -carousel_hz + 2.2 {
+        if a.pos[2] <= carousel_z_mid - carousel_hz + 2.2 {
             a.flags = a.flags.with(AtomFlags::FROZEN);
         }
     }

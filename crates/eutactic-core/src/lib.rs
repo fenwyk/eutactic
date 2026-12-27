@@ -25,7 +25,11 @@ pub use dfm::{
     DfmBuildMode, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus, SiteApproachCone,
     TooltipEnvelope, TooltipKind, evaluate_site_approach, run_atomic_dfm,
 };
-pub use drc::{DrcConfig, DrcFinding, DrcReport, DrcRule, DrcSeverity, run_drc};
+pub use drc::{
+    DrcConfig, DrcFinding, DrcReport, DrcRule, DrcSeverity, PartPairClearance, SweptDrcFinding,
+    SweptDrcReport, SweptPartTransformFrame, SweptPoseSource, SweptPositionFrame, run_drc,
+    run_swept_drc,
+};
 pub use edit::{
     AtomicEditOp, AtomicEditSummary, CaliperMeasurement, FunctionalGroup, apply_atomic_edit,
     measure_caliper,

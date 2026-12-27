@@ -9,12 +9,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{PlanetaryReducerParams, PresetKind, PresetParams, StewartWorkstationParams};
-use lumina::{AlignItems, Overflow, Space, View, clone};
+use lumina::{AlignItems, Overflow, Role, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    BadgeVariant, ButtonVariant, ControlSize, badge, button, scroll_view, select_with_state,
-    with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, badge, button, interactive_surface, scroll_view,
+    select_with_state, with_control_size,
 };
 
 use crate::icons;
@@ -43,6 +43,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         machine_name,
         has_dofs,
         telemetry,
+        swept_drc,
+        is_busy,
+        unit,
         is_planetary_full,
         is_workstation_full,
         fps,
@@ -74,6 +77,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             name,
             has_dofs,
             st.machine_telemetry.clone(),
+            st.swept_drc.clone(),
+            st.worker.is_busy(),
+            st.length_unit,
             p_full,
             w_full,
             st.fps,
@@ -128,6 +134,18 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
+        let check_env_btn = button("Check Motion Envelope")
+            .variant(ButtonVariant::Secondary)
+            .icon(icons::SHIELD_CHECK)
+            .disabled(!has_dofs || is_busy)
+            .on_click(clone!([state, ui], move || {
+                state.borrow_mut().request_swept_drc_machine();
+                ui.bump_scene();
+            }))
+            .build()
+            .key("machine-check-envelope-btn")
+            .no_shrink();
+
         let temp_sel = select_with_state(TEMP_OPTIONS, &ui.machine_temp_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
@@ -161,6 +179,12 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .variant(ButtonVariant::Secondary)
         .icon(icons::MACHINE)
         .on_click(clone!([state, ui], move || {
+            if let Some(idx) = PresetKind::ALL
+                .iter()
+                .position(|&k| k == PresetKind::PlanetaryReducer)
+            {
+                ui.preset_select.selected_signal().set(Some(idx));
+            }
             ui.select_preset(PresetKind::PlanetaryReducer, &state);
         }))
         .build()
@@ -218,6 +242,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             play_btn,
             step_btn,
             reset_btn,
+            check_env_btn,
             temp_sel,
             drive_sel,
             spacer().build(),
@@ -430,22 +455,42 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
     };
 
-    let gpu_card = vstack([
+    let mut gpu_card_children: Vec<View> = vec![
         hstack([
-            label("Thermal Jitter & GPU")
+            label("Thermal Jitter & Envelope")
                 .caption()
                 .secondary()
                 .build()
                 .no_shrink(),
             spacer().build(),
-            badge(if is_playing { "Live GPU Mat4" } else { "Idle" })
-                .variant(if is_playing {
+            badge(if let Some(ref env) = swept_drc {
+                if env.is_clean() {
+                    format!(
+                        "Envelope {}",
+                        env.worst_clearance_angstrom
+                            .map_or_else(|| "Clean".to_string(), |g| unit.format_angstrom(g))
+                    )
+                } else {
+                    format!("{} Clash(es)", env.error_count)
+                }
+            } else if is_playing {
+                "Live GPU Mat4".to_string()
+            } else {
+                "Idle".to_string()
+            })
+            .variant(if let Some(ref env) = swept_drc {
+                if env.is_clean() {
                     BadgeVariant::Success
                 } else {
-                    BadgeVariant::Default
-                })
-                .build()
-                .no_shrink(),
+                    BadgeVariant::Error
+                }
+            } else if is_playing {
+                BadgeVariant::Success
+            } else {
+                BadgeVariant::Default
+            })
+            .build()
+            .no_shrink(),
         ])
         .gap(Space::Sm)
         .align(AlignItems::Center)
@@ -464,18 +509,58 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .monospace()
             .tabular_nums()
             .build(),
-    ])
-    .gap(Space::Xs)
-    .padding(Space::Sm)
-    .build()
-    .key("machine-gpu-card")
-    .with_style(move |s| {
-        s.flex_grow(1.0)
-            .min_width(230.0)
-            .background(tc.surface_elevated)
-            .corner_radius(lumina::Radius::Sm)
-            .border(1.0, tc.border)
-    });
+    ];
+
+    if let Some(ref env) = swept_drc {
+        for (p_idx, pair) in env.part_pair_clearances.iter().take(2).enumerate() {
+            let pair_clone = pair.clone();
+            let gap_txt = unit.format_angstrom(pair.min_clearance_angstrom);
+            let pair_row = hstack([
+                label(format!("{} ↔ {}", pair.part_a_name, pair.part_b_name))
+                    .caption()
+                    .build(),
+                spacer().build(),
+                label(format!("{gap_txt} · {}", pair.worst_pose_label))
+                    .caption()
+                    .secondary()
+                    .monospace()
+                    .tabular_nums()
+                    .build()
+                    .no_shrink(),
+            ])
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width();
+            gpu_card_children.push(
+                interactive_surface(pair_row)
+                    .key(format!("machine-swept-pair-{p_idx}"))
+                    .role(Role::Button)
+                    .label(format!(
+                        "Jump to closest clearance {gap_txt} between {} and {}",
+                        pair.part_a_name, pair.part_b_name
+                    ))
+                    .on_click(clone!([state, ui], move || {
+                        state.borrow_mut().jump_to_swept_pair(&pair_clone);
+                        ui.bump_scene();
+                    }))
+                    .build(),
+            );
+        }
+    }
+
+    let gpu_card = vstack(gpu_card_children)
+        .gap(Space::Xs)
+        .padding(Space::Sm)
+        .build()
+        .key("machine-gpu-card")
+        .with_style(move |s| {
+            s.flex_grow(1.0)
+                .min_width(230.0)
+                .background(tc.surface_elevated)
+                .corner_radius(lumina::Radius::Sm)
+                .border(1.0, tc.border)
+        });
 
     let summary_row = hstack([law_card, joints_card, gpu_card])
         .gap(Space::Sm)

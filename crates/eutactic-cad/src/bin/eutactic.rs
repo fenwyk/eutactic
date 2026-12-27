@@ -123,7 +123,7 @@ fn print_usage() {
         "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend lammps|mlip] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
     );
     println!(
-        "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file>] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--json]"
+        "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file>] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--check-envelope] [--envelope-samples <n>] [--json]"
     );
     println!(
         "  cam                [--target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--compliance 12nm|20nm|degraded] [--check-dfm] [--out <plan.eutactic-build.json>] [--json]"
@@ -2092,6 +2092,8 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     let mut dt_fs_override: Option<f64> = None;
     let mut temp_override: Option<f64> = None;
     let mut drive_scale: f64 = 1.0;
+    let mut check_envelope = false;
+    let mut envelope_samples: usize = 16;
     let mut as_json = false;
 
     let mut i = 0;
@@ -2155,6 +2157,20 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                     Ok(v) if v.is_finite() => drive_scale = v,
                     _ => {
                         eprintln!("Invalid --drive-scale '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--check-envelope" => {
+                check_envelope = true;
+                i += 1;
+            }
+            "--envelope-samples" if i + 1 < args.len() => {
+                match args[i + 1].parse::<usize>() {
+                    Ok(v) if v >= 2 => envelope_samples = v,
+                    _ => {
+                        eprintln!("Invalid --envelope-samples '{}' (need >= 2)", args[i + 1]);
                         return ExitCode::from(2);
                     }
                 }
@@ -2248,6 +2264,23 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     };
     sim.drive_scale = drive_scale;
 
+    let swept_drc = if check_envelope {
+        match sim.sample_swept_envelope(
+            &built.assembly,
+            steps,
+            envelope_samples,
+            &DrcConfig::default(),
+        ) {
+            Ok(rep) => Some(rep),
+            Err(e) => {
+                eprintln!("Swept-envelope DRC failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let t0 = std::time::Instant::now();
     if let Err(e) = sim.step_n(steps) {
         eprintln!("{e}");
@@ -2255,7 +2288,8 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
     let tel = sim.telemetry();
-    let passed = tel.first_law_residual < 1.0e-3 && built.drc.error_count == 0;
+    let envelope_ok = swept_drc.as_ref().is_none_or(|r| r.is_clean());
+    let passed = tel.first_law_residual < 1.0e-3 && built.drc.error_count == 0 && envelope_ok;
 
     if as_json {
         let payload = serde_json::json!({
@@ -2266,6 +2300,7 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
             "wall_ms": elapsed_ms,
             "passed": passed,
             "telemetry": tel,
+            "swept_drc": swept_drc,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             println!("{text}");
@@ -2317,6 +2352,35 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                     j.position_si * 1.0e9,
                     j.velocity_si,
                     j.equilibrium_jitter_pm
+                );
+            }
+        }
+        if let Some(ref env) = swept_drc {
+            println!(
+                "Swept DRC:    {} ({} poses · {} errors · {} warnings · min clearance {})",
+                if env.is_clean() {
+                    "CLEAN"
+                } else {
+                    "CLASH DETECTED"
+                },
+                env.sample_count,
+                env.error_count,
+                env.warning_count,
+                env.worst_clearance_angstrom.map_or_else(
+                    || "n/a".to_string(),
+                    |g| format!("{:.3} nm ({:.2} Å)", g * 0.1, g)
+                )
+            );
+            for pair in env.part_pair_clearances.iter().take(6) {
+                println!(
+                    "  [Pair] {} <-> {}: min {:.3} nm ({:.2} Å) at {} ({} clash / {} tight frames)",
+                    pair.part_a_name,
+                    pair.part_b_name,
+                    pair.min_clearance_angstrom * 0.1,
+                    pair.min_clearance_angstrom,
+                    pair.worst_pose_label,
+                    pair.clash_frames,
+                    pair.tight_frames
                 );
             }
         }
