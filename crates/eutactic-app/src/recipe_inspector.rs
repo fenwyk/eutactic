@@ -7,6 +7,7 @@ use std::rc::Rc;
 use eutactic_cad::{AssemblyRecipe, RecipeFormat, RecipeTemplate};
 use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::widgets::{
     AlertVariant, ButtonVariant, NumberInputState, alert, button, number_input, toggle,
 };
@@ -169,8 +170,41 @@ pub fn build_recipe_inspector_sections(
         }))
         .build();
 
+    let hero_cam_btn = Tooltip::new(
+        "Save current 3D viewport angle as this recipe's default [camera] hero view on open & Reset (R)",
+    )
+    .trigger(
+        button("Hero View")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::FIT_VIEW)
+            .on_click(clone!([state, ui], move || {
+                let res = state.borrow_mut().capture_hero_camera_to_recipe();
+                match res {
+                    Ok((msg, toml)) => {
+                        ui.sync_recipe_editor_text(&toml);
+                        let _ = ui.toasts.success(msg);
+                    }
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+                ui.bump_scene();
+            }))
+            .build()
+            .key("recipe-set-hero-camera-btn")
+            .no_shrink(),
+    )
+    .build();
+
     sections.push(
         hstack([edit_src_btn, reload_btn, save_btn, spacer().build()])
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+    );
+    sections.push(
+        hstack([hero_cam_btn, spacer().build()])
             .gap(Space::Xs)
             .align(AlignItems::Center)
             .build()

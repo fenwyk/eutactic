@@ -72,7 +72,7 @@ Each part declares `id` (unique slug referenced by mates), `name` (plain-languag
   - `sic_3c` (optional `a`, default `4.3596 Å`)
   - `lonsdaleite`
   - `custom` (`name`, `abc = [a, b, c]`, optional `angles_deg`, `sites = [{ element, frac, hybridization }]`)
-- **Crystal orientation:** `align_miller_to_z = [h, k, l]` (e.g. `[1, 1, 1]` for `(111)` surfaces), `rotation_deg = [rx, ry, rz]`, `translation = [x, y, z]`.
+- **Crystal placement & orientation:** `align_miller_to_z = [h, k, l]` (e.g. `[1, 1, 1]` for `(111)` surfaces), `rotation_deg = [rx, ry, rz]`, and `translation = [x, y, z]` move the entire crystal part (lattice, local `volume`, `substitutions`, `freeze_regions`, `active_site_regions`, and `passivation.regions`) uniformly in world space—identical to `kind = "cnt"` and `kind = "import"`. Use `lattice_offset = [dx, dy, dz]` when you want to shift only the crystal lattice phase inside a fixed volume.
 - **Analytic CSG volumes (`op`):**
   - `aabb { min, max }`
   - `sphere { center, radius }`
@@ -117,6 +117,21 @@ Optionally declare live coupled BAOAB multibody dynamics directly in a recipe (s
   - `constant_torque { name, target, effort_si }`
   - `velocity_servo { name, target, target_vel_si, kp_si, max_effort_si }`
   - `harmonic_oscillator { name, target, amplitude_si, frequency_hz }`
+
+### 5. Default Hero Camera Framing (`[camera]`)
+
+Optionally declare a default 3D viewport camera angle so opening the recipe (or pressing **`R`** to reset the view) frames a cutaway window or hero mechanism directly without manual orbiting:
+
+```toml
+[camera]
+yaw_deg = -90.0    # 0° = +X, 90° = +Y, -90° = -Y front view
+pitch_deg = 20.0   # elevation above XY plane (-87°..=87°)
+# Optional overrides (when omitted, bounds auto-fit cleanly at any scale):
+# distance = 92.0
+# target = [0.0, 0.0, -4.0]
+```
+
+You can also orbit to your preferred angle in `eutactic-app` and click **Hero View** in the Inspector's **Declarative Recipe** card (or run **`Set Recipe Hero Camera View`** from `⌘K`) to write `[camera]` straight into the recipe.
 
 ---
 

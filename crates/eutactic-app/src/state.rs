@@ -4210,6 +4210,14 @@ impl WorkbenchState {
                         self.view,
                         self.pending_refit,
                     );
+                    if self.pending_refit
+                        && let Some(cam_hint) = self
+                            .active_recipe
+                            .as_ref()
+                            .and_then(|rec| rec.camera.as_ref())
+                    {
+                        apply_recipe_camera_hint(&mut r.camera, cam_hint);
+                    }
                 }
                 self.gpu_dirty = false;
                 self.pending_refit = false;
@@ -4623,6 +4631,55 @@ impl WorkbenchState {
             self.machine_transforms_dirty = false;
             self.gpu_dirty = true;
             self.pending_refit = true;
+        }
+    }
+
+    /// Captures the current 3D orbit camera pose as the active recipe's default `[camera]` hero view.
+    ///
+    /// Automatically forks the current preset into an editable recipe if none is active yet.
+    pub fn capture_hero_camera_to_recipe(&mut self) -> Result<(String, String), String> {
+        let Some(cam) = self.renderer.as_ref().map(|r| r.camera) else {
+            return Err("3D viewport camera is not initialized yet.".to_string());
+        };
+        let round1 = |v: f32| (v * 10.0).round() * 0.1;
+        let yaw_deg = round1(cam.yaw.to_degrees());
+        let pitch_deg = round1(cam.pitch.to_degrees().clamp(-87.0, 87.0));
+        let distance = round1(cam.distance.clamp(5.0, 2_000.0));
+        let target = [
+            round1(cam.target.x),
+            round1(cam.target.y),
+            round1(cam.target.z),
+        ];
+        let rec = self.ensure_editable_recipe_mut();
+        rec.camera = Some(eutactic_cad::RecipeCamera {
+            yaw_deg: Some(yaw_deg),
+            pitch_deg: Some(pitch_deg),
+            distance: Some(distance),
+            target: Some(target),
+        });
+        let toml = rec
+            .to_toml_string()
+            .map_err(|e| format!("Failed to serialize recipe: {e}"))?;
+        Ok((
+            format!("Saved recipe [camera] hero view (yaw {yaw_deg:.1}°, pitch {pitch_deg:.1}°)"),
+            toml,
+        ))
+    }
+
+    /// Fits the 3D viewport camera to the active assembly bounds (honoring any authored recipe `[camera]` hint).
+    pub fn fit_camera_with_recipe_hint(&mut self) {
+        if let Some(bb) = self.assembly.posed_bounds()
+            && let Some(r) = self.renderer.as_mut()
+        {
+            r.camera.fit_bounds(bb);
+            if !self.factory_scene_mounted
+                && let Some(cam_hint) = self
+                    .active_recipe
+                    .as_ref()
+                    .and_then(|rec| rec.camera.as_ref())
+            {
+                apply_recipe_camera_hint(&mut r.camera, cam_hint);
+            }
         }
     }
 
@@ -5283,6 +5340,32 @@ impl WorkbenchState {
         if refit {
             self.pending_refit = true;
         }
+    }
+}
+
+fn apply_recipe_camera_hint(
+    camera: &mut crate::camera::OrbitCamera,
+    hint: &eutactic_cad::RecipeCamera,
+) {
+    if let Some(yaw_deg) = hint.yaw_deg
+        && yaw_deg.is_finite()
+    {
+        camera.yaw = yaw_deg.to_radians();
+    }
+    if let Some(pitch_deg) = hint.pitch_deg
+        && pitch_deg.is_finite()
+    {
+        camera.pitch = pitch_deg.to_radians().clamp(-1.52, 1.52);
+    }
+    if let Some(dist) = hint.distance
+        && dist.is_finite()
+    {
+        camera.distance = dist.clamp(5.0, 2_000.0);
+    }
+    if let Some(t) = hint.target
+        && t.iter().all(|v| v.is_finite())
+    {
+        camera.target = Vec3::from_array(t);
     }
 }
 
@@ -6301,14 +6384,9 @@ impl WorkbenchUi {
         self.export_open.set(true);
     }
 
-    /// Fits the 3D viewport camera to the active assembly bounds.
+    /// Fits the 3D viewport camera to the active assembly bounds (honoring any authored recipe `[camera]` hero view).
     pub fn fit_camera(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        let mut st = state.borrow_mut();
-        if let Some(bb) = st.assembly.posed_bounds()
-            && let Some(r) = st.renderer.as_mut()
-        {
-            r.camera.fit_bounds(bb);
-        }
+        state.borrow_mut().fit_camera_with_recipe_hint();
     }
 
     /// Opens the embedded Live Recipe Editor bottom drawer tab.

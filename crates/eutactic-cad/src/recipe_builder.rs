@@ -651,6 +651,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                                 outer_radius: ScalarExpr::expr("outer_radius"),
                                 half_length: ScalarExpr::expr("housing_length * 0.5"),
                             }),
+                            lattice_offset: None,
                             prune_stubs_min_bonds: Some(2),
                         },
                         passivation: Some(RecipePassivation {
@@ -710,6 +711,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                     ratio: None,
                 }],
                 machine: None,
+                camera: None,
                 base_dir: None,
             }
         }
@@ -825,6 +827,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                     ratio: None,
                 }],
                 machine: None,
+                camera: None,
                 base_dir: None,
             }
         }
@@ -884,6 +887,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                             min: lit_vec3([-hw, -hw, 0.0]),
                             max: lit_vec3([hw, hw, p.thickness_angstrom]),
                         }),
+                        lattice_offset: None,
                         prune_stubs_min_bonds: Some(2),
                     },
                     passivation: Some(RecipePassivation {
@@ -900,6 +904,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                 }],
                 mates: Vec::new(),
                 machine: None,
+                camera: None,
                 base_dir: None,
             }
         }
@@ -945,6 +950,7 @@ pub fn build_new_machine_recipe(
                 parts: Vec::new(),
                 mates: Vec::new(),
                 machine: None,
+                camera: None,
                 base_dir: None,
             };
             let _ = recipe_add_part(&mut rec, VisualPartTemplate::DiamondBox, [0.0, 0.0, 0.0]);
@@ -977,6 +983,7 @@ pub fn build_new_machine_recipe(
                 parts: Vec::new(),
                 mates: Vec::new(),
                 machine: None,
+                camera: None,
                 base_dir: None,
             };
             let g1 = recipe_add_part(&mut rec, VisualPartTemplate::DiamondGear, [0.0, 0.0, 0.0]);
@@ -1028,6 +1035,7 @@ pub fn build_new_machine_recipe(
                 parts: Vec::new(),
                 mates: Vec::new(),
                 machine: None,
+                camera: None,
                 base_dir: None,
             };
             let _ = recipe_add_part(
@@ -1160,6 +1168,7 @@ pub fn recipe_add_part_with_reference(
                     radius: ScalarExpr::Literal(7.5),
                     half_length: ScalarExpr::Literal(9.0),
                 }),
+                lattice_offset: None,
                 prune_stubs_min_bonds: Some(2),
             },
             None,
@@ -1177,6 +1186,7 @@ pub fn recipe_add_part_with_reference(
                     outer_radius: ScalarExpr::Literal(18.0),
                     half_length: ScalarExpr::Literal(12.0),
                 }),
+                lattice_offset: None,
                 prune_stubs_min_bonds: Some(2),
             },
             None,
@@ -1191,6 +1201,7 @@ pub fn recipe_add_part_with_reference(
                     min: lit_vec3([-8.0, -8.0, -6.0]),
                     max: lit_vec3([8.0, 8.0, 6.0]),
                 }),
+                lattice_offset: None,
                 prune_stubs_min_bonds: Some(2),
             },
             None,
@@ -1208,6 +1219,7 @@ pub fn recipe_add_part_with_reference(
                     top_radius: ScalarExpr::Literal(4.2),
                     half_length: ScalarExpr::Literal(8.0),
                 }),
+                lattice_offset: None,
                 prune_stubs_min_bonds: Some(2),
             },
             None,
@@ -1233,6 +1245,7 @@ pub fn recipe_add_part_with_reference(
                 rotation_deg: None,
                 translation,
                 volume: wrap_offset(build_gear_volume(10.0, 8, 2.4, 9.0)),
+                lattice_offset: None,
                 prune_stubs_min_bonds: Some(2),
             },
             None,
@@ -1276,6 +1289,7 @@ pub fn recipe_add_part_with_reference(
                     volume: wrap_offset(RecipeVolume::Union {
                         items: vec![blade, left_boss, right_boss],
                     }),
+                    lattice_offset: None,
                     prune_stubs_min_bonds: Some(2),
                 },
                 None,
@@ -1299,6 +1313,7 @@ pub fn recipe_add_part_with_reference(
                     volume: wrap_offset(RecipeVolume::Union {
                         items: vec![base, rib],
                     }),
+                    lattice_offset: None,
                     prune_stubs_min_bonds: Some(2),
                 },
                 None,
@@ -3480,6 +3495,7 @@ mod tests {
             parts: Vec::new(),
             mates: Vec::new(),
             machine: None,
+            camera: None,
             base_dir: None,
         };
         for (i, tmpl) in VisualPartTemplate::ALL.iter().enumerate() {

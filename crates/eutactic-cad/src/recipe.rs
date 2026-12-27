@@ -98,9 +98,34 @@ pub struct AssemblyRecipe {
     /// Optional M11 multibody machine dynamics specification (`[machine]`, `[[machine.joints]]`, `[[machine.drives]]`).
     #[serde(default)]
     pub machine: Option<RecipeMachine>,
+    /// Optional default hero 3D viewport camera framing (`[camera]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<RecipeCamera>,
     /// Optional base directory used to resolve relative `kind = "import"` structure paths.
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
+}
+
+/// Optional default hero 3D viewport camera framing declared under `[camera]` in a recipe.
+///
+/// When omitted, `eutactic-app` auto-fits the assembly bounds from the standard isometric angle.
+/// When specified, `yaw_deg` / `pitch_deg` orient the fitted camera directly onto the author's
+/// preferred viewing angle (e.g. `yaw_deg = -90.0` to face a front `-Y` cutaway window), and
+/// optional `distance` / `target` override the auto-fitted framing.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RecipeCamera {
+    /// Horizontal azimuth angle in degrees (`0°` = `+X`, `90°` = `+Y`, `-90°` = `-Y` front view).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yaw_deg: Option<f32>,
+    /// Vertical elevation angle in degrees (`-87°..=87°`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_deg: Option<f32>,
+    /// Optional camera distance from target in Ångströms (auto-fits bounds when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f32>,
+    /// Optional focal target `[x, y, z]` in Ångströms (auto-centers bounds when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<[f32; 3]>,
 }
 
 const fn default_schema_version() -> u32 {
@@ -243,12 +268,15 @@ pub enum RecipeGeometry {
         /// Optional Miller plane `[h, k, l]` aligned to `+Z` (applied before `rotation_deg`).
         #[serde(default)]
         align_miller_to_z: Option<[i32; 3]>,
-        /// Optional intrinsic XYZ Euler rotation of the crystal frame in degrees.
+        /// Optional intrinsic XYZ Euler rotation of the part (crystal lattice + local volume & regions) in degrees.
         #[serde(default)]
         rotation_deg: Option<Vec3Expr>,
-        /// Optional world translation of the crystal frame in Ångströms.
+        /// Optional world translation of the part (crystal lattice + local volume & regions) in Ångströms.
         #[serde(default)]
         translation: Option<Vec3Expr>,
+        /// Optional crystal lattice phase offset in Ångströms (shifts only the lattice origin inside `volume`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lattice_offset: Option<Vec3Expr>,
         /// Analytic bounding volume clipping the crystal.
         volume: Box<RecipeVolume>,
         /// Prune undercoordinated boundary stubs with fewer than this many bonds (default `2`; `0` disables).
@@ -1033,6 +1061,7 @@ pub fn build_recipe(
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut extra_imported_parts: Vec<PartMeta> = Vec::new();
         let mut active_crystal_frame: Option<CrystalFrame> = None;
+        let mut part_local_xform: Option<(DVec3, DQuat)> = None;
 
         let (mut part_atoms, material_summary, is_cnt, skip_default_passivation) = match &part
             .geometry
@@ -1042,40 +1071,71 @@ pub fn build_recipe(
                 align_miller_to_z,
                 rotation_deg,
                 translation,
+                lattice_offset,
                 volume,
                 prune_stubs_min_bonds,
             } => {
                 let (core_motif, mat_label) = build_motif(motif, &params)?;
-                let mut rot = DQuat::IDENTITY;
+                let mut miller_rot = DQuat::IDENTITY;
                 if let Some([h, k, l]) = *align_miller_to_z
                     && let Some((normal, _)) = core_motif
                         .cell
                         .miller_plane_normal_and_d_spacing(MillerPlane { h, k, l })
                 {
-                    rot = DQuat::from_rotation_arc(normal, DVec3::Z);
+                    miller_rot = DQuat::from_rotation_arc(normal, DVec3::Z);
                 }
-                if let Some(r_expr) = rotation_deg {
-                    let r_deg = eval_vec3(r_expr, &params)?;
-                    let extra = DQuat::from_euler(
-                        EulerRot::XYZ,
-                        r_deg.x.to_radians(),
-                        r_deg.y.to_radians(),
-                        r_deg.z.to_radians(),
-                    );
-                    rot = extra * rot;
-                }
-                let trans = match translation {
+                let part_rot = match rotation_deg {
+                    Some(r_expr) => {
+                        let r_deg = eval_vec3(r_expr, &params)?;
+                        DQuat::from_euler(
+                            EulerRot::XYZ,
+                            r_deg.x.to_radians(),
+                            r_deg.y.to_radians(),
+                            r_deg.z.to_radians(),
+                        )
+                    }
+                    None => DQuat::IDENTITY,
+                };
+                let part_trans = match translation {
                     Some(t) => eval_vec3(t, &params)?,
                     None => DVec3::ZERO,
                 };
+                let lat_off = match lattice_offset {
+                    Some(lo) => eval_vec3(lo, &params)?,
+                    None => DVec3::ZERO,
+                };
+                let rot = part_rot * miller_rot;
                 let frame = CrystalFrame {
                     motif: core_motif,
                     transform: RigidTransform {
-                        translation: trans,
+                        translation: part_trans + lat_off,
                         rotation: rot,
                     },
                 };
-                let vol_expr = build_volume(volume, &params, Some(&frame))?;
+                let raw_vol = build_volume(volume, &params, Some(&frame))?;
+                // Preserve backward compatibility with legacy GUI recipes that duplicate the exact
+                // part transform onto an outer `RecipeVolume::Transform`; otherwise apply
+                // `translation` / `rotation_deg` uniformly to the clipping volume and local
+                // chemistry/freeze regions — matching `kind = "cnt"` and `kind = "import"`.
+                let volume_already_has_matching_xform = matches!(
+                    volume.as_ref(),
+                    RecipeVolume::Transform {
+                        translation: vt,
+                        rotation_deg: vr,
+                        ..
+                    } if vt == translation && vr == rotation_deg
+                );
+                let has_part_xform = part_trans != DVec3::ZERO || part_rot != DQuat::IDENTITY;
+                let vol_expr = if has_part_xform && !volume_already_has_matching_xform {
+                    part_local_xform = Some((part_trans, part_rot));
+                    VolumeExpr::Transform {
+                        inner: Box::new(raw_vol),
+                        translation: part_trans,
+                        rotation: part_rot,
+                    }
+                } else {
+                    raw_vol
+                };
                 active_crystal_frame = Some(frame.clone());
                 let mut atoms =
                     materialize_crystal(&frame, &vol_expr, pid, asm.next_stable_id, &budget)?;
@@ -1343,9 +1403,25 @@ pub fn build_recipe(
             }
         };
 
+        let wrap_local_vol = |vol: VolumeExpr| -> VolumeExpr {
+            if let Some((t, r)) = part_local_xform {
+                VolumeExpr::Transform {
+                    inner: Box::new(vol),
+                    translation: t,
+                    rotation: r,
+                }
+            } else {
+                vol
+            }
+        };
+
         // Apply substitutional heteroatomic chemistry before passivation so valence adjusts cleanly.
         for sub in &part.substitutions {
-            let vol = build_volume(&sub.volume, &params, active_crystal_frame.as_ref())?;
+            let vol = wrap_local_vol(build_volume(
+                &sub.volume,
+                &params,
+                active_crystal_frame.as_ref(),
+            )?);
             for atom in &mut part_atoms {
                 if !vol.contains(atom.position()) {
                     continue;
@@ -1366,7 +1442,11 @@ pub fn build_recipe(
 
         // Apply active-site radical regions prior to passivation so those sites stay bare.
         for active_vol_spec in &part.active_site_regions {
-            let vol = build_volume(active_vol_spec, &params, active_crystal_frame.as_ref())?;
+            let vol = wrap_local_vol(build_volume(
+                active_vol_spec,
+                &params,
+                active_crystal_frame.as_ref(),
+            )?);
             for atom in &mut part_atoms {
                 if vol.contains(atom.position()) && atom.bond_count() < atom.target_valence() {
                     atom.flags = atom.flags.with(AtomFlags::ACTIVE_SITE);
@@ -1377,7 +1457,11 @@ pub fn build_recipe(
         // Apply freeze regions (or freeze entire part if `part.frozen && freeze_regions.is_empty()`).
         if !part.freeze_regions.is_empty() {
             for f_spec in &part.freeze_regions {
-                let vol = build_volume(f_spec, &params, active_crystal_frame.as_ref())?;
+                let vol = wrap_local_vol(build_volume(
+                    f_spec,
+                    &params,
+                    active_crystal_frame.as_ref(),
+                )?);
                 for atom in &mut part_atoms {
                     if vol.contains(atom.position()) {
                         atom.flags = atom.flags.with(AtomFlags::FROZEN);
@@ -1396,6 +1480,7 @@ pub fn build_recipe(
             is_cnt,
             &params,
             active_crystal_frame.as_ref(),
+            part_local_xform,
         )?;
         if !skip_default_passivation {
             let st = passivate_part(
@@ -2502,6 +2587,7 @@ fn build_passivation_options(
     is_cnt: bool,
     params: &BTreeMap<String, f64>,
     crystal_frame: Option<&CrystalFrame>,
+    part_local_xform: Option<(DVec3, DQuat)>,
 ) -> Result<PassivationOptions, RecipeError> {
     let default_concave = if is_cnt {
         ConcavePolicy::FlagOnly
@@ -2517,8 +2603,18 @@ fn build_passivation_options(
 
     let mut regions = Vec::with_capacity(s.regions.len());
     for r in &s.regions {
+        let base_vol = build_volume(&r.volume, params, crystal_frame)?;
+        let vol = if let Some((t, rot)) = part_local_xform {
+            VolumeExpr::Transform {
+                inner: Box::new(base_vol),
+                translation: t,
+                rotation: rot,
+            }
+        } else {
+            base_vol
+        };
         regions.push(PassivationRegion {
-            region: Some(build_volume(&r.volume, params, crystal_frame)?),
+            region: Some(vol),
             passivant: r.passivant.into(),
         });
     }
@@ -3038,5 +3134,88 @@ ratio = -0.5
             .expect("has machine");
         assert_eq!(recompiled.joints.len(), sim.spec.joints.len());
         assert_eq!(recompiled.drives.len(), sim.spec.drives.len());
+    }
+
+    #[test]
+    fn crystal_part_translation_and_recipe_camera_roundtrip() {
+        let toml = r#"
+schema_version = 1
+name = "Translated Crystal + Hero Camera"
+
+[camera]
+yaw_deg = -90.0
+pitch_deg = 20.0
+distance = 85.0
+target = [12.5, 0.0, 0.0]
+
+[[parts]]
+id = "origin_block"
+name = "Origin Block"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+volume = { op = "cylinder", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = 5.0, half_length = 4.0 }
+
+[[parts]]
+id = "shifted_block"
+name = "Shifted Block"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+translation = [25.0, 0.0, 0.0]
+rotation_deg = [0.0, 0.0, 45.0]
+volume = { op = "cylinder", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = 5.0, half_length = 4.0 }
+
+[[parts.substitutions]]
+from = "C"
+to = "Si"
+only_bond_count = 4
+volume = { op = "cylinder", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = 3.0, half_length = 4.0 }
+
+[parts.passivation]
+default = "hydrogen"
+reconstruct_100_dimers = true
+[[parts.passivation.regions]]
+passivant = "fluorine"
+volume = { op = "cylinder", center = [0.0, 0.0, 4.0], axis = [0.0, 0.0, 1.0], radius = 5.5, half_length = 1.5 }
+"#;
+        let recipe = AssemblyRecipe::parse_str(toml, Some(RecipeFormat::Toml)).expect("parse");
+        let cam = recipe.camera.as_ref().expect("camera hint");
+        assert_eq!(cam.yaw_deg, Some(-90.0));
+        assert_eq!(cam.pitch_deg, Some(20.0));
+        assert_eq!(cam.distance, Some(85.0));
+        assert_eq!(cam.target, Some([12.5, 0.0, 0.0]));
+
+        let out = build_recipe(&recipe, &BuildBudget::default()).expect("build");
+        assert_eq!(
+            out.drc.error_count, 0,
+            "DRC must be clean: {:?}",
+            out.drc.findings
+        );
+
+        // Verify part 1 atoms are centered near x = 25.0 Å and carried their local Si & F regions!
+        let p1_atoms: Vec<&Atom> = out
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.part_id == 1)
+            .collect();
+        let mean_x = p1_atoms.iter().map(|a| a.pos[0]).sum::<f64>() / (p1_atoms.len() as f64);
+        assert!(
+            (mean_x - 25.0).abs() < 0.6,
+            "expected shifted crystal mean_x ~25.0 Å, got {mean_x:.2} Å"
+        );
+        assert!(
+            p1_atoms.iter().any(|a| a.element == Element::Si),
+            "local-space Si substitution must follow crystal part translation"
+        );
+        assert!(
+            p1_atoms.iter().any(|a| a.element == Element::F),
+            "local-space F passivation region must follow crystal part translation"
+        );
+
+        // Verify TOML round-trip preserves [camera] verbatim.
+        let rt_toml = recipe.to_toml_string().expect("serialize");
+        let reparsed =
+            AssemblyRecipe::parse_str(&rt_toml, Some(RecipeFormat::Toml)).expect("reparse");
+        assert_eq!(reparsed.camera, recipe.camera);
     }
 }

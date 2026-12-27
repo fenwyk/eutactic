@@ -87,6 +87,8 @@ pub enum CommandId {
     OpenDesignSweep,
     /// Toggle the interactive Guided Nanomachine Build Playbook HUD.
     ToggleGuidedPlaybook,
+    /// Save the current 3D orbit camera as this recipe's default `[camera]` hero view.
+    SetRecipeHeroCamera,
     /// Open Keyboard Shortcuts directory (`?`).
     OpenShortcuts,
 }
@@ -359,6 +361,14 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         keywords: "sweep optimize trade space chart curve bore clearance parameter",
     },
     PaletteCommand {
+        id: CommandId::SetRecipeHeroCamera,
+        title: "Set Recipe Hero Camera View",
+        subtitle: "Save current 3D orbit angle into [camera] so the recipe opens on this view",
+        category: "View",
+        shortcut: "",
+        keywords: "camera hero view angle default azimuth framing cutaway recipe",
+    },
+    PaletteCommand {
         id: CommandId::ToggleGuidedPlaybook,
         title: "Toggle Guided Nanomachine Build Playbook",
         subtitle: "Show or hide the interactive 5-step newcomer checklist HUD",
@@ -565,6 +575,10 @@ pub fn execute_palette_command(
         }
         CommandId::ToggleGuidedPlaybook => {
             ui.playbook_open.set(!ui.playbook_open.get_untracked());
+        }
+        CommandId::SetRecipeHeroCamera => {
+            let res = state.borrow_mut().capture_hero_camera_to_recipe();
+            report_visual_result(res, state, ui);
         }
         CommandId::OpenShortcuts => ui.shortcuts_open.set(true),
     }

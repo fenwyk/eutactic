@@ -35,11 +35,12 @@ pub use reactive_subbox::{
     build_reactive_subbox, build_reactive_subbox_full,
 };
 pub use recipe::{
-    AssemblyRecipe, RECIPE_SCHEMA_VERSION, RecipeConcavePolicy, RecipeError, RecipeFormat,
-    RecipeGeometry, RecipeMachine, RecipeMachineDrive, RecipeMachineJoint, RecipeMate, RecipeMotif,
-    RecipeMotifSite, RecipeParam, RecipePart, RecipePassivantKind, RecipePassivation,
-    RecipePassivationRegion, RecipeRepeat, RecipeSubstitution, RecipeTemplate, RecipeVolume,
-    build_recipe, compile_recipe_machine, recipe_machine_from_spec, recipe_machine_to_toml_snippet,
+    AssemblyRecipe, RECIPE_SCHEMA_VERSION, RecipeCamera, RecipeConcavePolicy, RecipeError,
+    RecipeFormat, RecipeGeometry, RecipeMachine, RecipeMachineDrive, RecipeMachineJoint,
+    RecipeMate, RecipeMotif, RecipeMotifSite, RecipeParam, RecipePart, RecipePassivantKind,
+    RecipePassivation, RecipePassivationRegion, RecipeRepeat, RecipeSubstitution, RecipeTemplate,
+    RecipeVolume, build_recipe, compile_recipe_machine, recipe_machine_from_spec,
+    recipe_machine_to_toml_snippet,
 };
 pub use recipe_builder::{
     CoaxialAlignResult, CsgFeatureItem, EditablePartGeometry, NewMachineTemplate,
