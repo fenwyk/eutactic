@@ -307,6 +307,16 @@ impl RigidTransform {
             translation: self.rotation * other.translation + self.translation,
         }
     }
+
+    /// Returns the inverse rigid transform so `self.compose(self.inverse()) == Self::IDENTITY`.
+    #[must_use]
+    pub fn inverse(&self) -> Self {
+        let inv_rot = self.rotation.conjugate();
+        Self {
+            rotation: inv_rot,
+            translation: -(inv_rot * self.translation),
+        }
+    }
 }
 
 /// Oriented crystal lattice frame in world space (`Å`).

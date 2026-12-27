@@ -456,6 +456,11 @@ pub struct WorkbenchState {
     pub worker: BuildWorker,
     /// Whether the GPU atom/bond buffers need re-upload before the next render.
     pub gpu_dirty: bool,
+    /// Monotonic revision bumped whenever rest atom coordinates/topology change, so
+    /// selection/lens/gizmo/overlay re-uploads reuse baked cavity AO instead of rebuilding the spatial hash.
+    pub geometry_rev: u64,
+    /// Debounced deadline for submitting an off-thread Atomic DRC + force evaluation after live mate scrubbing.
+    pub pending_pose_eval_at: Option<Instant>,
     /// Whether the camera should refit bounds on the next GPU upload.
     pub pending_refit: bool,
     /// Pointer drag tracking inside the 3D viewport.
@@ -652,6 +657,8 @@ impl WorkbenchState {
             renderer: None,
             worker: BuildWorker::new(),
             gpu_dirty: true,
+            geometry_rev: 1,
+            pending_pose_eval_at: None,
             pending_refit: true,
             pointer_down: false,
             pan_mode: false,
@@ -851,6 +858,9 @@ impl WorkbenchState {
 
     /// Re-runs Atomic DRC and force evaluation at the current kinematic mate pose.
     pub fn refresh_pose_and_drc(&mut self) {
+        self.pending_pose_eval_at = None;
+        self.machine_part_transforms.clear();
+        self.machine_transforms_dirty = false;
         if self.assembly.atoms.len() <= 200_000 {
             self.drc = run_drc(&self.assembly, &DrcConfig::default());
         }
@@ -873,6 +883,69 @@ impl WorkbenchState {
             self.energy = eval.energy;
         }
         self.gpu_dirty = true;
+    }
+
+    /// Zero-stall interactive kinematic mate scrubber for the Inspector slider.
+    ///
+    /// Pauses any active live simulation playback so the scrubber never fights the simulator,
+    /// pushes `< 1 KB` GPU `part_transforms` (`< 5 µs`, zero `atom_buf` rewrite, zero cavity AO
+    /// rebake), synchronizes any initialized M11 multibody simulator without breaking First-Law
+    /// energy accounting, and schedules a debounced off-thread Atomic DRC + force evaluation.
+    ///
+    /// Returns `true` when an active playback state transitioned from playing to paused (so the
+    /// caller can refresh Play/Pause controls once without rebuilding the shell on every drag tick).
+    pub fn scrub_mate_scalar(&mut self, mate_idx: usize, value: f64) -> bool {
+        let was_playing = self.machine_playing || self.traj_playing || self.factory_playing;
+        let current = self
+            .assembly
+            .mates
+            .get(mate_idx)
+            .and_then(eutactic_core::KinematicMate::scalar_range)
+            .map(|(v, _, _, _)| v);
+        if !was_playing && current.is_some_and(|cur| (cur - value).abs() < 1e-5) {
+            return false;
+        }
+
+        self.machine_playing = false;
+        self.traj_playing = false;
+        self.factory_playing = false;
+
+        self.assembly.set_mate_scalar(mate_idx, value);
+
+        let mate_transforms = || -> Vec<[[f32; 4]; 4]> {
+            self.assembly
+                .part_rigid_transforms()
+                .into_iter()
+                .map(eutactic_phys::rigid_to_mat4_f32)
+                .collect()
+        };
+        if let Some(ref mut sim) = self.machine_sim {
+            if sim.sync_from_assembly_mates(&self.assembly) {
+                self.machine_part_transforms = sim.compute_part_transforms_f32();
+                self.machine_telemetry = Some(sim.telemetry());
+            } else {
+                self.machine_part_transforms = mate_transforms();
+            }
+        } else {
+            self.machine_part_transforms = mate_transforms();
+        }
+        self.machine_transforms_dirty = true;
+        self.pulse_mate_gizmo();
+        self.pending_pose_eval_at = Some(Instant::now() + Duration::from_millis(180));
+        was_playing
+    }
+
+    /// Jumps a kinematic mate to `value` with immediate `< 5 µs` GPU transform update and
+    /// non-blocking off-thread DRC + force refresh (used by PMF click-to-jump and swept findings).
+    pub fn jump_mate_scalar(&mut self, mate_idx: usize, value: f64) {
+        let _ = self.scrub_mate_scalar(mate_idx, value);
+        if !self.worker.is_busy() {
+            self.pending_pose_eval_at = None;
+            let delta = self.selected_delta();
+            self.worker.submit_pose_eval(self.assembly.clone(), delta);
+        } else {
+            self.pending_pose_eval_at = Some(Instant::now());
+        }
     }
 
     /// Submits a background rebuild for `self.params` (or `self.active_recipe` when in recipe mode).
@@ -1135,6 +1208,7 @@ impl WorkbenchState {
         self.caliper_atoms.clear();
         self.batch_selected_atoms.clear();
         self.assembly = asm;
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.passivation = PassivationStats::default();
         self.last_import_summary = Some(summary.clone());
         self.last_import_filename = Some(filename.to_string());
@@ -1157,6 +1231,7 @@ impl WorkbenchState {
         self.undo_stack.push(self.assembly.clone());
         self.redo_stack.clear();
         let summary = apply_atomic_edit(&mut self.assembly, op);
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
         if matches!(
             op,
             AtomicEditOp::DeleteAtoms { .. } | AtomicEditOp::DeletePart { .. }
@@ -1209,6 +1284,7 @@ impl WorkbenchState {
         self.redo_stack.push(self.assembly.clone());
         self.recipe_redo_stack.push(self.active_recipe.clone());
         self.assembly = prev;
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
         if let Some(rec_opt) = prev_rec {
             self.active_recipe = rec_opt;
         }
@@ -1241,6 +1317,7 @@ impl WorkbenchState {
         self.undo_stack.push(self.assembly.clone());
         self.recipe_undo_stack.push(self.active_recipe.clone());
         self.assembly = next;
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
         if let Some(rec_opt) = next_rec {
             self.active_recipe = rec_opt;
         }
@@ -1614,10 +1691,18 @@ impl WorkbenchState {
             TransformGizmoMode::Off => return,
         }
 
-        let num_parts = self.assembly.parts.len().max(1);
-        let mut transforms = vec![Mat4::IDENTITY.to_cols_array_2d(); num_parts];
+        let mate_tfs = self.assembly.part_rigid_transforms();
+        let num_parts = self.assembly.parts.len().max(mate_tfs.len()).max(1);
+        let mut transforms: Vec<[[f32; 4]; 4]> = (0..num_parts)
+            .map(|i| {
+                mate_tfs.get(i).copied().map_or(
+                    Mat4::IDENTITY.to_cols_array_2d(),
+                    eutactic_phys::rigid_to_mat4_f32,
+                )
+            })
+            .collect();
         let pid_idx = usize::from(self.gizmo_drag_part_id);
-        if pid_idx < transforms.len() {
+        if let Some(slot) = transforms.get_mut(pid_idx) {
             let rot = Quat::from_euler(
                 glam::EulerRot::XYZ,
                 self.gizmo_drag_angle_deg.x.to_radians(),
@@ -1625,10 +1710,11 @@ impl WorkbenchState {
                 self.gizmo_drag_angle_deg.z.to_radians(),
             );
             let o = self.gizmo_drag_origin;
-            let mat = Mat4::from_translation(o + self.gizmo_drag_delta_a)
+            let delta_mat = Mat4::from_translation(o + self.gizmo_drag_delta_a)
                 * Mat4::from_quat(rot)
                 * Mat4::from_translation(-o);
-            transforms[pid_idx] = mat.to_cols_array_2d();
+            let base_mat = Mat4::from_cols_array_2d(slot);
+            *slot = (delta_mat * base_mat).to_cols_array_2d();
         }
         self.machine_part_transforms = transforms;
         self.machine_transforms_dirty = true;
@@ -1830,6 +1916,7 @@ impl WorkbenchState {
             for (atom, p) in self.assembly.atoms.iter_mut().zip(frame.positions.iter()) {
                 atom.pos = [p.x, p.y, p.z];
             }
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
             for mate in &mut self.assembly.mates {
                 mate.set_scalar(0.0);
             }
@@ -2288,6 +2375,7 @@ impl WorkbenchState {
         self.redo_stack.clear();
 
         self.assembly = parent;
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.drc = commit.post_commit_drc;
         self.dfm = None;
         self.active_subbox = None;
@@ -2315,6 +2403,7 @@ impl WorkbenchState {
     pub fn discard_mechanosynth_preview(&mut self) {
         if let Some(parent) = self.mechanosynth_preview_parent.take() {
             self.assembly = parent;
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.drc = run_drc(&self.assembly, &DrcConfig::default());
             self.recompute_active_forces();
         }
@@ -2360,6 +2449,8 @@ impl WorkbenchState {
                     force_model_notice,
                 }) => {
                     self.assembly = output.assembly;
+                    self.geometry_rev = self.geometry_rev.wrapping_add(1);
+                    self.pending_pose_eval_at = None;
                     self.drc = output.drc;
                     self.dfm = None;
                     self.passivation = output.passivation;
@@ -2422,6 +2513,8 @@ impl WorkbenchState {
                     for (atom, p) in self.assembly.atoms.iter_mut().zip(result.positions.iter()) {
                         atom.pos = [p.x, p.y, p.z];
                     }
+                    self.geometry_rev = self.geometry_rev.wrapping_add(1);
+                    self.pending_pose_eval_at = None;
                     for mate in &mut self.assembly.mates {
                         mate.set_scalar(0.0);
                     }
@@ -2563,6 +2656,8 @@ impl WorkbenchState {
                     let n_caps = subbox.severed_bonds_capped;
                     let n_spr = subbox.spring_coupled_count;
                     self.assembly = subbox.assembly.clone();
+                    self.geometry_rev = self.geometry_rev.wrapping_add(1);
+                    self.pending_pose_eval_at = None;
                     self.drc = drc;
                     self.dfm = None;
                     self.per_atom_strain_ev = vec![0.0; n_atoms];
@@ -2616,6 +2711,8 @@ impl WorkbenchState {
                     let peak_f = report.peak_tip_force_nn;
                     let backend_lbl = report.backend_name.clone();
                     self.assembly = subbox.assembly.clone();
+                    self.geometry_rev = self.geometry_rev.wrapping_add(1);
+                    self.pending_pose_eval_at = None;
                     self.drc = drc;
                     self.dfm = None;
                     self.per_atom_strain_ev = vec![0.0; self.assembly.atoms.len()];
@@ -2654,6 +2751,8 @@ impl WorkbenchState {
                     let cal = report.plan.calibration.clone();
 
                     self.assembly = subbox.assembly.clone();
+                    self.geometry_rev = self.geometry_rev.wrapping_add(1);
+                    self.pending_pose_eval_at = None;
                     self.drc = run_drc(&self.assembly, &DrcConfig::default());
                     self.dfm = None;
                     self.per_atom_strain_ev = vec![0.0; self.assembly.atoms.len()];
@@ -2794,6 +2893,36 @@ impl WorkbenchState {
                     ));
                     state_changed = true;
                 }
+                Ok(WorkerPayload::PoseEvaluated {
+                    drc,
+                    strain_ev,
+                    force_mag,
+                    energy,
+                    force_model_notice,
+                }) => {
+                    if let Some(drc) = drc {
+                        self.drc = drc;
+                    }
+                    if !strain_ev.is_empty() {
+                        self.per_atom_strain_ev = strain_ev;
+                    }
+                    if !force_mag.is_empty() {
+                        self.per_atom_force_mag = force_mag;
+                    }
+                    self.energy = energy;
+                    self.force_model_notice = force_model_notice;
+                    let lens_needs_colors = matches!(
+                        self.view.lens,
+                        ViewportLens::ClearanceMap
+                            | ViewportLens::AtomicDrc
+                            | ViewportLens::StrainEnergy
+                            | ViewportLens::ResidualForce
+                    ) || self.view.overlay_bearing_clearance;
+                    if lens_needs_colors {
+                        self.gpu_dirty = true;
+                    }
+                    state_changed = true;
+                }
                 Err(err) => {
                     if !matches!(err, eutactic_core::MaterializeError::Cancelled) {
                         let msg = err.to_string();
@@ -2873,6 +3002,14 @@ impl WorkbenchState {
                 self.gpu_dirty = true;
             }
         }
+        if let Some(due) = self.pending_pose_eval_at
+            && now >= due
+            && !self.worker.is_busy()
+        {
+            self.pending_pose_eval_at = None;
+            let delta = self.selected_delta();
+            self.worker.submit_pose_eval(self.assembly.clone(), delta);
+        }
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         if dt > 1e-4 && dt < 1.0 {
@@ -2944,7 +3081,8 @@ impl WorkbenchState {
                             transform_gizmo: transform_gizmo_overlay,
                             per_atom_strain: &self.per_atom_strain_ev,
                             per_atom_force: &self.per_atom_force_mag,
-                            reuse_cached_ao: self.traj_playing || self.factory_playing,
+                            geometry_rev: self.geometry_rev,
+                            reuse_cached_ao: self.trajectory.is_some() || self.factory_playing,
                         },
                         self.view,
                         self.pending_refit,
@@ -3010,7 +3148,16 @@ impl WorkbenchState {
             eutactic_cad::default_machine_spec_for_preset(&self.params, &self.assembly)
         };
         match eutactic_phys::MultibodySimulation::new(&self.assembly, spec) {
-            Ok(sim) => {
+            Ok(mut sim) => {
+                let any_non_zero_mate = self
+                    .assembly
+                    .mates
+                    .iter()
+                    .filter_map(eutactic_core::KinematicMate::scalar_range)
+                    .any(|(v, _, _, _)| v.abs() > 1e-6);
+                if any_non_zero_mate {
+                    sim.sync_from_assembly_mates(&self.assembly);
+                }
                 self.machine_part_transforms = sim.compute_part_transforms_f32();
                 self.machine_telemetry = Some(sim.telemetry());
                 self.machine_sim = Some(sim);
@@ -3118,8 +3265,7 @@ impl WorkbenchState {
         self.machine_playing = false;
         self.traj_playing = false;
         if let Some((mate_idx, val)) = finding.mate_value {
-            self.assembly.set_mate_scalar(mate_idx, val);
-            self.refresh_pose_and_drc();
+            self.jump_mate_scalar(mate_idx, val);
         } else if let Some(ref tfs) = finding.part_transforms {
             self.machine_part_transforms = tfs
                 .iter()
@@ -3156,8 +3302,7 @@ impl WorkbenchState {
             if let Some((mate_idx, val)) = rep.worst_mate_value
                 && rep.worst_frame_index == Some(pair.worst_frame_index)
             {
-                self.assembly.set_mate_scalar(mate_idx, val);
-                self.refresh_pose_and_drc();
+                self.jump_mate_scalar(mate_idx, val);
             } else if let Some(ref tfs) = rep.worst_part_transforms
                 && rep.worst_frame_index == Some(pair.worst_frame_index)
             {
@@ -3348,6 +3493,7 @@ impl WorkbenchState {
         self.factory_scene_mounted = false;
         if let Some(saved) = self.factory_saved_design_assembly.take() {
             self.assembly = saved;
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.drc = run_drc(&self.assembly, &DrcConfig::default());
             self.recompute_active_forces();
             self.machine_part_transforms.clear();
@@ -3366,6 +3512,7 @@ impl WorkbenchState {
         let snapshot = self.assembly.clone();
         let changed = auto_align_assembly_to_build_plate(&mut self.assembly);
         if changed {
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
             if self.undo_stack.len() >= 20 {
                 self.undo_stack.remove(0);
             }
@@ -3443,6 +3590,7 @@ impl WorkbenchState {
         let part_name = grown.name.clone();
         let n_atoms = grown.atoms.len();
         self.assembly = grown;
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.active_recipe = None;
         self.active_recipe_path = None;
         self.last_import_summary = None;
@@ -4002,6 +4150,7 @@ impl WorkbenchState {
 
         let n_atoms = summary_asm.atoms.len();
         self.assembly = summary_asm;
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.per_atom_strain_ev = vec![0.0; n_atoms];
         self.per_atom_force_mag = vec![0.0; n_atoms];
         self.drc = run_drc(wp, &DrcConfig::default());

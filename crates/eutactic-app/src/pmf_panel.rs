@@ -178,8 +178,7 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                             ui.mate_val.set(coord as f32);
                             let mut st = state.borrow_mut();
                             if let Some(m_idx) = st.clamped_mate_index() {
-                                st.assembly.set_mate_scalar(m_idx, coord);
-                                st.refresh_pose_and_drc();
+                                st.jump_mate_scalar(m_idx, coord);
                             }
                             drop(st);
                             ui.bump_scene();

@@ -13,6 +13,7 @@ use eutactic_core::{
 };
 use glam::DVec3;
 use lumina::{AlignItems, Overflow, Space, View, clone};
+use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
@@ -124,7 +125,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             });
             let sel = st.view.selected_atom.and_then(|idx| {
                 let a = st.assembly.atoms.get(idx)?;
-                let pos = st.assembly.posed_positions().get(idx).copied()?;
+                let pos = st.assembly.posed_atom_position(idx)?;
                 let clearance = st
                     .drc
                     .per_atom_clearance_angstrom
@@ -1971,32 +1972,51 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .fill_width(),
                 );
             }
-            ui.mate_val.set(val as f32);
-            let readout = format!("{val:.1}{unit_lbl}");
+            if (ui.mate_val.get_untracked() - val as f32).abs() > 1e-4 {
+                ui.mate_val.set(val as f32);
+            }
+            let min_f32 = min as f32;
+            let max_f32 = max as f32;
+            let scrubber_key = format!("inspector-mate-scrubber-{active_m_idx}-{mate_name}");
             sections.push(
-                hstack([
-                    label(&mate_name).caption().secondary().build(),
-                    spacer().build(),
-                    label(&readout).caption().monospace().tabular_nums().build(),
-                ])
-                .build()
+                component(
+                    scrubber_key,
+                    clone!([state, ui, mate_name], move || {
+                        with_control_size(ControlSize::Small, || {
+                            let live = ui.mate_val.get();
+                            let readout = format!("{live:.1}{unit_lbl}");
+                            vstack([
+                                hstack([
+                                    label(&mate_name).caption().secondary().build(),
+                                    spacer().build(),
+                                    label(&readout).caption().monospace().tabular_nums().build(),
+                                ])
+                                .build()
+                                .fill_width(),
+                                slider(&ui.mate_val)
+                                    .key("inspector-mate-slider")
+                                    .range(min_f32, max_f32)
+                                    .on_change(clone!([state, ui], move |v| {
+                                        let paused_playback = {
+                                            let mut st = state.borrow_mut();
+                                            st.clamped_mate_index().is_some_and(|m_idx| {
+                                                st.scrub_mate_scalar(m_idx, f64::from(v))
+                                            })
+                                        };
+                                        if paused_playback {
+                                            ui.bump_scene();
+                                        }
+                                    }))
+                                    .build()
+                                    .fill_width(),
+                            ])
+                            .gap(Space::Xs)
+                            .build()
+                            .fill_width()
+                        })
+                    }),
+                )
                 .fill_width(),
-            );
-            sections.push(
-                slider(&ui.mate_val)
-                    .range(min as f32, max as f32)
-                    .on_change(clone!([state, ui], move |v| {
-                        let mut st = state.borrow_mut();
-                        if let Some(m_idx) = st.clamped_mate_index() {
-                            st.assembly.set_mate_scalar(m_idx, f64::from(v));
-                            st.pulse_mate_gizmo();
-                            st.refresh_pose_and_drc();
-                        }
-                        drop(st);
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .fill_width(),
             );
         }
 
@@ -2027,36 +2047,39 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             .fill_width(),
         );
         sections.push(slice_row(
+            "inspector-slice-x",
             "X slice",
             &ui.slice_x,
-            clone!([state, ui], move |v| {
+            clone!([state], move |v| {
                 let mut st = state.borrow_mut();
                 st.view.slice_x = v;
-                st.gpu_dirty = true;
-                drop(st);
-                ui.bump_scene();
+                if st.view.show_cutaway_frame {
+                    st.gpu_dirty = true;
+                }
             }),
         ));
         sections.push(slice_row(
+            "inspector-slice-y",
             "Y slice",
             &ui.slice_y,
-            clone!([state, ui], move |v| {
+            clone!([state], move |v| {
                 let mut st = state.borrow_mut();
                 st.view.slice_y = v;
-                st.gpu_dirty = true;
-                drop(st);
-                ui.bump_scene();
+                if st.view.show_cutaway_frame {
+                    st.gpu_dirty = true;
+                }
             }),
         ));
         sections.push(slice_row(
+            "inspector-slice-z",
             "Z slice",
             &ui.slice_z,
-            clone!([state, ui], move |v| {
+            clone!([state], move |v| {
                 let mut st = state.borrow_mut();
                 st.view.slice_z = v;
-                st.gpu_dirty = true;
-                drop(st);
-                ui.bump_scene();
+                if st.view.show_cutaway_frame {
+                    st.gpu_dirty = true;
+                }
             }),
         ));
         sections.push(
@@ -2452,30 +2475,45 @@ fn dimer_toggle_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
     .fill_width()
 }
 
-fn slice_row(title: &str, sig: &lumina::Signal<f32>, on_change: impl Fn(f32) + 'static) -> View {
-    let pct = (sig.get_untracked() * 100.0).round() as i32;
-    hstack([
-        label(title)
-            .caption()
-            .secondary()
+fn slice_row(
+    key: &'static str,
+    title: &'static str,
+    sig: &lumina::Signal<f32>,
+    on_change: impl Fn(f32) + 'static,
+) -> View {
+    let sig = sig.clone();
+    let on_change = Rc::new(on_change);
+    let slider_key = format!("{key}-slider");
+    component(key, move || {
+        with_control_size(ControlSize::Small, || {
+            let pct = (sig.get() * 100.0).round() as i32;
+            let cb = Rc::clone(&on_change);
+            hstack([
+                label(title)
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.width(62.0).flex_shrink(0.0)),
+                slider(&sig)
+                    .key(&slider_key)
+                    .range(0.05, 1.0)
+                    .on_change(move |v| cb(v))
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                label(format!("{pct}%"))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.width(36.0)),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
             .build()
-            .with_style(|s| s.width(62.0).flex_shrink(0.0)),
-        slider(sig)
-            .range(0.05, 1.0)
-            .on_change(on_change)
-            .build()
-            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-        label(format!("{pct}%"))
-            .caption()
-            .monospace()
-            .tabular_nums()
-            .secondary()
-            .build()
-            .with_style(|s| s.width(36.0)),
-    ])
-    .gap(Space::Sm)
-    .align(AlignItems::Center)
-    .build()
+            .fill_width()
+        })
+    })
     .fill_width()
 }
 

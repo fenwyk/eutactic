@@ -1396,6 +1396,43 @@ impl MultibodySimulation {
             .and_then(|d| self.q.get(d).copied())
     }
 
+    /// Synchronizes matching primary joint coordinates (`q`) from `assembly.mates` and zeros
+    /// their instantaneous momenta so manual kinematic scrubbing updates the simulator without
+    /// injecting kinetic spikes, shifting `initial_mech_j` by the exact mechanical energy delta
+    /// so First-Law energy accounting stays exact when playback resumes.
+    pub fn sync_from_assembly_mates(&mut self, assembly: &Assembly) -> bool {
+        let old_mech_j = self.kinetic_energy_j() + self.potential_j;
+        let mut changed = false;
+        for mate in &assembly.mates {
+            let (part_id, target_q_si) = match *mate {
+                KinematicMate::Revolute {
+                    part_id, angle_deg, ..
+                } => (part_id, angle_deg.to_radians()),
+                KinematicMate::Helical { part_id, turns, .. } => (part_id, turns * TAU),
+                KinematicMate::Prismatic {
+                    part_id,
+                    offset_angstrom,
+                    ..
+                } => (part_id, offset_angstrom * ANGSTROM_TO_M),
+                KinematicMate::Fixed { .. } => continue,
+            };
+            for d_idx in 0..self.dofs.len() {
+                let j_idx = self.dofs[d_idx].joint_index;
+                if self.spec.joints[j_idx].part_id() == Some(part_id) {
+                    self.q[d_idx] = target_q_si;
+                    self.p[d_idx] = 0.0;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.evaluate_forces();
+            let new_mech_j = self.kinetic_energy_j() + self.potential_j;
+            self.initial_mech_j += new_mech_j - old_mech_j;
+        }
+        changed
+    }
+
     /// Returns the current generalized velocity `v` (`rad/s` or `m/s`) of `joint_index`.
     #[must_use]
     pub fn joint_velocity(&self, joint_index: usize) -> Option<f64> {
@@ -2466,5 +2503,84 @@ mod tests {
         sim.step_n(200).expect("step driven");
         assert!(sim.set_joint_driven(0, false));
         assert!(!sim.is_joint_driven(0));
+    }
+
+    #[test]
+    fn sync_from_assembly_mates_updates_joint_and_preserves_first_law() {
+        let mut asm = Assembly::new("Scrub Sync Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Wheel".to_string(),
+            material_summary: "C".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        for i in 0..24 {
+            let th = TAU * (i as f64) / 24.0;
+            asm.atoms.push(Atom::new(
+                [5.0 * th.cos(), 5.0 * th.sin(), 0.0],
+                Element::C,
+                Hybridization::Sp2,
+                0,
+                i + 1,
+            ));
+        }
+        asm.mates.push(KinematicMate::Revolute {
+            name: "Wheel rotation".to_string(),
+            part_id: 0,
+            axis_origin: DVec3::ZERO,
+            axis_dir: DVec3::Z,
+            angle_deg: 0.0,
+            min_deg: 0.0,
+            max_deg: 360.0,
+        });
+        let spec = MachineSpec {
+            name: "Wheel Sim".to_string(),
+            temperature_k: 0.0,
+            dt_fs: 5.0,
+            seed: 7,
+            joints: vec![MachineJointSpec::RevoluteBearing {
+                name: "Wheel Bearing".to_string(),
+                part_id: 0,
+                parent_joint: None,
+                axis_origin_a: [0.0, 0.0, 0.0],
+                axis_dir: [0.0, 0.0, 1.0],
+                pmf_amplitude_mev: 15.0,
+                pmf_harmonics: 6,
+                radial_stiffness_npm: 250.0,
+                drag_coeff_nms_rad: 0.0,
+                q_init_rad: 0.0,
+                v_init_rad_s: 1.0e8,
+            }],
+            drives: Vec::new(),
+            stewart_binding: None,
+        };
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        sim.step_n(100).expect("initial rollout");
+
+        // Scrub the wheel mate to 72° while spinning and sync into the multibody sim.
+        asm.set_mate_scalar(0, 72.0);
+        assert!(sim.sync_from_assembly_mates(&asm));
+        assert!(
+            (sim.joint_position(0).expect("q") - 72.0_f64.to_radians()).abs() < 1e-12,
+            "joint position did not match scrubbed mate angle"
+        );
+        assert!(
+            sim.joint_velocity(0).expect("v").abs() < 1e-12,
+            "scrubbing should zero instantaneous momentum"
+        );
+        assert!(
+            sim.telemetry().first_law_residual < 1e-6,
+            "sync_from_assembly_mates broke First-Law residual: {:.3e}",
+            sim.telemetry().first_law_residual
+        );
+
+        // Resuming playback after scrubbing must maintain exact First-Law conservation.
+        sim.step_n(200).expect("resume rollout");
+        assert!(
+            sim.telemetry().first_law_residual < 1e-3,
+            "post-scrub rollout broke First-Law residual: {:.3e}",
+            sim.telemetry().first_law_residual
+        );
     }
 }

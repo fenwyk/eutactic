@@ -114,14 +114,24 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             .build();
 
         let scrubber = slider(&ui.traj_frame_sig)
+            .key("traj-frame-slider")
             .range(0.0, (n_frames.saturating_sub(1)).max(1) as f32)
             .on_change(clone!([state, ui], move |v| {
                 let idx = v.round().max(0.0) as usize;
-                let mut st = state.borrow_mut();
-                st.traj_playing = false;
-                st.apply_trajectory_frame(idx);
-                drop(st);
-                ui.bump_scene();
+                let changed = {
+                    let mut st = state.borrow_mut();
+                    let was_playing = st.traj_playing;
+                    st.traj_playing = false;
+                    if idx != st.traj_frame {
+                        st.apply_trajectory_frame(idx);
+                        true
+                    } else {
+                        was_playing
+                    }
+                };
+                if changed {
+                    ui.bump_scene();
+                }
             }))
             .build()
             .with_style(|s| s.width(180.0).flex_shrink(0.0));

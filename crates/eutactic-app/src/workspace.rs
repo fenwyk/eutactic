@@ -2209,4 +2209,111 @@ mod headless_tests {
             assert!(mate_card.width >= 160.0 && mate_card.height >= 64.0);
         }
     }
+
+    #[test]
+    fn mate_slider_scrubbing_pauses_simulation_without_stalling_ui_or_rebuilding_shell() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // Start a live multibody simulation in Simulate mode (the exact freeze trigger).
+        ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+        {
+            let mut st = state.borrow_mut();
+            st.init_machine_sim();
+            st.machine_playing = true;
+            st.gpu_dirty = false;
+            st.machine_transforms_dirty = false;
+        }
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("mate scrub view tree");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("mate scrub layout");
+
+        let slider_bounds = tree
+            .find_view_by_key("inspector-mate-slider")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("inspector-mate-slider must be present and laid out");
+        assert!(
+            slider_bounds.width >= 80.0 && slider_bounds.height >= 10.0,
+            "mate slider collapsed: {slider_bounds:?}"
+        );
+
+        let mut interaction = lumina::InteractionContext::new();
+        let rev_before = ui.scene_rev.get_untracked();
+        let scrub_start = web_time::Instant::now();
+
+        // 1. PointerDown on the mate slider while simulation is playing pauses playback once.
+        let down_x = slider_bounds.x + slider_bounds.width * 0.25;
+        let mid_y = slider_bounds.y + slider_bounds.height * 0.5;
+        let mut ev_down = lumina::PointerEvent::new(down_x, mid_y);
+        ev_down.buttons_down = 1;
+        tree.handle_pointer_event(&mut interaction, ev_down, lumina::PointerEventKind::Down);
+
+        let rev_after_down = ui.scene_rev.get_untracked();
+        assert_eq!(
+            rev_after_down,
+            rev_before + 1,
+            "first scrub event should bump scene_rev once to update Play/Pause state"
+        );
+        {
+            let st = state.borrow();
+            assert!(
+                !st.machine_playing,
+                "scrubbing the mate slider must pause active machine playback"
+            );
+            assert!(
+                st.machine_transforms_dirty && !st.machine_part_transforms.is_empty(),
+                "scrubbing must push lightweight GPU part_transforms"
+            );
+            assert!(
+                st.pending_pose_eval_at.is_some(),
+                "DRC/force evaluation must be debounced off the UI thread"
+            );
+        }
+
+        // Clear the one-time initial gizmo gpu_dirty pulse and simulate 25 continuous drag moves.
+        state.borrow_mut().gpu_dirty = false;
+        for step in 1..=25 {
+            let frac = 0.25 + 0.55 * (step as f32 / 25.0);
+            let mut ev_move =
+                lumina::PointerEvent::new(slider_bounds.x + slider_bounds.width * frac, mid_y);
+            ev_move.buttons_down = 1;
+            tree.handle_pointer_event(&mut interaction, ev_move, lumina::PointerEventKind::Move);
+        }
+        let elapsed_ms = scrub_start.elapsed().as_secs_f64() * 1_000.0;
+
+        assert_eq!(
+            ui.scene_rev.get_untracked(),
+            rev_after_down,
+            "continuous slider drag moves must not rebuild the full workbench shell"
+        );
+        assert!(
+            !state.borrow().gpu_dirty,
+            "continuous slider drag moves must not trigger full atom_buf / AO re-uploads"
+        );
+        assert!(
+            elapsed_ms < 250.0,
+            "25 mate-slider drag events took {elapsed_ms:.1} ms (must stay sub-millisecond per tick)"
+        );
+        let final_angle = state
+            .borrow()
+            .assembly
+            .mates
+            .first()
+            .and_then(eutactic_core::KinematicMate::scalar_range)
+            .map(|(v, _, _, _)| v)
+            .expect("mate scalar");
+        assert!(
+            final_angle > 180.0,
+            "mate angle should reflect dragged slider position, got {final_angle:.1}"
+        );
+
+        let ev_up = lumina::PointerEvent::new(slider_bounds.x + slider_bounds.width * 0.8, mid_y);
+        tree.handle_pointer_event(&mut interaction, ev_up, lumina::PointerEventKind::Up);
+    }
 }

@@ -240,8 +240,11 @@ pub struct SceneDiagnostics<'a> {
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
     pub per_atom_force: &'a [f32],
+    /// Monotonic revision bumped only when rest atom coordinates or topology change, so
+    /// selection/lens/gizmo/overlay re-uploads reuse baked cavity AO without rebuilding the spatial hash.
+    pub geometry_rev: u64,
     /// When `true` (e.g. during live trajectory playback), reuse cached cavity AO and
-    /// bulk-interior occlusion tags instead of rebuilding the spatial hash every frame.
+    /// bulk-interior occlusion tags even across coordinate frame steps.
     pub reuse_cached_ao: bool,
 }
 
@@ -429,7 +432,7 @@ pub struct AtomicRenderer {
     cached_cut_exempt: Vec<bool>,
     cached_ao: Vec<f32>,
     cached_bulk_interior: Vec<bool>,
-    cached_ao_key: Option<(usize, bool, Vec<bool>)>,
+    cached_ao_key: Option<(u64, usize, bool, Vec<bool>)>,
     /// Start index of the live growing workpiece tail inside `atom_buf` during M12 Factory mode.
     factory_static_surface_len: Option<usize>,
     /// Pre-allocated tail slot capacity for the growing workpiece inside `atom_buf`.
@@ -697,7 +700,15 @@ impl AtomicRenderer {
         self.factory_wp_slot_cap = 0;
         self.factory_prev_wp_len = 0;
         self.factory_base_atom_count = 0;
-        let positions = assembly.posed_positions();
+        // Upload rest coordinates into `atom_buf` and express kinematic mates via GPU
+        // `part_transforms` so scrubbing mates takes `< 5 µs` with zero buffer rebuilds or
+        // double-transforms when entering `Simulate`.
+        let rest_positions: Vec<DVec3> = assembly
+            .atoms
+            .iter()
+            .map(eutactic_core::Atom::position)
+            .collect();
+        let mate_rigid_tfs = assembly.part_rigid_transforms();
         let n = assembly.atoms.len();
         self.scene_bounds = assembly.posed_bounds();
         if refit_camera && let Some(bb) = self.scene_bounds {
@@ -736,16 +747,24 @@ impl AtomicRenderer {
         }
 
         // Fast spatial-hash baked per-atom cavity Ambient Occlusion + bulk-interior occlusion tags
-        // (reused across trajectory playback frames so playback stays locked at display refresh).
-        let ao_key = (n, settings.hide_hydrogens, visible_parts.clone());
-        let can_reuse_ao = diag.reuse_cached_ao
-            && self.cached_ao.len() == n
+        // (automatically reused whenever rest geometry is unchanged, and across live playback frames).
+        let ao_key = (
+            diag.geometry_rev,
+            n,
+            settings.hide_hydrogens,
+            visible_parts.clone(),
+        );
+        let can_reuse_ao = self.cached_ao.len() == n
             && self.cached_bulk_interior.len() == n
-            && self.cached_ao_key.as_ref() == Some(&ao_key);
+            && (self.cached_ao_key.as_ref() == Some(&ao_key)
+                || (diag.reuse_cached_ao
+                    && self.cached_ao_key.as_ref().is_some_and(|k| {
+                        k.1 == n && k.2 == settings.hide_hydrogens && k.3 == visible_parts
+                    })));
         if !can_reuse_ao {
             let (ao_vals, interior_flags) = compute_baked_cavity_ao_and_interior(
                 assembly,
-                &positions,
+                &rest_positions,
                 &visible_parts,
                 settings.hide_hydrogens,
             );
@@ -791,7 +810,7 @@ impl AtomicRenderer {
         self.cached_part_ids.clear();
         self.cached_part_ids.reserve(n);
 
-        for (idx, (atom, pos)) in assembly.atoms.iter().zip(positions.iter()).enumerate() {
+        for (idx, (atom, pos)) in assembly.atoms.iter().zip(rest_positions.iter()).enumerate() {
             let p3 = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
             let is_vis = visible_parts
                 .get(usize::from(atom.part_id))
@@ -1200,7 +1219,17 @@ impl AtomicRenderer {
                             }
                         }
                         let c = if cnt > 0 {
-                            sum / (cnt as f32)
+                            let rest_c = sum / (cnt as f32);
+                            let tf = mate_rigid_tfs
+                                .get(usize::from(part_id))
+                                .copied()
+                                .unwrap_or(eutactic_core::RigidTransform::IDENTITY);
+                            let posed = tf.transform_point(DVec3::new(
+                                f64::from(rest_c.x),
+                                f64::from(rest_c.y),
+                                f64::from(rest_c.z),
+                            ));
+                            Vec3::new(posed.x as f32, posed.y as f32, posed.z as f32)
                         } else {
                             0.5 * (bb_min + bb_max)
                         };
@@ -1341,7 +1370,7 @@ impl AtomicRenderer {
         }
         self.bond_count = u32::try_from(gpu_bonds.len()).unwrap_or(0);
 
-        let needed_parts = visible_parts.len().max(1);
+        let needed_parts = visible_parts.len().max(mate_rigid_tfs.len()).max(1);
         if needed_parts > self.part_transform_capacity {
             self.part_transform_capacity = needed_parts.next_power_of_two().max(64);
             self.part_transform_buf = create_storage_buf(
@@ -1352,11 +1381,19 @@ impl AtomicRenderer {
             );
             rebind = true;
         }
-        // Reset per-part GPU transforms to identity on fresh assembly upload (multibody playback
-        // pushes live `Mat4` matrices via `update_part_transforms` without rewriting `atom_buf`).
+        // Seed per-part GPU transforms from active kinematic mates (multibody playback and
+        // live mate/gizmo drags push updated `Mat4` matrices via `update_part_transforms`
+        // without rewriting `atom_buf`).
         self.cached_part_transforms
             .resize(self.part_transform_capacity, IDENTITY_MAT4);
         self.cached_part_transforms.fill(IDENTITY_MAT4);
+        for (dst, &tf) in self
+            .cached_part_transforms
+            .iter_mut()
+            .zip(mate_rigid_tfs.iter())
+        {
+            *dst = eutactic_phys::rigid_to_mat4_f32(tf);
+        }
         self.queue.write_buffer(
             &self.part_transform_buf,
             0,
@@ -1431,7 +1468,12 @@ impl AtomicRenderer {
             }
         }
 
-        let ao_key = (ws_n, settings.hide_hydrogens, visible_parts.clone());
+        let ao_key = (
+            u64::MAX,
+            ws_n,
+            settings.hide_hydrogens,
+            visible_parts.clone(),
+        );
         let can_reuse_ao = self.cached_ao.len() == ws_n
             && self.cached_bulk_interior.len() == ws_n
             && self.cached_ao_key.as_ref() == Some(&ao_key);

@@ -159,6 +159,19 @@ pub enum WorkerPayload {
         /// Optional fallback notice when Δ-NN weights did not cover an element.
         force_model_notice: Option<String>,
     },
+    /// Completed off-thread Atomic DRC + force/strain evaluation after kinematic mate scrubbing.
+    PoseEvaluated {
+        /// Updated Atomic DRC report at the scrubbed pose (if `<= 200_000` atoms).
+        drc: Option<DrcReport>,
+        /// Updated per-atom strain energy (`eV/atom`).
+        strain_ev: Vec<f32>,
+        /// Updated per-atom residual force magnitudes (`eV/Å`).
+        force_mag: Vec<f32>,
+        /// Updated total potential energy breakdown.
+        energy: eutactic_phys::EnergyBreakdown,
+        /// Plain-language fallback notice if the selected Δ-potential skipped unsupported elements.
+        force_model_notice: Option<String>,
+    },
 }
 
 /// Completed background job envelope.
@@ -995,6 +1008,57 @@ impl BuildWorker {
             }
             let report = trajectory.run_swept_drc(&assembly, max_samples, &DrcConfig::default());
             Ok(WorkerPayload::SweptDrc(Box::new(report)))
+        });
+        job_id
+    }
+
+    /// Submits a cancel-safe off-thread Atomic DRC + force/strain evaluation at the current
+    /// kinematic mate pose so scrubbing the Inspector mate slider never stalls the UI thread.
+    pub fn submit_pose_eval(
+        &mut self,
+        assembly: Assembly,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Evaluating Pose…");
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let n = assembly.atoms.len();
+            let drc = if n <= 200_000 {
+                Some(run_drc(&assembly, &DrcConfig::default()))
+            } else {
+                None
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let (strain_ev, force_mag, energy, force_model_notice) = if n <= 50_000 {
+                evaluate_initial_assembly(&assembly, delta.as_deref())
+            } else {
+                let notice = delta.as_deref().and_then(|d| {
+                    let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                    d.check_elements_supported(&elements)
+                        .err()
+                        .map(|el| unsupported_element_notice(d, el))
+                });
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    eutactic_phys::EnergyBreakdown::default(),
+                    notice,
+                )
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            Ok(WorkerPayload::PoseEvaluated {
+                drc,
+                strain_ev,
+                force_mag,
+                energy,
+                force_model_notice,
+            })
         });
         job_id
     }

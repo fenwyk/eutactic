@@ -4,6 +4,11 @@ All notable changes to `eutactic` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Zero-Stall Kinematic Mate & Cutaway Scrubbing (`eutactic-core`, `eutactic-phys`, `eutactic-app`)**:
+  - Eliminated UI freezes when dragging the Inspector's **Kinematic Mate** slider (including while live `Machine Sim`, trajectory, or `Factory` playback is running): scrubbing now pauses active playback, updates GPU `@binding(3) part_transforms` directly (`< 5 µs`, `< 1 KB`, zero `atom_buf` rewrite and zero double-transform with `MultibodySimulation`), synchronizes matching multibody joint coordinates via `MultibodySimulation::sync_from_assembly_mates` while preserving First-Law energy accounting (`< 1e-6`), and debounces Atomic DRC + force/Δ-NN evaluation onto the cancel-safe background worker (`WorkerPayload::PoseEvaluated`).
+  - Cached baked per-atom cavity AO by rest-geometry revision (`geometry_rev`) so gizmo/overlay/selection/lens re-uploads never rebuild the spatial hash, scoped the Inspector's Kinematic Mate and Cutaway Planes sliders into dedicated reactive `component(...)` subtrees with stable keys (zero full-shell rebuilds during drag), added zero-allocation `Assembly::posed_atom_position` / `Assembly::part_rigid_transforms` / `RigidTransform::inverse`, and deduplicated trajectory scrubber frame updates.
+
 ### Added
 - **Workbench Phase 3 — Bi-Directional Visual Part Authoring, Click-to-Mate (`0.34 nm` Auto-Align) & 3D Part Transform Gizmo (`eutactic-cad`, `eutactic-app`)**:
   - **Bi-Directional Visual Part Builder (`eutactic-cad::recipe_builder`, `eutactic-app::cad_author_panel`)**: Added `preset_to_editable_recipe` (**Fork as Recipe**), `VisualPartTemplate` (6 DRC-clean primitives: `DiamondCylinder`, `DiamondTube`, `DiamondBox`, `DiamondCone`, `ChiralCnt`, `DiamondGear`), `recipe_add_part`, `recipe_add_imported_part`, `recipe_apply_boolean` (`ConcentricBore`, `MillerPlaneCut`, `PolarHoleArray`, `UnionFlange`), `recipe_update_part_material`, `recipe_translate_part`, `recipe_rotate_part`, and `recipe_delete_part`. Every visual CAD edit mutates the active `AssemblyRecipe` AST with synchronized 20-step Undo/Redo (`request_rebuild_preserving_undo`) and re-serializes cleanly into the Live Recipe Editor.

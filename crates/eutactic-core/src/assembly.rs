@@ -274,9 +274,9 @@ impl Assembly {
         }
     }
 
-    /// Computes posed world-space coordinates (`Å`) for every atom under active mates.
+    /// Computes composed per-part rigid transforms under active kinematic mates.
     #[must_use]
-    pub fn posed_positions(&self) -> Vec<DVec3> {
+    pub fn part_rigid_transforms(&self) -> Vec<RigidTransform> {
         let max_part = self
             .parts
             .iter()
@@ -289,7 +289,26 @@ impl Assembly {
                 *slot = mate.rigid_transform().compose(*slot);
             }
         }
+        transforms
+    }
 
+    /// Computes posed world-space coordinates (`Å`) for a single atom without allocating a full vector.
+    #[must_use]
+    pub fn posed_atom_position(&self, atom_idx: usize) -> Option<DVec3> {
+        let atom = self.atoms.get(atom_idx)?;
+        let mut xform = RigidTransform::IDENTITY;
+        for mate in &self.mates {
+            if mate.part_id() == atom.part_id {
+                xform = mate.rigid_transform().compose(xform);
+            }
+        }
+        Some(xform.transform_point(atom.position()))
+    }
+
+    /// Computes posed world-space coordinates (`Å`) for every atom under active mates.
+    #[must_use]
+    pub fn posed_positions(&self) -> Vec<DVec3> {
+        let transforms = self.part_rigid_transforms();
         self.atoms
             .iter()
             .map(|atom| {
@@ -308,10 +327,15 @@ impl Assembly {
         if self.atoms.is_empty() {
             return None;
         }
-        let positions = self.posed_positions();
+        let transforms = self.part_rigid_transforms();
         let mut min = DVec3::splat(f64::INFINITY);
         let mut max = DVec3::splat(f64::NEG_INFINITY);
-        for p in positions {
+        for atom in &self.atoms {
+            let xform = transforms
+                .get(usize::from(atom.part_id))
+                .copied()
+                .unwrap_or(RigidTransform::IDENTITY);
+            let p = xform.transform_point(atom.position());
             min = min.min(p);
             max = max.max(p);
         }
@@ -331,5 +355,66 @@ impl Assembly {
             .iter()
             .find(|p| p.id == part_id)
             .map_or("Part", |p| p.name.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Element, Hybridization};
+
+    #[test]
+    fn rigid_transform_inverse_and_posed_atom_position_match_posed_positions() {
+        let mut asm = Assembly::new("Pose Helper Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Housing".to_string(),
+            material_summary: "C".to_string(),
+            visible: true,
+            frozen: true,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Wheel".to_string(),
+            material_summary: "C".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        asm.atoms.push(Atom::new(
+            [1.0, 2.0, 3.0],
+            Element::C,
+            Hybridization::Sp3,
+            0,
+            1,
+        ));
+        asm.atoms.push(Atom::new(
+            [4.0, 1.5, -2.0],
+            Element::C,
+            Hybridization::Sp3,
+            1,
+            2,
+        ));
+        asm.mates.push(KinematicMate::Revolute {
+            name: "Wheel rotation".to_string(),
+            part_id: 1,
+            axis_origin: DVec3::new(1.0, -0.5, 0.0),
+            axis_dir: DVec3::Z,
+            angle_deg: 53.5,
+            min_deg: 0.0,
+            max_deg: 360.0,
+        });
+
+        let tfs = asm.part_rigid_transforms();
+        assert_eq!(tfs.len(), 2);
+        let round_trip = tfs[1].compose(tfs[1].inverse());
+        let p = DVec3::new(4.0, 1.5, -2.0);
+        assert!(round_trip.transform_point(p).distance(p) < 1e-11);
+
+        let all = asm.posed_positions();
+        for (i, expected) in all.iter().enumerate() {
+            let single = asm.posed_atom_position(i).expect("atom exists");
+            assert!(single.distance(*expected) < 1e-12);
+        }
+        assert!(asm.posed_atom_position(99).is_none());
     }
 }
