@@ -6,6 +6,7 @@ pub mod machine_presets;
 pub mod presets;
 pub mod reactive_subbox;
 pub mod recipe;
+pub mod recipe_builder;
 pub mod recipe_expr;
 pub mod standard_parts;
 pub mod stewart_platform;
@@ -33,6 +34,12 @@ pub use recipe::{
     RecipeMotifSite, RecipeParam, RecipePart, RecipePassivantKind, RecipePassivation,
     RecipePassivationRegion, RecipeRepeat, RecipeSubstitution, RecipeTemplate, RecipeVolume,
     build_recipe, compile_recipe_machine, recipe_machine_from_spec, recipe_machine_to_toml_snippet,
+};
+pub use recipe_builder::{
+    CoaxialAlignResult, VisualBooleanOp, VisualMateKind, VisualPartTemplate,
+    compute_coaxial_auto_align, preset_to_editable_recipe, recipe_add_imported_part,
+    recipe_add_mate, recipe_add_part, recipe_apply_boolean, recipe_delete_part, recipe_rotate_part,
+    recipe_translate_part, recipe_update_part_material,
 };
 pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_locals, eval_vec3};
 pub use standard_parts::{

@@ -82,6 +82,7 @@ pub fn build_workbench_shell(
     let right_insp = build_inspector_pane(state, ui);
 
     let overlay_chip = build_viewport_overlay_chip(state, ui);
+    let gizmo_chip = build_viewport_transform_gizmo_chip(state, ui);
     let center_host = View::new()
         .key("eutactic-viewport-host")
         .with_style(|s| {
@@ -92,7 +93,7 @@ pub fn build_workbench_shell(
                 .min_height(0.0)
                 .overflow(Overflow::Hidden)
         })
-        .children(vec![viewport_view, overlay_chip]);
+        .children(vec![viewport_view, gizmo_chip, overlay_chip]);
 
     let center_and_right = split_view(center_host, right_insp)
         .key("eutactic-right-split")
@@ -218,10 +219,37 @@ pub fn build_3d_viewport(
                         st.pan_mode = e.modifiers.shift || (e.buttons_down & 2) != 0;
                         st.last_pos = [e.local_x, e.local_y];
                         st.drag_distance = 0.0;
+                        if (e.buttons_down & 1) != 0
+                            && !e.modifiers.shift
+                            && e.view_width > 0.0
+                            && e.view_height > 0.0
+                        {
+                            let u = e.local_x / e.view_width;
+                            let v = e.local_y / e.view_height;
+                            if st.try_begin_gizmo_drag(u, v) {
+                                drop(st);
+                                ui.bump_scene();
+                                return EventResult::ConsumeAndCapture;
+                            }
+                        }
                         EventResult::ConsumeAndCapture
                     }
                     ViewportEvent::PointerMove(e) => {
                         let mut st = state.borrow_mut();
+                        if st.gizmo_dragging && e.buttons_down != 0 {
+                            let dx = e.local_x - st.last_pos[0];
+                            let dy = e.local_y - st.last_pos[1];
+                            st.drag_distance += dx.hypot(dy);
+                            st.last_pos = [e.local_x, e.local_y];
+                            if e.view_width > 0.0 && e.view_height > 0.0 {
+                                let u = e.local_x / e.view_width;
+                                let v = e.local_y / e.view_height;
+                                st.update_gizmo_drag(u, v, dx);
+                                drop(st);
+                                ui.bump_hud();
+                                return EventResult::Consume;
+                            }
+                        }
                         if st.pointer_down && e.buttons_down != 0 {
                             let dx = e.local_x - st.last_pos[0];
                             let dy = e.local_y - st.last_pos[1];
@@ -240,6 +268,19 @@ pub fn build_3d_viewport(
                     }
                     ViewportEvent::PointerUp(e) => {
                         let mut st = state.borrow_mut();
+                        if st.gizmo_dragging {
+                            st.pointer_down = false;
+                            let committed = st.finish_gizmo_drag();
+                            drop(st);
+                            if let Some((desc, toml_opt)) = committed {
+                                if let Some(toml) = toml_opt {
+                                    ui.sync_recipe_editor_text(&toml);
+                                }
+                                let _ = ui.toasts.success(desc);
+                            }
+                            ui.bump_scene();
+                            return EventResult::Consume;
+                        }
                         let was_click = st.pointer_down && st.drag_distance < 5.0;
                         st.pointer_down = false;
                         if was_click && e.view_width > 0.0 && e.view_height > 0.0 {
@@ -314,6 +355,151 @@ fn truncate_toolbar_label(text: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+/// Compact floating Lattice chip anchored at the top-left corner of the 3D viewport
+/// toggling the 3D Part Transform Gizmo (`Move` / `Rotate`) and displaying live Minimum
+/// Inter-Part Clearance (`Å`) while dragging a part at 60–120 fps.
+fn build_viewport_transform_gizmo_chip(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors().clone();
+    let inset = theme.spacing().sm;
+    let _hud = ui.hud_rev.get();
+    let (mode, dragging, active_axis, delta_a, angle_deg, min_clr_a, unit, visible) = {
+        let st = state.borrow();
+        (
+            st.transform_gizmo_mode,
+            st.gizmo_dragging,
+            st.transform_gizmo_axis,
+            st.gizmo_drag_delta_a,
+            st.gizmo_drag_angle_deg,
+            st.gizmo_drag_min_clearance_a,
+            st.length_unit,
+            st.active_mode == WorkbenchMode::Design && !st.factory_scene_mounted,
+        )
+    };
+    if !visible {
+        return View::new().key("viewport-transform-gizmo-hidden");
+    }
+
+    with_control_size(ControlSize::Small, || {
+        let move_on = mode == crate::renderer::TransformGizmoMode::Translate;
+        let rot_on = mode == crate::renderer::TransformGizmoMode::Rotate;
+        let move_btn =
+            Tooltip::new("Move Part Gizmo (W): drag X/Y/Z arrows with live clearance readout")
+                .trigger(
+                    button("Move")
+                        .variant(if move_on {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .icon(icons::AXIS)
+                        .active(move_on)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().set_transform_gizmo_mode(
+                                crate::renderer::TransformGizmoMode::Translate,
+                            );
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("viewport-gizmo-move-btn")
+                        .no_shrink(),
+                )
+                .build();
+
+        let rotate_btn =
+            Tooltip::new("Rotate Part Gizmo (E): drag X/Y/Z rings with live clearance readout")
+                .trigger(
+                    button("Rotate")
+                        .variant(if rot_on {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .icon(icons::ROTATE_CW)
+                        .active(rot_on)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().set_transform_gizmo_mode(
+                                crate::renderer::TransformGizmoMode::Rotate,
+                            );
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("viewport-gizmo-rotate-btn")
+                        .no_shrink(),
+                )
+                .build();
+
+        let mut items = vec![move_btn, rotate_btn];
+
+        if dragging {
+            let axis_lbl = active_axis.map_or("Axis", |a| a.label());
+            let delta_txt = match mode {
+                crate::renderer::TransformGizmoMode::Translate => {
+                    let mag = match active_axis {
+                        Some(crate::renderer::TransformGizmoAxis::X) => delta_a.x,
+                        Some(crate::renderer::TransformGizmoAxis::Y) => delta_a.y,
+                        Some(crate::renderer::TransformGizmoAxis::Z) => delta_a.z,
+                        None => delta_a.length(),
+                    };
+                    format!("Move {axis_lbl} {mag:+.2} Å")
+                }
+                crate::renderer::TransformGizmoMode::Rotate => {
+                    let deg = match active_axis {
+                        Some(crate::renderer::TransformGizmoAxis::X) => angle_deg.x,
+                        Some(crate::renderer::TransformGizmoAxis::Y) => angle_deg.y,
+                        Some(crate::renderer::TransformGizmoAxis::Z) => angle_deg.z,
+                        None => angle_deg.length(),
+                    };
+                    format!("Rotate {axis_lbl} {deg:+.1}°")
+                }
+                crate::renderer::TransformGizmoMode::Off => String::new(),
+            };
+            items.push(
+                label(delta_txt)
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .build()
+                    .no_shrink(),
+            );
+            if let Some(gap_a) = min_clr_a {
+                let var = if gap_a < 2.4 {
+                    BadgeVariant::Error
+                } else if gap_a < 3.0 {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Success
+                };
+                items.push(
+                    badge(format!("Min Gap {}", unit.format_angstrom(gap_a)))
+                        .variant(var)
+                        .build()
+                        .key("viewport-gizmo-clearance-badge")
+                        .no_shrink(),
+                );
+            }
+        }
+
+        hstack(items)
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .padding(Space::Px(3.0))
+            .build()
+            .key("viewport-transform-gizmo-chip")
+            .with_style(move |s| {
+                s.position(Position::Absolute)
+                    .top(inset)
+                    .left(inset)
+                    .background(tc.surface.with_alpha(0.90))
+                    .corner_radius(lumina::Radius::Sm)
+                    .border(1.0, tc.border)
+            })
+    })
 }
 
 /// Compact floating Lattice chip anchored at the top-right corner of the 3D viewport
@@ -1926,6 +2112,101 @@ mod headless_tests {
             assert_eq!(st.assembly.atoms.len(), grown_atoms);
             assert_eq!(st.drc.error_count, 0);
             assert!(!st.undo_stack.is_empty());
+        }
+    }
+
+    #[test]
+    fn phase3_visual_part_authoring_click_to_mate_and_transform_gizmo_lay_out_cleanly() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // 1. Fork built-in preset as editable recipe, add a visual Diamond Cylinder, apply a bore cut,
+        //    add a coupled Gear Mesh mate, and confirm TOML stays valid and round-trips cleanly.
+        {
+            let mut st = state.borrow_mut();
+            let (_name, toml0) = st
+                .fork_preset_as_editable_recipe()
+                .expect("fork preset as editable recipe");
+            assert!(toml0.contains("[[parts]]"));
+            let (_desc_add, toml1) = st
+                .visual_add_part(eutactic_cad::VisualPartTemplate::DiamondCylinder)
+                .expect("add visual diamond cylinder");
+            assert!(toml1.contains("cylinder"));
+            let new_idx = st.active_recipe.as_ref().expect("recipe").parts.len() - 1;
+            let (_desc_bool, toml2) = st
+                .visual_apply_boolean(
+                    new_idx,
+                    eutactic_cad::VisualBooleanOp::ConcentricBore { radius_a: 4.5 },
+                )
+                .expect("apply concentric bore");
+            assert!(toml2.contains("subtract"));
+            let (_desc_mate, toml3) = st
+                .visual_add_mate(
+                    u16::try_from(new_idx).unwrap_or(0),
+                    Some(1),
+                    eutactic_cad::VisualMateKind::GearMesh,
+                )
+                .expect("add gear mesh mate");
+            assert!(toml3.contains("coupled_to"));
+
+            // Verify Undo reverts the last recipe AST mutation cleanly.
+            let prev_mates = st.active_recipe.as_ref().expect("rec").mates.len();
+            assert!(st.undo_direct_edit());
+            assert!(st.active_recipe.as_ref().expect("rec").mates.len() < prev_mates);
+        }
+
+        // 2. Enable 3D Part Transform Gizmo and verify live clearance readout + layout invariants.
+        {
+            let mut st = state.borrow_mut();
+            st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Translate);
+            let overlay = st
+                .active_transform_gizmo_overlay()
+                .expect("transform gizmo overlay active in Design mode");
+            assert_eq!(overlay.mode, crate::renderer::TransformGizmoMode::Translate);
+            assert!(overlay.scale >= 8.0);
+            st.gizmo_dragging = true;
+            st.gizmo_drag_part_id = 1;
+            st.transform_gizmo_axis = Some(crate::renderer::TransformGizmoAxis::X);
+            st.gizmo_drag_delta_a = glam::Vec3::new(1.5, 0.0, 0.0);
+            st.gizmo_drag_min_clearance_a = st.compute_dragged_part_min_clearance();
+            assert!(st.gizmo_drag_min_clearance_a.is_some());
+        }
+
+        for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("phase3 view tree");
+            tree.compute_layout(w, h).expect("phase3 layout");
+
+            let gizmo_chip = tree
+                .find_view_by_key("viewport-transform-gizmo-chip")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("viewport-transform-gizmo-chip must have layout");
+            assert!(
+                gizmo_chip.width >= 80.0 && gizmo_chip.height >= 24.0,
+                "Transform gizmo chip collapsed at {w}x{h}: {gizmo_chip:?}"
+            );
+
+            let clr_badge = tree
+                .find_view_by_key("viewport-gizmo-clearance-badge")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("live clearance badge must appear while dragging gizmo");
+            assert!(clr_badge.width >= 10.0 && clr_badge.height >= 14.0);
+
+            let add_row = tree
+                .find_view_by_key("cad-add-part-row")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("cad-add-part-row must have layout");
+            assert!(add_row.width >= 160.0 && add_row.height >= 24.0);
+
+            let mate_card = tree
+                .find_view_by_key("cad-click-to-mate-card")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("cad-click-to-mate-card must have layout");
+            assert!(mate_card.width >= 160.0 && mate_card.height >= 64.0);
         }
     }
 }

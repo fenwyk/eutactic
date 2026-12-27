@@ -1918,6 +1918,13 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             }
         }
 
+        // Section 1b: Bi-Directional Visual Part Authoring & Click-to-Mate (Design mode)
+        if factory_ctx.is_none() {
+            sections.extend(crate::cad_author_panel::build_visual_cad_and_mate_sections(
+                state, ui,
+            ));
+        }
+
         // Section 2: Kinematic Mate Scrubber (supports multi-mate selection)
         if let Some((active_m_idx, mate_names, mate_name, val, min, max, unit_lbl)) = mate_info {
             let axis_pinned = state.borrow().preferences.mate_gizmo_mode

@@ -136,6 +136,67 @@ pub struct JointDriveOverlay {
     pub intensity: f32,
 }
 
+/// Active interactive 3D Part Transform Gizmo mode in the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TransformGizmoMode {
+    /// Transform gizmo hidden (standard orbit/pan/pick).
+    #[default]
+    Off,
+    /// Interactive X/Y/Z axis translation arrows (`W`).
+    Translate,
+    /// Interactive X/Y/Z orthogonal rotation rings (`E`).
+    Rotate,
+}
+
+/// Cardinal world axis handle of the 3D Part Transform Gizmo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransformGizmoAxis {
+    /// World `+X` axis (red).
+    X,
+    /// World `+Y` axis (green).
+    Y,
+    /// World `+Z` axis (blue).
+    Z,
+}
+
+impl TransformGizmoAxis {
+    /// All three cardinal axes.
+    pub const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
+
+    /// Unit world-space axis vector.
+    #[must_use]
+    pub const fn unit_dir(self) -> Vec3 {
+        match self {
+            Self::X => Vec3::X,
+            Self::Y => Vec3::Y,
+            Self::Z => Vec3::Z,
+        }
+    }
+
+    /// Short axis label (`"X"`, `"Y"`, `"Z"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+        }
+    }
+}
+
+/// 3D interactive Part Transform Gizmo rendered around the selected part's centroid.
+#[derive(Debug, Clone, Copy)]
+pub struct TransformGizmoOverlay {
+    /// World-space gizmo origin (centroid of the selected part in Ångströms).
+    pub origin: Vec3,
+    /// Handle length / ring radius scale in Ångströms.
+    pub scale: f32,
+    /// Active gizmo handle style (`Translate` or `Rotate`).
+    pub mode: TransformGizmoMode,
+    /// Currently hovered or actively dragged axis handle, highlighted in bright gold.
+    pub active_axis: Option<TransformGizmoAxis>,
+}
+
 /// 3D 5-axis tooltip approach cone and 300 K thermal jitter sphere rendered on the active
 /// target site in `Place` mode.
 #[derive(Debug, Clone, Copy)]
@@ -173,6 +234,8 @@ pub struct SceneDiagnostics<'a> {
     pub joint_drives: &'a [JointDriveOverlay],
     /// Optional 3D 5-axis tooltip approach cone & 300 K thermal jitter sphere for `Place` mode.
     pub approach_cone: Option<ApproachConeOverlay>,
+    /// Optional interactive 3D Part Transform Gizmo (`Translate` / `Rotate`) for the selected part.
+    pub transform_gizmo: Option<TransformGizmoOverlay>,
     /// Per-atom strain energy (`eV/atom`).
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
@@ -1058,6 +1121,13 @@ impl AtomicRenderer {
             append_approach_cone_overlay_bonds(&mut gpu_bonds, cone);
         }
 
+        // Render interactive 3D Part Transform Gizmo (Translate arrows or Rotate rings) on selected part.
+        if let Some(gizmo) = diag.transform_gizmo
+            && gizmo.mode != TransformGizmoMode::Off
+        {
+            append_transform_gizmo_bonds(&mut gpu_bonds, gizmo);
+        }
+
         // Always render bright warm-gold 3D caliper measurement struts between selected caliper atoms.
         let caliper_chain: Vec<usize> = settings.caliper_atoms.iter().flatten().copied().collect();
         for pair in caliper_chain.windows(2) {
@@ -1791,6 +1861,112 @@ impl AtomicRenderer {
         }
         best_idx
     }
+
+    /// Ray-picks the interactive 3D Part Transform Gizmo handle (`X`, `Y`, or `Z`) at normalized
+    /// viewport UV `(u, v)` so dragging a handle moves/rotates the selected part instead of orbiting.
+    #[must_use]
+    pub fn pick_transform_gizmo_axis(
+        &self,
+        u: f32,
+        v: f32,
+        origin: Vec3,
+        scale: f32,
+        mode: TransformGizmoMode,
+    ) -> Option<TransformGizmoAxis> {
+        if mode == TransformGizmoMode::Off || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        let (ro, rd) = self.camera.ray_from_uv(u, v, aspect);
+        let s = scale.clamp(8.0, 72.0);
+        let mut best: Option<(TransformGizmoAxis, f32)> = None;
+
+        match mode {
+            TransformGizmoMode::Off => None,
+            TransformGizmoMode::Translate => {
+                let hit_tol = (s * 0.16).max(1.4);
+                for axis in TransformGizmoAxis::ALL {
+                    let dir = axis.unit_dir();
+                    let p0 = origin;
+                    let p1 = origin + dir * s;
+                    let (dist, ray_t) = ray_segment_distance(ro, rd, p0, p1);
+                    if ray_t > 0.0 && dist <= hit_tol && best.is_none_or(|(_, bt)| ray_t < bt) {
+                        best = Some((axis, ray_t));
+                    }
+                }
+                best.map(|(a, _)| a)
+            }
+            TransformGizmoMode::Rotate => {
+                let ring_r = s * 0.92;
+                let hit_tol = (ring_r * 0.22).max(1.3);
+                for axis in TransformGizmoAxis::ALL {
+                    let n = axis.unit_dir();
+                    let denom = rd.dot(n);
+                    if denom.abs() < 1.0e-4 {
+                        continue;
+                    }
+                    let ray_t = (origin - ro).dot(n) / denom;
+                    if ray_t <= 0.0 {
+                        continue;
+                    }
+                    let hit_p = ro + rd * ray_t;
+                    let radial_err = ((hit_p - origin).length() - ring_r).abs();
+                    if radial_err <= hit_tol && best.is_none_or(|(_, bt)| ray_t < bt) {
+                        best = Some((axis, ray_t));
+                    }
+                }
+                best.map(|(a, _)| a)
+            }
+        }
+    }
+
+    /// Projects a viewport pointer drag from `(u0, v0)` to `(u1, v1)` onto the 3D world line
+    /// passing through `origin` along `axis`, returning the exact signed displacement in Ångströms.
+    #[must_use]
+    pub fn gizmo_axis_drag_delta_a(
+        &self,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        origin: Vec3,
+        axis: TransformGizmoAxis,
+    ) -> f32 {
+        if self.width == 0 || self.height == 0 {
+            return 0.0;
+        }
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        let dir = axis.unit_dir();
+        let (ro0, rd0) = self.camera.ray_from_uv(u0, v0, aspect);
+        let (ro1, rd1) = self.camera.ray_from_uv(u1, v1, aspect);
+        let t0 = closest_axis_param_to_ray(origin, dir, ro0, rd0);
+        let t1 = closest_axis_param_to_ray(origin, dir, ro1, rd1);
+        (t1 - t0).clamp(-40.0, 40.0)
+    }
+}
+
+fn closest_axis_param_to_ray(origin: Vec3, axis_dir: Vec3, ro: Vec3, rd: Vec3) -> f32 {
+    let w0 = origin - ro;
+    let b = axis_dir.dot(rd);
+    let d = axis_dir.dot(w0);
+    let e = rd.dot(w0);
+    let denom = 1.0 - b * b;
+    if denom.abs() < 1.0e-5 {
+        return 0.0;
+    }
+    (b * e - d) / denom
+}
+
+fn ray_segment_distance(ro: Vec3, rd: Vec3, p0: Vec3, p1: Vec3) -> (f32, f32) {
+    let seg = p1 - p0;
+    let seg_len_sq = seg.length_squared().max(1.0e-6);
+    let seg_dir = seg / seg_len_sq.sqrt();
+    let s_raw = closest_axis_param_to_ray(p0, seg_dir, ro, rd);
+    let s = s_raw.clamp(0.0, seg_len_sq.sqrt());
+    let q_seg = p0 + seg_dir * s;
+    let ray_t = (q_seg - ro).dot(rd).max(0.0);
+    let q_ray = ro + rd * ray_t;
+    ((q_seg - q_ray).length(), ray_t)
 }
 
 fn part_palette(part_id: u16) -> [f32; 3] {
@@ -1986,6 +2162,72 @@ fn append_approach_cone_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, cone: Approa
                 color: jitter_col,
                 part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
             });
+        }
+    }
+}
+
+/// Appends crisp RGB `X / Y / Z` translation arrows or orthogonal rotation rings for the
+/// interactive 3D Part Transform Gizmo (`WORLD_OVERLAY_PART`, never clipped by cutaways).
+fn append_transform_gizmo_bonds(gpu_bonds: &mut Vec<GpuBond>, gizmo: TransformGizmoOverlay) {
+    let s = gizmo.scale.clamp(8.0, 72.0);
+    let tube_r = (s * 0.032).clamp(0.14, 0.55);
+    let gold = [0.98, 0.84, 0.24, 1.0];
+
+    for axis in TransformGizmoAxis::ALL {
+        let dir = axis.unit_dir();
+        let is_active = gizmo.active_axis == Some(axis);
+        let col = if is_active {
+            gold
+        } else {
+            match axis {
+                TransformGizmoAxis::X => [0.95, 0.34, 0.30, 1.0],
+                TransformGizmoAxis::Y => [0.26, 0.88, 0.48, 1.0],
+                TransformGizmoAxis::Z => [0.30, 0.62, 0.98, 1.0],
+            }
+        };
+        let r = if is_active { tube_r * 1.45 } else { tube_r };
+        let ref_v = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u = dir.cross(ref_v).normalize_or(Vec3::Y);
+        let v = dir.cross(u).normalize_or(Vec3::X);
+
+        match gizmo.mode {
+            TransformGizmoMode::Off => {}
+            TransformGizmoMode::Translate => {
+                let tip = gizmo.origin + dir * s;
+                gpu_bonds.push(GpuBond {
+                    a_pos: [gizmo.origin.x, gizmo.origin.y, gizmo.origin.z, r],
+                    b_pos: [tip.x, tip.y, tip.z, 1.0],
+                    color: col,
+                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                });
+                let head_len = (s * 0.22).clamp(1.2, 5.5);
+                let head_w = head_len * 0.46;
+                for side in [u, -u, v, -v] {
+                    let base = tip - dir * head_len + side * head_w;
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [tip.x, tip.y, tip.z, r * 0.95],
+                        b_pos: [base.x, base.y, base.z, 1.0],
+                        color: col,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                    });
+                }
+            }
+            TransformGizmoMode::Rotate => {
+                let ring_r = s * 0.92;
+                let segs = 24usize;
+                for k in 0..segs {
+                    let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
+                    let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+                    let p0 = gizmo.origin + (u * a0.cos() + v * a0.sin()) * ring_r;
+                    let p1 = gizmo.origin + (u * a1.cos() + v * a1.sin()) * ring_r;
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [p0.x, p0.y, p0.z, r * 0.85],
+                        b_pos: [p1.x, p1.y, p1.z, 0.96],
+                        color: col,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                    });
+                }
+            }
         }
     }
 }

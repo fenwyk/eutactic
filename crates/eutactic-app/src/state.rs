@@ -8,7 +8,11 @@ use std::sync::Arc;
 
 use eutactic_cad::{
     AssemblyRecipe, BuildOutput, FactoryTarget, FactoryTargetKind, PresetKind, PresetParams,
-    ReactiveArmScale, ReactiveScenario, RecipeFormat, StewartWorkstationParams, build_preset,
+    ReactiveArmScale, ReactiveScenario, RecipeFormat, RecipeMotif, RecipePassivantKind,
+    StewartWorkstationParams, VisualBooleanOp, VisualMateKind, VisualPartTemplate, build_preset,
+    compute_coaxial_auto_align, preset_to_editable_recipe, recipe_add_imported_part,
+    recipe_add_mate, recipe_add_part, recipe_apply_boolean, recipe_delete_part, recipe_rotate_part,
+    recipe_translate_part, recipe_update_part_material,
 };
 use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
@@ -41,7 +45,7 @@ use crate::preferences::{MateGizmoMode, UserPreferences};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
     ApproachConeOverlay, AtomicRenderer, JointDriveOverlay, RenderStyle, SceneDiagnostics,
-    ViewportLens, ViewportSettings,
+    TransformGizmoAxis, TransformGizmoMode, TransformGizmoOverlay, ViewportLens, ViewportSettings,
 };
 use crate::worker::{BuildWorker, WorkerPayload};
 
@@ -410,10 +414,32 @@ pub struct WorkbenchState {
     pub caliper_atoms: Vec<usize>,
     /// Optional batch multi-selection (e.g. from "Select Part" or "Select Element") for bulk edits.
     pub batch_selected_atoms: Vec<usize>,
-    /// Bounded undo stack of pre-edit assembly snapshots for direct atomic editing.
+    /// Bounded undo stack of pre-edit assembly snapshots for direct atomic & visual CAD editing.
     pub undo_stack: Vec<Assembly>,
-    /// Bounded redo stack of undone assembly snapshots for direct atomic editing.
+    /// Bounded redo stack of undone assembly snapshots for direct atomic & visual CAD editing.
     pub redo_stack: Vec<Assembly>,
+    /// Parallel recipe AST undo stack synchronized with `undo_stack` for bi-directional visual CAD edits.
+    pub recipe_undo_stack: Vec<Option<AssemblyRecipe>>,
+    /// Parallel recipe AST redo stack synchronized with `redo_stack`.
+    pub recipe_redo_stack: Vec<Option<AssemblyRecipe>>,
+    /// Active 3D Part Transform Gizmo mode (`Off`, `Translate`, `Rotate`).
+    pub transform_gizmo_mode: TransformGizmoMode,
+    /// Currently hovered or actively dragged 3D transform gizmo axis (`X`, `Y`, `Z`).
+    pub transform_gizmo_axis: Option<TransformGizmoAxis>,
+    /// Whether the user is actively dragging a 3D transform gizmo handle.
+    pub gizmo_dragging: bool,
+    /// Part ID currently being transformed via the 3D gizmo.
+    pub gizmo_drag_part_id: u16,
+    /// Part centroid (`Å`) at the start of the active gizmo drag.
+    pub gizmo_drag_origin: Vec3,
+    /// Live accumulated world translation (`Å`) during an active gizmo drag.
+    pub gizmo_drag_delta_a: Vec3,
+    /// Live accumulated XYZ Euler rotation (`°`) during an active gizmo drag.
+    pub gizmo_drag_angle_deg: Vec3,
+    /// Live minimum inter-part atomic clearance (`Å`) computed during an active gizmo drag.
+    pub gizmo_drag_min_clearance_a: Option<f64>,
+    /// Last normalized viewport UV during an active gizmo drag.
+    pub gizmo_last_uv: [f32; 2],
     /// Active kinematic mate index for Inspector scrubbing, PMF sweeps, steric calibration, and 3D gizmos.
     pub active_mate_idx: usize,
     /// Metadata for the currently imported external structure file, if loaded via Import / `--input`.
@@ -607,6 +633,17 @@ impl WorkbenchState {
             batch_selected_atoms: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            recipe_undo_stack: Vec::new(),
+            recipe_redo_stack: Vec::new(),
+            transform_gizmo_mode: TransformGizmoMode::Off,
+            transform_gizmo_axis: None,
+            gizmo_dragging: false,
+            gizmo_drag_part_id: 0,
+            gizmo_drag_origin: Vec3::ZERO,
+            gizmo_drag_delta_a: Vec3::ZERO,
+            gizmo_drag_angle_deg: Vec3::ZERO,
+            gizmo_drag_min_clearance_a: None,
+            gizmo_last_uv: [0.0, 0.0],
             active_mate_idx: 0,
             last_import_summary: None,
             last_import_filename: None,
@@ -840,11 +877,21 @@ impl WorkbenchState {
 
     /// Submits a background rebuild for `self.params` (or `self.active_recipe` when in recipe mode).
     pub fn request_rebuild(&mut self, refit: bool) {
+        self.request_rebuild_inner(refit, false);
+    }
+
+    /// Submits a background rebuild while preserving the bi-directional Undo/Redo history
+    /// (used by visual part authoring, click-to-mate, and 3D transform gizmo commits).
+    pub fn request_rebuild_preserving_undo(&mut self, refit: bool) {
+        self.request_rebuild_inner(refit, true);
+    }
+
+    fn request_rebuild_inner(&mut self, refit: bool, preserve_undo: bool) {
         self.pending_refit = self.pending_refit || refit;
         self.build_error = None;
         self.is_relaxed = false;
-        self.swept_drc = None;
         self.dfm = None;
+        self.swept_drc = None;
         self.active_subbox = None;
         self.subbox_calibration = None;
         self.reactive_report = None;
@@ -859,10 +906,14 @@ impl WorkbenchState {
         self.traj_playing = false;
         self.last_import_summary = None;
         self.last_import_filename = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.active_mate_idx = 0;
-        self.view.active_mate_idx = 0;
+        if !preserve_undo {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.recipe_undo_stack.clear();
+            self.recipe_redo_stack.clear();
+            self.active_mate_idx = 0;
+            self.view.active_mate_idx = 0;
+        }
         self.clear_caliper();
         let delta = self.selected_delta();
         if let Some(ref recipe) = self.active_recipe {
@@ -1129,16 +1180,38 @@ impl WorkbenchState {
         summary
     }
 
-    /// Reverts the most recent direct atomic edit snapshot, returning `true` if restored.
+    /// Pushes paired assembly & recipe snapshots onto the bounded 20-step Undo stack.
+    pub fn push_undo_snapshot(&mut self) {
+        if self.undo_stack.len() >= 20 {
+            self.undo_stack.remove(0);
+            if !self.recipe_undo_stack.is_empty() {
+                self.recipe_undo_stack.remove(0);
+            }
+        }
+        self.undo_stack.push(self.assembly.clone());
+        self.recipe_undo_stack.push(self.active_recipe.clone());
+        self.redo_stack.clear();
+        self.recipe_redo_stack.clear();
+    }
+
+    /// Reverts the most recent direct atomic or visual CAD edit snapshot, returning `true` if restored.
     pub fn undo_direct_edit(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        let prev_rec = self.recipe_undo_stack.pop();
         if self.redo_stack.len() >= 20 {
             self.redo_stack.remove(0);
+            if !self.recipe_redo_stack.is_empty() {
+                self.recipe_redo_stack.remove(0);
+            }
         }
         self.redo_stack.push(self.assembly.clone());
+        self.recipe_redo_stack.push(self.active_recipe.clone());
         self.assembly = prev;
+        if let Some(rec_opt) = prev_rec {
+            self.active_recipe = rec_opt;
+        }
         self.caliper_atoms.clear();
         self.batch_selected_atoms.clear();
         self.is_relaxed = false;
@@ -1153,16 +1226,24 @@ impl WorkbenchState {
         true
     }
 
-    /// Re-applies the most recently undone direct atomic edit snapshot, returning `true` if restored.
+    /// Re-applies the most recently undone direct atomic or visual CAD edit snapshot.
     pub fn redo_direct_edit(&mut self) -> bool {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
+        let next_rec = self.recipe_redo_stack.pop();
         if self.undo_stack.len() >= 20 {
             self.undo_stack.remove(0);
+            if !self.recipe_undo_stack.is_empty() {
+                self.recipe_undo_stack.remove(0);
+            }
         }
         self.undo_stack.push(self.assembly.clone());
+        self.recipe_undo_stack.push(self.active_recipe.clone());
         self.assembly = next;
+        if let Some(rec_opt) = next_rec {
+            self.active_recipe = rec_opt;
+        }
         self.caliper_atoms.clear();
         self.batch_selected_atoms.clear();
         self.is_relaxed = false;
@@ -1175,6 +1256,529 @@ impl WorkbenchState {
         self.refresh_pose_and_drc();
         self.sync_caliper_to_view();
         true
+    }
+
+    /// Converts the active built-in preset into an editable `.eutactic.toml` recipe AST,
+    /// returning `(recipe_name, formatted_toml)`.
+    pub fn fork_preset_as_editable_recipe(&mut self) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = preset_to_editable_recipe(&self.params);
+        let name = rec.name.clone();
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.active_recipe = Some(rec);
+        self.active_recipe_path = None;
+        self.recipe_error = None;
+        self.last_import_summary = None;
+        self.last_import_filename = None;
+        self.request_rebuild_preserving_undo(false);
+        Ok((name, toml))
+    }
+
+    fn ensure_editable_recipe_mut(&mut self) -> &mut AssemblyRecipe {
+        if self.active_recipe.is_none() {
+            let rec = preset_to_editable_recipe(&self.params);
+            self.active_recipe = Some(rec);
+            self.active_recipe_path = None;
+            self.recipe_error = None;
+            self.last_import_summary = None;
+            self.last_import_filename = None;
+        }
+        // Safe: guaranteed `Some` immediately above.
+        self.active_recipe
+            .as_mut()
+            .unwrap_or_else(|| unreachable!())
+    }
+
+    /// Adds a visual CAD primitive part to the active recipe (auto-forking a preset if needed),
+    /// placing it at a non-clashing `+X` clearance offset and triggering a clean rebuild.
+    pub fn visual_add_part(
+        &mut self,
+        template: VisualPartTemplate,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let est_r = match template {
+            VisualPartTemplate::DiamondTube => 18.0,
+            VisualPartTemplate::DiamondGear => 13.6,
+            VisualPartTemplate::DiamondCone => 9.0,
+            VisualPartTemplate::DiamondBox => 8.5,
+            VisualPartTemplate::DiamondCylinder => 7.5,
+            VisualPartTemplate::ChiralCnt => 6.8,
+        };
+        let x_offset = self
+            .assembly
+            .posed_bounds()
+            .map_or(0.0, |bb| bb.max.x + est_r + 3.8);
+        let rec = self.ensure_editable_recipe_mut();
+        let new_id = recipe_add_part(rec, template, [x_offset, 0.0, 0.0]);
+        let new_part_idx = rec.parts.len().saturating_sub(1);
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.selected_part = u16::try_from(new_part_idx).ok();
+        self.request_rebuild_preserving_undo(false);
+        Ok((
+            format!("Added {} ({new_id}) to recipe.", template.display_name()),
+            toml,
+        ))
+    }
+
+    /// Adds an external structure file as a declarative `kind = "import"` part in the active recipe.
+    pub fn visual_import_part(
+        &mut self,
+        path: String,
+        display_name: String,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let new_id = recipe_add_imported_part(rec, path, display_name.clone());
+        let new_part_idx = rec.parts.len().saturating_sub(1);
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.selected_part = u16::try_from(new_part_idx).ok();
+        self.request_rebuild_preserving_undo(false);
+        Ok((
+            format!("Added imported part '{display_name}' ({new_id})."),
+            toml,
+        ))
+    }
+
+    /// Applies a CSG boolean operation to `part_idx` in the active recipe and triggers rebuild.
+    pub fn visual_apply_boolean(
+        &mut self,
+        part_idx: usize,
+        op: VisualBooleanOp,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_apply_boolean(rec, part_idx, op)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Updates crystal motif, passivant, or frozen anchor state on `part_idx` in the active recipe.
+    pub fn visual_update_part_material(
+        &mut self,
+        part_idx: usize,
+        motif: Option<RecipeMotif>,
+        passivant: Option<RecipePassivantKind>,
+        frozen: Option<bool>,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_update_part_material(rec, part_idx, motif, passivant, frozen)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Deletes `part_idx` from the active recipe and rebuilds.
+    pub fn visual_delete_part(&mut self, part_idx: usize) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_delete_part(rec, part_idx)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.selected_part = Some(0);
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Coaxially aligns `moving_part_id` to `ref_part_id` (or meshes gear pitch circles at `0.34 nm`),
+    /// mutating the active recipe if loaded or applying a direct part translation otherwise.
+    pub fn visual_coaxial_auto_align(
+        &mut self,
+        moving_part_id: u16,
+        ref_part_id: Option<u16>,
+        mate_kind: VisualMateKind,
+    ) -> Result<(String, Option<String>), String> {
+        let align =
+            compute_coaxial_auto_align(&self.assembly, moving_part_id, ref_part_id, mate_kind);
+        let d = align.delta_translation_a;
+        let gap_txt = align
+            .estimated_clearance_a
+            .map_or_else(String::new, |g| format!(" (est. clearance {:.2} Å)", g));
+        if self.active_recipe.is_some() {
+            self.push_undo_snapshot();
+            let part_idx = usize::from(moving_part_id);
+            if let Some(ref mut rec) = self.active_recipe {
+                recipe_translate_part(rec, part_idx, d.to_array())?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                self.request_rebuild_preserving_undo(false);
+                return Ok((
+                    format!(
+                        "Auto-aligned part by ({:+.1}, {:+.1}, {:+.1}) Å{gap_txt}.",
+                        d.x, d.y, d.z
+                    ),
+                    Some(toml),
+                ));
+            }
+        }
+        let atom_indices: Vec<usize> = self
+            .assembly
+            .atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a.part_id == moving_part_id).then_some(i))
+            .collect();
+        if atom_indices.is_empty() {
+            return Err("Selected part contains no atoms to align.".to_string());
+        }
+        let _ = self.apply_direct_edit(&AtomicEditOp::NudgeAtoms {
+            atom_indices,
+            delta_angstrom: d,
+        });
+        Ok((
+            format!(
+                "Auto-aligned part by ({:+.1}, {:+.1}, {:+.1}) Å{gap_txt}.",
+                d.x, d.y, d.z
+            ),
+            None,
+        ))
+    }
+
+    /// Creates a kinematic mate between `moving_part_id` and `ref_part_id` (or Ground) inside the
+    /// active recipe, illuminating the 3D mate axis gizmo and unlocking `Simulate`.
+    pub fn visual_add_mate(
+        &mut self,
+        moving_part_id: u16,
+        ref_part_id: Option<u16>,
+        mate_kind: VisualMateKind,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let align =
+            compute_coaxial_auto_align(&self.assembly, moving_part_id, ref_part_id, mate_kind);
+        let moving_idx = usize::from(moving_part_id);
+        let ref_idx = ref_part_id.map(usize::from);
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_add_mate(
+            rec,
+            moving_idx,
+            ref_idx,
+            mate_kind,
+            align.axis_origin_a,
+            align.axis_dir,
+        )?;
+        let new_mate_idx = rec.mates.len().saturating_sub(1);
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.active_mate_idx = new_mate_idx;
+        self.view.show_mate_gizmo = true;
+        self.machine_sim = None;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Sets the active 3D Part Transform Gizmo mode (`Off`, `Translate`, `Rotate`).
+    pub fn set_transform_gizmo_mode(&mut self, mode: TransformGizmoMode) {
+        if self.transform_gizmo_mode == mode {
+            self.transform_gizmo_mode = TransformGizmoMode::Off;
+        } else {
+            self.transform_gizmo_mode = mode;
+        }
+        self.transform_gizmo_axis = None;
+        self.gizmo_dragging = false;
+        self.gizmo_drag_delta_a = Vec3::ZERO;
+        self.gizmo_drag_angle_deg = Vec3::ZERO;
+        self.gizmo_drag_min_clearance_a = None;
+        self.gpu_dirty = true;
+    }
+
+    /// Computes `(part_id, world_centroid, handle_scale)` for the currently selected part.
+    #[must_use]
+    pub fn selected_part_centroid_and_scale(&self) -> Option<(u16, Vec3, f32)> {
+        if self.factory_scene_mounted || self.active_mode != WorkbenchMode::Design {
+            return None;
+        }
+        let mut pid = self
+            .selected_part
+            .or_else(|| self.assembly.parts.first().map(|p| p.id))?;
+        if !self.assembly.atoms.iter().any(|a| a.part_id == pid) {
+            pid = self.assembly.parts.first().map(|p| p.id)?;
+        }
+        let posed = self.assembly.posed_positions();
+        let mut min_p = Vec3::splat(f32::INFINITY);
+        let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+        let mut count = 0usize;
+        for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+            if a.part_id == pid {
+                let pf = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+                min_p = min_p.min(pf);
+                max_p = max_p.max(pf);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let mut centroid = 0.5 * (min_p + max_p);
+        if self.gizmo_dragging && self.gizmo_drag_part_id == pid {
+            centroid += self.gizmo_drag_delta_a;
+        }
+        let half_ext = (max_p - min_p) * 0.5;
+        let max_half = half_ext.x.max(half_ext.y).max(half_ext.z).max(6.0);
+        // Extend gizmo handles cleanly outside the selected part's envelope so all 3 RGB
+        // arrows and rotation rings stay completely unobstructed and easy to grab.
+        let scale = (max_half + 10.0).clamp(14.0, 62.0);
+        Some((pid, centroid, scale))
+    }
+
+    /// Returns the live 3D Part Transform Gizmo overlay descriptor for `SceneDiagnostics`.
+    #[must_use]
+    pub fn active_transform_gizmo_overlay(&self) -> Option<TransformGizmoOverlay> {
+        if self.transform_gizmo_mode == TransformGizmoMode::Off {
+            return None;
+        }
+        let (_pid, origin, scale) = self.selected_part_centroid_and_scale()?;
+        Some(TransformGizmoOverlay {
+            origin,
+            scale,
+            mode: self.transform_gizmo_mode,
+            active_axis: self.transform_gizmo_axis,
+        })
+    }
+
+    /// Attempts to begin an interactive 3D gizmo drag at normalized viewport UV `(u, v)`.
+    pub fn try_begin_gizmo_drag(&mut self, u: f32, v: f32) -> bool {
+        if self.transform_gizmo_mode == TransformGizmoMode::Off {
+            return false;
+        }
+        let Some((pid, origin, scale)) = self.selected_part_centroid_and_scale() else {
+            return false;
+        };
+        let hit = self.renderer.as_ref().and_then(|r| {
+            r.pick_transform_gizmo_axis(u, v, origin, scale, self.transform_gizmo_mode)
+        });
+        let Some(axis) = hit else {
+            return false;
+        };
+        self.gizmo_dragging = true;
+        self.gizmo_drag_part_id = pid;
+        self.gizmo_drag_origin = origin;
+        self.gizmo_drag_delta_a = Vec3::ZERO;
+        self.gizmo_drag_angle_deg = Vec3::ZERO;
+        self.transform_gizmo_axis = Some(axis);
+        self.gizmo_last_uv = [u, v];
+        self.gizmo_drag_min_clearance_a = self.compute_dragged_part_min_clearance();
+        self.gpu_dirty = true;
+        true
+    }
+
+    /// Advances an active 3D Part Transform Gizmo drag, pushing `< 1 KB` GPU `Mat4` transforms
+    /// at 60–120 fps and updating the live minimum inter-part clearance readout.
+    pub fn update_gizmo_drag(&mut self, u: f32, v: f32, dx_px: f32) {
+        if !self.gizmo_dragging {
+            return;
+        }
+        let Some(axis) = self.transform_gizmo_axis else {
+            return;
+        };
+        let [u0, v0] = self.gizmo_last_uv;
+        self.gizmo_last_uv = [u, v];
+        match self.transform_gizmo_mode {
+            TransformGizmoMode::Translate => {
+                let delta_s = self.renderer.as_ref().map_or(0.0, |r| {
+                    r.gizmo_axis_drag_delta_a(
+                        u0,
+                        v0,
+                        u,
+                        v,
+                        self.gizmo_drag_origin + self.gizmo_drag_delta_a,
+                        axis,
+                    )
+                });
+                self.gizmo_drag_delta_a += axis.unit_dir() * delta_s;
+            }
+            TransformGizmoMode::Rotate => {
+                let d_deg = dx_px * 0.45;
+                match axis {
+                    TransformGizmoAxis::X => self.gizmo_drag_angle_deg.x += d_deg,
+                    TransformGizmoAxis::Y => self.gizmo_drag_angle_deg.y += d_deg,
+                    TransformGizmoAxis::Z => self.gizmo_drag_angle_deg.z += d_deg,
+                }
+            }
+            TransformGizmoMode::Off => return,
+        }
+
+        let num_parts = self.assembly.parts.len().max(1);
+        let mut transforms = vec![Mat4::IDENTITY.to_cols_array_2d(); num_parts];
+        let pid_idx = usize::from(self.gizmo_drag_part_id);
+        if pid_idx < transforms.len() {
+            let rot = Quat::from_euler(
+                glam::EulerRot::XYZ,
+                self.gizmo_drag_angle_deg.x.to_radians(),
+                self.gizmo_drag_angle_deg.y.to_radians(),
+                self.gizmo_drag_angle_deg.z.to_radians(),
+            );
+            let o = self.gizmo_drag_origin;
+            let mat = Mat4::from_translation(o + self.gizmo_drag_delta_a)
+                * Mat4::from_quat(rot)
+                * Mat4::from_translation(-o);
+            transforms[pid_idx] = mat.to_cols_array_2d();
+        }
+        self.machine_part_transforms = transforms;
+        self.machine_transforms_dirty = true;
+        self.gizmo_drag_min_clearance_a = self.compute_dragged_part_min_clearance();
+    }
+
+    /// Commits the completed 3D Part Transform Gizmo drag cleanly into the active recipe (or direct
+    /// atom edit when no recipe is loaded) and resets temporary GPU preview transforms.
+    pub fn finish_gizmo_drag(&mut self) -> Option<(String, Option<String>)> {
+        if !self.gizmo_dragging {
+            return None;
+        }
+        self.gizmo_dragging = false;
+        let pid = self.gizmo_drag_part_id;
+        let delta_a = self.gizmo_drag_delta_a;
+        let angle_deg = self.gizmo_drag_angle_deg;
+        let mode = self.transform_gizmo_mode;
+        self.transform_gizmo_axis = None;
+        self.gizmo_drag_delta_a = Vec3::ZERO;
+        self.gizmo_drag_angle_deg = Vec3::ZERO;
+        self.gizmo_drag_min_clearance_a = None;
+        self.machine_part_transforms.clear();
+        self.machine_transforms_dirty = false;
+        self.gpu_dirty = true;
+
+        match mode {
+            TransformGizmoMode::Translate if delta_a.length() > 0.05 => {
+                let d = [
+                    f64::from(delta_a.x),
+                    f64::from(delta_a.y),
+                    f64::from(delta_a.z),
+                ];
+                if self.active_recipe.is_some() {
+                    self.push_undo_snapshot();
+                    if let Some(ref mut rec) = self.active_recipe
+                        && recipe_translate_part(rec, usize::from(pid), d).is_ok()
+                        && let Ok(toml) = rec.to_toml_string()
+                    {
+                        self.request_rebuild_preserving_undo(false);
+                        return Some((
+                            format!(
+                                "Moved part by ({:+.2}, {:+.2}, {:+.2}) Å.",
+                                d[0], d[1], d[2]
+                            ),
+                            Some(toml),
+                        ));
+                    }
+                }
+                let atom_indices: Vec<usize> = self
+                    .assembly
+                    .atoms
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| (a.part_id == pid).then_some(i))
+                    .collect();
+                let sum = self.apply_direct_edit(&AtomicEditOp::NudgeAtoms {
+                    atom_indices,
+                    delta_angstrom: DVec3::from_array(d),
+                });
+                Some((sum.description, None))
+            }
+            TransformGizmoMode::Rotate if angle_deg.length() > 0.5 => {
+                let r = [
+                    f64::from(angle_deg.x),
+                    f64::from(angle_deg.y),
+                    f64::from(angle_deg.z),
+                ];
+                if self.active_recipe.is_some() {
+                    self.push_undo_snapshot();
+                    if let Some(ref mut rec) = self.active_recipe
+                        && recipe_rotate_part(rec, usize::from(pid), r).is_ok()
+                        && let Ok(toml) = rec.to_toml_string()
+                    {
+                        self.request_rebuild_preserving_undo(false);
+                        return Some((
+                            format!(
+                                "Rotated part by ({:+.1}°, {:+.1}°, {:+.1}°).",
+                                r[0], r[1], r[2]
+                            ),
+                            Some(toml),
+                        ));
+                    }
+                }
+                let (axis, deg) = if r[0].abs() >= r[1].abs() && r[0].abs() >= r[2].abs() {
+                    ([1.0, 0.0, 0.0], r[0])
+                } else if r[1].abs() >= r[2].abs() {
+                    ([0.0, 1.0, 0.0], r[1])
+                } else {
+                    ([0.0, 0.0, 1.0], r[2])
+                };
+                let origin_d = DVec3::new(
+                    f64::from(self.gizmo_drag_origin.x),
+                    f64::from(self.gizmo_drag_origin.y),
+                    f64::from(self.gizmo_drag_origin.z),
+                );
+                let sum = self.apply_direct_edit(&AtomicEditOp::RotatePart {
+                    part_id: pid,
+                    axis_origin: origin_d,
+                    axis_dir: DVec3::from_array(axis),
+                    angle_deg: deg,
+                });
+                Some((sum.description, None))
+            }
+            _ => None,
+        }
+    }
+
+    /// Fast real-time minimum inter-part atomic clearance (`Å`) between the currently dragged part
+    /// and all other visible parts, using AABB overlap culling so dragging stays locked at 60–120 fps.
+    #[must_use]
+    pub fn compute_dragged_part_min_clearance(&self) -> Option<f64> {
+        if self.assembly.parts.len() < 2 {
+            return None;
+        }
+        let pid = self.gizmo_drag_part_id;
+        let rot = Quat::from_euler(
+            glam::EulerRot::XYZ,
+            self.gizmo_drag_angle_deg.x.to_radians(),
+            self.gizmo_drag_angle_deg.y.to_radians(),
+            self.gizmo_drag_angle_deg.z.to_radians(),
+        );
+        let o = self.gizmo_drag_origin;
+        let delta = self.gizmo_drag_delta_a;
+        let posed = self.assembly.posed_positions();
+
+        let mut moved_pts: Vec<Vec3> = Vec::new();
+        let mut moved_min = Vec3::splat(f32::INFINITY);
+        let mut moved_max = Vec3::splat(f32::NEG_INFINITY);
+        for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+            if a.part_id == pid {
+                let pf = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+                let tp = rot * (pf - o) + o + delta;
+                moved_min = moved_min.min(tp);
+                moved_max = moved_max.max(tp);
+                moved_pts.push(tp);
+            }
+        }
+        if moved_pts.is_empty() {
+            return None;
+        }
+        let pad = Vec3::splat(6.5);
+        let box_min = moved_min - pad;
+        let box_max = moved_max + pad;
+
+        let mut other_pts: Vec<Vec3> = Vec::new();
+        for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+            if a.part_id != pid {
+                let pf = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+                if pf.cmpge(box_min).all() && pf.cmple(box_max).all() {
+                    other_pts.push(pf);
+                }
+            }
+        }
+        if other_pts.is_empty() {
+            return Some(6.5);
+        }
+        // Stride-cap very dense multi-part assemblies so drag HUD stays < 0.5 ms per frame.
+        let step_m = (moved_pts.len() / 600).max(1);
+        let step_o = (other_pts.len() / 600).max(1);
+        let mut min_d2 = f32::INFINITY;
+        for &mp in moved_pts.iter().step_by(step_m) {
+            for &op in other_pts.iter().step_by(step_o) {
+                let d2 = mp.distance_squared(op);
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+            }
+        }
+        min_d2.is_finite().then(|| f64::from(min_d2.sqrt()))
     }
 
     /// Reads and loads a declarative recipe from disk, enabling live file watching.
@@ -2245,6 +2849,11 @@ impl WorkbenchState {
         } else {
             None
         };
+        let transform_gizmo_overlay = if self.gpu_dirty && !self.factory_scene_mounted {
+            self.active_transform_gizmo_overlay()
+        } else {
+            None
+        };
         let cmd = if let Some(r) = self.renderer.as_mut() {
             if self.gpu_dirty {
                 if self.factory_scene_mounted
@@ -2287,6 +2896,7 @@ impl WorkbenchState {
                             broken_bonds: broken_slice,
                             joint_drives: &drive_overlays,
                             approach_cone: place_cone_overlay,
+                            transform_gizmo: transform_gizmo_overlay,
                             per_atom_strain: &self.per_atom_strain_ev,
                             per_atom_force: &self.per_atom_force_mag,
                             reuse_cached_ao: self.traj_playing || self.factory_playing,
@@ -3567,6 +4177,18 @@ pub struct WorkbenchUi {
     pub group_select: SelectState,
     /// Active kinematic mate selector when an assembly has multiple movable mates.
     pub mate_select: SelectState,
+    /// Visual CAD primitive selector (`VisualPartTemplate::ALL`).
+    pub cad_part_template_select: SelectState,
+    /// Visual CAD CSG boolean operation selector (`0` = Concentric Bore, `1` = (111) Cut, `2` = Polar Holes, `3` = Flange).
+    pub cad_boolean_select: SelectState,
+    /// Visual CAD crystal motif selector (`0` = Cubic Diamond, `1` = Silicon, `2` = 3C-SiC, `3` = Lonsdaleite).
+    pub cad_motif_select: SelectState,
+    /// Visual CAD per-part passivant selector (`0` = H, `1` = F, `2` = Cl, `3` = Bare).
+    pub cad_part_passivant_select: SelectState,
+    /// Click-to-Mate reference part selector (`0` = Ground, `1..` = other assembly parts).
+    pub mate_ref_part_select: SelectState,
+    /// Click-to-Mate joint kind selector (`VisualMateKind::ALL`).
+    pub mate_kind_select: SelectState,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
     pub caliper_mode: Signal<bool>,
     /// Toast notification host.
@@ -3673,6 +4295,12 @@ impl WorkbenchUi {
             transmute_select: SelectState::new(Some(0)),
             group_select: SelectState::new(Some(0)),
             mate_select: SelectState::new(Some(0)),
+            cad_part_template_select: SelectState::new(Some(0)),
+            cad_boolean_select: SelectState::new(Some(0)),
+            cad_motif_select: SelectState::new(Some(0)),
+            cad_part_passivant_select: SelectState::new(Some(0)),
+            mate_ref_part_select: SelectState::new(Some(0)),
+            mate_kind_select: SelectState::new(Some(0)),
             caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
         }

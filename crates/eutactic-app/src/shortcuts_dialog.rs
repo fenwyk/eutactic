@@ -48,6 +48,8 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
             "VIEWPORT & GIZMOS",
             &[
                 ("Fit camera to assembly", "R"),
+                ("Toggle 3D move part gizmo", "W"),
+                ("Toggle 3D rotate part gizmo", "E"),
                 ("Toggle mate axis gizmo", "G"),
                 ("Toggle 3D caliper mode", "C"),
                 ("Toggle analysis drawer", "D"),

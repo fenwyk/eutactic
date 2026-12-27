@@ -1,5 +1,6 @@
 //! Interactive 3D atomic CAD workbench for `eutactic`, built on `lumina-ui` + `wgpu 31`.
 
+pub mod cad_author_panel;
 pub mod camera;
 pub mod dfm_panel;
 pub mod drc_panel;
@@ -229,6 +230,32 @@ pub fn run() {
             }),
         )
         .shortcut(
+            Shortcut::key_only(Key::W),
+            "Toggle 3D Move Part Gizmo",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                state
+                    .borrow_mut()
+                    .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Translate);
+                ui.bump_scene();
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::E),
+            "Toggle 3D Rotate Part Gizmo",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                state
+                    .borrow_mut()
+                    .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Rotate);
+                ui.bump_scene();
+            }),
+        )
+        .shortcut(
             Shortcut::new(Modifier::Shift, Key::Slash),
             "Keyboard Shortcuts Directory",
             clone!([state, ui], move || {
@@ -253,11 +280,16 @@ pub fn run() {
                 }
                 let had_sel = {
                     let mut st = state.borrow_mut();
+                    let had_gizmo =
+                        st.transform_gizmo_mode != crate::renderer::TransformGizmoMode::Off;
+                    if had_gizmo {
+                        st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Off);
+                    }
                     let any = !st.caliper_atoms.is_empty() || st.view.selected_atom.is_some();
                     if any {
                         st.clear_caliper();
                     }
-                    any
+                    any || had_gizmo
                 };
                 let was_caliper = ui.caliper_mode.get_untracked();
                 if was_caliper {
