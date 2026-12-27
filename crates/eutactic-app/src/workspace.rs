@@ -24,6 +24,7 @@ use crate::drc_panel::build_drc_drawer;
 use crate::export_dialog::build_export_modal;
 use crate::icons;
 use crate::inspector::build_inspector_pane;
+use crate::new_machine_dialog::build_new_machine_modal;
 use crate::prefs_dialog::build_preferences_modal;
 use crate::renderer::{RenderStyle, ViewportLens};
 use crate::shortcuts_dialog::build_shortcuts_modal;
@@ -170,7 +171,8 @@ pub fn build_workbench_shell(
         .with_style(move |s| s.background(tc.background).fill())
         .toasts(&ui.toasts);
 
-    let modal = build_export_modal(state, ui)
+    let modal = build_new_machine_modal(state, ui)
+        .or_else(|| build_export_modal(state, ui))
         .or_else(|| build_preferences_modal(state, ui))
         .or_else(|| build_shortcuts_modal(ui));
     if let Some(modal) = modal {
@@ -497,8 +499,12 @@ fn build_viewport_transform_gizmo_chip(
                 );
             }
         } else if let Some(axis) = active_axis {
+            let hover_lbl = match mode {
+                crate::renderer::TransformGizmoMode::Rotate => format!("Rotate {}", axis.label()),
+                _ => format!("{} Axis", axis.label()),
+            };
             items.push(
-                badge(format!("{} Axis", axis.label()))
+                badge(hover_lbl)
                     .variant(BadgeVariant::Warning)
                     .build()
                     .key("viewport-gizmo-hover-badge")
@@ -1005,7 +1011,14 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                     .label(format!("{}, {} atoms", part.name, count))
                     .selected(is_sel)
                     .on_click(clone!([state, ui], move || {
-                        state.borrow_mut().selected_part = Some(part_id);
+                        {
+                            let mut st = state.borrow_mut();
+                            st.selected_part = Some(part_id);
+                            if st.transform_gizmo_mode != crate::renderer::TransformGizmoMode::Off {
+                                st.transform_gizmo_axis = None;
+                                st.gpu_dirty = true;
+                            }
+                        }
                         ui.bump_scene();
                     }))
                     .build()
@@ -1049,7 +1062,14 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                 _ => return EventResult::Propagate,
             };
             if let Some(&next_id) = part_ids.get(next_pos) {
-                state.borrow_mut().selected_part = Some(next_id);
+                {
+                    let mut st = state.borrow_mut();
+                    st.selected_part = Some(next_id);
+                    if st.transform_gizmo_mode != crate::renderer::TransformGizmoMode::Off {
+                        st.transform_gizmo_axis = None;
+                        st.gpu_dirty = true;
+                    }
+                }
                 ui.bump_scene();
             }
             EventResult::Consume
@@ -2446,5 +2466,91 @@ mod headless_tests {
             .and_then(|id| main_tree.get_bounds(id))
             .expect("gizmo hover badge must appear when hovering an axis");
         assert!(hover_badge.width >= 10.0 && hover_badge.height >= 14.0);
+    }
+
+    #[test]
+    fn wave1_new_machine_wizard_selected_part_properties_and_feature_stack_layout() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // 1. Verify New Nanomechanical Machine starter wizard modal shell lays out cleanly.
+        ui.open_new_machine_dialog(&state);
+        let wizard_shell = crate::new_machine_dialog::build_new_machine_shell(&state, &ui);
+        let mut wiz_tree = ViewTree::new(wizard_shell).expect("new machine wizard tree");
+        wiz_tree
+            .compute_layout(560.0, 480.0)
+            .expect("new machine wizard layout");
+        let name_input = wiz_tree
+            .find_view_by_key("new-machine-name-input")
+            .and_then(|id| wiz_tree.get_bounds(id))
+            .expect("new-machine-name-input must have layout");
+        assert!(name_input.width >= 200.0 && name_input.height >= 24.0);
+        for idx in 0..eutactic_cad::NewMachineTemplate::ALL.len() {
+            let card = wiz_tree
+                .find_view_by_key(&format!("new-machine-card-{idx}"))
+                .and_then(|id| wiz_tree.get_bounds(id))
+                .expect("starter card must have layout");
+            assert!(
+                card.width >= 200.0 && card.height >= 16.0,
+                "starter card {idx} collapsed: {card:?}"
+            );
+        }
+        let footer = wiz_tree
+            .find_view_by_key("dialog-shell-footer")
+            .and_then(|id| wiz_tree.get_bounds(id))
+            .expect("wizard footer must exist");
+        assert!(footer.height >= 36.0);
+
+        // 2. Create a Spur Gear Train machine, cut a bore into gear 0, and verify Selected Part Properties,
+        //    CSG Feature Stack removal button, and Authored Mates list lay out cleanly.
+        ui.new_machine_open.set(false);
+        {
+            let mut st = state.borrow_mut();
+            let (_name, _toml) = st
+                .create_new_machine(eutactic_cad::NewMachineTemplate::SpurGearTrain, None)
+                .expect("create spur gear train");
+            let (_desc, _toml2) = st
+                .visual_apply_boolean(
+                    0,
+                    eutactic_cad::VisualBooleanOp::ConcentricBore { radius_a: 4.0 },
+                )
+                .expect("cut bore");
+            let rec = st.active_recipe.clone().expect("active recipe");
+            let built = eutactic_cad::build_recipe(&rec, &eutactic_core::BuildBudget::default())
+                .expect("build spur gear train");
+            st.assembly = built.assembly;
+            st.drc = built.drc;
+        }
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("wave1 main tree");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("wave1 main layout");
+
+        let props_card = tree
+            .find_view_by_key("part-properties-card")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("part-properties-card must have layout");
+        assert!(
+            props_card.width >= 160.0 && props_card.height >= 120.0,
+            "part-properties-card collapsed: {props_card:?}"
+        );
+        let apply_dims = tree
+            .find_view_by_key("part-apply-dims-btn")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("part-apply-dims-btn must have layout");
+        assert!(apply_dims.width >= 120.0 && apply_dims.height >= 24.0);
+        let csg_remove = tree
+            .find_view_by_key("part-csg-remove-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("part-csg-remove-0 must appear in CSG feature stack");
+        assert!(csg_remove.width >= 18.0 && csg_remove.height >= 18.0);
+        let mate_remove = tree
+            .find_view_by_key("cad-mate-remove-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("cad-mate-remove-0 must appear in authored mates list");
+        assert!(mate_remove.width >= 18.0 && mate_remove.height >= 18.0);
     }
 }

@@ -11,6 +11,8 @@ pub mod inspector;
 pub mod machine_panel;
 pub mod mechanosynth_panel;
 pub mod menu;
+pub mod new_machine_dialog;
+pub mod part_properties_panel;
 pub mod platform_io;
 pub mod pmf_panel;
 pub mod preferences;
@@ -321,6 +323,10 @@ pub fn run() {
             Shortcut::key_only(Key::Escape),
             "Dismiss Modal / Clear Selection",
             clone!([state, ui], move || {
+                if ui.new_machine_open.get_untracked() {
+                    ui.new_machine_open.set(false);
+                    return;
+                }
                 if ui.export_open.get_untracked() {
                     ui.cancel_export_dialog(&state);
                     return;

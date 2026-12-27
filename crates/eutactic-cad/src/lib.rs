@@ -42,10 +42,15 @@ pub use recipe::{
     build_recipe, compile_recipe_machine, recipe_machine_from_spec, recipe_machine_to_toml_snippet,
 };
 pub use recipe_builder::{
-    CoaxialAlignResult, VisualBooleanOp, VisualMateKind, VisualPartTemplate,
-    compute_coaxial_auto_align, preset_to_editable_recipe, recipe_add_imported_part,
-    recipe_add_mate, recipe_add_part, recipe_apply_boolean, recipe_delete_part, recipe_rotate_part,
-    recipe_translate_part, recipe_update_part_material,
+    CoaxialAlignResult, CsgFeatureItem, EditablePartGeometry, NewMachineTemplate,
+    PartInspectorSnapshot, VisualBooleanOp, VisualMateKind, VisualMateOptions, VisualPartTemplate,
+    build_new_machine_recipe, compute_coaxial_auto_align, compute_coaxial_auto_align_with_options,
+    preset_to_editable_recipe, recipe_add_imported_part, recipe_add_mate,
+    recipe_add_mate_with_options, recipe_add_part, recipe_add_part_with_reference,
+    recipe_apply_boolean, recipe_delete_part, recipe_duplicate_part, recipe_inspect_part,
+    recipe_remove_csg_feature, recipe_remove_mate, recipe_rotate_part,
+    recipe_set_part_miller_align, recipe_set_part_polar_array, recipe_set_part_transform,
+    recipe_translate_part, recipe_update_part_geometry, recipe_update_part_material,
 };
 pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_locals, eval_vec3};
 pub use report::{

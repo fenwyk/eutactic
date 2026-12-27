@@ -360,8 +360,9 @@ pub fn open_delta_weights_file() -> Result<Option<(String, Vec<u8>)>, String> {
 }
 
 /// Opens an external atomic structure file (`.xyz`, `.pdb`, `.mmp`, `.data`, `.cif`, `.gro`, `.sdf`, `.mol2`).
+/// Opens an atomic structure file on desktop, returning `(display_name, full_path, contents)`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_structure_file() -> Result<Option<(String, String)>, String> {
+pub fn open_structure_file_with_path() -> Result<Option<(String, String, String)>, String> {
     let Some(path) = rfd::FileDialog::new()
         .set_title("Import Atomic Structure (.xyz, .pdb, .mmp, .data, .cif, .gro, .sdf, .mol2)")
         .add_filter(
@@ -380,7 +381,20 @@ pub fn open_structure_file() -> Result<Option<(String, String)>, String> {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "imported_structure.xyz".to_string());
-    Ok(Some((name, text)))
+    let full_path = path.to_string_lossy().to_string();
+    Ok(Some((name, full_path, text)))
+}
+
+/// Opens an atomic structure file on desktop, returning `(display_name, contents)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_structure_file() -> Result<Option<(String, String)>, String> {
+    Ok(open_structure_file_with_path()?.map(|(name, _path, text)| (name, text)))
+}
+
+/// Loads an embedded NanoEngineer-1 `.mmp` adamantane sample on `wasm32` where local disk dialogs are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub fn open_structure_file_with_path() -> Result<Option<(String, String, String)>, String> {
+    Ok(open_structure_file()?.map(|(name, text)| (name.clone(), name, text)))
 }
 
 /// Loads an embedded NanoEngineer-1 `.mmp` adamantane sample on `wasm32` where local disk dialogs are unavailable.

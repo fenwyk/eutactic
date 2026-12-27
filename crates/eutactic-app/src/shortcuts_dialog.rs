@@ -29,6 +29,7 @@ pub fn build_shortcuts_modal(ui: &WorkbenchUi) -> Option<View> {
 
 /// Builds the inner `dialog_shell` view for the Keyboard Shortcuts directory (exposed for headless tests).
 pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
+    let sc_new_machine = Shortcut::new(Modifier::Primary, Key::N).display();
     let sc_save_proj = Shortcut::new(Modifier::Primary, Key::S).display();
     let sc_save_proj_as =
         Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::S).display();
@@ -70,6 +71,7 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
         let files_section = shortcut_group(
             "FILES & DIALOGS",
             &[
+                ("New nanomechanical machine", &sc_new_machine),
                 ("Save project bundle", &sc_save_proj),
                 ("Save project bundle as…", &sc_save_proj_as),
                 ("Open project bundle", &sc_open_proj),

@@ -1,4 +1,4 @@
-//! Phase 3 Bi-Directional Visual Part Builder & Click-to-Mate Inspector Sections.
+//! Bi-Directional Visual Part Builder, Parameterized Booleans, and Editable Click-to-Mate Sections.
 //!
 //! Mutates the active [`AssemblyRecipe`] (`.eutactic.toml`) as the single deterministic source of
 //! truth while keeping the Live Recipe Editor buffer synchronized on every visual CAD edit.
@@ -7,14 +7,16 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{
-    RecipeMotif, RecipePassivantKind, VisualBooleanOp, VisualMateKind, VisualPartTemplate,
+    RecipeMate, RecipeMotif, RecipePassivantKind, VisualBooleanOp, VisualMateKind,
+    VisualMateOptions, VisualPartTemplate,
 };
 use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
-use lumina_ui::widgets::{ButtonVariant, button, select_with_state};
+use lumina_ui::widgets::{ButtonVariant, button, icon_button, number_input, select_with_state};
 
 use crate::icons;
+use crate::part_properties_panel::build_selected_part_properties_section;
 use crate::platform_io;
 use crate::recipe_editor::RecipeCompileStatus;
 use crate::state::{WorkbenchState, WorkbenchUi};
@@ -25,14 +27,17 @@ const PART_TEMPLATE_OPTIONS: &[&str] = &[
     "Diamond Structural Block",
     "Tapered Diamond Cone",
     "Carbon Nanotube (10,10)",
-    "Diamondoid Gear Blank",
+    "Diamondoid Spur Gear",
+    "Auto-Fit CNT Sleeve (0.34 nm)",
+    "Compliant Flexure Blade",
+    "Linear Guide Rail",
 ];
 
 const BOOLEAN_OPTIONS: &[&str] = &[
-    "Concentric Bore (4.5 Å)",
-    "(111) Facet Plane Cut",
-    "6× Polar Bolt Holes",
-    "Add Collar Flange",
+    "Concentric Bore (R Å)",
+    "(111) Facet Cut (d)",
+    "Polar Bolt Holes (N×)",
+    "Collar Flange (Outer R Å)",
 ];
 
 const MOTIF_OPTIONS: &[&str] = &[
@@ -53,10 +58,21 @@ const MATE_KIND_OPTIONS: &[&str] = &[
     "Revolute Bearing",
     "Prismatic Slide",
     "Helical Screw",
-    "Gear Mesh (-1:1)",
+    "Gear Mesh",
 ];
 
-/// Builds the **Visual Part Authoring** and **Click-to-Mate** Inspector sections.
+const MATE_AXIS_OPTIONS: &[&str] = &["+Z Axis", "+X Axis", "+Y Axis"];
+
+fn axis_from_index(idx: usize) -> [f64; 3] {
+    match idx {
+        1 => [1.0, 0.0, 0.0],
+        2 => [0.0, 1.0, 0.0],
+        _ => [0.0, 0.0, 1.0],
+    }
+}
+
+/// Builds the **Visual Part Authoring**, **Selected Part Properties**, and **Click-to-Mate**
+/// Inspector sections.
 pub fn build_visual_cad_and_mate_sections(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
@@ -68,6 +84,7 @@ pub fn build_visual_cad_and_mate_sections(
         selected_part_id,
         selected_part_frozen,
         selected_part_is_crystal,
+        recipe_mates,
     ) = {
         let st = state.borrow();
         let sel_pid = st
@@ -91,6 +108,29 @@ pub fn build_visual_cad_and_mate_sections(
             .iter()
             .map(|p| (p.id, p.name.clone()))
             .collect();
+        let mates_list: Vec<String> = st
+            .active_recipe
+            .as_ref()
+            .map(|rec| {
+                rec.mates
+                    .iter()
+                    .map(|m| match m {
+                        RecipeMate::Fixed { name, .. } => format!("Fixed · {name}"),
+                        RecipeMate::Revolute {
+                            name, coupled_to, ..
+                        } => {
+                            if coupled_to.is_some() {
+                                format!("Gear Mesh · {name}")
+                            } else {
+                                format!("Revolute · {name}")
+                            }
+                        }
+                        RecipeMate::Prismatic { name, .. } => format!("Prismatic · {name}"),
+                        RecipeMate::Helical { name, .. } => format!("Helical · {name}"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         (
             st.active_recipe.is_some(),
             st.worker.is_busy(),
@@ -98,6 +138,7 @@ pub fn build_visual_cad_and_mate_sections(
             sel_pid,
             sel_frozen,
             is_crys,
+            mates_list,
         )
     };
 
@@ -109,16 +150,33 @@ pub fn build_visual_cad_and_mate_sections(
     let mut sections: Vec<View> = Vec::new();
     sections.push(divider().build());
 
-    // Header + Fork Preset as Editable Recipe shortcut when viewing a built-in preset.
+    // Header + New Machine Wizard + Fork Preset as Editable Recipe shortcuts.
     let mut hdr_items = vec![
-        label("PART AUTHORING").caption().secondary().build(),
+        label("PART AUTHORING")
+            .caption()
+            .secondary()
+            .build()
+            .no_shrink(),
         spacer().build(),
+        Tooltip::new("Create a new nanomechanical machine from a parametric starter template")
+            .trigger(
+                button("New…")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::PLUS)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        ui.open_new_machine_dialog(&state);
+                    }))
+                    .build()
+                    .key("cad-new-machine-btn"),
+            )
+            .build(),
     ];
     if !has_recipe {
         hdr_items.push(
             Tooltip::new("Convert this built-in preset into an editable TOML recipe")
                 .trigger(
-                    button("Fork as Recipe")
+                    button("Fork")
                         .variant(ButtonVariant::Secondary)
                         .icon(icons::FILE_CODE)
                         .disabled(is_busy)
@@ -131,6 +189,7 @@ pub fn build_visual_cad_and_mate_sections(
                                     if let Some(ref rec) = state.borrow().active_recipe {
                                         ui.sync_recipe_param_inputs(rec);
                                     }
+                                    ui.sync_selected_part_inputs(&state.borrow());
                                     ui.recipe_editor_status.set(RecipeCompileStatus::Success(
                                         format!("Forked {name}"),
                                     ));
@@ -152,12 +211,13 @@ pub fn build_visual_cad_and_mate_sections(
     }
     sections.push(
         hstack(hdr_items)
+            .gap(Space::Xs)
             .align(AlignItems::Center)
             .build()
             .fill_width(),
     );
 
-    // Row 1: Add visual primitive part OR Import external part into recipe.
+    // Row 1: Add parametric primitive part OR Import external structure with full resolvable path.
     let add_part_row = hstack([
         select_with_state(PART_TEMPLATE_OPTIONS, &ui.cad_part_template_select)
             .build()
@@ -180,6 +240,7 @@ pub fn build_visual_cad_and_mate_sections(
                         if let Some(ref rec) = state.borrow().active_recipe {
                             ui.sync_recipe_param_inputs(rec);
                         }
+                        ui.sync_selected_part_inputs(&state.borrow());
                         let _ = ui.toasts.success(desc);
                     }
                     Err(err) => {
@@ -197,13 +258,14 @@ pub fn build_visual_cad_and_mate_sections(
                     .variant(ButtonVariant::Ghost)
                     .disabled(is_busy)
                     .on_click(clone!([state, ui], move || {
-                        match platform_io::open_structure_file() {
-                            Ok(Some((name, _text))) => {
-                                let res = state.borrow_mut().visual_import_part(name.clone(), name);
+                        match platform_io::open_structure_file_with_path() {
+                            Ok(Some((name, full_path, _text))) => {
+                                let res = state.borrow_mut().visual_import_part(full_path, name);
                                 match res {
                                     Ok((desc, toml)) => {
                                         ui.preset_select.selected_signal().set(None);
                                         ui.sync_recipe_editor_text(&toml);
+                                        ui.sync_selected_part_inputs(&state.borrow());
                                         let _ = ui.toasts.success(desc);
                                     }
                                     Err(err) => {
@@ -230,14 +292,39 @@ pub fn build_visual_cad_and_mate_sections(
     .fill_width();
     sections.push(add_part_row);
 
-    // Row 2: Selected part Boolean CSG cut/union.
+    // Selected-Part Parametric Geometry, Transform, Crystal Orientation & CSG Feature Stack.
+    sections.extend(build_selected_part_properties_section(state, ui));
+
+    // Row 2: Parameterized Boolean CSG Cut / Union on selected crystal part.
     let part_idx = usize::from(selected_part_id);
     if selected_part_is_crystal {
+        let bool_idx = ui.cad_boolean_select.selected_signal().get().unwrap_or(0);
+        let (b_min, b_max, b_step) = match bool_idx {
+            1 => (-20.0_f32, 20.0_f32, 0.5_f32),
+            2 => (2.0, 16.0, 1.0),
+            3 => (8.0, 50.0, 0.5),
+            _ => (2.5, 40.0, 0.5),
+        };
         let bool_row = hstack([
             select_with_state(BOOLEAN_OPTIONS, &ui.cad_boolean_select)
+                .on_change(clone!([ui], move |idx, _| {
+                    let default_val = match idx {
+                        1 => 4.0_f32,
+                        2 => 6.0,
+                        3 => 23.0,
+                        _ => 4.5,
+                    };
+                    ui.cad_bool_param.sync(default_val);
+                }))
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            button("Cut / Union")
+            number_input(&ui.cad_bool_param)
+                .key("cad-boolean-param-input")
+                .range(b_min, b_max)
+                .step(b_step)
+                .build()
+                .with_style(|s| s.width(72.0).flex_shrink(0.0)),
+            button("Apply")
                 .variant(ButtonVariant::Secondary)
                 .disabled(is_busy)
                 .on_click(clone!([state, ui], move || {
@@ -246,27 +333,31 @@ pub fn build_visual_cad_and_mate_sections(
                         .selected_signal()
                         .get_untracked()
                         .unwrap_or(0);
+                    let val = f64::from(ui.cad_bool_param.get_untracked());
                     let op = match idx {
                         1 => VisualBooleanOp::MillerPlaneCut {
                             miller: [1, 1, 1],
-                            offset_d: 4.0,
+                            offset_d: val,
                         },
                         2 => VisualBooleanOp::PolarHoleArray {
-                            count: 6,
+                            count: val.round().clamp(2.0, 16.0) as u32,
                             orbit_r: 13.5,
                             hole_r: 2.2,
                         },
                         3 => VisualBooleanOp::UnionFlange {
-                            outer_r: 23.0,
+                            outer_r: val.clamp(8.0, 50.0),
                             half_h: 4.5,
                         },
-                        _ => VisualBooleanOp::ConcentricBore { radius_a: 4.5 },
+                        _ => VisualBooleanOp::ConcentricBore {
+                            radius_a: val.clamp(2.5, 40.0),
+                        },
                     };
                     let res = state.borrow_mut().visual_apply_boolean(part_idx, op);
                     match res {
                         Ok((desc, toml)) => {
                             ui.preset_select.selected_signal().set(None);
                             ui.sync_recipe_editor_text(&toml);
+                            ui.sync_selected_part_inputs(&state.borrow());
                             let _ = ui.toasts.success(desc);
                         }
                         Err(err) => {
@@ -387,6 +478,7 @@ pub fn build_visual_cad_and_mate_sections(
                     Ok((desc, toml)) => {
                         ui.preset_select.selected_signal().set(None);
                         ui.sync_recipe_editor_text(&toml);
+                        ui.sync_selected_part_inputs(&state.borrow());
                         let _ = ui.toasts.success(desc);
                     }
                     Err(err) => {
@@ -404,7 +496,7 @@ pub fn build_visual_cad_and_mate_sections(
     .fill_width();
     sections.push(part_ops_row);
 
-    // Click-to-Mate & Coaxial 0.34 nm Auto-Align Card
+    // Click-to-Mate, Custom Axis/Ratio/Clearance & Active Mates Management
     sections.push(divider().build());
     sections.push(label("CLICK-TO-MATE").caption().secondary().build());
 
@@ -426,7 +518,42 @@ pub fn build_visual_cad_and_mate_sections(
         ui.mate_ref_part_select.selected_signal().set(Some(0));
     }
 
-    let mate_card = vstack([
+    let mate_kind_idx = ui.mate_kind_select.selected_signal().get().unwrap_or(0);
+    let (param_lbl, p_min, p_max, p_step) = match mate_kind_idx {
+        1 => ("Stroke ±Å", 1.0_f32, 60.0_f32, 1.0_f32),
+        2 => ("Pitch Å", 1.0, 24.0, 0.5),
+        3 => ("Ratio", -12.0, 12.0, 0.25),
+        _ => ("Gap Å", 2.0, 12.0, 0.1),
+    };
+
+    let read_mate_options = clone!([ui], move || -> VisualMateOptions {
+        let axis_idx = ui
+            .mate_axis_select
+            .selected_signal()
+            .get_untracked()
+            .unwrap_or(0);
+        let kind_idx = ui
+            .mate_kind_select
+            .selected_signal()
+            .get_untracked()
+            .unwrap_or(0);
+        let clr = f64::from(ui.mate_clearance_input.get_untracked());
+        let pval = f64::from(ui.mate_param_input.get_untracked());
+        let mut opts = VisualMateOptions {
+            axis_dir: axis_from_index(axis_idx),
+            clearance_a: clr,
+            ..VisualMateOptions::default()
+        };
+        match kind_idx {
+            1 => opts.stroke_limit_a = pval,
+            2 => opts.screw_pitch_a = pval,
+            3 => opts.gear_ratio = pval,
+            _ => opts.clearance_a = clr,
+        }
+        opts
+    });
+
+    let mut mate_rows = vec![
         label(format!("Moving: {selected_part_name}"))
             .caption()
             .secondary()
@@ -444,6 +571,15 @@ pub fn build_visual_cad_and_mate_sections(
         hstack([
             label("Joint").caption().secondary().build().no_shrink(),
             select_with_state(MATE_KIND_OPTIONS, &ui.mate_kind_select)
+                .on_change(clone!([ui], move |idx, _| {
+                    let default_param = match idx {
+                        1 => 8.0_f32,
+                        2 => 4.0,
+                        3 => -1.0,
+                        _ => 3.4,
+                    };
+                    ui.mate_param_input.sync(default_param);
+                }))
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         ])
@@ -452,13 +588,44 @@ pub fn build_visual_cad_and_mate_sections(
         .build()
         .fill_width(),
         hstack([
-            Tooltip::new("Snap moving part coaxially (or mesh pitch circles at 0.34 nm vdW gap)")
+            label("Axis").caption().secondary().build().no_shrink(),
+            select_with_state(MATE_AXIS_OPTIONS, &ui.mate_axis_select)
+                .build()
+                .key("mate-axis-select")
+                .with_style(|s| s.width(88.0).flex_shrink(0.0)),
+            label(param_lbl)
+                .caption()
+                .secondary()
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            if mate_kind_idx == 0 {
+                number_input(&ui.mate_clearance_input)
+                    .key("mate-clearance-input")
+                    .range(2.0, 12.0)
+                    .step(0.1)
+                    .build()
+                    .with_style(|s| s.width(72.0).flex_shrink(0.0))
+            } else {
+                number_input(&ui.mate_param_input)
+                    .key("mate-param-input")
+                    .range(p_min, p_max)
+                    .step(p_step)
+                    .build()
+                    .with_style(|s| s.width(72.0).flex_shrink(0.0))
+            },
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build()
+        .fill_width(),
+        hstack([
+            Tooltip::new("Snap moving part coaxially (or mesh pitch circles at target vdW gap)")
                 .trigger(
-                    button("Auto-Align (0.34 nm)")
+                    button("Auto-Align")
                         .variant(ButtonVariant::Secondary)
                         .icon(icons::CROSSHAIR)
                         .disabled(is_busy)
-                        .on_click(clone!([state, ui, ref_ids], move || {
+                        .on_click(clone!([state, ui, ref_ids, read_mate_options], move || {
                             let ref_idx = ui
                                 .mate_ref_part_select
                                 .selected_signal()
@@ -471,16 +638,19 @@ pub fn build_visual_cad_and_mate_sections(
                                 .get_untracked()
                                 .unwrap_or(0);
                             let kind = VisualMateKind::from_index(kind_idx);
-                            let res = state.borrow_mut().visual_coaxial_auto_align(
+                            let opts = read_mate_options();
+                            let res = state.borrow_mut().visual_coaxial_auto_align_with_options(
                                 selected_part_id,
                                 ref_pid,
                                 kind,
+                                opts,
                             );
                             match res {
                                 Ok((desc, toml_opt)) => {
                                     if let Some(toml) = toml_opt {
                                         ui.sync_recipe_editor_text(&toml);
                                     }
+                                    ui.sync_selected_part_inputs(&state.borrow());
                                     let _ = ui.toasts.success(desc);
                                 }
                                 Err(err) => {
@@ -498,7 +668,7 @@ pub fn build_visual_cad_and_mate_sections(
                 .variant(ButtonVariant::Primary)
                 .icon(icons::AXIS)
                 .disabled(is_busy)
-                .on_click(clone!([state, ui, ref_ids], move || {
+                .on_click(clone!([state, ui, ref_ids, read_mate_options], move || {
                     let ref_idx = ui
                         .mate_ref_part_select
                         .selected_signal()
@@ -511,9 +681,13 @@ pub fn build_visual_cad_and_mate_sections(
                         .get_untracked()
                         .unwrap_or(0);
                     let kind = VisualMateKind::from_index(kind_idx);
-                    let res = state
-                        .borrow_mut()
-                        .visual_add_mate(selected_part_id, ref_pid, kind);
+                    let opts = read_mate_options();
+                    let res = state.borrow_mut().visual_add_mate_with_options(
+                        selected_part_id,
+                        ref_pid,
+                        kind,
+                        opts,
+                    );
                     match res {
                         Ok((desc, toml)) => {
                             ui.preset_select.selected_signal().set(None);
@@ -534,12 +708,53 @@ pub fn build_visual_cad_and_mate_sections(
         .align(AlignItems::Center)
         .build()
         .fill_width(),
-    ])
-    .gap(Space::Xs)
-    .align(AlignItems::Stretch)
-    .build()
-    .key("cad-click-to-mate-card")
-    .fill_width();
+    ];
+
+    if !recipe_mates.is_empty() {
+        mate_rows.push(label("AUTHORED MATES").caption().tertiary().build());
+        for (midx, mlabel) in recipe_mates.iter().enumerate() {
+            mate_rows.push(
+                hstack([
+                    label(mlabel.clone())
+                        .caption()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    Tooltip::new("Remove this kinematic mate from the recipe")
+                        .trigger(
+                            icon_button(icons::CLOSE, format!("Remove {mlabel}"))
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui], move || {
+                                    let res = state.borrow_mut().visual_remove_mate(midx);
+                                    match res {
+                                        Ok((desc, toml)) => {
+                                            ui.sync_recipe_editor_text(&toml);
+                                            let _ = ui.toasts.info(desc);
+                                        }
+                                        Err(err) => {
+                                            let _ = ui.toasts.error(err);
+                                        }
+                                    }
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .key(format!("cad-mate-remove-{midx}")),
+                        )
+                        .build(),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+        }
+    }
+
+    let mate_card = vstack(mate_rows)
+        .gap(Space::Xs)
+        .align(AlignItems::Stretch)
+        .build()
+        .key("cad-click-to-mate-card")
+        .fill_width();
 
     sections.push(mate_card);
     sections

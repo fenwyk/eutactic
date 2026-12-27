@@ -73,6 +73,13 @@ pub fn build_app_menu_bar(
     let file_menu = menu_bar_item(
         "File",
         vec![
+            menu_item("New Machine…")
+                .shortcut(Shortcut::new(Modifier::Primary, Key::N))
+                .action(clone!([state, ui], move || {
+                    ui.open_new_machine_dialog(&state);
+                }))
+                .into(),
+            menu_separator(),
             menu_item("Save Project…")
                 .shortcut(Shortcut::new(Modifier::Primary, Key::S))
                 .action(clone!([state, ui], move || {

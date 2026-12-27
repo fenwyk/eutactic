@@ -9,13 +9,18 @@ use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use eutactic_cad::EngineeringReportConfig;
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, CameraBookmark, FactoryTarget, FactoryTargetKind, PresetKind,
-    PresetParams, ProjectBundle, ProjectEdits, ProjectViewState, ReactiveArmScale,
-    ReactiveScenario, RecipeFormat, RecipeMotif, RecipePassivantKind, StewartWorkstationParams,
-    VisualBooleanOp, VisualMateKind, VisualPartTemplate, build_preset, compile_recipe_machine,
-    compute_coaxial_auto_align, default_machine_spec_for_preset, preset_to_editable_recipe,
-    recipe_add_imported_part, recipe_add_mate, recipe_add_part, recipe_apply_boolean,
-    recipe_delete_part, recipe_rotate_part, recipe_translate_part, recipe_update_part_material,
+    AssemblyRecipe, BuildOutput, CameraBookmark, EditablePartGeometry, FactoryTarget,
+    FactoryTargetKind, NewMachineTemplate, PartInspectorSnapshot, PresetKind, PresetParams,
+    ProjectBundle, ProjectEdits, ProjectViewState, ReactiveArmScale, ReactiveScenario,
+    RecipeFormat, RecipeMotif, RecipePassivantKind, StewartWorkstationParams, VisualBooleanOp,
+    VisualMateKind, VisualMateOptions, VisualPartTemplate, build_new_machine_recipe, build_preset,
+    compile_recipe_machine, compute_coaxial_auto_align_with_options,
+    default_machine_spec_for_preset, preset_to_editable_recipe, recipe_add_imported_part,
+    recipe_add_mate_with_options, recipe_add_part_with_reference, recipe_apply_boolean,
+    recipe_delete_part, recipe_duplicate_part, recipe_inspect_part, recipe_remove_csg_feature,
+    recipe_remove_mate, recipe_rotate_part, recipe_set_part_miller_align,
+    recipe_set_part_polar_array, recipe_set_part_transform, recipe_translate_part,
+    recipe_update_part_geometry, recipe_update_part_material,
 };
 use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
@@ -267,6 +272,8 @@ pub struct WorkbenchState {
     pub params: PresetParams,
     /// Active declarative `.eutactic.toml` / `.eutactic.json` recipe (overrides built-in preset when `Some`).
     pub active_recipe: Option<AssemblyRecipe>,
+    /// Monotonic revision bumped on every recipe mutation/rebuild so inspector inputs stay synced.
+    pub recipe_rev: u64,
     /// Filesystem path of the active declarative recipe for live reload polling.
     pub active_recipe_path: Option<PathBuf>,
     /// Whether live file watching is active for `active_recipe_path`.
@@ -581,6 +588,7 @@ impl WorkbenchState {
         let mut st = Self {
             params,
             active_recipe: None,
+            recipe_rev: 0,
             active_recipe_path: None,
             recipe_live_watch: true,
             recipe_error: None,
@@ -1211,6 +1219,7 @@ impl WorkbenchState {
     }
 
     fn request_rebuild_inner(&mut self, refit: bool, preserve_undo: bool) {
+        self.recipe_rev = self.recipe_rev.wrapping_add(1);
         self.pending_refit = self.pending_refit || refit;
         self.build_error = None;
         self.is_relaxed = false;
@@ -1617,27 +1626,95 @@ impl WorkbenchState {
             .unwrap_or_else(|| unreachable!())
     }
 
+    /// Initializes a brand-new editable nanomechanical machine from `template` (`File → New Machine…`).
+    pub fn create_new_machine(
+        &mut self,
+        template: NewMachineTemplate,
+        custom_name: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let rec = build_new_machine_recipe(template, custom_name);
+        let name = rec.name.clone();
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.active_recipe = Some(rec);
+        self.active_recipe_path = None;
+        self.active_project_path = None;
+        self.recipe_error = None;
+        self.selected_part = Some(0);
+        self.active_mate_idx = 0;
+        self.view.active_mate_idx = 0;
+        self.machine_sim = None;
+        self.machine_playing = false;
+        self.request_rebuild(true);
+        Ok((name, toml))
+    }
+
     /// Adds a visual CAD primitive part to the active recipe (auto-forking a preset if needed),
-    /// placing it at a non-clashing `+X` clearance offset and triggering a clean rebuild.
+    /// placing it at a non-clashing `+X` clearance offset (or coaxially for `AutoFitCntSleeve`).
     pub fn visual_add_part(
         &mut self,
         template: VisualPartTemplate,
     ) -> Result<(String, String), String> {
         self.push_undo_snapshot();
-        let est_r = match template {
-            VisualPartTemplate::DiamondTube => 18.0,
-            VisualPartTemplate::DiamondGear => 13.6,
-            VisualPartTemplate::DiamondCone => 9.0,
-            VisualPartTemplate::DiamondBox => 8.5,
-            VisualPartTemplate::DiamondCylinder => 7.5,
-            VisualPartTemplate::ChiralCnt => 6.8,
+        let (offset, around_r) = if template == VisualPartTemplate::AutoFitCntSleeve {
+            // Auto-fit coaxially around the currently selected part's inner bore or outer radius.
+            let sel_pid = self
+                .selected_part
+                .or_else(|| self.assembly.parts.first().map(|p| p.id))
+                .unwrap_or(0);
+            let posed = self.assembly.posed_positions();
+            let mut min_p = DVec3::splat(f64::INFINITY);
+            let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+            let mut count = 0usize;
+            for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+                if a.part_id == sel_pid {
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let center = 0.5 * (min_p + max_p);
+                let mut min_r = f64::INFINITY;
+                let mut max_r = 0.0_f64;
+                for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+                    if a.part_id == sel_pid {
+                        let r = (p.x - center.x).hypot(p.y - center.y);
+                        min_r = min_r.min(r);
+                        max_r = max_r.max(r);
+                    }
+                }
+                // If the selected part has a hollow bore (`min_r >= 7.0`), fit the CNT inside the bore;
+                // otherwise place it cleanly beside the assembly sized to clear `max_r`.
+                if min_r >= 7.0 && min_r.is_finite() {
+                    (center.to_array(), Some(min_r))
+                } else {
+                    let x_off = self
+                        .assembly
+                        .posed_bounds()
+                        .map_or(0.0, |bb| bb.max.x + max_r.max(10.0) + 5.2);
+                    ([x_off, 0.0, 0.0], Some(max_r.max(10.2)))
+                }
+            } else {
+                ([0.0, 0.0, 0.0], Some(10.2))
+            }
+        } else {
+            let est_r = match template {
+                VisualPartTemplate::DiamondTube => 18.0,
+                VisualPartTemplate::FlexureBlade | VisualPartTemplate::LinearGuideRail => 16.5,
+                VisualPartTemplate::DiamondGear => 13.6,
+                VisualPartTemplate::DiamondCone => 9.0,
+                VisualPartTemplate::DiamondBox => 8.5,
+                VisualPartTemplate::DiamondCylinder => 7.5,
+                VisualPartTemplate::ChiralCnt | VisualPartTemplate::AutoFitCntSleeve => 6.8,
+            };
+            let x_offset = self
+                .assembly
+                .posed_bounds()
+                .map_or(0.0, |bb| bb.max.x + est_r + 5.2);
+            ([x_offset, 0.0, 0.0], None)
         };
-        let x_offset = self
-            .assembly
-            .posed_bounds()
-            .map_or(0.0, |bb| bb.max.x + est_r + 5.2);
         let rec = self.ensure_editable_recipe_mut();
-        let new_id = recipe_add_part(rec, template, [x_offset, 0.0, 0.0]);
+        let new_id = recipe_add_part_with_reference(rec, template, offset, around_r);
         let new_part_idx = rec.parts.len().saturating_sub(1);
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
         self.selected_part = u16::try_from(new_part_idx).ok();
@@ -1646,6 +1723,112 @@ impl WorkbenchState {
             format!("Added {} ({new_id}) to recipe.", template.display_name()),
             toml,
         ))
+    }
+
+    /// Duplicates `part_idx` with a non-clashing `+X` clearance offset and selects the new copy.
+    pub fn visual_duplicate_part(&mut self, part_idx: usize) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let pid = u16::try_from(part_idx).unwrap_or(0);
+        let posed = self.assembly.posed_positions();
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+            if a.part_id == pid {
+                min_x = min_x.min(p.x);
+                max_x = max_x.max(p.x);
+            }
+        }
+        let span_x = if max_x > min_x { max_x - min_x } else { 20.0 };
+        let rec = self.ensure_editable_recipe_mut();
+        let (new_idx, desc) = recipe_duplicate_part(rec, part_idx, [span_x + 4.5, 0.0, 0.0])?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.selected_part = u16::try_from(new_idx).ok();
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Updates editable base geometry dimensions of `part_idx` in the active recipe.
+    pub fn visual_update_part_geometry(
+        &mut self,
+        part_idx: usize,
+        geom: EditablePartGeometry,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_update_part_geometry(rec, part_idx, geom)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Sets exact absolute translation (`Å`) and XYZ Euler rotation (`°`) on `part_idx`.
+    pub fn visual_set_part_transform(
+        &mut self,
+        part_idx: usize,
+        translation_a: [f64; 3],
+        rotation_deg: [f64; 3],
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_set_part_transform(rec, part_idx, translation_a, rotation_deg)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Sets the crystallographic Miller plane aligned to `+Z` on crystal part `part_idx`.
+    pub fn visual_set_part_miller_align(
+        &mut self,
+        part_idx: usize,
+        miller: Option<[i32; 3]>,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_set_part_miller_align(rec, part_idx, miller)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Sets or clears a symmetric polar array repeat around `+Z` on `part_idx`.
+    pub fn visual_set_part_polar_array(
+        &mut self,
+        part_idx: usize,
+        count: u32,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_set_part_polar_array(rec, part_idx, count, false)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Removes CSG feature layer `depth` from crystal part `part_idx`.
+    pub fn visual_remove_csg_feature(
+        &mut self,
+        part_idx: usize,
+        depth: usize,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_remove_csg_feature(rec, part_idx, depth)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Removes kinematic mate `mate_idx` from the active recipe and rebuilds.
+    pub fn visual_remove_mate(&mut self, mate_idx: usize) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_remove_mate(rec, mate_idx)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.active_mate_idx = 0;
+        self.view.active_mate_idx = 0;
+        self.machine_sim = None;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
     }
 
     /// Adds an external structure file as a declarative `kind = "import"` part in the active recipe.
@@ -1716,8 +1899,29 @@ impl WorkbenchState {
         ref_part_id: Option<u16>,
         mate_kind: VisualMateKind,
     ) -> Result<(String, Option<String>), String> {
-        let align =
-            compute_coaxial_auto_align(&self.assembly, moving_part_id, ref_part_id, mate_kind);
+        self.visual_coaxial_auto_align_with_options(
+            moving_part_id,
+            ref_part_id,
+            mate_kind,
+            VisualMateOptions::default(),
+        )
+    }
+
+    /// Coaxially aligns `moving_part_id` to `ref_part_id` along a custom axis & clearance target.
+    pub fn visual_coaxial_auto_align_with_options(
+        &mut self,
+        moving_part_id: u16,
+        ref_part_id: Option<u16>,
+        mate_kind: VisualMateKind,
+        options: VisualMateOptions,
+    ) -> Result<(String, Option<String>), String> {
+        let align = compute_coaxial_auto_align_with_options(
+            &self.assembly,
+            moving_part_id,
+            ref_part_id,
+            mate_kind,
+            options,
+        );
         let d = align.delta_translation_a;
         let gap_txt = align
             .estimated_clearance_a
@@ -1769,9 +1973,23 @@ impl WorkbenchState {
         ref_part_id: Option<u16>,
         mate_kind: VisualMateKind,
     ) -> Result<(String, String), String> {
+        self.visual_add_mate_with_options(
+            moving_part_id,
+            ref_part_id,
+            mate_kind,
+            VisualMateOptions::default(),
+        )
+    }
+
+    /// Creates a kinematic mate with custom axis, gear ratio, screw pitch, or stroke limit.
+    pub fn visual_add_mate_with_options(
+        &mut self,
+        moving_part_id: u16,
+        ref_part_id: Option<u16>,
+        mate_kind: VisualMateKind,
+        options: VisualMateOptions,
+    ) -> Result<(String, String), String> {
         self.push_undo_snapshot();
-        // Spin/slide around the moving part's own current centroid (for Ground or independent
-        // Revolute/Prismatic/Helical), or use the reference part's coaxial axis / gear center.
         let moving_centroid = {
             let posed = self.assembly.posed_positions();
             let mut min_p = DVec3::splat(f64::INFINITY);
@@ -1791,8 +2009,13 @@ impl WorkbenchState {
             }
         };
         let axis_origin_a = if ref_part_id.is_some() && mate_kind != VisualMateKind::GearMesh {
-            let align =
-                compute_coaxial_auto_align(&self.assembly, moving_part_id, ref_part_id, mate_kind);
+            let align = compute_coaxial_auto_align_with_options(
+                &self.assembly,
+                moving_part_id,
+                ref_part_id,
+                mate_kind,
+                options,
+            );
             align.axis_origin_a
         } else {
             moving_centroid
@@ -1800,7 +2023,14 @@ impl WorkbenchState {
         let moving_idx = usize::from(moving_part_id);
         let ref_idx = ref_part_id.map(usize::from);
         let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_add_mate(rec, moving_idx, ref_idx, mate_kind, axis_origin_a, DVec3::Z)?;
+        let desc = recipe_add_mate_with_options(
+            rec,
+            moving_idx,
+            ref_idx,
+            mate_kind,
+            axis_origin_a,
+            options,
+        )?;
         let new_mate_idx = rec.mates.len().saturating_sub(1);
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
         self.active_mate_idx = new_mate_idx;
@@ -4674,6 +4904,48 @@ pub struct WorkbenchUi {
     pub mate_ref_part_select: SelectState,
     /// Click-to-Mate joint kind selector (`VisualMateKind::ALL`).
     pub mate_kind_select: SelectState,
+    /// Click-to-Mate axis selector (`0` = +Z, `1` = +X, `2` = +Y).
+    pub mate_axis_select: SelectState,
+    /// Click-to-Mate target clearance (`Å`, default `3.4`).
+    pub mate_clearance_input: NumberInputState,
+    /// Click-to-Mate contextual parameter (`gear_ratio`, `screw_pitch`, or `stroke_limit`).
+    pub mate_param_input: NumberInputState,
+    /// Parameterized CSG boolean primary dimension (`bore R` / `plane offset` / `hole count` / `flange R`).
+    pub cad_bool_param: NumberInputState,
+    /// New Nanomechanical Machine starter wizard modal visibility.
+    pub new_machine_open: Signal<bool>,
+    /// Selected starter index inside the New Machine wizard.
+    pub new_machine_template: Signal<usize>,
+    /// Optional custom machine name inside the New Machine wizard.
+    pub new_machine_name: TextFieldState,
+    /// Scroll controller for the New Machine wizard modal.
+    pub new_machine_scroll: ScrollController,
+    /// Selected-part editable geometry dimension slots (`A..D`).
+    pub part_dim_a: NumberInputState,
+    /// Selected-part editable geometry dimension B.
+    pub part_dim_b: NumberInputState,
+    /// Selected-part editable geometry dimension C.
+    pub part_dim_c: NumberInputState,
+    /// Selected-part editable geometry dimension D.
+    pub part_dim_d: NumberInputState,
+    /// Selected-part world translation X (`Å`).
+    pub part_tx: NumberInputState,
+    /// Selected-part world translation Y (`Å`).
+    pub part_ty: NumberInputState,
+    /// Selected-part world translation Z (`Å`).
+    pub part_tz: NumberInputState,
+    /// Selected-part Euler rotation Rx (`°`).
+    pub part_rx: NumberInputState,
+    /// Selected-part Euler rotation Ry (`°`).
+    pub part_ry: NumberInputState,
+    /// Selected-part Euler rotation Rz (`°`).
+    pub part_rz: NumberInputState,
+    /// Selected-part crystallographic Z-axis alignment (`0` = `(001)`, `1` = `(110)`, `2` = `(111)`).
+    pub part_miller_select: SelectState,
+    /// Selected-part polar repeat count (`1` = none, `2..12` = polar array).
+    pub part_polar_count: NumberInputState,
+    /// Last synced `(part_idx, recipe_rev)` pair to avoid clobbering active typing.
+    pub synced_part_key: Rc<RefCell<Option<(usize, u64)>>>,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
     pub caliper_mode: Signal<bool>,
     /// Toast notification host.
@@ -4786,6 +5058,27 @@ impl WorkbenchUi {
             cad_part_passivant_select: SelectState::new(Some(0)),
             mate_ref_part_select: SelectState::new(Some(0)),
             mate_kind_select: SelectState::new(Some(0)),
+            mate_axis_select: SelectState::new(Some(0)),
+            mate_clearance_input: NumberInputState::new(3.4),
+            mate_param_input: NumberInputState::new(-1.0),
+            cad_bool_param: NumberInputState::new(4.5),
+            new_machine_open: Signal::new(false),
+            new_machine_template: Signal::new(1),
+            new_machine_name: TextFieldState::new(""),
+            new_machine_scroll: ScrollController::new(0.0, 0.0),
+            part_dim_a: NumberInputState::new(7.5),
+            part_dim_b: NumberInputState::new(18.0),
+            part_dim_c: NumberInputState::new(24.0),
+            part_dim_d: NumberInputState::new(9.0),
+            part_tx: NumberInputState::new(0.0),
+            part_ty: NumberInputState::new(0.0),
+            part_tz: NumberInputState::new(0.0),
+            part_rx: NumberInputState::new(0.0),
+            part_ry: NumberInputState::new(0.0),
+            part_rz: NumberInputState::new(0.0),
+            part_miller_select: SelectState::new(Some(0)),
+            part_polar_count: NumberInputState::new(1.0),
+            synced_part_key: Rc::new(RefCell::new(None)),
             caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
         }
@@ -4797,6 +5090,122 @@ impl WorkbenchUi {
         self.export_open.get_untracked()
             || self.prefs_open.get_untracked()
             || self.shortcuts_open.get_untracked()
+            || self.new_machine_open.get_untracked()
+    }
+
+    /// Opens the New Nanomechanical Machine starter wizard (`File → New Machine…`, `⌘N`).
+    pub fn open_new_machine_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if self.export_open.get_untracked() {
+            self.cancel_export_dialog(state);
+        }
+        if self.prefs_open.get_untracked() {
+            self.cancel_preferences_dialog(state);
+        }
+        self.shortcuts_open.set(false);
+        self.new_machine_name.set("");
+        self.new_machine_open.set(true);
+    }
+
+    /// Synchronizes Selected-Part Inspector `NumberInputState` controls from the active recipe.
+    pub fn sync_selected_part_inputs(&self, state: &WorkbenchState) {
+        let sel_pid = state
+            .selected_part
+            .or_else(|| state.assembly.parts.first().map(|p| p.id))
+            .unwrap_or(0);
+        if let Some(ref rec) = state.active_recipe
+            && let Some(snap) = recipe_inspect_part(rec, usize::from(sel_pid))
+        {
+            *self.synced_part_key.borrow_mut() = None;
+            self.sync_part_inputs_from_snapshot(&snap, state.recipe_rev);
+        }
+    }
+
+    /// Synchronizes Selected-Part Inspector inputs from `snap` when `(part_idx, recipe_rev)` changed.
+    pub fn sync_part_inputs_from_snapshot(&self, snap: &PartInspectorSnapshot, recipe_rev: u64) {
+        let key = (snap.part_idx, recipe_rev);
+        if *self.synced_part_key.borrow() == Some(key) {
+            return;
+        }
+        *self.synced_part_key.borrow_mut() = Some(key);
+        match &snap.geometry {
+            EditablePartGeometry::CrystalCylinder { radius_a, length_a } => {
+                self.part_dim_a.sync(*radius_a as f32);
+                self.part_dim_b.sync(*length_a as f32);
+            }
+            EditablePartGeometry::CrystalTube {
+                inner_radius_a,
+                outer_radius_a,
+                length_a,
+            } => {
+                self.part_dim_a.sync(*inner_radius_a as f32);
+                self.part_dim_b.sync(*outer_radius_a as f32);
+                self.part_dim_c.sync(*length_a as f32);
+            }
+            EditablePartGeometry::CrystalBox {
+                size_x_a,
+                size_y_a,
+                size_z_a,
+            } => {
+                self.part_dim_a.sync(*size_x_a as f32);
+                self.part_dim_b.sync(*size_y_a as f32);
+                self.part_dim_c.sync(*size_z_a as f32);
+            }
+            EditablePartGeometry::CrystalCone {
+                base_radius_a,
+                top_radius_a,
+                length_a,
+            } => {
+                self.part_dim_a.sync(*base_radius_a as f32);
+                self.part_dim_b.sync(*top_radius_a as f32);
+                self.part_dim_c.sync(*length_a as f32);
+            }
+            EditablePartGeometry::CrystalSphere { radius_a } => {
+                self.part_dim_a.sync(*radius_a as f32);
+            }
+            EditablePartGeometry::CrystalGear {
+                hub_radius_a,
+                teeth,
+                tooth_radius_a,
+                thickness_a,
+            } => {
+                self.part_dim_a.sync(*hub_radius_a as f32);
+                self.part_dim_b.sync(*teeth as f32);
+                self.part_dim_c.sync(*tooth_radius_a as f32);
+                self.part_dim_d.sync(*thickness_a as f32);
+            }
+            EditablePartGeometry::Cnt {
+                n,
+                m,
+                length_a,
+                around_radius_a,
+                target_clearance_a,
+            } => {
+                if let Some(ar) = around_radius_a {
+                    self.part_dim_a.sync(*ar as f32);
+                    self.part_dim_b.sync(*target_clearance_a as f32);
+                } else {
+                    self.part_dim_a.sync(*n as f32);
+                    self.part_dim_b.sync(*m as f32);
+                }
+                self.part_dim_c.sync(*length_a as f32);
+            }
+            EditablePartGeometry::Imported { .. } | EditablePartGeometry::CompoundCrystal => {}
+        }
+        self.part_tx.sync(snap.translation_a[0] as f32);
+        self.part_ty.sync(snap.translation_a[1] as f32);
+        self.part_tz.sync(snap.translation_a[2] as f32);
+        self.part_rx.sync(snap.rotation_deg[0] as f32);
+        self.part_ry.sync(snap.rotation_deg[1] as f32);
+        self.part_rz.sync(snap.rotation_deg[2] as f32);
+        let miller_idx = match snap.align_miller_to_z {
+            Some([1, 1, 0]) => 1,
+            Some([1, 1, 1]) => 2,
+            _ => 0,
+        };
+        self.part_miller_select
+            .selected_signal()
+            .set(Some(miller_idx));
+        self.part_polar_count.sync(snap.polar_repeat_count as f32);
     }
 
     /// Syncs all workbench UI controls from a [`UserPreferences`] snapshot.

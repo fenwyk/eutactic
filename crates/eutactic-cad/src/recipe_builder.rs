@@ -16,7 +16,79 @@ use crate::recipe::{
     RecipeMate, RecipeMotif, RecipeParam, RecipePart, RecipePassivantKind, RecipePassivation,
     RecipeRepeat, RecipeVolume,
 };
-use crate::recipe_expr::{ScalarExpr, Vec3Expr, eval_vec3};
+use crate::recipe_expr::{ScalarExpr, Vec3Expr, eval_expr_str, eval_vec3};
+
+/// Starter templates for `File → New Machine…`, spanning multiple nanomechanical kinds and scales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NewMachineTemplate {
+    /// Single clean cubic-diamond base block (`20 × 20 × 12 Å`) ready for custom CSG authoring.
+    BlankDiamondBlock,
+    /// Parametric diamondoid sleeve bearing housing with an auto-fit concentric CNT rotor shaft.
+    RotaryBearing,
+    /// Two meshing diamondoid spur gears at `0.34 nm` vdW clearance with coupled `-1:1` rotary mates.
+    SpurGearTrain,
+    /// Frozen diamondoid base and compliant flexure shuttle with a linear prismatic stage mate.
+    CompliantFlexure,
+    /// Concentric `(14,14)` / `(9,9)` carbon nanotube telescoping linear actuator (`0.34 nm` gap).
+    TelescopingCntActuator,
+}
+
+impl NewMachineTemplate {
+    /// All starter machine templates in wizard display order.
+    pub const ALL: [Self; 5] = [
+        Self::BlankDiamondBlock,
+        Self::RotaryBearing,
+        Self::SpurGearTrain,
+        Self::CompliantFlexure,
+        Self::TelescopingCntActuator,
+    ];
+
+    /// Plain-language display title for the New Machine wizard.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::BlankDiamondBlock => "Blank Diamond Block",
+            Self::RotaryBearing => "Rotary Sleeve Bearing",
+            Self::SpurGearTrain => "Meshing Spur Gear Train",
+            Self::CompliantFlexure => "Compliant Flexure Stage",
+            Self::TelescopingCntActuator => "Telescoping CNT Actuator",
+        }
+    }
+
+    /// Plain-language engineering summary shown beneath each template choice.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::BlankDiamondBlock => {
+                "Single cubic-diamond billet (~1.5k atoms) for sculpting custom parts from scratch."
+            }
+            Self::RotaryBearing => {
+                "Diamond housing + auto-fit CNT shaft at 0.34 nm gap with a revolute bearing mate."
+            }
+            Self::SpurGearTrain => {
+                "Dual meshing 8-tooth diamondoid gears with coupled -1:1 rotary transmission."
+            }
+            Self::CompliantFlexure => {
+                "Anchored base + thin diamondoid flexure shuttle on a prismatic X-axis stage."
+            }
+            Self::TelescopingCntActuator => {
+                "Nested (14,14) & (9,9) carbon nanotubes with 0.34 nm vdW clearance and Z stroke."
+            }
+        }
+    }
+
+    /// Converts a selection index into a [`NewMachineTemplate`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::RotaryBearing,
+            2 => Self::SpurGearTrain,
+            3 => Self::CompliantFlexure,
+            4 => Self::TelescopingCntActuator,
+            _ => Self::BlankDiamondBlock,
+        }
+    }
+}
 
 /// Built-in visual CAD part primitives that can be added to an [`AssemblyRecipe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,17 +105,26 @@ pub enum VisualPartTemplate {
     ChiralCnt,
     /// Cubic-diamond gear blank with 8 polar diamondoid teeth around `+Z`.
     DiamondGear,
+    /// Auto-fit armchair `(n, n)` CNT sleeve sized to clear a reference radius by `0.34 nm`.
+    AutoFitCntSleeve,
+    /// Compliant diamondoid leaf-spring flexure with thickened anchor blocks.
+    FlexureBlade,
+    /// Diamondoid linear guide rail with central prismatic rib.
+    LinearGuideRail,
 }
 
 impl VisualPartTemplate {
     /// Ordered list of all visual part primitives for UI dropdowns.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::DiamondCylinder,
         Self::DiamondTube,
         Self::DiamondBox,
         Self::DiamondCone,
         Self::ChiralCnt,
         Self::DiamondGear,
+        Self::AutoFitCntSleeve,
+        Self::FlexureBlade,
+        Self::LinearGuideRail,
     ];
 
     /// Plain-language display label for UI controls.
@@ -55,7 +136,10 @@ impl VisualPartTemplate {
             Self::DiamondBox => "Diamond Structural Block",
             Self::DiamondCone => "Tapered Diamond Cone",
             Self::ChiralCnt => "Carbon Nanotube (10,10)",
-            Self::DiamondGear => "Diamondoid Gear Blank",
+            Self::DiamondGear => "Diamondoid Spur Gear",
+            Self::AutoFitCntSleeve => "Auto-Fit CNT Sleeve (0.34 nm)",
+            Self::FlexureBlade => "Compliant Flexure Blade",
+            Self::LinearGuideRail => "Linear Guide Rail",
         }
     }
 
@@ -68,7 +152,146 @@ impl VisualPartTemplate {
             3 => Self::DiamondCone,
             4 => Self::ChiralCnt,
             5 => Self::DiamondGear,
+            6 => Self::AutoFitCntSleeve,
+            7 => Self::FlexureBlade,
+            8 => Self::LinearGuideRail,
             _ => Self::DiamondCylinder,
+        }
+    }
+}
+
+/// Editable base geometry parameters extracted from a [`RecipePart`] for the Selected-Part Inspector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EditablePartGeometry {
+    /// Solid crystal cylinder (`radius_a`, `length_a` in Å).
+    CrystalCylinder {
+        /// Cylinder radius (`Å`).
+        radius_a: f64,
+        /// Full axial length (`Å`).
+        length_a: f64,
+    },
+    /// Hollow crystal tube (`inner_radius_a`, `outer_radius_a`, `length_a` in Å).
+    CrystalTube {
+        /// Inner bore radius (`Å`).
+        inner_radius_a: f64,
+        /// Outer wall radius (`Å`).
+        outer_radius_a: f64,
+        /// Full axial length (`Å`).
+        length_a: f64,
+    },
+    /// Rectangular crystal block (`size_x_a`, `size_y_a`, `size_z_a` in Å).
+    CrystalBox {
+        /// Total width along X (`Å`).
+        size_x_a: f64,
+        /// Total depth along Y (`Å`).
+        size_y_a: f64,
+        /// Total height along Z (`Å`).
+        size_z_a: f64,
+    },
+    /// Tapered crystal cone / frustum (`base_radius_a`, `top_radius_a`, `length_a` in Å).
+    CrystalCone {
+        /// Radius at `-length/2` (`Å`).
+        base_radius_a: f64,
+        /// Radius at `+length/2` (`Å`).
+        top_radius_a: f64,
+        /// Full axial length (`Å`).
+        length_a: f64,
+    },
+    /// Crystal sphere (`radius_a` in Å).
+    CrystalSphere {
+        /// Sphere radius (`Å`).
+        radius_a: f64,
+    },
+    /// Parametric diamondoid spur gear (`hub_radius_a`, `teeth`, `tooth_radius_a`, `thickness_a`).
+    CrystalGear {
+        /// Central hub radius (`Å`).
+        hub_radius_a: f64,
+        /// Number of evenly spaced radial teeth.
+        teeth: u32,
+        /// Individual tooth cylinder radius (`Å`).
+        tooth_radius_a: f64,
+        /// Full axial face thickness (`Å`).
+        thickness_a: f64,
+    },
+    /// Chiral `(n, m)` or auto-fit carbon nanotube.
+    Cnt {
+        /// Chiral index `n`.
+        n: u32,
+        /// Chiral index `m`.
+        m: u32,
+        /// Full axial length (`Å`).
+        length_a: f64,
+        /// Optional outer bore radius for automatic `(n, n)` selection (`Å`).
+        around_radius_a: Option<f64>,
+        /// Target radial van der Waals clearance (`Å`).
+        target_clearance_a: f64,
+    },
+    /// External imported atomic structure (`kind = "import"`).
+    Imported {
+        /// Source file path.
+        path: String,
+    },
+    /// General compound CSG volume (still supports transform, Miller alignment, and feature stack).
+    CompoundCrystal,
+}
+
+/// One CSG feature layer in a crystal part's outer boolean history stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsgFeatureItem {
+    /// Zero-based depth index from outermost boolean wrapper inward (`0` = most recent cut/union).
+    pub depth: usize,
+    /// Plain-language engineering label (e.g. `"Subtract concentric bore (4.5 Å)"`).
+    pub label: String,
+}
+
+/// Complete visual property snapshot for a selected [`RecipePart`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartInspectorSnapshot {
+    /// Part index inside `recipe.parts`.
+    pub part_idx: usize,
+    /// Stable slug identifier.
+    pub id: String,
+    /// Plain-language display name.
+    pub name: String,
+    /// Whether the part is frozen as a static anchor.
+    pub frozen: bool,
+    /// Current world translation `[x, y, z]` (`Å`).
+    pub translation_a: [f64; 3],
+    /// Current intrinsic XYZ Euler rotation `[rx, ry, rz]` (`°`).
+    pub rotation_deg: [f64; 3],
+    /// Crystallographic Miller direction aligned to `+Z` (`None` = standard `[0, 0, 1]`).
+    pub align_miller_to_z: Option<[i32; 3]>,
+    /// Polar repeat count around `+Z` (`1` = no repeat).
+    pub polar_repeat_count: u32,
+    /// Editable base geometry parameters.
+    pub geometry: EditablePartGeometry,
+    /// Ordered outer CSG boolean stack (`0` = outermost / newest feature).
+    pub csg_features: Vec<CsgFeatureItem>,
+}
+
+/// Custom parameters for visual Click-to-Mate alignment and joint creation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VisualMateOptions {
+    /// Mate axis direction in world coordinates (defaults to `+Z`).
+    pub axis_dir: [f64; 3],
+    /// Target inter-part van der Waals clearance (`Å`, default `3.4`).
+    pub clearance_a: f64,
+    /// Gear-mesh kinematic transmission ratio (default `-1.0`).
+    pub gear_ratio: f64,
+    /// Helical screw axial advance per full turn (`Å/rev`, default `4.0`).
+    pub screw_pitch_a: f64,
+    /// Symmetric linear stroke half-range for prismatic slides (`±Å`, default `8.0`).
+    pub stroke_limit_a: f64,
+}
+
+impl Default for VisualMateOptions {
+    fn default() -> Self {
+        Self {
+            axis_dir: [0.0, 0.0, 1.0],
+            clearance_a: 3.4,
+            gear_ratio: -1.0,
+            screw_pitch_a: 4.0,
+            stroke_limit_a: 8.0,
         }
     }
 }
@@ -588,11 +811,204 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
     }
 }
 
+/// Builds a clean, DRC-zero starter [`AssemblyRecipe`] for `File → New Machine…`.
+#[must_use]
+pub fn build_new_machine_recipe(
+    template: NewMachineTemplate,
+    custom_name: Option<&str>,
+) -> AssemblyRecipe {
+    let title = custom_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| template.display_name())
+        .to_string();
+
+    match template {
+        NewMachineTemplate::BlankDiamondBlock => {
+            let mut rec = AssemblyRecipe {
+                schema_version: RECIPE_SCHEMA_VERSION,
+                name: title,
+                description: "Blank cubic-diamond workbench starter for custom nanomechanical CAD."
+                    .to_string(),
+                max_atoms: None,
+                params: BTreeMap::new(),
+                locals: BTreeMap::new(),
+                parts: Vec::new(),
+                mates: Vec::new(),
+                machine: None,
+                base_dir: None,
+            };
+            let _ = recipe_add_part(&mut rec, VisualPartTemplate::DiamondBox, [0.0, 0.0, 0.0]);
+            if let Some(p) = rec.parts.first_mut() {
+                p.id = "base_block".to_string();
+                p.name = "Diamond Base Block".to_string();
+            }
+            rec
+        }
+        NewMachineTemplate::RotaryBearing => {
+            let mut rec = preset_to_editable_recipe(&PresetParams::default_for(
+                crate::presets::PresetKind::SleeveBearing,
+            ));
+            rec.name = title;
+            rec.description =
+                "Parametric rotary sleeve bearing with concentric CNT shaft at 0.34 nm clearance."
+                    .to_string();
+            rec
+        }
+        NewMachineTemplate::SpurGearTrain => {
+            let mut rec = AssemblyRecipe {
+                schema_version: RECIPE_SCHEMA_VERSION,
+                name: title,
+                description:
+                    "Two meshing 8-tooth diamondoid spur gears positioned at 0.34 nm vdW clearance."
+                        .to_string(),
+                max_atoms: None,
+                params: BTreeMap::new(),
+                locals: BTreeMap::new(),
+                parts: Vec::new(),
+                mates: Vec::new(),
+                machine: None,
+                base_dir: None,
+            };
+            let g1 = recipe_add_part(&mut rec, VisualPartTemplate::DiamondGear, [0.0, 0.0, 0.0]);
+            if let Some(p) = rec.parts.first_mut() {
+                p.name = "Drive Spur Gear".to_string();
+            }
+            // Tip radius (11.2 + 2.4 = 13.6 Å) + ~1.1 Å H shell on each gear -> 33.2 Å center distance.
+            let g2 = recipe_add_part(&mut rec, VisualPartTemplate::DiamondGear, [33.2, 0.0, 0.0]);
+            if let Some(p) = rec.parts.get_mut(1) {
+                p.name = "Driven Spur Gear".to_string();
+            }
+            let _ = recipe_rotate_part(&mut rec, 1, [0.0, 0.0, 22.5]);
+            rec.mates.push(RecipeMate::Revolute {
+                id: Some("drive_gear_rot".to_string()),
+                name: "Drive Gear rotation".to_string(),
+                part: g1,
+                axis_origin: lit_vec3([0.0, 0.0, 0.0]),
+                axis_dir: lit_vec3([0.0, 0.0, 1.0]),
+                angle_deg: Some(ScalarExpr::Literal(0.0)),
+                min_deg: ScalarExpr::Literal(-180.0),
+                max_deg: ScalarExpr::Literal(180.0),
+                coupled_to: None,
+                ratio: None,
+            });
+            rec.mates.push(RecipeMate::Revolute {
+                id: Some("driven_gear_mesh".to_string()),
+                name: "Driven Gear mesh (-1:1)".to_string(),
+                part: g2,
+                axis_origin: lit_vec3([33.2, 0.0, 0.0]),
+                axis_dir: lit_vec3([0.0, 0.0, 1.0]),
+                angle_deg: Some(ScalarExpr::Literal(0.0)),
+                min_deg: ScalarExpr::Literal(-180.0),
+                max_deg: ScalarExpr::Literal(180.0),
+                coupled_to: Some("drive_gear_rot".to_string()),
+                ratio: Some(ScalarExpr::Literal(-1.0)),
+            });
+            rec
+        }
+        NewMachineTemplate::CompliantFlexure => {
+            let mut rec = AssemblyRecipe {
+                schema_version: RECIPE_SCHEMA_VERSION,
+                name: title,
+                description:
+                    "Frozen diamondoid guide base and compliant flexure shuttle on an X-axis stage."
+                        .to_string(),
+                max_atoms: None,
+                params: BTreeMap::new(),
+                locals: BTreeMap::new(),
+                parts: Vec::new(),
+                mates: Vec::new(),
+                machine: None,
+                base_dir: None,
+            };
+            let _ = recipe_add_part(
+                &mut rec,
+                VisualPartTemplate::LinearGuideRail,
+                [0.0, 0.0, -7.5],
+            );
+            if let Some(p) = rec.parts.first_mut() {
+                p.id = "guide_base".to_string();
+                p.name = "Anchored Guide Base".to_string();
+                p.frozen = true;
+            }
+            let flex_id =
+                recipe_add_part(&mut rec, VisualPartTemplate::FlexureBlade, [0.0, 0.0, 7.5]);
+            if let Some(p) = rec.parts.get_mut(1) {
+                p.name = "Compliant Flexure Stage".to_string();
+            }
+            rec.mates.push(RecipeMate::Prismatic {
+                id: Some("stage_stroke".to_string()),
+                name: "Flexure stage stroke".to_string(),
+                part: flex_id,
+                axis_dir: lit_vec3([1.0, 0.0, 0.0]),
+                offset_angstrom: Some(ScalarExpr::Literal(0.0)),
+                min_angstrom: ScalarExpr::Literal(-6.0),
+                max_angstrom: ScalarExpr::Literal(6.0),
+                coupled_to: None,
+                ratio: None,
+            });
+            rec
+        }
+        NewMachineTemplate::TelescopingCntActuator => {
+            let mut rec = preset_to_editable_recipe(&PresetParams::default_for(
+                crate::presets::PresetKind::TelescopingStrut,
+            ));
+            rec.name = title;
+            rec.description =
+                "Nested armchair CNT telescoping actuator with 0.34 nm radial vdW clearance."
+                    .to_string();
+            rec
+        }
+    }
+}
+
+/// Helper building a parametric diamondoid spur gear volume (`hub + N radial teeth`).
+fn build_gear_volume(
+    hub_radius_a: f64,
+    teeth: u32,
+    tooth_radius_a: f64,
+    thickness_a: f64,
+) -> RecipeVolume {
+    let n = teeth.clamp(4, 24);
+    let hub_r = hub_radius_a.clamp(5.0, 40.0);
+    let tr = tooth_radius_a.clamp(1.6, 8.0);
+    let half_h = (thickness_a * 0.5).clamp(2.5, 25.0);
+    let orbit_r = hub_r + tr * 0.50;
+    let hub = RecipeVolume::Cylinder {
+        center: lit_vec3([0.0, 0.0, 0.0]),
+        axis: lit_vec3([0.0, 0.0, 1.0]),
+        radius: ScalarExpr::Literal(hub_r),
+        half_length: ScalarExpr::Literal(half_h),
+    };
+    let mut items = Vec::with_capacity((n as usize) + 1);
+    items.push(hub);
+    for k in 0..n {
+        let ang = std::f64::consts::TAU * f64::from(k) / f64::from(n);
+        items.push(RecipeVolume::Cylinder {
+            center: lit_vec3([orbit_r * ang.cos(), orbit_r * ang.sin(), 0.0]),
+            axis: lit_vec3([0.0, 0.0, 1.0]),
+            radius: ScalarExpr::Literal(tr),
+            half_length: ScalarExpr::Literal((half_h - 0.3).max(2.2)),
+        });
+    }
+    RecipeVolume::Union { items }
+}
+
 /// Appends a new visual CAD primitive part to `recipe` at `offset_a` and returns its unique slug `id`.
 pub fn recipe_add_part(
     recipe: &mut AssemblyRecipe,
     template: VisualPartTemplate,
     offset_a: [f64; 3],
+) -> String {
+    recipe_add_part_with_reference(recipe, template, offset_a, None)
+}
+
+/// Appends a visual CAD part with an optional reference radius (`Å`) for [`VisualPartTemplate::AutoFitCntSleeve`].
+pub fn recipe_add_part_with_reference(
+    recipe: &mut AssemblyRecipe,
+    template: VisualPartTemplate,
+    offset_a: [f64; 3],
+    around_radius_a: Option<f64>,
 ) -> String {
     let base_slug = match template {
         VisualPartTemplate::DiamondCylinder => "cylinder",
@@ -601,6 +1017,9 @@ pub fn recipe_add_part(
         VisualPartTemplate::DiamondCone => "cone",
         VisualPartTemplate::ChiralCnt => "cnt_shaft",
         VisualPartTemplate::DiamondGear => "gear",
+        VisualPartTemplate::AutoFitCntSleeve => "cnt_sleeve",
+        VisualPartTemplate::FlexureBlade => "flexure_blade",
+        VisualPartTemplate::LinearGuideRail => "guide_rail",
     };
     let id = unique_part_slug(recipe, base_slug);
     let name = format!("{} ({id})", template.display_name());
@@ -698,32 +1117,79 @@ pub fn recipe_add_part(
             },
             None,
         ),
-        VisualPartTemplate::DiamondGear => {
-            let hub = RecipeVolume::Cylinder {
-                center: lit_vec3([0.0, 0.0, 0.0]),
-                axis: lit_vec3([0.0, 0.0, 1.0]),
-                radius: ScalarExpr::Literal(10.0),
-                half_length: ScalarExpr::Literal(4.5),
+        VisualPartTemplate::DiamondGear => (
+            RecipeGeometry::Crystal {
+                motif: RecipeMotif::CubicDiamond { a: None },
+                align_miller_to_z: None,
+                rotation_deg: None,
+                translation,
+                volume: wrap_offset(build_gear_volume(10.0, 8, 2.4, 9.0)),
+                prune_stubs_min_bonds: Some(2),
+            },
+            None,
+        ),
+        VisualPartTemplate::AutoFitCntSleeve => {
+            let ref_r = around_radius_a.unwrap_or(10.2).clamp(6.0, 45.0);
+            (
+                RecipeGeometry::Cnt {
+                    n: None,
+                    m: None,
+                    around_radius: Some(ScalarExpr::Literal(ref_r)),
+                    target_clearance: Some(ScalarExpr::Literal(3.4)),
+                    bond_length: None,
+                    length: ScalarExpr::Literal(28.0),
+                    element: Some(Element::C),
+                    translation,
+                    rotation_deg: None,
+                },
+                None,
+            )
+        }
+        VisualPartTemplate::FlexureBlade => {
+            let blade = RecipeVolume::Aabb {
+                min: lit_vec3([-14.0, -5.0, -2.5]),
+                max: lit_vec3([14.0, 5.0, 2.5]),
             };
-            let mut items = vec![hub];
-            for k in 0..8 {
-                let ang = std::f64::consts::TAU * f64::from(k) / 8.0;
-                let tx = 11.2 * ang.cos();
-                let ty = 11.2 * ang.sin();
-                items.push(RecipeVolume::Cylinder {
-                    center: lit_vec3([tx, ty, 0.0]),
-                    axis: lit_vec3([0.0, 0.0, 1.0]),
-                    radius: ScalarExpr::Literal(2.4),
-                    half_length: ScalarExpr::Literal(4.2),
-                });
-            }
+            let left_boss = RecipeVolume::Aabb {
+                min: lit_vec3([-16.0, -7.0, -5.0]),
+                max: lit_vec3([-9.0, 7.0, 5.0]),
+            };
+            let right_boss = RecipeVolume::Aabb {
+                min: lit_vec3([9.0, -7.0, -5.0]),
+                max: lit_vec3([16.0, 7.0, 5.0]),
+            };
             (
                 RecipeGeometry::Crystal {
                     motif: RecipeMotif::CubicDiamond { a: None },
                     align_miller_to_z: None,
                     rotation_deg: None,
                     translation,
-                    volume: wrap_offset(RecipeVolume::Union { items }),
+                    volume: wrap_offset(RecipeVolume::Union {
+                        items: vec![blade, left_boss, right_boss],
+                    }),
+                    prune_stubs_min_bonds: Some(2),
+                },
+                None,
+            )
+        }
+        VisualPartTemplate::LinearGuideRail => {
+            let base = RecipeVolume::Aabb {
+                min: lit_vec3([-16.0, -9.0, -4.5]),
+                max: lit_vec3([16.0, 9.0, 1.5]),
+            };
+            let rib = RecipeVolume::Aabb {
+                min: lit_vec3([-16.0, -4.0, 0.5]),
+                max: lit_vec3([16.0, 4.0, 4.5]),
+            };
+            (
+                RecipeGeometry::Crystal {
+                    motif: RecipeMotif::CubicDiamond { a: None },
+                    align_miller_to_z: None,
+                    rotation_deg: None,
+                    translation,
+                    volume: wrap_offset(RecipeVolume::Union {
+                        items: vec![base, rib],
+                    }),
                     prune_stubs_min_bonds: Some(2),
                 },
                 None,
@@ -735,7 +1201,10 @@ pub fn recipe_add_part(
         id: id.clone(),
         name,
         visible: true,
-        frozen: matches!(template, VisualPartTemplate::DiamondTube),
+        frozen: matches!(
+            template,
+            VisualPartTemplate::DiamondTube | VisualPartTemplate::LinearGuideRail
+        ),
         geometry,
         passivation: Some(RecipePassivation {
             default: RecipePassivantKind::Hydrogen,
@@ -750,6 +1219,722 @@ pub fn recipe_add_part(
         repeat,
     });
     id
+}
+
+/// Duplicates `recipe.parts[part_idx]` with a unique slug and translates the clone by `offset_a` (`Å`).
+pub fn recipe_duplicate_part(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    offset_a: [f64; 3],
+) -> Result<(usize, String), String> {
+    let Some(orig) = recipe.parts.get(part_idx).cloned() else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    let new_id = unique_part_slug(recipe, &orig.id);
+    let mut cloned = orig;
+    cloned.id = new_id.clone();
+    cloned.name = format!("{} (Copy)", cloned.name);
+    let new_idx = recipe.parts.len();
+    recipe.parts.push(cloned);
+    if offset_a.iter().any(|&v| v.abs() > 1.0e-6) {
+        recipe_translate_part(recipe, new_idx, offset_a)?;
+    }
+    Ok((new_idx, format!("Duplicated part as '{new_id}'")))
+}
+
+/// Sets or clears a symmetric Z-axis polar array (`count >= 2`) on `recipe.parts[part_idx]`.
+pub fn recipe_set_part_polar_array(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    count: u32,
+    separate_parts: bool,
+) -> Result<String, String> {
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    if count <= 1 {
+        part.repeat = None;
+        Ok(format!("Cleared polar array on '{}'", part.name))
+    } else {
+        let clamped = count.clamp(2, 16);
+        part.repeat = Some(RecipeRepeat::Polar {
+            count: ScalarExpr::Literal(f64::from(clamped)),
+            center: Some(lit_vec3([0.0, 0.0, 0.0])),
+            axis: lit_vec3([0.0, 0.0, 1.0]),
+            step_deg: None,
+            separate_parts,
+        });
+        Ok(format!(
+            "Set {clamped}× polar array around +Z on '{}'",
+            part.name
+        ))
+    }
+}
+
+fn eval_scalar(expr: &ScalarExpr, env: &BTreeMap<String, f64>, fallback: f64) -> f64 {
+    match expr {
+        ScalarExpr::Literal(v) => *v,
+        ScalarExpr::Expr(s) => eval_expr_str(s, env).unwrap_or(fallback),
+    }
+}
+
+fn describe_csg_feature(vol: &RecipeVolume, env: &BTreeMap<String, f64>) -> Option<String> {
+    match vol {
+        RecipeVolume::Subtract { cut, .. } => match cut.as_ref() {
+            RecipeVolume::Cylinder { radius, .. } => {
+                let r = eval_scalar(radius, env, 4.5);
+                Some(format!("− Concentric Bore ({r:.1} Å)"))
+            }
+            RecipeVolume::Union { items } if !items.is_empty() => {
+                Some(format!("− {}× Polar Holes", items.len()))
+            }
+            _ => Some("− Boolean Cut".to_string()),
+        },
+        RecipeVolume::Intersect { items } if items.len() == 2 => match items.get(1) {
+            Some(RecipeVolume::MillerHalfSpace { miller, offset_d }) => {
+                let d = eval_scalar(offset_d, env, 0.0);
+                Some(format!(
+                    "∩ ({}{}{}) Facet Cut ({d:.1} d)",
+                    miller[0], miller[1], miller[2]
+                ))
+            }
+            _ => Some("∩ Boolean Intersect".to_string()),
+        },
+        RecipeVolume::Union { items }
+            if items.len() == 2 && matches!(items.get(1), Some(RecipeVolume::Cylinder { .. })) =>
+        {
+            if let Some(RecipeVolume::Cylinder { radius, .. }) = items.get(1) {
+                let r = eval_scalar(radius, env, 20.0);
+                Some(format!("+ Collar Flange ({r:.1} Å)"))
+            } else {
+                Some("+ Boolean Union".to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_csg_step<'a>(
+    vol: &'a RecipeVolume,
+    env: &BTreeMap<String, f64>,
+) -> Option<(&'a RecipeVolume, String)> {
+    let label = describe_csg_feature(vol, env)?;
+    let inner = match vol {
+        RecipeVolume::Subtract { base, .. } => base.as_ref(),
+        RecipeVolume::Intersect { items } | RecipeVolume::Union { items } => items.first()?,
+        _ => return None,
+    };
+    Some((inner, label))
+}
+
+fn inspect_base_crystal_volume(
+    vol: &RecipeVolume,
+    env: &BTreeMap<String, f64>,
+) -> EditablePartGeometry {
+    match vol {
+        RecipeVolume::Cylinder {
+            radius,
+            half_length,
+            ..
+        } => EditablePartGeometry::CrystalCylinder {
+            radius_a: eval_scalar(radius, env, 7.5),
+            length_a: eval_scalar(half_length, env, 9.0) * 2.0,
+        },
+        RecipeVolume::Tube {
+            inner_radius,
+            outer_radius,
+            half_length,
+            ..
+        } => EditablePartGeometry::CrystalTube {
+            inner_radius_a: eval_scalar(inner_radius, env, 10.2),
+            outer_radius_a: eval_scalar(outer_radius, env, 18.0),
+            length_a: eval_scalar(half_length, env, 12.0) * 2.0,
+        },
+        RecipeVolume::Aabb { min, max } => {
+            let mn = eval_vec3(min, env).unwrap_or(DVec3::splat(-8.0));
+            let mx = eval_vec3(max, env).unwrap_or(DVec3::splat(8.0));
+            let sz = (mx - mn).abs();
+            EditablePartGeometry::CrystalBox {
+                size_x_a: sz.x.max(2.0),
+                size_y_a: sz.y.max(2.0),
+                size_z_a: sz.z.max(2.0),
+            }
+        }
+        RecipeVolume::Cone {
+            base_radius,
+            top_radius,
+            half_length,
+            ..
+        } => EditablePartGeometry::CrystalCone {
+            base_radius_a: eval_scalar(base_radius, env, 9.0),
+            top_radius_a: eval_scalar(top_radius, env, 4.2),
+            length_a: eval_scalar(half_length, env, 8.0) * 2.0,
+        },
+        RecipeVolume::Sphere { radius, .. } => EditablePartGeometry::CrystalSphere {
+            radius_a: eval_scalar(radius, env, 8.0),
+        },
+        RecipeVolume::Union { items }
+            if items.len() >= 5
+                && items
+                    .iter()
+                    .all(|it| matches!(it, RecipeVolume::Cylinder { .. })) =>
+        {
+            if let (
+                Some(RecipeVolume::Cylinder {
+                    radius: hub_r,
+                    half_length,
+                    ..
+                }),
+                Some(RecipeVolume::Cylinder {
+                    radius: tooth_r, ..
+                }),
+            ) = (items.first(), items.get(1))
+            {
+                EditablePartGeometry::CrystalGear {
+                    hub_radius_a: eval_scalar(hub_r, env, 10.0),
+                    teeth: (items.len() - 1) as u32,
+                    tooth_radius_a: eval_scalar(tooth_r, env, 2.4),
+                    thickness_a: eval_scalar(half_length, env, 4.5) * 2.0,
+                }
+            } else {
+                EditablePartGeometry::CompoundCrystal
+            }
+        }
+        _ => EditablePartGeometry::CompoundCrystal,
+    }
+}
+
+/// Extracts all visual property inspector fields, transforms, and CSG history for `recipe.parts[part_idx]`.
+#[must_use]
+pub fn recipe_inspect_part(
+    recipe: &AssemblyRecipe,
+    part_idx: usize,
+) -> Option<PartInspectorSnapshot> {
+    let part = recipe.parts.get(part_idx)?;
+    let env = recipe.resolved_env().unwrap_or_default();
+    let polar_repeat_count = match &part.repeat {
+        Some(RecipeRepeat::Polar { count, .. }) => {
+            eval_scalar(count, &env, 1.0).round().max(1.0) as u32
+        }
+        _ => 1,
+    };
+
+    match &part.geometry {
+        RecipeGeometry::Crystal {
+            align_miller_to_z,
+            rotation_deg,
+            translation,
+            volume,
+            ..
+        } => {
+            let t_vec = translation
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let r_vec = rotation_deg
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let mut cur: &RecipeVolume = match volume.as_ref() {
+                RecipeVolume::Transform { inner, .. } => inner.as_ref(),
+                other => other,
+            };
+            let mut csg_features = Vec::new();
+            let mut depth = 0usize;
+            while let Some((next, label)) = unwrap_csg_step(cur, &env) {
+                csg_features.push(CsgFeatureItem { depth, label });
+                cur = next;
+                depth += 1;
+                if depth >= 16 {
+                    break;
+                }
+            }
+            let geometry = inspect_base_crystal_volume(cur, &env);
+            Some(PartInspectorSnapshot {
+                part_idx,
+                id: part.id.clone(),
+                name: part.name.clone(),
+                frozen: part.frozen,
+                translation_a: t_vec.to_array(),
+                rotation_deg: r_vec.to_array(),
+                align_miller_to_z: *align_miller_to_z,
+                polar_repeat_count,
+                geometry,
+                csg_features,
+            })
+        }
+        RecipeGeometry::Cnt {
+            n,
+            m,
+            around_radius,
+            target_clearance,
+            length,
+            translation,
+            rotation_deg,
+            ..
+        } => {
+            let t_vec = translation
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let r_vec = rotation_deg
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let n_val = n.as_ref().map_or(10, |e| {
+                eval_scalar(e, &env, 10.0).round().clamp(3.0, 40.0) as u32
+            });
+            let m_val = m.as_ref().map_or(n_val, |e| {
+                eval_scalar(e, &env, 10.0).round().clamp(0.0, 40.0) as u32
+            });
+            let len = eval_scalar(length, &env, 28.0);
+            let around = around_radius.as_ref().map(|e| eval_scalar(e, &env, 10.2));
+            let clr = target_clearance
+                .as_ref()
+                .map_or(3.4, |e| eval_scalar(e, &env, 3.4));
+            Some(PartInspectorSnapshot {
+                part_idx,
+                id: part.id.clone(),
+                name: part.name.clone(),
+                frozen: part.frozen,
+                translation_a: t_vec.to_array(),
+                rotation_deg: r_vec.to_array(),
+                align_miller_to_z: None,
+                polar_repeat_count,
+                geometry: EditablePartGeometry::Cnt {
+                    n: n_val,
+                    m: m_val,
+                    length_a: len,
+                    around_radius_a: around,
+                    target_clearance_a: clr,
+                },
+                csg_features: Vec::new(),
+            })
+        }
+        RecipeGeometry::Import {
+            path,
+            rotation_deg,
+            translation,
+            ..
+        } => {
+            let t_vec = translation
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let r_vec = rotation_deg
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            Some(PartInspectorSnapshot {
+                part_idx,
+                id: part.id.clone(),
+                name: part.name.clone(),
+                frozen: part.frozen,
+                translation_a: t_vec.to_array(),
+                rotation_deg: r_vec.to_array(),
+                align_miller_to_z: None,
+                polar_repeat_count,
+                geometry: EditablePartGeometry::Imported { path: path.clone() },
+                csg_features: Vec::new(),
+            })
+        }
+    }
+}
+
+fn replace_base_volume_mut(
+    vol: &mut RecipeVolume,
+    env: &BTreeMap<String, f64>,
+    replacement: RecipeVolume,
+) {
+    if describe_csg_feature(vol, env).is_some() {
+        match vol {
+            RecipeVolume::Subtract { base, .. } => {
+                replace_base_volume_mut(base.as_mut(), env, replacement);
+                return;
+            }
+            RecipeVolume::Intersect { items } | RecipeVolume::Union { items } => {
+                if let Some(first) = items.first_mut() {
+                    replace_base_volume_mut(first, env, replacement);
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+    *vol = replacement;
+}
+
+/// Updates the editable base geometry dimensions of `recipe.parts[part_idx]` while preserving
+/// its rigid placement transform and any outer CSG boolean feature layers.
+pub fn recipe_update_part_geometry(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    geom: EditablePartGeometry,
+) -> Result<String, String> {
+    let env = recipe.resolved_env().unwrap_or_default();
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    let part_name = part.name.clone();
+    match (&mut part.geometry, geom) {
+        (
+            RecipeGeometry::Crystal { volume, .. },
+            EditablePartGeometry::CrystalCylinder { radius_a, length_a },
+        ) => {
+            let r = radius_a.clamp(2.5, 80.0);
+            let hl = (length_a * 0.5).clamp(2.0, 150.0);
+            let new_base = RecipeVolume::Cylinder {
+                center: lit_vec3([0.0, 0.0, 0.0]),
+                axis: lit_vec3([0.0, 0.0, 1.0]),
+                radius: ScalarExpr::Literal(r),
+                half_length: ScalarExpr::Literal(hl),
+            };
+            let target = match volume.as_mut() {
+                RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+                other => other,
+            };
+            replace_base_volume_mut(target, &env, new_base);
+            Ok(format!(
+                "Resized '{part_name}' (r={r:.1} Å, L={:.1} Å)",
+                hl * 2.0
+            ))
+        }
+        (
+            RecipeGeometry::Crystal { volume, .. },
+            EditablePartGeometry::CrystalTube {
+                inner_radius_a,
+                outer_radius_a,
+                length_a,
+            },
+        ) => {
+            let r_in = inner_radius_a.clamp(2.5, 70.0);
+            let r_out = outer_radius_a.max(r_in + 3.0).clamp(5.5, 90.0);
+            let hl = (length_a * 0.5).clamp(2.5, 150.0);
+            let new_base = RecipeVolume::Tube {
+                center: lit_vec3([0.0, 0.0, 0.0]),
+                axis: lit_vec3([0.0, 0.0, 1.0]),
+                inner_radius: ScalarExpr::Literal(r_in),
+                outer_radius: ScalarExpr::Literal(r_out),
+                half_length: ScalarExpr::Literal(hl),
+            };
+            let target = match volume.as_mut() {
+                RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+                other => other,
+            };
+            replace_base_volume_mut(target, &env, new_base);
+            Ok(format!(
+                "Resized '{part_name}' (r_in={r_in:.1}, r_out={r_out:.1}, L={:.1} Å)",
+                hl * 2.0
+            ))
+        }
+        (
+            RecipeGeometry::Crystal { volume, .. },
+            EditablePartGeometry::CrystalBox {
+                size_x_a,
+                size_y_a,
+                size_z_a,
+            },
+        ) => {
+            let hx = (size_x_a * 0.5).clamp(2.0, 100.0);
+            let hy = (size_y_a * 0.5).clamp(2.0, 100.0);
+            let hz = (size_z_a * 0.5).clamp(2.0, 100.0);
+            let new_base = RecipeVolume::Aabb {
+                min: lit_vec3([-hx, -hy, -hz]),
+                max: lit_vec3([hx, hy, hz]),
+            };
+            let target = match volume.as_mut() {
+                RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+                other => other,
+            };
+            replace_base_volume_mut(target, &env, new_base);
+            Ok(format!(
+                "Resized '{part_name}' ({:.1} × {:.1} × {:.1} Å)",
+                hx * 2.0,
+                hy * 2.0,
+                hz * 2.0
+            ))
+        }
+        (
+            RecipeGeometry::Crystal { volume, .. },
+            EditablePartGeometry::CrystalCone {
+                base_radius_a,
+                top_radius_a,
+                length_a,
+            },
+        ) => {
+            let rb = base_radius_a.clamp(2.5, 80.0);
+            let rt = top_radius_a.clamp(1.5, 80.0);
+            let hl = (length_a * 0.5).clamp(2.5, 150.0);
+            let new_base = RecipeVolume::Cone {
+                center: lit_vec3([0.0, 0.0, 0.0]),
+                axis: lit_vec3([0.0, 0.0, 1.0]),
+                base_radius: ScalarExpr::Literal(rb),
+                top_radius: ScalarExpr::Literal(rt),
+                half_length: ScalarExpr::Literal(hl),
+            };
+            let target = match volume.as_mut() {
+                RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+                other => other,
+            };
+            replace_base_volume_mut(target, &env, new_base);
+            Ok(format!(
+                "Resized '{part_name}' (base={rb:.1}, top={rt:.1}, L={:.1} Å)",
+                hl * 2.0
+            ))
+        }
+        (
+            RecipeGeometry::Crystal { volume, .. },
+            EditablePartGeometry::CrystalSphere { radius_a },
+        ) => {
+            let r = radius_a.clamp(3.0, 60.0);
+            let new_base = RecipeVolume::Sphere {
+                center: lit_vec3([0.0, 0.0, 0.0]),
+                radius: ScalarExpr::Literal(r),
+            };
+            let target = match volume.as_mut() {
+                RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+                other => other,
+            };
+            replace_base_volume_mut(target, &env, new_base);
+            Ok(format!("Resized '{part_name}' (r={r:.1} Å)"))
+        }
+        (
+            RecipeGeometry::Crystal { volume, .. },
+            EditablePartGeometry::CrystalGear {
+                hub_radius_a,
+                teeth,
+                tooth_radius_a,
+                thickness_a,
+            },
+        ) => {
+            let n = teeth.clamp(4, 24);
+            let new_base = build_gear_volume(hub_radius_a, n, tooth_radius_a, thickness_a);
+            let target = match volume.as_mut() {
+                RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+                other => other,
+            };
+            replace_base_volume_mut(target, &env, new_base);
+            Ok(format!(
+                "Updated gear '{part_name}' (Z={n}, hub={hub_radius_a:.1} Å, t={thickness_a:.1} Å)"
+            ))
+        }
+        (
+            RecipeGeometry::Cnt {
+                n: slot_n,
+                m: slot_m,
+                around_radius,
+                target_clearance,
+                length,
+                ..
+            },
+            EditablePartGeometry::Cnt {
+                n,
+                m,
+                length_a,
+                around_radius_a,
+                target_clearance_a,
+            },
+        ) => {
+            let len = length_a.clamp(6.0, 200.0);
+            *length = ScalarExpr::Literal(len);
+            if let Some(ar) = around_radius_a {
+                *slot_n = None;
+                *slot_m = None;
+                *around_radius = Some(ScalarExpr::Literal(ar.clamp(6.0, 80.0)));
+                *target_clearance = Some(ScalarExpr::Literal(target_clearance_a.clamp(2.4, 8.0)));
+                Ok(format!(
+                    "Updated auto-fit CNT '{part_name}' (around={ar:.1} Å, gap={target_clearance_a:.2} Å, L={len:.1} Å)"
+                ))
+            } else {
+                let cn = n.clamp(3, 40);
+                let cm = m.clamp(0, cn);
+                *slot_n = Some(ScalarExpr::Literal(f64::from(cn)));
+                *slot_m = Some(ScalarExpr::Literal(f64::from(cm)));
+                *around_radius = None;
+                *target_clearance = None;
+                Ok(format!(
+                    "Updated CNT '{part_name}' to ({cn},{cm}), L={len:.1} Å"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "Geometry edit is not compatible with part '{part_name}'."
+        )),
+    }
+}
+
+/// Removes CSG feature layer `depth` (`0` = outermost boolean wrapper) from crystal part `part_idx`.
+pub fn recipe_remove_csg_feature(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    depth: usize,
+) -> Result<String, String> {
+    let env = recipe.resolved_env().unwrap_or_default();
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    let RecipeGeometry::Crystal { ref mut volume, .. } = part.geometry else {
+        return Err("Selected part does not have a crystal CSG volume.".to_string());
+    };
+    let mut cursor: &mut RecipeVolume = match volume.as_mut() {
+        RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+        other => other,
+    };
+    for _ in 0..depth {
+        cursor = match cursor {
+            RecipeVolume::Subtract { base, .. } => base.as_mut(),
+            RecipeVolume::Intersect { items } | RecipeVolume::Union { items } => items
+                .first_mut()
+                .ok_or_else(|| "CSG feature index out of range.".to_string())?,
+            _ => return Err("CSG feature index out of range.".to_string()),
+        };
+    }
+    let Some(label) = describe_csg_feature(cursor, &env) else {
+        return Err("Selected CSG entry is the base volume and cannot be unwrapped.".to_string());
+    };
+    let inner = match cursor {
+        RecipeVolume::Subtract { base, .. } => (**base).clone(),
+        RecipeVolume::Intersect { items } | RecipeVolume::Union { items } => items
+            .first()
+            .cloned()
+            .ok_or_else(|| "CSG feature has no inner base volume.".to_string())?,
+        _ => return Err("CSG feature cannot be unwrapped.".to_string()),
+    };
+    *cursor = inner;
+    Ok(format!(
+        "Removed CSG feature '{label}' from '{}'",
+        part.name
+    ))
+}
+
+/// Sets the crystallographic Miller plane aligned to `+Z` on crystal part `part_idx`.
+pub fn recipe_set_part_miller_align(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    miller: Option<[i32; 3]>,
+) -> Result<String, String> {
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    let RecipeGeometry::Crystal {
+        ref mut align_miller_to_z,
+        ..
+    } = part.geometry
+    else {
+        return Err("Crystal orientation only applies to crystal parts.".to_string());
+    };
+    *align_miller_to_z = miller;
+    let lbl = match miller {
+        Some([h, k, l]) => format!("[{h}{k}{l}]"),
+        None => "[001] (default)".to_string(),
+    };
+    Ok(format!("Aligned '{}' lattice Z-axis to {lbl}", part.name))
+}
+
+/// Sets exact absolute world translation `[x, y, z]` (`Å`) and XYZ Euler rotation `[rx, ry, rz]` (`°`)
+/// on `recipe.parts[part_idx]`.
+pub fn recipe_set_part_transform(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    translation_a: [f64; 3],
+    rotation_deg: [f64; 3],
+) -> Result<String, String> {
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    let has_t = translation_a.iter().any(|&v| v.abs() > 1.0e-6);
+    let has_r = rotation_deg.iter().any(|&v| v.abs() > 1.0e-6);
+    let t_opt = has_t.then(|| lit_vec3(translation_a));
+    let r_opt = has_r.then(|| lit_vec3(rotation_deg));
+
+    match part.geometry {
+        RecipeGeometry::Crystal {
+            ref mut translation,
+            ref mut rotation_deg,
+            ref mut volume,
+            ..
+        } => {
+            *translation = t_opt.clone();
+            *rotation_deg = r_opt.clone();
+            match volume.as_mut() {
+                RecipeVolume::Transform {
+                    translation: vt,
+                    rotation_deg: vr,
+                    inner,
+                } => {
+                    if !has_t && !has_r {
+                        let unwrapped = (**inner).clone();
+                        **volume = unwrapped;
+                    } else {
+                        *vt = t_opt;
+                        *vr = r_opt;
+                    }
+                }
+                _ if has_t || has_r => {
+                    let inner = volume.clone();
+                    **volume = RecipeVolume::Transform {
+                        inner,
+                        translation: t_opt,
+                        rotation_deg: r_opt,
+                    };
+                }
+                _ => {}
+            }
+        }
+        RecipeGeometry::Cnt {
+            ref mut translation,
+            ref mut rotation_deg,
+            ..
+        }
+        | RecipeGeometry::Import {
+            ref mut translation,
+            ref mut rotation_deg,
+            ..
+        } => {
+            *translation = t_opt;
+            *rotation_deg = r_opt;
+        }
+    }
+    Ok(format!(
+        "Set '{}' transform to ({:.1}, {:.1}, {:.1}) Å / ({:.1}°, {:.1}°, {:.1}°)",
+        part.name,
+        translation_a[0],
+        translation_a[1],
+        translation_a[2],
+        rotation_deg[0],
+        rotation_deg[1],
+        rotation_deg[2]
+    ))
+}
+
+/// Removes kinematic mate `mate_idx` from `recipe.mates` (and clears any stale `coupled_to` links).
+pub fn recipe_remove_mate(recipe: &mut AssemblyRecipe, mate_idx: usize) -> Result<String, String> {
+    if mate_idx >= recipe.mates.len() {
+        return Err("Mate index is out of range.".to_string());
+    }
+    let removed = recipe.mates.remove(mate_idx);
+    let removed_id = removed.id_opt().map(ToString::to_string);
+    if let Some(ref rid) = removed_id {
+        for m in &mut recipe.mates {
+            match m {
+                RecipeMate::Revolute { coupled_to, .. }
+                | RecipeMate::Prismatic { coupled_to, .. }
+                | RecipeMate::Helical { coupled_to, .. } => {
+                    if coupled_to.as_deref() == Some(rid.as_str()) {
+                        *coupled_to = None;
+                    }
+                }
+                RecipeMate::Fixed { .. } => {}
+            }
+        }
+    }
+    let name = match removed {
+        RecipeMate::Fixed { name, .. }
+        | RecipeMate::Revolute { name, .. }
+        | RecipeMate::Prismatic { name, .. }
+        | RecipeMate::Helical { name, .. } => name,
+    };
+    Ok(format!("Removed mate '{name}'"))
 }
 
 /// Appends an imported external structure file as a declarative `kind = "import"` part.
@@ -1134,6 +2319,34 @@ pub fn compute_coaxial_auto_align(
     ref_part_id: Option<u16>,
     mate_kind: VisualMateKind,
 ) -> CoaxialAlignResult {
+    compute_coaxial_auto_align_with_options(
+        assembly,
+        moving_part_id,
+        ref_part_id,
+        mate_kind,
+        VisualMateOptions::default(),
+    )
+}
+
+/// Computes rigid alignment for any axis (`X`, `Y`, `Z`, or arbitrary unit vector) and custom
+/// target van der Waals clearance (`options.clearance_a`).
+#[must_use]
+pub fn compute_coaxial_auto_align_with_options(
+    assembly: &Assembly,
+    moving_part_id: u16,
+    ref_part_id: Option<u16>,
+    mate_kind: VisualMateKind,
+    options: VisualMateOptions,
+) -> CoaxialAlignResult {
+    let axis = DVec3::from_array(options.axis_dir).normalize_or(DVec3::Z);
+    let clearance = options.clearance_a.clamp(2.0, 12.0);
+    let sep_dir = if axis.x.abs() < 0.9 {
+        DVec3::X
+    } else {
+        DVec3::Y
+    };
+    let sep_dir = (sep_dir - axis * sep_dir.dot(axis)).normalize_or(DVec3::X);
+
     let posed = assembly.posed_positions();
     let part_stats = |pid: u16| -> Option<(DVec3, f64, f64)> {
         let mut min_p = DVec3::splat(f64::INFINITY);
@@ -1154,9 +2367,10 @@ pub fn compute_coaxial_auto_align(
         let mut max_r = 0.0_f64;
         for (a, &p) in assembly.atoms.iter().zip(posed.iter()) {
             if a.part_id == pid {
-                let r = (p.x - center.x).hypot(p.y - center.y);
-                min_r = min_r.min(r);
-                max_r = max_r.max(r);
+                let rel = p - center;
+                let radial = (rel - axis * rel.dot(axis)).length();
+                min_r = min_r.min(radial);
+                max_r = max_r.max(radial);
             }
         }
         Some((center, min_r, max_r))
@@ -1166,18 +2380,19 @@ pub fn compute_coaxial_auto_align(
         return CoaxialAlignResult {
             delta_translation_a: DVec3::ZERO,
             axis_origin_a: DVec3::ZERO,
-            axis_dir: DVec3::Z,
+            axis_dir: axis,
             estimated_clearance_a: None,
         };
     };
 
     let Some(ref_id) = ref_part_id else {
-        // Align coaxially to world origin (Ground).
-        let delta = DVec3::new(-mov_c.x, -mov_c.y, 0.0);
+        // Align coaxially onto the world axis line passing through the origin.
+        let along = axis * mov_c.dot(axis);
+        let delta = along - mov_c;
         return CoaxialAlignResult {
             delta_translation_a: delta,
-            axis_origin_a: DVec3::new(0.0, 0.0, mov_c.z),
-            axis_dir: DVec3::Z,
+            axis_origin_a: along,
+            axis_dir: axis,
             estimated_clearance_a: None,
         };
     };
@@ -1186,40 +2401,36 @@ pub fn compute_coaxial_auto_align(
         return CoaxialAlignResult {
             delta_translation_a: DVec3::ZERO,
             axis_origin_a: mov_c,
-            axis_dir: DVec3::Z,
+            axis_dir: axis,
             estimated_clearance_a: None,
         };
     };
 
     match mate_kind {
         VisualMateKind::GearMesh => {
-            // Place gear centers side-by-side along +X at exact 0.34 nm (3.4 Å) vdW clearance.
-            let target_sep = ref_r_out + mov_r_out + 3.4;
-            let target_center = DVec3::new(ref_c.x + target_sep, ref_c.y, ref_c.z);
+            let target_sep = ref_r_out + mov_r_out + clearance;
+            let target_center = ref_c + sep_dir * target_sep;
             let delta = target_center - mov_c;
             CoaxialAlignResult {
                 delta_translation_a: delta,
                 axis_origin_a: target_center,
-                axis_dir: DVec3::Z,
-                estimated_clearance_a: Some(3.4),
+                axis_dir: axis,
+                estimated_clearance_a: Some(clearance),
             }
         }
         VisualMateKind::RevoluteBearing
         | VisualMateKind::PrismaticSlide
         | VisualMateKind::HelicalScrew => {
-            // Coaxial alignment: align moving part's Z axis onto reference part's Z axis.
             let delta = ref_c - mov_c;
             let est_gap = if ref_r_in > mov_r_out {
                 Some(ref_r_in - mov_r_out)
-            } else if ref_r_out < mov_r_out {
-                Some((mov_r_out - ref_r_out).abs())
             } else {
                 Some((ref_r_out - mov_r_out).abs())
             };
             CoaxialAlignResult {
                 delta_translation_a: delta,
                 axis_origin_a: ref_c,
-                axis_dir: DVec3::Z,
+                axis_dir: axis,
                 estimated_clearance_a: est_gap,
             }
         }
@@ -1236,12 +2447,41 @@ pub fn recipe_add_mate(
     axis_origin_a: DVec3,
     axis_dir: DVec3,
 ) -> Result<String, String> {
+    recipe_add_mate_with_options(
+        recipe,
+        moving_part_idx,
+        ref_part_idx,
+        mate_kind,
+        axis_origin_a,
+        VisualMateOptions {
+            axis_dir: axis_dir.to_array(),
+            ..VisualMateOptions::default()
+        },
+    )
+}
+
+/// Appends a declarative kinematic mate using custom [`VisualMateOptions`] (axis, ratio, pitch, stroke).
+pub fn recipe_add_mate_with_options(
+    recipe: &mut AssemblyRecipe,
+    moving_part_idx: usize,
+    ref_part_idx: Option<usize>,
+    mate_kind: VisualMateKind,
+    axis_origin_a: DVec3,
+    options: VisualMateOptions,
+) -> Result<String, String> {
     let Some(moving_part) = recipe.parts.get(moving_part_idx) else {
         return Err("Moving part index is out of range.".to_string());
     };
     let moving_slug = moving_part.id.clone();
     let moving_name = moving_part.name.clone();
-    let dir = axis_dir.normalize_or(DVec3::Z);
+    let dir = DVec3::from_array(options.axis_dir).normalize_or(DVec3::Z);
+    let stroke = options.stroke_limit_a.clamp(1.0, 60.0);
+    let pitch = options.screw_pitch_a.clamp(1.0, 24.0);
+    let ratio = if options.gear_ratio.abs() < 0.05 {
+        -1.0
+    } else {
+        options.gear_ratio.clamp(-12.0, 12.0)
+    };
 
     let mate_id = unique_mate_slug(recipe, &format!("{moving_slug}_mate"));
     let (mate, summary) = match mate_kind {
@@ -1267,12 +2507,12 @@ pub fn recipe_add_mate(
                 part: moving_slug,
                 axis_dir: lit_vec3(dir.to_array()),
                 offset_angstrom: Some(ScalarExpr::Literal(0.0)),
-                min_angstrom: ScalarExpr::Literal(-8.0),
-                max_angstrom: ScalarExpr::Literal(8.0),
+                min_angstrom: ScalarExpr::Literal(-stroke),
+                max_angstrom: ScalarExpr::Literal(stroke),
                 coupled_to: None,
                 ratio: None,
             },
-            format!("Added Prismatic Slide mate on '{moving_name}'"),
+            format!("Added Prismatic Slide (±{stroke:.1} Å) on '{moving_name}'"),
         ),
         VisualMateKind::HelicalScrew => (
             RecipeMate::Helical {
@@ -1281,17 +2521,16 @@ pub fn recipe_add_mate(
                 part: moving_slug,
                 axis_origin: lit_vec3(axis_origin_a.to_array()),
                 axis_dir: lit_vec3(dir.to_array()),
-                pitch_angstrom: ScalarExpr::Literal(4.0),
+                pitch_angstrom: ScalarExpr::Literal(pitch),
                 turns: Some(ScalarExpr::Literal(0.0)),
                 min_turns: ScalarExpr::Literal(-2.0),
                 max_turns: ScalarExpr::Literal(2.0),
                 coupled_to: None,
                 ratio: None,
             },
-            format!("Added Helical Screw mate on '{moving_name}'"),
+            format!("Added Helical Screw ({pitch:.1} Å/rev) on '{moving_name}'"),
         ),
         VisualMateKind::GearMesh => {
-            // Find an existing revolute mate on `ref_part_idx` to couple against (or create one).
             let driver_mate_id = if let Some(ref_idx) = ref_part_idx
                 && let Some(ref_part) = recipe.parts.get(ref_idx)
             {
@@ -1334,22 +2573,14 @@ pub fn recipe_add_mate(
                     min_deg: ScalarExpr::Literal(-180.0),
                     max_deg: ScalarExpr::Literal(180.0),
                     coupled_to: driver_mate_id,
-                    ratio: Some(ScalarExpr::Literal(-1.0)),
+                    ratio: Some(ScalarExpr::Literal(ratio)),
                 },
-                format!("Added coupled -1:1 Gear Mesh mate on '{moving_name}'"),
+                format!("Added coupled {ratio:.2}:1 Gear Mesh mate on '{moving_name}'"),
             )
         }
     };
 
     recipe.mates.push(mate);
-    // Keep any repeat pattern untouched; clear stale `[machine]` only if out of sync? Keep `[machine]`
-    // intact so user's custom Simulate settings survive; `MachineSpec::from_assembly_mates` picks up
-    // newly added mates automatically when `[machine]` is `None`.
-    let _ = RecipeRepeat::Linear {
-        count: ScalarExpr::Literal(1.0),
-        step: lit_vec3([0.0, 0.0, 0.0]),
-        separate_parts: false,
-    };
     Ok(summary)
 }
 
@@ -1441,15 +2672,95 @@ mod tests {
             base_dir: None,
         };
         for (i, tmpl) in VisualPartTemplate::ALL.iter().enumerate() {
-            recipe_add_part(&mut rec, *tmpl, [(i as f64) * 45.0, 0.0, 0.0]);
+            recipe_add_part(&mut rec, *tmpl, [(i as f64) * 50.0, 0.0, 0.0]);
         }
-        let out = build_recipe(&rec, &BuildBudget::default()).expect("build all 6 templates");
-        assert_eq!(out.assembly.parts.len(), 6);
+        let out = build_recipe(&rec, &BuildBudget::default()).expect("build all 9 templates");
+        assert_eq!(out.assembly.parts.len(), VisualPartTemplate::ALL.len());
         assert_eq!(
             out.drc.error_count,
             0,
-            "all 6 visual templates must build with 0 DRC errors: {:?}",
+            "all 9 visual templates must build with 0 DRC errors: {:?}",
             out.drc.findings.iter().take(5).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn all_new_machine_templates_build_cleanly_with_zero_drc_errors() {
+        for tmpl in NewMachineTemplate::ALL {
+            let rec = build_new_machine_recipe(tmpl, None);
+            let out = build_recipe(&rec, &BuildBudget::default()).expect("build starter machine");
+            assert!(
+                !out.assembly.atoms.is_empty(),
+                "{:?} must contain atoms",
+                tmpl
+            );
+            assert_eq!(
+                out.drc.error_count,
+                0,
+                "starter {:?} must be DRC-clean: {:?}",
+                tmpl,
+                out.drc.findings.iter().take(5).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn selected_part_inspect_resize_transform_feature_stack_and_mate_removal_roundtrip() {
+        let mut rec =
+            build_new_machine_recipe(NewMachineTemplate::SpurGearTrain, Some("Test Gear"));
+        // Inspect gear 0, resize to 10 teeth, cut a bore, verify feature stack, then remove bore.
+        let snap0 = recipe_inspect_part(&rec, 0).expect("inspect gear 0");
+        assert!(matches!(
+            snap0.geometry,
+            EditablePartGeometry::CrystalGear { teeth: 8, .. }
+        ));
+        recipe_update_part_geometry(
+            &mut rec,
+            0,
+            EditablePartGeometry::CrystalGear {
+                hub_radius_a: 11.0,
+                teeth: 10,
+                tooth_radius_a: 2.3,
+                thickness_a: 10.0,
+            },
+        )
+        .expect("resize gear");
+        recipe_apply_boolean(
+            &mut rec,
+            0,
+            VisualBooleanOp::ConcentricBore { radius_a: 4.5 },
+        )
+        .expect("add bore");
+        recipe_set_part_miller_align(&mut rec, 0, Some([1, 1, 1])).expect("align 111");
+        let snap1 = recipe_inspect_part(&rec, 0).expect("inspect after bore");
+        assert_eq!(snap1.csg_features.len(), 1);
+        assert_eq!(snap1.align_miller_to_z, Some([1, 1, 1]));
+        assert!(matches!(
+            snap1.geometry,
+            EditablePartGeometry::CrystalGear { teeth: 10, .. }
+        ));
+
+        recipe_remove_csg_feature(&mut rec, 0, 0).expect("remove bore");
+        let snap2 = recipe_inspect_part(&rec, 0).expect("inspect after unwrap");
+        assert!(snap2.csg_features.is_empty());
+
+        // Absolute transform + duplicate + polar array + mate removal.
+        recipe_set_part_transform(&mut rec, 1, [38.0, 0.0, 0.0], [0.0, 0.0, 18.0])
+            .expect("set transform");
+        let (dup_idx, _) = recipe_duplicate_part(&mut rec, 0, [0.0, 42.0, 0.0]).expect("duplicate");
+        assert_eq!(dup_idx, 2);
+        recipe_set_part_polar_array(&mut rec, 2, 2, false).expect("polar array");
+        recipe_set_part_polar_array(&mut rec, 2, 1, false).expect("clear polar array");
+
+        let mate_count_before = rec.mates.len();
+        recipe_remove_mate(&mut rec, 1).expect("remove mate");
+        assert_eq!(rec.mates.len(), mate_count_before - 1);
+
+        let out = build_recipe(&rec, &BuildBudget::default()).expect("build edited machine");
+        assert_eq!(out.assembly.parts.len(), 3);
+        assert_eq!(
+            out.drc.error_count, 0,
+            "edited gear train must be DRC-clean"
         );
     }
 }
