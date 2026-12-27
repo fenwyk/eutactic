@@ -42,6 +42,8 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
     let sc_import =
         Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::I).display();
     let sc_traj = Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::T).display();
+    let sc_compare_rel =
+        Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::L).display();
     let sc_review_pkg =
         Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::P).display();
     let sc_export = Shortcut::new(Modifier::Primary, Key::E).display();
@@ -80,6 +82,7 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
                 ("Build & load recipe (in editor)", &sc_recipe_build),
                 ("Import atomic structure", &sc_import),
                 ("Load trajectory", &sc_traj),
+                ("Compare relaxed LAMMPS/SAMSON file", &sc_compare_rel),
                 ("Export engineering review package", &sc_review_pkg),
                 ("Export deck or topology", &sc_export),
                 ("Open preferences", &sc_prefs),

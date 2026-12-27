@@ -21,6 +21,7 @@ pub mod reactive_panel;
 pub mod recipe_editor;
 pub mod recipe_inspector;
 pub mod renderer;
+pub mod roundtrip_dialog;
 pub mod shortcuts_dialog;
 pub mod state;
 pub mod theme;
@@ -207,6 +208,38 @@ pub fn run() {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(rel_path) = parse_startup_compare_relaxed_arg() {
+        match std::fs::read_to_string(&rel_path) {
+            Ok(text) => {
+                let fname = rel_path.file_name().map_or_else(
+                    || rel_path.display().to_string(),
+                    |s| s.to_string_lossy().to_string(),
+                );
+                let cmp = state
+                    .borrow_mut()
+                    .compare_relaxed_structure_text(&text, &fname);
+                match cmp {
+                    Ok(_) => {
+                        ui.roundtrip_open.set(true);
+                    }
+                    Err(err) => {
+                        state.borrow_mut().pending_toast = Some((true, err));
+                    }
+                }
+            }
+            Err(err) => {
+                state.borrow_mut().pending_toast = Some((
+                    true,
+                    format!(
+                        "Failed to read --compare-relaxed '{}': {err}",
+                        rel_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
     #[cfg(target_arch = "wasm32")]
     {
         let initial_stop = read_web_url_tour().unwrap_or(WebTourStop::Bearing);
@@ -323,6 +356,10 @@ pub fn run() {
             Shortcut::key_only(Key::Escape),
             "Dismiss Modal / Clear Selection",
             clone!([state, ui], move || {
+                if ui.roundtrip_open.get_untracked() {
+                    ui.roundtrip_open.set(false);
+                    return;
+                }
                 if ui.new_machine_open.get_untracked() {
                     ui.new_machine_open.set(false);
                     return;
@@ -488,7 +525,12 @@ fn parse_startup_project_arg() -> Option<std::path::PathBuf> {
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if a == "--delta-potential" || a == "--recipe" || a == "--input" || a == "--project" {
+        if a == "--delta-potential"
+            || a == "--recipe"
+            || a == "--input"
+            || a == "--project"
+            || a == "--compare-relaxed"
+        {
             i += 2;
             continue;
         }
@@ -499,6 +541,15 @@ fn parse_startup_project_arg() -> Option<std::path::PathBuf> {
         i += 1;
     }
     None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_startup_compare_relaxed_arg() -> Option<std::path::PathBuf> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--compare-relaxed"))
+        .and_then(|w| w.get(1))
+        .map(std::path::PathBuf::from)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

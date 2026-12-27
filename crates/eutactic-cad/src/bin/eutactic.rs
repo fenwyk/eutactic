@@ -22,15 +22,15 @@ use eutactic_phys::{
     BoundarySpringCalibration, FactoryExecutionConfig, FireConfig, ForceFieldTopology,
     LammpsExportOptions, LammpsPotential, LangevinConfig, MachineSpec, MechanosynthConfig,
     MlipClientConfig, MlipHttpClient, MotifCache, MultibodySimulation, ReactiveBackendKind,
-    ReactiveDriveProtocol, StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential,
-    calibrate_steric_cell, calibrate_steric_cell_with_delta, compute_mate_pmf,
-    compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
-    execute_cam_plan_with_cache, execute_mechanosynthetic_stroke, export_extxyz,
-    export_reactive_subbox_lammps_deck, parse_trajectory_bytes_auto, relax_fire_cpu,
-    relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
-    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
-    write_lammps_deck_streaming, write_mmp_file, write_pdb_file, write_psf_pdb_streaming,
-    write_reactive_lammps_deck,
+    ReactiveDriveProtocol, RoundTripVerdict, StericCalibrationConfig, StiffnessProbeConfig,
+    TwoScaleDeltaPotential, calibrate_steric_cell, calibrate_steric_cell_with_delta,
+    compare_relaxed_structure, compute_mate_pmf, compute_mate_pmf_with_delta,
+    compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta, execute_cam_plan_with_cache,
+    execute_mechanosynthetic_stroke, export_extxyz, export_reactive_subbox_lammps_deck,
+    parse_trajectory_bytes_auto, relax_fire_cpu, relax_fire_cpu_with_delta,
+    run_lammps_reactive_subbox, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
+    run_mlip_reactive_subbox, write_gromacs_streaming, write_lammps_deck_streaming, write_mmp_file,
+    write_pdb_file, write_psf_pdb_streaming, write_reactive_lammps_deck, write_samson_bundle,
 };
 
 fn main() -> ExitCode {
@@ -68,6 +68,8 @@ fn main() -> ExitCode {
         "audit-presets" => run_audit_presets_cli(&args[1..]),
         "project" => run_project_cli(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
+        "export-samson" => run_export_samson(&args[1..]),
+        "compare-relaxed" => run_compare_relaxed(&args[1..]),
         "export-gromacs" => run_export_gromacs(&args[1..]),
         "export-psf" => run_export_psf(&args[1..]),
         "export-xyz" => run_export_xyz(&args[1..]),
@@ -141,7 +143,13 @@ fn print_usage() {
     println!("  audit-presets      [--include-million] [--json]");
     println!("  project            (info | pack | unpack) --in <path> [--out <path>] [--json]");
     println!(
-        "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
+        "  export-lammps      (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded|reaxff|mace] [--potential-dir <dir>] [--steps <n>] [--actuation-steps <n>] [--no-part-groups] [--skip-drc] [--max-atoms <n>] [--json]"
+    );
+    println!(
+        "  export-samson      (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] --out <dir> [--slug <name>] [--json]"
+    );
+    println!(
+        "  compare-relaxed    (--preset <slug> | --recipe <file> | --project <path> | --input <file>) --relaxed <file> [--set key=val ...] [--json]"
     );
     println!(
         "  export-gromacs     (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--skip-drc] [--max-atoms <n>] [--json]"
@@ -544,11 +552,17 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
         "airebo-m" => LammpsPotential::AireboMorse,
         "tersoff" => LammpsPotential::Tersoff,
         "bonded" | "molecular" => LammpsPotential::BondedMolecular,
+        "reaxff" | "reax" => LammpsPotential::Reaxff,
+        "mace" | "mlip" => LammpsPotential::MlipMace,
         _ => LammpsPotential::Airebo,
     };
     let steps = flag_value(args, "--steps")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(2_000);
+    let actuation_steps = flag_value(args, "--actuation-steps")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let include_part_groups = !has_flag(args, "--no-part-groups");
 
     let out = match build_from_cli_source(args) {
         Ok(o) => o,
@@ -563,6 +577,8 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
         nvt_steps: steps,
         nve_steps: steps,
         potential_dir: flag_value(args, "--potential-dir").map(str::to_string),
+        include_part_groups,
+        actuation_steps,
         ..LammpsExportOptions::default()
     };
 
@@ -740,6 +756,128 @@ fn run_export_pdb(args: &[String]) -> ExitCode {
                 out_path.display()
             );
             ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_export_samson(args: &[String]) -> ExitCode {
+    let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("./samson_bundle"));
+    let out = match build_from_cli_source(args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let slug = flag_value(args, "--slug")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let s: String = out
+                .assembly
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            s.trim_matches('_').to_string()
+        });
+    match write_samson_bundle(&out.assembly, &slug, &out_dir) {
+        Ok(rep) => {
+            if has_flag(args, "--json") {
+                if let Ok(text) = serde_json::to_string_pretty(&rep) {
+                    println!("{text}");
+                }
+            } else {
+                println!(
+                    "Exported SAMSON bundle ({} atoms · {} bonds · {} parts · {} frozen anchors · {:.2} KiB .mol2) to {}",
+                    rep.atoms,
+                    rep.bonds,
+                    rep.parts,
+                    rep.frozen_atoms,
+                    rep.mol2_bytes as f64 / 1024.0,
+                    out_dir.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_compare_relaxed(args: &[String]) -> ExitCode {
+    let Some(rel_path_str) = flag_value(args, "--relaxed") else {
+        eprintln!("Missing required flag: --relaxed <file>");
+        return ExitCode::from(2);
+    };
+    let rel_path = PathBuf::from(rel_path_str);
+    let rel_text = match std::fs::read_to_string(&rel_path) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!(
+                "Failed to read relaxed file '{}': {err}",
+                rel_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let filename = rel_path.file_name().map_or_else(
+        || rel_path_str.to_string(),
+        |s| s.to_string_lossy().to_string(),
+    );
+    let out = match build_from_cli_source(args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    match compare_relaxed_structure(&out.assembly, &rel_text, &filename) {
+        Ok(rep) => {
+            if has_flag(args, "--json") {
+                if let Ok(text) = serde_json::to_string_pretty(&rep) {
+                    println!("{text}");
+                }
+            } else {
+                println!(
+                    "Relaxed Round-Trip Verification: {} ({})",
+                    rep.verdict.display_name(),
+                    rep.source_filename
+                );
+                println!(
+                    "  RMSD: {:.4} Å | p95: {:.4} Å | Max: {:.4} Å (atom #{})",
+                    rep.overall_rmsd_a,
+                    rep.p95_disp_a,
+                    rep.max_disp_a,
+                    rep.max_disp_atom_idx + 1
+                );
+                println!(
+                    "  Bond Diff: +{} formed / -{} broken | DRC Errors: {} -> {}",
+                    rep.bonds_formed, rep.bonds_broken, rep.cad_drc_errors, rep.relaxed_drc_errors
+                );
+                for p in &rep.parts {
+                    println!(
+                        "  Part {}: {} ({} atoms) — RMSD {:.4} Å, Max {:.4} Å, COM shift {:.4} Å",
+                        p.part_id, p.name, p.atom_count, p.rmsd_a, p.max_disp_a, p.com_shift_a
+                    );
+                }
+            }
+            if rep.verdict == RoundTripVerdict::StructuralFailure {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(err) => {
             eprintln!("{err}");

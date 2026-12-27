@@ -141,6 +141,15 @@ pub fn build_app_menu_bar(
                     ui.load_trajectory_via_dialog(&state);
                 }))
                 .into(),
+            menu_item("Compare Relaxed Structure…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::L,
+                ))
+                .action(clone!([state, ui], move || {
+                    ui.compare_relaxed_structure_via_dialog(&state);
+                }))
+                .into(),
             menu_separator(),
             menu_item("Export Engineering Package…")
                 .shortcut(Shortcut::with_modifiers(

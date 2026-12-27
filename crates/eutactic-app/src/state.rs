@@ -37,8 +37,9 @@ use eutactic_phys::{
     BoundarySpringCalibration, EnergyBreakdown, FactoryExecutionReport, FireConfig,
     ForceFieldTopology, GpuFireSolver, LammpsExportOptions, LammpsPotential, LangevinConfig,
     MechanosynthConfig, MechanosynthStrokeReport, MotifCache, PartStiffnessReport, PmfCurve,
-    ReactiveBackendKind, ReactiveRunReport, StewartPose, StiffnessProbeConfig, Trajectory,
-    TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
+    ReactiveBackendKind, ReactiveRunReport, RelaxedComparisonReport, StewartPose,
+    StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential, apply_relaxed_positions,
+    compare_relaxed_structure, evaluate_forces, evaluate_forces_with_two_scale_delta,
     solve_stewart_mechanics,
 };
 use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
@@ -227,12 +228,16 @@ impl ForceModelKind {
 /// Snapshot stored on Export dialog open so Cancel / Escape cleanly reverts previewed edits.
 #[derive(Debug, Clone, Copy)]
 pub struct ExportDraft {
-    /// Selected potential index (`0` = AIREBO, `1` = AIREBO-M, `2` = Tersoff, `3` = Bonded Molecular).
+    /// Selected potential index (`0` = AIREBO, `1` = AIREBO-M, `2` = Tersoff, `3` = Bonded Molecular, `4` = ReaxFF, `5` = MLIP / MACE-MP).
     pub potential_idx: usize,
     /// Equilibration temperature in Kelvin.
     pub temperature_k: f32,
     /// NVT/NVE step count.
     pub steps: f32,
+    /// Emit per-part named LAMMPS groups, COM/force computes & mate drive blocks.
+    pub include_part_groups: bool,
+    /// Driven mate actuation steps (`0` = commented ready-to-enable drive block).
+    pub actuation_steps: f32,
 }
 
 impl Default for ExportDraft {
@@ -241,6 +246,8 @@ impl Default for ExportDraft {
             potential_idx: 3,
             temperature_k: 300.0,
             steps: 2_000.0,
+            include_part_groups: true,
+            actuation_steps: 0.0,
         }
     }
 }
@@ -253,14 +260,19 @@ impl ExportDraft {
             1 => LammpsPotential::AireboMorse,
             2 => LammpsPotential::Tersoff,
             3 => LammpsPotential::BondedMolecular,
+            4 => LammpsPotential::Reaxff,
+            5 => LammpsPotential::MlipMace,
             _ => LammpsPotential::Airebo,
         };
         let steps = (self.steps.max(0.0).round()) as usize;
+        let actuation_steps = (self.actuation_steps.max(0.0).round()) as usize;
         LammpsExportOptions {
             potential,
             temperature_k: f64::from(self.temperature_k.clamp(1.0, 5_000.0)),
             nvt_steps: steps,
             nve_steps: steps,
+            include_part_groups: self.include_part_groups,
+            actuation_steps,
             ..LammpsExportOptions::default()
         }
     }
@@ -270,6 +282,8 @@ impl ExportDraft {
 pub struct WorkbenchState {
     /// Active parametric preset configuration.
     pub params: PresetParams,
+    /// Latest relaxed-structure round-trip verification report (LAMMPS / SAMSON -> eutactic).
+    pub roundtrip_report: Option<RelaxedComparisonReport>,
     /// Active declarative `.eutactic.toml` / `.eutactic.json` recipe (overrides built-in preset when `Some`).
     pub active_recipe: Option<AssemblyRecipe>,
     /// Monotonic revision bumped on every recipe mutation/rebuild so inspector inputs stay synced.
@@ -587,6 +601,7 @@ impl WorkbenchState {
 
         let mut st = Self {
             params,
+            roundtrip_report: None,
             active_recipe: None,
             recipe_rev: 0,
             active_recipe_path: None,
@@ -1624,6 +1639,48 @@ impl WorkbenchState {
         self.active_recipe
             .as_mut()
             .unwrap_or_else(|| unreachable!())
+    }
+
+    /// Focuses the 3D camera smoothly onto atom `atom_idx` in posed world coordinates.
+    pub fn focus_atom(&mut self, atom_idx: usize) {
+        let posed = self.assembly.posed_positions();
+        if let Some(&p) = posed.get(atom_idx)
+            && let Some(r) = self.renderer.as_mut()
+        {
+            r.camera.target = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+        }
+    }
+
+    /// Compares an external relaxed structure file (`.mol2`, `.pdb`, `.xyz`, `.data`, `.lammpstrj`)
+    /// against the active CAD assembly and caches the verification report for the modal.
+    pub fn compare_relaxed_structure_text(
+        &mut self,
+        relaxed_text: &str,
+        filename: &str,
+    ) -> Result<RelaxedComparisonReport, String> {
+        let report = compare_relaxed_structure(&self.assembly, relaxed_text, filename)?;
+        self.roundtrip_report = Some(report.clone());
+        Ok(report)
+    }
+
+    /// Applies the cached round-trip relaxed coordinates to the active assembly (with full Undo
+    /// support) and re-runs Atomic DRC so clearances and bonds update immediately in 3D.
+    pub fn apply_roundtrip_relaxed_coordinates(&mut self) -> Result<String, String> {
+        let Some(rep) = self.roundtrip_report.clone() else {
+            return Err("No relaxed-structure report available to apply.".to_string());
+        };
+        if rep.relaxed_positions.len() != self.assembly.atoms.len() {
+            return Err("Active assembly changed since relaxed comparison was run.".to_string());
+        }
+        self.push_undo_snapshot();
+        apply_relaxed_positions(&mut self.assembly, &rep.relaxed_positions);
+        self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        self.is_relaxed = true;
+        self.gpu_dirty = true;
+        Ok(format!(
+            "Applied relaxed coordinates from '{}' (RMSD {:.3} Å · {} DRC errors).",
+            rep.source_filename, rep.overall_rmsd_a, self.drc.error_count
+        ))
     }
 
     /// Initializes a brand-new editable nanomechanical machine from `template` (`File → New Machine…`).
@@ -4820,6 +4877,16 @@ pub struct WorkbenchUi {
     pub export_temp_input: NumberInputState,
     /// Export modal step count input state.
     pub export_steps_input: NumberInputState,
+    /// Export modal toggle for emitting per-part named groups, COM/force computes & mate drives.
+    pub export_part_groups_toggle: Signal<bool>,
+    /// Export modal driven mate actuation step count (`0` = commented ready-to-enable drive block).
+    pub export_actuation_input: NumberInputState,
+    /// Scroll controller for the Export modal body.
+    pub export_scroll: ScrollController,
+    /// Relaxed-Structure Round-Trip Verification modal visibility.
+    pub roundtrip_open: Signal<bool>,
+    /// Scroll controller for the Relaxed-Structure Verification modal.
+    pub roundtrip_scroll: ScrollController,
     /// Split ratio for left assembly sidebar.
     pub left_split: Signal<f32>,
     /// Split ratio for right inspector sidebar.
@@ -5016,6 +5083,11 @@ impl WorkbenchUi {
             export_pot_select: SelectState::new(Some(draft.potential_idx)),
             export_temp_input: NumberInputState::new(draft.temperature_k),
             export_steps_input: NumberInputState::new(draft.steps),
+            export_part_groups_toggle: Signal::new(draft.include_part_groups),
+            export_actuation_input: NumberInputState::new(draft.actuation_steps),
+            export_scroll: ScrollController::new(0.0, 0.0),
+            roundtrip_open: Signal::new(false),
+            roundtrip_scroll: ScrollController::new(0.0, 0.0),
             left_split: Signal::new(0.18),
             right_split: Signal::new(0.75),
             left_scroll: ScrollController::new(0.0, 0.0),
@@ -5091,6 +5163,39 @@ impl WorkbenchUi {
             || self.prefs_open.get_untracked()
             || self.shortcuts_open.get_untracked()
             || self.new_machine_open.get_untracked()
+            || self.roundtrip_open.get_untracked()
+    }
+
+    /// Prompts for an external LAMMPS/SAMSON relaxed structure and opens the verification modal.
+    pub fn compare_relaxed_structure_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        match crate::platform_io::open_relaxed_structure_file() {
+            Ok(Some((name, text))) => {
+                let res = state
+                    .borrow_mut()
+                    .compare_relaxed_structure_text(&text, &name);
+                match res {
+                    Ok(_) => {
+                        if self.export_open.get_untracked() {
+                            self.cancel_export_dialog(state);
+                        }
+                        if self.prefs_open.get_untracked() {
+                            self.cancel_preferences_dialog(state);
+                        }
+                        self.shortcuts_open.set(false);
+                        self.new_machine_open.set(false);
+                        self.roundtrip_open.set(true);
+                        self.bump_scene();
+                    }
+                    Err(err) => {
+                        let _ = self.toasts.error(err);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
     }
 
     /// Opens the New Nanomechanical Machine starter wizard (`File → New Machine…`, `⌘N`).
@@ -5527,7 +5632,7 @@ impl WorkbenchUi {
             .selected_signal()
             .get_untracked()
             .unwrap_or(0);
-        if has_heteroatoms && pot_idx != 3 {
+        if has_heteroatoms && !matches!(pot_idx, 3..=5) {
             pot_idx = 3;
             self.export_pot_select.selected_signal().set(Some(3));
         }
@@ -5535,6 +5640,8 @@ impl WorkbenchUi {
             potential_idx: pot_idx,
             temperature_k: self.export_temp_input.get_untracked(),
             steps: self.export_steps_input.get_untracked(),
+            include_part_groups: self.export_part_groups_toggle.get_untracked(),
+            actuation_steps: self.export_actuation_input.get_untracked(),
         };
         state.borrow_mut().export_snapshot = Some(draft);
         self.export_open.set(true);
@@ -5793,6 +5900,8 @@ impl WorkbenchUi {
                 .set(Some(snap.potential_idx));
             self.export_temp_input.set(snap.temperature_k);
             self.export_steps_input.set(snap.steps);
+            self.export_part_groups_toggle.set(snap.include_part_groups);
+            self.export_actuation_input.set(snap.actuation_steps);
         }
         self.export_open.set(false);
     }

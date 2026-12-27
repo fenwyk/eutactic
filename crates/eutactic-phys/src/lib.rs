@@ -14,6 +14,8 @@ pub mod mlip_client;
 pub mod motif_cache;
 pub mod multibody;
 pub mod reactive;
+pub mod roundtrip;
+pub mod samson_export;
 pub mod steric_bridge;
 pub mod stewart_ik;
 pub mod stiffness;
@@ -82,6 +84,14 @@ pub use reactive::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use reactive::{discover_lammps_potential_dir, discover_local_lammps_binary};
+pub use roundtrip::{
+    PartDriftRow, RelaxedComparisonReport, RoundTripVerdict, apply_relaxed_positions,
+    compare_relaxed_structure,
+};
+pub use samson_export::{
+    SamsonExportReport, export_mol2_string, generate_samson_setup_script, sybyl_atom_type,
+    write_mol2_file, write_mol2_to, write_samson_bundle,
+};
 pub use steric_bridge::{
     AMU_TO_KG, AnharmonicPmfFit, EV_PER_ANGSTROM_TO_NEWTON, InclineFrictionFit, MacroFrictionFit,
     PhononDragFit, StericCalibratedMaterial, StericCalibrationConfig, StericCalibrationError,

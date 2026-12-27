@@ -27,6 +27,7 @@ use crate::inspector::build_inspector_pane;
 use crate::new_machine_dialog::build_new_machine_modal;
 use crate::prefs_dialog::build_preferences_modal;
 use crate::renderer::{RenderStyle, ViewportLens};
+use crate::roundtrip_dialog::build_roundtrip_modal;
 use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 
@@ -172,6 +173,7 @@ pub fn build_workbench_shell(
         .toasts(&ui.toasts);
 
     let modal = build_new_machine_modal(state, ui)
+        .or_else(|| build_roundtrip_modal(state, ui))
         .or_else(|| build_export_modal(state, ui))
         .or_else(|| build_preferences_modal(state, ui))
         .or_else(|| build_shortcuts_modal(ui));
@@ -2552,5 +2554,66 @@ mod headless_tests {
             .and_then(|id| tree.get_bounds(id))
             .expect("cad-mate-remove-0 must appear in authored mates list");
         assert!(mate_remove.width >= 18.0 && mate_remove.height >= 18.0);
+    }
+
+    #[test]
+    fn wave2_export_samson_and_roundtrip_verification_modal_layout() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // 1. Verify upgraded Export modal (6 LAMMPS potentials + part groups toggle + SAMSON bundle)
+        //    lays out cleanly inside its scroll host with non-collapsed footer.
+        ui.open_export_dialog(&state);
+        let export_shell = crate::export_dialog::build_export_shell(&state, &ui);
+        let mut exp_tree = ViewTree::new(export_shell).expect("wave2 export tree");
+        exp_tree
+            .compute_layout(640.0, 560.0)
+            .expect("wave2 export layout");
+        let samson_btn = exp_tree
+            .find_view_by_key("export-samson-btn")
+            .and_then(|id| exp_tree.get_bounds(id))
+            .expect("export-samson-btn must have layout");
+        assert!(samson_btn.width >= 200.0 && samson_btn.height >= 24.0);
+        let groups_toggle = exp_tree
+            .find_view_by_key("export-part-groups-toggle")
+            .and_then(|id| exp_tree.get_bounds(id))
+            .expect("export-part-groups-toggle must have layout");
+        assert!(groups_toggle.width >= 24.0 && groups_toggle.height >= 16.0);
+        let footer = exp_tree
+            .find_view_by_key("dialog-shell-footer")
+            .and_then(|id| exp_tree.get_bounds(id))
+            .expect("export footer must exist");
+        assert!(footer.height >= 36.0);
+
+        // 2. Round-trip SAMSON .mol2 export through compare_relaxed_structure_text and verify modal layout.
+        ui.export_open.set(false);
+        {
+            let mut st = state.borrow_mut();
+            let mol2 = eutactic_phys::export_mol2_string(&st.assembly).expect("export mol2");
+            let rep = st
+                .compare_relaxed_structure_text(&mol2, "bearing_relaxed.mol2")
+                .expect("compare relaxed mol2");
+            assert_eq!(rep.verdict, eutactic_phys::RoundTripVerdict::Intact);
+            assert!(rep.overall_rmsd_a < 1.0e-3);
+        }
+        ui.roundtrip_open.set(true);
+        let rt_shell = crate::roundtrip_dialog::build_roundtrip_shell(&state, &ui);
+        let mut rt_tree = ViewTree::new(rt_shell).expect("roundtrip modal tree");
+        rt_tree
+            .compute_layout(640.0, 490.0)
+            .expect("roundtrip modal layout");
+        let badge = rt_tree
+            .find_view_by_key("roundtrip-verdict-badge")
+            .and_then(|id| rt_tree.get_bounds(id))
+            .expect("roundtrip-verdict-badge must have layout");
+        assert!(badge.width >= 10.0 && badge.height >= 14.0);
+        let worst_btn = rt_tree
+            .find_view_by_key("roundtrip-inspect-worst-btn")
+            .and_then(|id| rt_tree.get_bounds(id))
+            .expect("roundtrip-inspect-worst-btn must have layout");
+        assert!(
+            worst_btn.width >= 24.0 && worst_btn.height >= 24.0,
+            "inspect worst button collapsed: {worst_btn:?}"
+        );
     }
 }

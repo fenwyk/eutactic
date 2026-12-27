@@ -2,9 +2,9 @@
 
 use eutactic_core::Assembly;
 use eutactic_phys::{
-    LammpsDeck, LammpsExportOptions, LammpsWriteReport, ReactiveLammpsDeck, TopologyExportReport,
-    write_gromacs_streaming, write_lammps_deck, write_lammps_deck_streaming,
-    write_psf_pdb_streaming, write_reactive_lammps_deck,
+    LammpsDeck, LammpsExportOptions, LammpsWriteReport, ReactiveLammpsDeck, SamsonExportReport,
+    TopologyExportReport, write_gromacs_streaming, write_lammps_deck, write_lammps_deck_streaming,
+    write_psf_pdb_streaming, write_reactive_lammps_deck, write_samson_bundle,
 };
 
 /// Saves a calibrated M5b reactive sub-box LAMMPS deck (`atoms.data`, `in.lmp`, `coupling.json`).
@@ -99,6 +99,96 @@ pub fn save_lammps_deck_streaming(
             data_bytes,
         },
     )))
+}
+
+/// Streams a SAMSON handoff bundle (`<slug>.mol2`, `<slug>.pdb`, `<slug>_samson_setup.py`,
+/// and `manifest.json`) to a chosen folder on desktop, or downloads `.mol2` + `.py` on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_samson_bundle_streaming(
+    assembly: &Assembly,
+    slug: &str,
+) -> Result<Option<(String, SamsonExportReport)>, String> {
+    let Some(dir) = rfd::FileDialog::new()
+        .set_title("Export SAMSON Bundle (.mol2 + .pdb + Python setup)")
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    let rep = write_samson_bundle(assembly, slug, &dir).map_err(|e| e.to_string())?;
+    Ok(Some((dir.display().to_string(), rep)))
+}
+
+/// Downloads SAMSON TRIPOS `.mol2` + Python setup script via browser Blobs on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_samson_bundle_streaming(
+    assembly: &Assembly,
+    slug: &str,
+) -> Result<Option<(String, SamsonExportReport)>, String> {
+    let _ = write_samson_bundle;
+    let clean = if slug.trim().is_empty() {
+        "eutactic_assembly"
+    } else {
+        slug.trim()
+    };
+    let mol2_name = format!("{clean}.mol2");
+    let py_name = format!("{clean}_samson_setup.py");
+    let mol2 = eutactic_phys::export_mol2_string(assembly).map_err(|e| e.to_string())?;
+    let py = eutactic_phys::generate_samson_setup_script(assembly, &mol2_name);
+    let frozen_atoms = assembly
+        .atoms
+        .iter()
+        .filter(|a| a.flags.contains(eutactic_core::AtomFlags::FROZEN))
+        .count();
+    let bonds = eutactic_phys::count_topology_terms(assembly).bonds;
+    let rep = SamsonExportReport {
+        atoms: assembly.atoms.len(),
+        bonds,
+        parts: assembly.parts.len().max(1),
+        frozen_atoms,
+        mol2_bytes: mol2.len() as u64,
+    };
+    download_text(&mol2_name, &mol2)?;
+    download_text(&py_name, &py)?;
+    Ok(Some((format!("{mol2_name} & {py_name}"), rep)))
+}
+
+/// Opens an external relaxed structure or LAMMPS dump file for round-trip verification.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_relaxed_structure_file() -> Result<Option<(String, String)>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Compare Relaxed Structure (.mol2, .pdb, .xyz, .data, .gro, .lammpstrj)")
+        .add_filter(
+            "Relaxed Structures & Dumps",
+            &[
+                "mol2",
+                "pdb",
+                "xyz",
+                "extxyz",
+                "data",
+                "lmpdata",
+                "gro",
+                "cif",
+                "mmp",
+                "sdf",
+                "lammpstrj",
+            ],
+        )
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let name = path.file_name().map_or_else(
+        || "relaxed.xyz".to_string(),
+        |s| s.to_string_lossy().to_string(),
+    );
+    Ok(Some((name, text)))
+}
+
+/// Returns an explanatory message on `wasm32` where arbitrary relaxed-file comparison uses desktop/CLI.
+#[cfg(target_arch = "wasm32")]
+pub fn open_relaxed_structure_file() -> Result<Option<(String, String)>, String> {
+    Err("Relaxed-structure file picker is available on native desktop and via `eutactic compare-relaxed` CLI.".to_string())
 }
 
 /// Streams a GROMACS (`system.gro` + `topol.top`) topology directly to a chosen folder on desktop,

@@ -1,4 +1,4 @@
-//! Export to LAMMPS modal built with `lumina-ui`'s `dialog_shell` and cancel-safe snapshots.
+//! Export to LAMMPS / SAMSON / MD Topologies modal built with `lumina-ui`'s `dialog_shell`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -8,8 +8,8 @@ use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{hstack, label, vstack};
 use lumina_ui::overlay::Modal;
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, button, dialog_shell, number_input, select_with_state,
-    with_control_size,
+    ButtonVariant, ControlSize, button, dialog_shell, number_input, scroll_view, select_with_state,
+    toggle, with_control_size,
 };
 
 use crate::platform_io;
@@ -20,9 +20,11 @@ const POTENTIAL_OPTIONS: &[&str] = &[
     LammpsPotential::AireboMorse.display_name(),
     LammpsPotential::Tersoff.display_name(),
     LammpsPotential::BondedMolecular.display_name(),
+    LammpsPotential::Reaxff.display_name(),
+    LammpsPotential::MlipMace.display_name(),
 ];
 
-/// Builds the Export to LAMMPS modal overlay when `ui.export_open` is `true`.
+/// Builds the Export modal overlay when `ui.export_open` is `true`.
 pub fn build_export_modal(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Option<View> {
     if !ui.export_open.get() {
         return None;
@@ -43,12 +45,14 @@ pub fn build_export_modal(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
 /// Builds the inner `dialog_shell` view for the Export modal (exposed directly for headless layout tests).
 pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
-    let (asm_name, atom_count, drc_errors) = {
+    let (asm_name, atom_count, drc_errors, part_count, mate_count) = {
         let st = state.borrow();
         (
             st.assembly.name.clone(),
             st.assembly.atoms.len(),
             st.drc.error_count,
+            st.assembly.parts.len(),
+            st.assembly.mates.len(),
         )
     };
 
@@ -56,9 +60,11 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         let mut rows: Vec<View> = Vec::new();
         rows.push(
             label(format!(
-                "Export {} ({} atoms) as a runnable LAMMPS deck (data file + minimization, NVT, and NVE script).",
+                "Export {} ({} atoms · {} parts · {} mates) as a simulation-ready LAMMPS deck or SAMSON handoff bundle.",
                 asm_name,
-                format_count(atom_count)
+                format_count(atom_count),
+                part_count,
+                mate_count,
             ))
             .body()
             .secondary()
@@ -77,7 +83,10 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         rows.push(
             vstack([
-                label("Interatomic potential").caption().secondary().build(),
+                label("LAMMPS interatomic potential")
+                    .caption()
+                    .secondary()
+                    .build(),
                 select_with_state(POTENTIAL_OPTIONS, &ui.export_pot_select)
                     .build()
                     .fill_width(),
@@ -126,6 +135,73 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .build()
             .fill_width(),
         );
+
+        rows.push(
+            hstack([
+                label("Emit per-part groups, COM/force computes & mate drives")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                toggle(&ui.export_part_groups_toggle, "")
+                    .build()
+                    .key("export-part-groups-toggle"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
+        rows.push(
+            hstack([
+                label("Driven mate actuation steps (0 = commented template)")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                number_input(&ui.export_actuation_input)
+                    .key("export-actuation-steps")
+                    .range(0.0, 500_000.0)
+                    .step(500.0)
+                    .build()
+                    .with_style(|s| s.width(108.0)),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
+        let samson_btn = button("SAMSON Bundle (.mol2 + .pdb + .py)…")
+            .variant(ButtonVariant::Secondary)
+            .on_click(clone!([state, ui], move || {
+                let res = {
+                    let st = state.borrow();
+                    let slug = st.active_export_slug();
+                    platform_io::save_samson_bundle_streaming(&st.assembly, &slug)
+                };
+                match res {
+                    Ok(Some((dest, rep))) => {
+                        state.borrow_mut().export_snapshot = None;
+                        ui.export_open.set(false);
+                        let _ = ui.toasts.success(format!(
+                            "Exported SAMSON bundle ({} atoms · {} bonds · {} parts · {} frozen) to {dest}",
+                            format_count(rep.atoms),
+                            format_count(rep.bonds),
+                            rep.parts,
+                            format_count(rep.frozen_atoms),
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+            }))
+            .build()
+            .fill_width()
+            .key("export-samson-btn");
 
         let gromacs_btn = button("GROMACS (.gro + .top)…")
             .variant(ButtonVariant::Secondary)
@@ -248,6 +324,19 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         rows.push(
             vstack([
+                label("First-Class SAMSON Handoff (SYBYL Types + Bond Orders + Frozen Anchors)")
+                    .caption()
+                    .secondary()
+                    .build(),
+                samson_btn,
+            ])
+            .gap(Space::Xs)
+            .build()
+            .fill_width(),
+        );
+
+        rows.push(
+            vstack([
                 label("One-Click Review Bundle (Report + DRC + Topologies + GPU Renders)")
                     .caption()
                     .secondary()
@@ -281,7 +370,17 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .fill_width(),
         );
 
-        vstack(rows).gap(Space::Md).build().fill_width()
+        let content = vstack(rows)
+            .gap(Space::Sm)
+            .build()
+            .fill_width()
+            .with_style(|s| s.padding_right(Space::Md));
+
+        scroll_view(content)
+            .controller(&ui.export_scroll)
+            .key_prefix("export-scroll")
+            .fill()
+            .build()
     });
 
     let has_mate = state.borrow().clamped_mate_index().is_some();
@@ -341,9 +440,9 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
     dialog_shell("Export Assembly", body)
         .subtitle(
-            "Streams LAMMPS, GROMACS, OpenMM/NAMD, MMP, PDB, XYZ, or Engineering Review Packages",
+            "Streams machine-aware LAMMPS decks, SAMSON bundles, GROMACS, OpenMM, MMP, PDB, or Review Packages",
         )
-        .size(620.0, 525.0)
+        .size(640.0, 560.0)
         .body_padding(Space::Md)
         .footer_leading(leading_actions)
         .cancel_label("Cancel")
@@ -360,6 +459,8 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     .unwrap_or(0),
                 temperature_k: ui.export_temp_input.get_untracked(),
                 steps: ui.export_steps_input.get_untracked(),
+                include_part_groups: ui.export_part_groups_toggle.get_untracked(),
+                actuation_steps: ui.export_actuation_input.get_untracked(),
             };
             let opts = draft.to_options();
             let result = {

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::io::{BufWriter, Write as IoWrite};
 use std::path::Path;
 
-use eutactic_core::{Aabb, Assembly, AtomFlags, Element, RigidTransform};
+use eutactic_core::{Aabb, Assembly, AtomFlags, Element, KinematicMate, RigidTransform};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -26,9 +26,23 @@ pub enum LammpsPotential {
     Tersoff,
     /// Explicit bonded molecular topology (`atom_style molecular` with `Bonds` & `Angles`, UFF/ND2/PCFF-ready).
     BondedMolecular,
+    /// Reactive Force Field (`ffield.reax`, `units real`, `atom_style charge` + QEq for heteroatomic C/H/O/N/Si/F/S).
+    Reaxff,
+    /// Machine-Learned Interatomic Potential (`pair_style mace`, DFT-class neural potential for any element).
+    MlipMace,
 }
 
 impl LammpsPotential {
+    /// Ordered list of all supported LAMMPS potentials for UI selectors.
+    pub const ALL: [Self; 6] = [
+        Self::Airebo,
+        Self::AireboMorse,
+        Self::Tersoff,
+        Self::BondedMolecular,
+        Self::Reaxff,
+        Self::MlipMace,
+    ];
+
     /// Plain-language display name for the Export dialog.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
@@ -37,6 +51,8 @@ impl LammpsPotential {
             Self::AireboMorse => "AIREBO-M (High-Pressure Diamondoid)",
             Self::Tersoff => "Tersoff (Silicon & Carbon Covalent)",
             Self::BondedMolecular => "Bonded Molecular Topology (ND2 / PCFF / UFF)",
+            Self::Reaxff => "ReaxFF (Heteroatomic Reactive C/H/O/N/Si/F/S)",
+            Self::MlipMace => "MLIP / MACE-MP (DFT-Class Neural Potential)",
         }
     }
 
@@ -48,6 +64,8 @@ impl LammpsPotential {
             Self::AireboMorse => "CH.airebo-m",
             Self::Tersoff => "SiC.tersoff",
             Self::BondedMolecular => "",
+            Self::Reaxff => "ffield.reax",
+            Self::MlipMace => "mace-mp-0b3-medium.model-lammps.pt",
         }
     }
 
@@ -59,8 +77,23 @@ impl LammpsPotential {
             Self::AireboMorse => "pair_style      airebo/morse 3.0 1 1",
             Self::Tersoff => "pair_style      tersoff",
             Self::BondedMolecular => "pair_style      lj/cut 8.5",
+            Self::Reaxff => "pair_style      reaxff NULL safezone 3.0 mincap 150",
+            Self::MlipMace => "pair_style      mace no_domain_decomposition",
         }
     }
+
+    /// LAMMPS unit system (`real` for ReaxFF; `metal` for all others).
+    #[must_use]
+    pub const fn units_name(self) -> &'static str {
+        match self {
+            Self::Reaxff => "real",
+            _ => "metal",
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Configuration for exporting a runnable LAMMPS deck.
@@ -70,7 +103,7 @@ pub struct LammpsExportOptions {
     pub potential: LammpsPotential,
     /// Target equilibration temperature in Kelvin (default `300.0`).
     pub temperature_k: f64,
-    /// Integration timestep in picoseconds (`metal` units; default `0.00025` = `0.25 fs`).
+    /// Integration timestep in picoseconds (`metal` units; automatically converted to fs for `Reaxff`; default `0.00025` = `0.25 fs`).
     pub timestep_ps: f64,
     /// Number of NVT equilibration steps.
     pub nvt_steps: usize,
@@ -82,6 +115,12 @@ pub struct LammpsExportOptions {
     pub potential_dir: Option<String>,
     /// Vacuum padding around the assembly bounding box in Ångströms.
     pub box_padding_angstrom: f64,
+    /// Emit per-part named LAMMPS `group` definitions, per-part COM/force computes, and mate drive templates (default `true`).
+    #[serde(default = "default_true")]
+    pub include_part_groups: bool,
+    /// Optional driven-machine actuation run steps following NVE (`0` emits documented ready-to-enable drive templates only).
+    #[serde(default)]
+    pub actuation_steps: usize,
 }
 
 impl Default for LammpsExportOptions {
@@ -95,6 +134,8 @@ impl Default for LammpsExportOptions {
             dump_every: 200,
             potential_dir: None,
             box_padding_angstrom: 10.0,
+            include_part_groups: true,
+            actuation_steps: 0,
         }
     }
 }
@@ -328,6 +369,7 @@ fn write_lammps_data_and_script<W: IoWrite>(
     let hi = bounds.max + DVec3::splat(pad);
 
     let is_molecular = opts.potential == LammpsPotential::BondedMolecular;
+    let is_charge = opts.potential == LammpsPotential::Reaxff;
     let mol_tables = is_molecular.then(|| MolecularTypeTables::build(assembly));
 
     let mut out = CountingWriter {
@@ -425,13 +467,16 @@ fn write_lammps_data_and_script<W: IoWrite>(
     writeln!(out)?;
     if is_molecular {
         writeln!(out, "Atoms # molecular")?;
+    } else if is_charge {
+        writeln!(out, "Atoms # charge")?;
     } else {
         writeln!(out, "Atoms # atomic")?;
     }
     writeln!(out)?;
 
-    // Track frozen ID ranges inline with O(contiguous-ranges) memory rather than O(N).
+    // Track frozen and per-part ID ranges inline with O(contiguous-ranges) memory rather than O(N).
     let mut frozen_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut part_ranges: BTreeMap<u16, Vec<(usize, usize)>> = BTreeMap::new();
     for (idx, atom) in assembly.atoms.iter().enumerate() {
         let lmp_id = idx + 1;
         let type_id = species_map.get(&atom.element).copied().unwrap_or(1);
@@ -447,6 +492,12 @@ fn write_lammps_data_and_script<W: IoWrite>(
                 "{} {} {} {:.6} {:.6} {:.6}",
                 lmp_id, mol_id, type_id, pos.x, pos.y, pos.z
             )?;
+        } else if is_charge {
+            writeln!(
+                out,
+                "{} {} 0.000000 {:.6} {:.6} {:.6}",
+                lmp_id, type_id, pos.x, pos.y, pos.z
+            )?;
         } else {
             writeln!(
                 out,
@@ -455,13 +506,10 @@ fn write_lammps_data_and_script<W: IoWrite>(
             )?;
         }
         if atom.flags.contains(AtomFlags::FROZEN) {
-            if let Some(last) = frozen_ranges.last_mut()
-                && last.1 + 1 == lmp_id
-            {
-                last.1 = lmp_id;
-            } else {
-                frozen_ranges.push((lmp_id, lmp_id));
-            }
+            push_id_range(&mut frozen_ranges, lmp_id);
+        }
+        if opts.include_part_groups {
+            push_id_range(part_ranges.entry(atom.part_id).or_default(), lmp_id);
         }
     }
 
@@ -524,12 +572,12 @@ fn write_lammps_data_and_script<W: IoWrite>(
     }
     out.flush()?;
 
-    let mut script = String::with_capacity(2048);
+    let mut script = String::with_capacity(4096);
     let _ = writeln!(script, "# LAMMPS input deck generated by eutactic");
     let _ = writeln!(script, "# Assembly: {}", assembly.name);
-    let _ = writeln!(script, "units           metal");
+    let _ = writeln!(script, "units           {}", opts.potential.units_name());
     let _ = writeln!(script, "dimension       3");
-    let _ = writeln!(script, "boundary        f f f");
+    let _ = writeln!(script, "boundary        s s s");
     if let Some(ref mt) = mol_tables {
         let _ = writeln!(script, "atom_style      molecular");
         let _ = writeln!(script);
@@ -571,32 +619,50 @@ fn write_lammps_data_and_script<W: IoWrite>(
             .map(|e| e.symbol())
             .collect::<Vec<_>>()
             .join(" ");
-        let _ = writeln!(script, "atom_style      atomic");
+        if is_charge {
+            let _ = writeln!(script, "atom_style      charge");
+        } else {
+            let _ = writeln!(script, "atom_style      atomic");
+        }
         let _ = writeln!(script);
         let _ = writeln!(script, "read_data       atoms.data");
         let _ = writeln!(script);
         let _ = writeln!(script, "{}", opts.potential.pair_style_line());
         let _ = writeln!(script, "pair_coeff      * * {} {}", pot_path, species_syms);
+        if is_charge {
+            let _ = writeln!(
+                script,
+                "fix             qeq all qeq/reaxff 1 0.0 10.0 1.0e-6 reaxff"
+            );
+        }
     }
     let _ = writeln!(script);
     let _ = writeln!(script, "neighbor        2.0 bin");
     let _ = writeln!(script, "neigh_modify    every 1 delay 0 check yes");
     let _ = writeln!(script);
 
-    if !frozen_ranges.is_empty() {
-        // Chunk long range lists across multiple `group frozen id ...` lines so LAMMPS
-        // never hits its line-length limit even on complex multi-million-atom anchors.
-        for chunk in frozen_ranges.chunks(32) {
-            let mut line = String::from("group           frozen id");
-            for &(a, b) in chunk {
-                if a == b {
-                    let _ = write!(line, " {a}");
-                } else {
-                    let _ = write!(line, " {a}:{b}");
-                }
-            }
-            let _ = writeln!(script, "{line}");
+    // Per-part named LAMMPS groups (O(ranges) memory, safe for multi-million-atom mechanisms).
+    let mut part_group_names: BTreeMap<u16, String> = BTreeMap::new();
+    if opts.include_part_groups && !part_ranges.is_empty() {
+        let _ = writeln!(script, "# Named assembly part groups");
+        for (&pid, ranges) in &part_ranges {
+            let meta = assembly.parts.iter().find(|p| p.id == pid);
+            let display = meta.map_or("part", |p| p.name.as_str());
+            let slug = sanitize_lammps_group_id(pid, display);
+            let role = if meta.is_some_and(|p| p.frozen) {
+                "anchor"
+            } else {
+                "mobile"
+            };
+            let _ = writeln!(script, "# Part {pid}: {display} ({role})");
+            write_lammps_group_ranges(&mut script, &slug, ranges);
+            part_group_names.insert(pid, slug);
         }
+        let _ = writeln!(script);
+    }
+
+    if !frozen_ranges.is_empty() {
+        write_lammps_group_ranges(&mut script, "frozen", &frozen_ranges);
         let _ = writeln!(script, "group           mobile subtract all frozen");
         let _ = writeln!(script, "fix             pin frozen setforce 0.0 0.0 0.0");
         let _ = writeln!(script);
@@ -605,8 +671,29 @@ fn write_lammps_data_and_script<W: IoWrite>(
         let _ = writeln!(script);
     }
 
+    // Universal per-part telemetry (COM + net force per part — valid across AIREBO, Tersoff, ReaxFF, MACE & Bonded).
+    let mut extra_thermo_cols = String::new();
+    if opts.include_part_groups && part_group_names.len() >= 2 {
+        let _ = writeln!(
+            script,
+            "# Per-part mechanical telemetry (center of mass & net force)"
+        );
+        for (&pid, gname) in part_group_names.iter().take(4) {
+            let _ = writeln!(script, "compute         com_p{pid} {gname} com");
+            let _ = writeln!(
+                script,
+                "compute         netf_p{pid} {gname} reduce sum fx fy fz"
+            );
+            let _ = write!(extra_thermo_cols, " c_com_p{pid}[3] c_netf_p{pid}[3]");
+        }
+        let _ = writeln!(script);
+    }
+
     let _ = writeln!(script, "thermo          100");
-    let _ = writeln!(script, "thermo_style    custom step temp pe ke etotal");
+    let _ = writeln!(
+        script,
+        "thermo_style    custom step temp pe ke etotal{extra_thermo_cols}"
+    );
     let _ = writeln!(script);
     let _ = writeln!(script, "# 1. Energy minimization");
     let _ = writeln!(script, "min_style       cg");
@@ -624,7 +711,18 @@ fn write_lammps_data_and_script<W: IoWrite>(
         let _ = writeln!(script);
     }
 
-    let _ = writeln!(script, "timestep        {:.6}", opts.timestep_ps);
+    let dt_units = if is_charge {
+        // `units real` expects femtoseconds (`1 ps = 1000 fs`).
+        opts.timestep_ps * 1000.0
+    } else {
+        opts.timestep_ps
+    };
+    let tdamp = if is_charge {
+        (dt_units * 100.0).max(20.0)
+    } else {
+        (dt_units * 100.0).max(0.02)
+    };
+    let _ = writeln!(script, "timestep        {:.6}", dt_units);
     let _ = writeln!(
         script,
         "velocity        mobile create {:.2} 424242 mom yes rot no dist gaussian",
@@ -633,7 +731,6 @@ fn write_lammps_data_and_script<W: IoWrite>(
     let _ = writeln!(script);
 
     if opts.nvt_steps > 0 {
-        let tdamp = (opts.timestep_ps * 100.0).max(0.02);
         let _ = writeln!(script, "# 2. NVT thermal equilibration");
         let _ = writeln!(
             script,
@@ -650,6 +747,106 @@ fn write_lammps_data_and_script<W: IoWrite>(
         let _ = writeln!(script, "fix             prod mobile nve");
         let _ = writeln!(script, "run             {}", opts.nve_steps);
         let _ = writeln!(script, "unfix           prod");
+        let _ = writeln!(script);
+    }
+
+    // 4. Kinematic mate actuation stage (emitted from authored assembly mates).
+    if opts.include_part_groups && !assembly.mates.is_empty() {
+        let driven_mates: Vec<&KinematicMate> = assembly
+            .mates
+            .iter()
+            .filter(|m| !matches!(m, KinematicMate::Fixed { .. }))
+            .collect();
+        if !driven_mates.is_empty() {
+            let active = opts.actuation_steps > 0;
+            let pfx = if active { "" } else { "# " };
+            let _ = writeln!(
+                script,
+                "# 4. Authored kinematic mate actuation{}",
+                if active {
+                    ""
+                } else {
+                    " (uncomment or export with actuation_steps > 0 to drive)"
+                }
+            );
+            let mut driven_groups: Vec<String> = Vec::new();
+            for (idx, mate) in driven_mates.iter().enumerate() {
+                let pid = mate.part_id();
+                let Some(gname) = part_group_names.get(&pid) else {
+                    continue;
+                };
+                if !driven_groups.contains(gname) {
+                    driven_groups.push(gname.clone());
+                }
+                match mate {
+                    KinematicMate::Revolute {
+                        name,
+                        axis_origin,
+                        axis_dir,
+                        ..
+                    } => {
+                        let d = axis_dir.normalize_or(DVec3::Z);
+                        let period = if is_charge { 50_000.0 } else { 50.0 };
+                        let _ = writeln!(script, "# Revolute mate '{name}' (1 rev / 50 ps)");
+                        let _ = writeln!(
+                            script,
+                            "{pfx}fix             drive_{idx} {gname} move rotate {:.4} {:.4} {:.4} {:.6} {:.6} {:.6} {:.3}",
+                            axis_origin.x, axis_origin.y, axis_origin.z, d.x, d.y, d.z, period
+                        );
+                    }
+                    KinematicMate::Prismatic { name, axis_dir, .. } => {
+                        let d = axis_dir.normalize_or(DVec3::Z);
+                        // 0.5 Å/ps (= 50 m/s gentle nanomechanical stroke)
+                        let speed = if is_charge { 0.0005 } else { 0.5 };
+                        let v = d * speed;
+                        let _ = writeln!(script, "# Prismatic mate '{name}' (0.5 A/ps stroke)");
+                        let _ = writeln!(
+                            script,
+                            "{pfx}fix             drive_{idx} {gname} move linear {:.6} {:.6} {:.6}",
+                            v.x, v.y, v.z
+                        );
+                    }
+                    KinematicMate::Helical {
+                        name,
+                        axis_origin,
+                        axis_dir,
+                        pitch_angstrom,
+                        ..
+                    } => {
+                        let d = axis_dir.normalize_or(DVec3::Z);
+                        let period = if is_charge { 50_000.0 } else { 50.0 };
+                        let _ = writeln!(
+                            script,
+                            "# Helical mate '{name}' (pitch {pitch_angstrom:.2} A/rev)"
+                        );
+                        let _ = writeln!(
+                            script,
+                            "{pfx}fix             drive_{idx} {gname} move rotate {:.4} {:.4} {:.4} {:.6} {:.6} {:.6} {:.3}",
+                            axis_origin.x, axis_origin.y, axis_origin.z, d.x, d.y, d.z, period
+                        );
+                    }
+                    KinematicMate::Fixed { .. } => {}
+                }
+            }
+            if !driven_groups.is_empty() {
+                let driven_list = driven_groups.join(" ");
+                let _ = writeln!(
+                    script,
+                    "{pfx}group           free_mobile subtract mobile {driven_list}"
+                );
+                let _ = writeln!(
+                    script,
+                    "{pfx}fix             eq_act free_mobile nvt temp {:.2} {:.2} {:.4}",
+                    opts.temperature_k, opts.temperature_k, tdamp
+                );
+                let run_n = if active { opts.actuation_steps } else { 1_000 };
+                let _ = writeln!(script, "{pfx}run             {run_n}");
+                let _ = writeln!(script, "{pfx}unfix           eq_act");
+                for idx in 0..driven_mates.len() {
+                    let _ = writeln!(script, "{pfx}unfix           drive_{idx}");
+                }
+            }
+        }
     }
 
     let (bonds, angles, dihedrals) = mol_tables
@@ -781,6 +978,55 @@ pub fn parse_thermo_log(log: &str) -> Vec<ThermoSample> {
     out
 }
 
+fn push_id_range(ranges: &mut Vec<(usize, usize)>, lmp_id: usize) {
+    if let Some(last) = ranges.last_mut()
+        && last.1 + 1 == lmp_id
+    {
+        last.1 = lmp_id;
+    } else {
+        ranges.push((lmp_id, lmp_id));
+    }
+}
+
+fn write_lammps_group_ranges(script: &mut String, group_name: &str, ranges: &[(usize, usize)]) {
+    // Chunk long range lists across multiple `group <name> id ...` lines so LAMMPS
+    // never hits its line-length limit even on complex multi-million-atom anchors.
+    for chunk in ranges.chunks(32) {
+        let mut line = format!("group           {group_name} id");
+        for &(a, b) in chunk {
+            if a == b {
+                let _ = write!(line, " {a}");
+            } else {
+                let _ = write!(line, " {a}:{b}");
+            }
+        }
+        let _ = writeln!(script, "{line}");
+    }
+}
+
+fn sanitize_lammps_group_id(pid: u16, display_name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_us = false;
+    for ch in display_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_us = false;
+        } else if !last_us && !slug.is_empty() {
+            slug.push('_');
+            last_us = true;
+        }
+        if slug.len() >= 18 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_end_matches('_');
+    if trimmed.is_empty() {
+        format!("part_{pid}")
+    } else {
+        format!("p{pid}_{trimmed}")
+    }
+}
+
 fn validate_element_for_potential(
     elem: Element,
     potential: LammpsPotential,
@@ -790,7 +1036,9 @@ fn validate_element_for_potential(
             matches!(elem, Element::C | Element::H)
         }
         LammpsPotential::Tersoff => matches!(elem, Element::C | Element::Si),
-        LammpsPotential::BondedMolecular => true,
+        LammpsPotential::BondedMolecular | LammpsPotential::Reaxff | LammpsPotential::MlipMace => {
+            true
+        }
     };
     if ok {
         Ok(())
@@ -870,5 +1118,92 @@ mod tests {
         assert!(deck.data_file.contains("Bonds\n"));
         assert!(deck.data_file.contains("Angles\n"));
         assert!(deck.data_file.contains("Dihedrals\n"));
+    }
+
+    #[test]
+    fn machine_aware_lammps_deck_emits_part_groups_mate_drives_reaxff_and_mace() {
+        let mut asm = Assembly::new("Two-Part Bearing Deck Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Diamond Housing".to_string(),
+            material_summary: "C/H".to_string(),
+            visible: true,
+            frozen: true,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "CNT Rotor".to_string(),
+            material_summary: "C/H".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        let mut a0 = Atom::new([0.0, 0.0, 0.0], Element::C, Hybridization::Sp3, 0, 1);
+        a0.flags = a0.flags.with(AtomFlags::FROZEN);
+        let a1 = Atom::new([4.0, 0.0, 0.0], Element::C, Hybridization::Sp2, 1, 2);
+        let a2 = Atom::new([5.4, 0.0, 0.0], Element::H, Hybridization::Sp3, 1, 3);
+        asm.atoms.extend([a0, a1, a2]);
+        asm.mates.push(KinematicMate::Revolute {
+            name: "Rotor spin".to_string(),
+            part_id: 1,
+            axis_origin: DVec3::ZERO,
+            axis_dir: DVec3::Z,
+            angle_deg: 0.0,
+            min_deg: -180.0,
+            max_deg: 180.0,
+        });
+
+        let reax = export_lammps_deck(
+            &asm,
+            &LammpsExportOptions {
+                potential: LammpsPotential::Reaxff,
+                actuation_steps: 500,
+                ..LammpsExportOptions::default()
+            },
+        )
+        .expect("reaxff deck");
+        assert!(reax.input_script.contains("units           real"));
+        assert!(reax.input_script.contains("atom_style      charge"));
+        assert!(
+            reax.input_script
+                .contains("fix             qeq all qeq/reaxff")
+        );
+        assert!(
+            reax.input_script
+                .contains("group           p0_diamond_housing id 1")
+        );
+        assert!(
+            reax.input_script
+                .contains("group           p1_cnt_rotor id 2:3")
+        );
+        assert!(
+            reax.input_script
+                .contains("fix             drive_0 p1_cnt_rotor move rotate")
+        );
+        assert!(
+            reax.input_script
+                .contains("group           free_mobile subtract mobile p1_cnt_rotor")
+        );
+        assert!(reax.data_file.contains("Atoms # charge"));
+
+        let mace = export_lammps_deck(
+            &asm,
+            &LammpsExportOptions {
+                potential: LammpsPotential::MlipMace,
+                ..LammpsExportOptions::default()
+            },
+        )
+        .expect("mace deck");
+        assert!(
+            mace.input_script
+                .contains("pair_style      mace no_domain_decomposition")
+        );
+        assert!(
+            mace.input_script
+                .contains("compute         com_p0 p0_diamond_housing com")
+        );
+        assert!(
+            mace.input_script
+                .contains("# fix             drive_0 p1_cnt_rotor move rotate")
+        );
     }
 }
