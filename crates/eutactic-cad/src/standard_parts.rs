@@ -553,12 +553,6 @@ pub fn build_involute_gear_pair(
         .next_stable_id
         .wrapping_add(u32::try_from(planet_atoms.len()).unwrap_or(0));
     prune_undercoordinated_stubs(&mut planet_atoms, 1, 2);
-    for a in &mut planet_atoms {
-        let r = (a.pos[0] - center_dist).hypot(a.pos[1]);
-        if r <= bore_r + 1.8 {
-            a.flags = a.flags.with(AtomFlags::FROZEN);
-        }
-    }
     infer_part_bonds(&mut planet_atoms, 1);
     let s_planet = passivate_part(&mut planet_atoms, 1, &opts, &mut asm.next_stable_id, budget)?;
     stats.passivants_added += s_planet.passivants_added;
@@ -578,18 +572,31 @@ pub fn build_involute_gear_pair(
         name: format!("Planet Gear ({z_teeth}T)"),
         material_summary: format!("Cubic diamond ({})", p.passivant.display_name()),
         visible: true,
-        frozen: true,
+        frozen: false,
     });
 
-    let pitch_angle = 360.0 / (z_teeth as f64);
     asm.mates.push(KinematicMate::Revolute {
         name: "Sun gear mesh angle".to_string(),
         part_id: 0,
         axis_origin: DVec3::ZERO,
         axis_dir: DVec3::Z,
         angle_deg: 0.0,
-        min_deg: -pitch_angle * 0.6,
-        max_deg: pitch_angle * 0.6,
+        min_deg: -360.0,
+        max_deg: 360.0,
+    });
+    asm.mates.push(KinematicMate::Revolute {
+        name: "Planet gear mesh angle".to_string(),
+        part_id: 1,
+        axis_origin: DVec3::new(center_dist, 0.0, 0.0),
+        axis_dir: DVec3::Z,
+        angle_deg: 0.0,
+        min_deg: -360.0,
+        max_deg: 360.0,
+    });
+    asm.mate_couplings.push(eutactic_core::MateCoupling {
+        driver_mate_idx: 0,
+        follower_mate_idx: 1,
+        ratio: -1.0,
     });
 
     let drc = run_drc(&asm, &DrcConfig::default());

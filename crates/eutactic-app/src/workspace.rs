@@ -2316,4 +2316,71 @@ mod headless_tests {
         let ev_up = lumina::PointerEvent::new(slider_bounds.x + slider_bounds.width * 0.8, mid_y);
         tree.handle_pointer_event(&mut interaction, ev_up, lumina::PointerEventKind::Up);
     }
+
+    #[test]
+    fn phase4_project_bundle_roundtrip_and_export_review_package_layout() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // 1. Mutate session (fork recipe, add caliper, add camera bookmark, toggle overlays/cutaways).
+        let json_str = {
+            let mut st = state.borrow_mut();
+            st.fork_preset_as_editable_recipe()
+                .expect("fork preset to recipe");
+            st.caliper_atoms = vec![0, 1];
+            st.view.slice_x = 0.62;
+            st.view.cut_housing_only = true;
+            st.view.overlay_bearing_clearance = true;
+            st.view.render_style = crate::renderer::RenderStyle::BallAndStick;
+            st.add_camera_bookmark("Inspection Cutaway");
+            let bundle = st.export_project_bundle(WorkbenchMode::Simulate);
+            bundle.to_json_string().expect("serialize .eutactic bundle")
+        };
+
+        // 2. Round-trip into a fresh WorkbenchState and verify full session fidelity.
+        let fresh = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let parsed =
+            eutactic_cad::ProjectBundle::from_json_str(&json_str).expect("parse .eutactic bundle");
+        let restored_mode = fresh
+            .borrow_mut()
+            .load_project_bundle(parsed)
+            .expect("load project bundle");
+        assert_eq!(restored_mode, WorkbenchMode::Simulate);
+        {
+            let st = fresh.borrow();
+            assert!(st.active_recipe.is_some());
+            assert_eq!(st.caliper_atoms, vec![0, 1]);
+            assert!((st.view.slice_x - 0.62).abs() < 1e-4);
+            assert!(st.view.cut_housing_only);
+            assert!(st.view.overlay_bearing_clearance);
+            assert_eq!(
+                st.view.render_style,
+                crate::renderer::RenderStyle::BallAndStick
+            );
+            assert_eq!(st.camera_bookmarks.len(), 1);
+            assert_eq!(st.camera_bookmarks[0].name, "Inspection Cutaway");
+            assert_eq!(st.drc.error_count, 0);
+        }
+
+        // 3. Verify Export modal lays out the Engineering Review Package button cleanly.
+        ui.open_export_dialog(&state);
+        let shell = crate::export_dialog::build_export_shell(&state, &ui);
+        let mut tree = ViewTree::new(shell).expect("export dialog tree");
+        tree.compute_layout(620.0, 525.0)
+            .expect("export dialog layout");
+        let review_btn = tree
+            .find_view_by_key("export-review-package-btn")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("export-review-package-btn must have layout");
+        assert!(
+            review_btn.width >= 200.0 && review_btn.height >= 24.0,
+            "Engineering Review Package button collapsed: {review_btn:?}"
+        );
+        let footer = tree
+            .find_view_by_key("dialog-shell-footer")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("export dialog footer must exist");
+        assert!(footer.height >= 36.0, "export footer collapsed: {footer:?}");
+    }
 }

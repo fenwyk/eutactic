@@ -1844,6 +1844,97 @@ impl AtomicRenderer {
         encoder.finish()
     }
 
+    /// Renders a single offscreen frame (optionally from an overridden camera viewpoint) and reads
+    /// back the GPU color target as a spec-compliant RGBA8 PNG byte buffer for Engineering Review Packages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_view_png(
+        &mut self,
+        settings: ViewportSettings,
+        camera_override: Option<OrbitCamera>,
+    ) -> Result<Vec<u8>, String> {
+        let width = self.width;
+        let height = self.height;
+        if width == 0 || height == 0 {
+            return Err("Viewport has zero size; cannot capture PNG snapshot.".to_string());
+        }
+
+        let saved_cam = self.camera;
+        if let Some(cam) = camera_override {
+            self.camera = cam;
+        }
+        let render_cmd = self.render(settings);
+        self.camera = saved_cam;
+
+        let unpadded_bpr = width
+            .checked_mul(4)
+            .ok_or_else(|| "PNG row stride overflow.".to_string())?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = u64::from(padded_bpr) * u64::from(height);
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("eutactic-png-readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut copy_enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("eutactic-png-copy-encoder"),
+            });
+        copy_enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit([render_cmd, copy_enc.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|_| "GPU readback channel closed unexpectedly.".to_string())?
+            .map_err(|e| format!("GPU readback map failed: {e}"))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("GPU readback range failed: {e}"))?;
+        let mut rgba = Vec::with_capacity((unpadded_bpr as usize) * (height as usize));
+        for row in 0..(height as usize) {
+            let start = row * (padded_bpr as usize);
+            let end = start + (unpadded_bpr as usize);
+            if let Some(row_bytes) = mapped.get(start..end) {
+                rgba.extend_from_slice(row_bytes);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+
+        encode_rgba8_png(width, height, &rgba)
+    }
+
     /// Analytical ray–sphere picking against all visible, non-clipped atoms (works identically on native & WebGPU).
     #[must_use]
     pub fn pick_atom_at_uv(&self, u: f32, v: f32, settings: ViewportSettings) -> Option<usize> {
@@ -2478,7 +2569,9 @@ fn create_targets(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
@@ -2606,6 +2699,97 @@ fn compute_cutaway_clip_bounds(
     }
 }
 
+/// Encodes an RGBA8 pixel buffer into a spec-compliant PNG image using pure-Rust uncompressed
+/// RFC 1950/1951 stored DEFLATE blocks (zero external dependencies, `unsafe_code = "forbid"`).
+pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "PNG dimensions overflow.".to_string())?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(format!(
+            "Invalid RGBA buffer length {} for {}x{} image.",
+            rgba.len(),
+            width,
+            height
+        ));
+    }
+
+    let row_bytes = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0u8); // Filter type 0 (None)
+        let start = y * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+
+    // Wrap filtered scanlines in a valid RFC 1950 zlib stream using stored DEFLATE blocks.
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
+    zlib.push(0x78); // CMF: DEFLATE, 32K window
+    zlib.push(0x01); // FLG: FCHECK passes `(0x78*256 + 0x01) % 31 == 0`
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65_535);
+        let is_final = offset + chunk_len >= raw.len();
+        zlib.push(u8::from(is_final));
+        let len_u16 = u16::try_from(chunk_len).unwrap_or(u16::MAX);
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 6; // RGBA color type
+    write_png_chunk(&mut out, *b"IHDR", &ihdr);
+    write_png_chunk(&mut out, *b"IDAT", &zlib);
+    write_png_chunk(&mut out, *b"IEND", &[]);
+    Ok(out)
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = crc32_update(0xFFFF_FFFF, &chunk_type);
+    crc = crc32_update(crc, data) ^ 0xFFFF_FFFF;
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2686,5 +2870,20 @@ mod tests {
             smax[1] > 1.0e5 && smax[2] > 1.0e5,
             "unsliced Y and Z axes must stay unbounded even when X is sliced"
         );
+    }
+
+    #[test]
+    fn png_encoder_produces_valid_spec_compliant_header_and_chunks() {
+        let rgba = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, // row 0
+            0, 0, 255, 255, 255, 255, 255, 255, // row 1
+        ];
+        let png = encode_rgba8_png(2, 2, &rgba).expect("encode 2x2 png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert!(png.ends_with(b"IEND\xae\x42\x60\x82"));
     }
 }
