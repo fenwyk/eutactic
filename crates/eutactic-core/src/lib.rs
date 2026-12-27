@@ -18,8 +18,9 @@ pub mod volume;
 pub use assembly::{Assembly, KinematicMate, MateCoupling, PartMeta};
 pub use cam::{
     AtomicCamPlan, CAM_SCHEMA_VERSION, CamAddedAtom, CamConfig, CamError, CamGeometryDelta,
-    CamStep, CamStepOp, ComplianceClass, MotifSignature, SurfaceMotifClass, apply_cam_step,
-    compile_atomic_cam, compute_motif_signature,
+    CamPreflightReport, CamStep, CamStepOp, ComplianceClass, MotifSignature, SurfaceMotifClass,
+    apply_cam_step, auto_align_assembly_to_build_plate, compile_atomic_cam,
+    compute_motif_signature, preflight_cam_target,
 };
 pub use dfm::{
     DfmBuildMode, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus, SiteApproachCone,

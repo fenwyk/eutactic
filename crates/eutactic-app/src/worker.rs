@@ -148,6 +148,17 @@ pub enum WorkerPayload {
         /// Fit `R^2` (anharmonic if available, otherwise linear).
         r_squared: f64,
     },
+    /// Completed automatic per-joint PMF corrugation barrier measurement in `Simulate`.
+    JointPmfMeasured {
+        /// Index into `MultibodySimulation::spec.joints`.
+        joint_idx: usize,
+        /// Measured peak-to-peak PMF barrier in `meV`.
+        barrier_mev: f64,
+        /// Effective force-model label used during the sweep.
+        model_label: String,
+        /// Optional fallback notice when Δ-NN weights did not cover an element.
+        force_model_notice: Option<String>,
+    },
 }
 
 /// Completed background job envelope.
@@ -773,9 +784,13 @@ impl BuildWorker {
 
     /// Submits a background M12 Atomic CAM compilation + live reactive motif-cache verification
     /// (`lmp_serial` `CH.airebo` or localhost MLIP) + 6-DOF Stewart workstation assembly build.
+    ///
+    /// When `active_target` is `Some`, compiles the user's own active assembly directly; otherwise
+    /// synthesizes the built-in `preset_kind` showcase target.
     pub fn submit_factory_build(
         &mut self,
-        target_kind: FactoryTargetKind,
+        active_target: Option<Assembly>,
+        preset_kind: FactoryTargetKind,
         stiffness_scale: f64,
         backend: ReactiveBackendKind,
         mlip_url: String,
@@ -792,7 +807,15 @@ impl BuildWorker {
             }
             #[cfg(target_arch = "wasm32")]
             {
-                let _ = (target_kind, stiffness_scale, backend, mlip_url, &mut cache, &budget);
+                let _ = (
+                    active_target,
+                    preset_kind,
+                    stiffness_scale,
+                    backend,
+                    mlip_url,
+                    &mut cache,
+                    &budget,
+                );
                 return Err(MaterializeError::InvalidParameters(
                     "Live reactive motif verification requires desktop LAMMPS AIREBO or a localhost MLIP server."
                         .to_string(),
@@ -800,13 +823,18 @@ impl BuildWorker {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let target_out = build_factory_target(
-                    FactoryTargetParams {
-                        kind: target_kind,
-                        ..FactoryTargetParams::default()
-                    },
-                    &budget,
-                )?;
+                let target_assembly = if let Some(asm) = active_target {
+                    asm
+                } else {
+                    build_factory_target(
+                        FactoryTargetParams {
+                            kind: preset_kind,
+                            ..FactoryTargetParams::default()
+                        },
+                        &budget,
+                    )?
+                    .assembly
+                };
                 let cam_cfg = CamConfig {
                     compliance: ComplianceClass::from_stiffness_scale(stiffness_scale),
                     check_dfm_reach: false,
@@ -820,7 +848,7 @@ impl BuildWorker {
                     ..FactoryExecutionConfig::default()
                 };
                 let (plan, report) = compile_and_execute_factory(
-                    &target_out.assembly,
+                    &target_assembly,
                     &cam_cfg,
                     &exec_cfg,
                     &mut cache,
@@ -845,6 +873,67 @@ impl BuildWorker {
                     tooltip_apex_z,
                 })
             }
+        });
+        job_id
+    }
+
+    /// Submits a background PMF sweep on `mate_index` to measure and calibrate the corrugation
+    /// barrier (`meV`) of `joint_idx` directly inside `Simulate`.
+    pub fn submit_joint_pmf_measure(
+        &mut self,
+        assembly: Assembly,
+        joint_idx: usize,
+        mate_index: usize,
+        samples: usize,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Measuring Joint PMF…");
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            if assembly.atoms.len() > 150_000 {
+                return Err(MaterializeError::AtomBudgetExceeded {
+                    estimated: assembly.atoms.len(),
+                    max_atoms: 150_000,
+                });
+            }
+            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+            let (curve, model_label, notice) = match delta.as_deref() {
+                Some(d) => match d.check_elements_supported(&elements) {
+                    Ok(()) => {
+                        let c = compute_mate_pmf_with_delta(&assembly, mate_index, samples, 0, d)
+                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                        (
+                            c,
+                            format!("Two-Scale Δ-NN ({})", d.supported_species_label()),
+                            None,
+                        )
+                    }
+                    Err(el) => (
+                        compute_mate_pmf(&assembly, mate_index, samples, 0),
+                        "UFF Baseline".to_string(),
+                        Some(unsupported_element_notice(d, el)),
+                    ),
+                },
+                None => (
+                    compute_mate_pmf(&assembly, mate_index, samples, 0),
+                    "UFF Baseline".to_string(),
+                    None,
+                ),
+            };
+            let Some(c) = curve else {
+                return Err(MaterializeError::InvalidParameters(
+                    "Selected joint does not map to a movable kinematic mate for PMF measurement."
+                        .to_string(),
+                ));
+            };
+            Ok(WorkerPayload::JointPmfMeasured {
+                joint_idx,
+                barrier_mev: (c.barrier_ev * 1_000.0).max(0.0),
+                model_label,
+                force_model_notice: notice,
+            })
         });
         job_id
     }

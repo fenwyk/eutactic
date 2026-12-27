@@ -40,6 +40,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
     let tc = theme.colors();
 
     let (
+        active_asm_name,
         rack,
         active_tooltip,
         busy_label,
@@ -56,6 +57,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         let st = state.borrow();
         let cfg = st.mechanosynth_config();
         (
+            st.mechanosynth_parent_assembly().name.clone(),
             st.tooltip_rack.clone(),
             st.mechanosynth_active_tooltip(),
             st.worker.busy_label(),
@@ -105,7 +107,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             }))
             .build();
 
-        let auto_pick_btn = button("Auto-Pick Site")
+        let auto_pick_btn = button("Auto-Pick Best Site")
             .variant(ButtonVariant::Ghost)
             .icon(icons::CROSSHAIR)
             .disabled(is_busy)
@@ -117,7 +119,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                             .selected_signal()
                             .set(Some(op_idx));
                         let _ = ui.toasts.info(format!(
-                            "Selected {} target at atom #{atom_idx}.",
+                            "Selected {} target at atom #{atom_idx} (3D approach cone active).",
                             OP_OPTIONS.get(op_idx).copied().unwrap_or("surface")
                         ));
                     }
@@ -127,7 +129,8 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 }
                 ui.bump_scene();
             }))
-            .build();
+            .build()
+            .key("mechanosynth-auto-pick-btn");
 
         let run_label = if is_busy {
             busy_label.unwrap_or("Running…")
@@ -231,7 +234,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             items.push(discard_btn.no_shrink());
         } else {
             items.push(spacer().build());
-            let load_seed_btn = button("Load Seed Crystal")
+            let load_seed_btn = button("Load Seed Example")
                 .variant(ButtonVariant::Ghost)
                 .icon(icons::EMBLEM)
                 .disabled(is_busy)
@@ -241,9 +244,10 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                         .position(|&k| k == PresetKind::Diamond100Seed)
                         .unwrap_or(0);
                     ui.preset_select.selected_signal().set(Some(idx));
-                    ui.select_preset(PresetKind::Diamond100Seed, &state);
+                    ui.select_preset_without_mode_override(PresetKind::Diamond100Seed, &state);
                 }))
-                .build();
+                .build()
+                .key("mechanosynth-load-seed-btn");
             items.push(load_seed_btn.no_shrink());
         }
 
@@ -297,7 +301,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
     };
     let site_card = vstack([
         hstack([
-            label("Target Site & Approach")
+            label(format!("Target Site · {active_asm_name}"))
                 .caption()
                 .secondary()
                 .build()

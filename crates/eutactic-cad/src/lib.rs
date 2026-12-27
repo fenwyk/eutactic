@@ -11,8 +11,8 @@ pub mod standard_parts;
 pub mod stewart_platform;
 
 pub use factory::{
-    FactoryBuildError, FactoryTargetKind, FactoryTargetParams, attach_factory_downward_tooltip,
-    build_factory_target, compile_and_execute_factory,
+    FactoryBuildError, FactoryTarget, FactoryTargetKind, FactoryTargetParams,
+    attach_factory_downward_tooltip, build_factory_target, compile_and_execute_factory,
 };
 pub use heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
 pub use machine_presets::{
@@ -32,7 +32,7 @@ pub use recipe::{
     RecipeGeometry, RecipeMachine, RecipeMachineDrive, RecipeMachineJoint, RecipeMate, RecipeMotif,
     RecipeMotifSite, RecipeParam, RecipePart, RecipePassivantKind, RecipePassivation,
     RecipePassivationRegion, RecipeRepeat, RecipeSubstitution, RecipeTemplate, RecipeVolume,
-    build_recipe, compile_recipe_machine,
+    build_recipe, compile_recipe_machine, recipe_machine_from_spec, recipe_machine_to_toml_snippet,
 };
 pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_locals, eval_vec3};
 pub use standard_parts::{

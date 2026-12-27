@@ -20,10 +20,13 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::assembly::Assembly;
-use crate::dfm::{DfmBuildMode, DfmConfig, DfmSiteStatus, TooltipKind, evaluate_site_approach};
+use crate::assembly::{Assembly, KinematicMate};
+use crate::dfm::{
+    DfmBuildMode, DfmConfig, DfmSiteStatus, TooltipKind, evaluate_site_approach, run_atomic_dfm,
+};
 use crate::element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond};
 use crate::mechanosynthesis::TooltipRack;
+use glam::DQuat;
 
 /// Current `.eutactic-build.json` Atomic CAM schema version.
 pub const CAM_SCHEMA_VERSION: u32 = 1;
@@ -265,6 +268,361 @@ pub enum CamError {
         /// Plain-language diagnostic.
         reason: String,
     },
+}
+
+/// Pre-compilation Atomic CAM manufacturability check for any loaded [`Assembly`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CamPreflightReport {
+    /// Display name of the evaluated target assembly.
+    pub target_name: String,
+    /// Number of heavy (non-hydrogen) atoms in the assembly.
+    pub heavy_atom_count: usize,
+    /// Total atom count including passivants.
+    pub total_atom_count: usize,
+    /// Number of non-C/H heteroatoms that may require specialized tooltip recipes.
+    pub non_hydrocarbon_count: usize,
+    /// Whether heavy C–C bonds predominantly align with cubic diamond `(001)` along `+Z`.
+    pub is_cubic_diamond_001: bool,
+    /// Fraction (`0.0..=1.0`) of heavy C–C bonds matching the `(001)` tetrahedral angle (`54.7° ± 12°`).
+    pub diamond_001_alignment_ratio: f64,
+    /// Estimated discrete `+Z` atomic layer count (`d_004 = 0.89175 Å`).
+    pub estimated_layer_count: usize,
+    /// Maximum lateral span across X or Y in Ångströms.
+    pub lateral_span_xy_angstrom: f64,
+    /// Total Z height in Ångströms.
+    pub height_z_angstrom: f64,
+    /// Whether the part fits inside the 12 nm Stewart workstation build chamber (`XY <= 36 Å`, `Z <= 28 Å`).
+    pub fits_workstation_chamber: bool,
+    /// Surface atom indices flagged as blocked for 5-axis `DCB6Ge` `+Z` layer-by-layer deposition.
+    pub unreachable_atom_indices: Vec<usize>,
+    /// Number of surface atoms with overhang or tight/blocked 5-axis reach warnings.
+    pub overhang_warning_count: usize,
+    /// Whether [`compile_atomic_cam`] can compile this assembly (`>= 16` heavy atoms, `>= 3` Z layers).
+    pub can_compile: bool,
+    /// Concise plain-language preflight status summary.
+    pub summary: String,
+    /// Actionable plain-language warnings (orientation, chamber fit, heteroatoms, overhangs).
+    pub warnings: Vec<String>,
+}
+
+/// Measures the fraction of heavy C–C bonds whose angle to `+Z` matches cubic diamond `(001)`
+/// (`|cos θ| ≈ 1/√3 ≈ 0.5774`, within `±0.16`).
+fn measure_diamond_001_alignment(assembly: &Assembly, rot: DQuat) -> (usize, f64) {
+    let mut total_cc: usize = 0;
+    let mut aligned_cc: usize = 0;
+    for (idx, a) in assembly.atoms.iter().enumerate() {
+        if a.element != Element::C {
+            continue;
+        }
+        let pa = rot * DVec3::from_array(a.pos);
+        for bond in &a.bonds {
+            let nb_idx = bond.target();
+            if nb_idx <= idx {
+                continue;
+            }
+            let Some(b) = assembly.atoms.get(nb_idx) else {
+                continue;
+            };
+            if b.element != Element::C {
+                continue;
+            }
+            let pb = rot * DVec3::from_array(b.pos);
+            let d = pb - pa;
+            let len = d.length();
+            if !(1.20..=2.05).contains(&len) {
+                continue;
+            }
+            total_cc += 1;
+            let abs_cos = (d.z / len).abs();
+            if (0.41..=0.74).contains(&abs_cos) {
+                aligned_cc += 1;
+            }
+        }
+    }
+    let ratio = if total_cc == 0 {
+        0.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            (aligned_cc as f64) / (total_cc as f64)
+        }
+    };
+    (total_cc, ratio)
+}
+
+/// Evaluates whether any loaded [`Assembly`] is ready for layer-by-layer Atomic CAM compilation
+/// on the 6-DOF Stewart workstation, reporting `(001)` orientation, build-chamber fit, and 5-axis
+/// tooltip reachability / overhang warnings.
+#[must_use]
+pub fn preflight_cam_target(assembly: &Assembly) -> CamPreflightReport {
+    let total_atom_count = assembly.atoms.len();
+    let mut heavy_atom_count: usize = 0;
+    let mut non_hydrocarbon_count: usize = 0;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut heavy_z: Vec<f64> = Vec::new();
+
+    for a in &assembly.atoms {
+        if a.element != Element::H {
+            heavy_atom_count += 1;
+            heavy_z.push(a.pos[2]);
+            if a.element != Element::C {
+                non_hydrocarbon_count += 1;
+            }
+        }
+        min_x = min_x.min(a.pos[0]);
+        max_x = max_x.max(a.pos[0]);
+        min_y = min_y.min(a.pos[1]);
+        max_y = max_y.max(a.pos[1]);
+        min_z = min_z.min(a.pos[2]);
+        max_z = max_z.max(a.pos[2]);
+    }
+
+    let (lateral_span_xy_angstrom, height_z_angstrom) = if total_atom_count > 0 {
+        ((max_x - min_x).max(max_y - min_y), (max_z - min_z).max(0.0))
+    } else {
+        (0.0, 0.0)
+    };
+
+    let d_004 = 3.567 * 0.25;
+    let mut layer_bins: BTreeSet<i64> = BTreeSet::new();
+    if let Some(base_z) = heavy_z.iter().copied().reduce(f64::min) {
+        for z in &heavy_z {
+            #[allow(clippy::cast_possible_truncation)]
+            let bin = ((*z - base_z) / d_004).round() as i64;
+            layer_bins.insert(bin);
+        }
+    }
+    let estimated_layer_count = layer_bins.len();
+
+    let (total_cc, diamond_001_alignment_ratio) =
+        measure_diamond_001_alignment(assembly, DQuat::IDENTITY);
+    let is_cubic_diamond_001 = total_cc >= 8 && diamond_001_alignment_ratio >= 0.70;
+
+    // 12 nm Stewart workstation central chuck accommodates ~36 Å lateral span and ~28 Å height.
+    let fits_workstation_chamber =
+        lateral_span_xy_angstrom <= 36.0 && height_z_angstrom <= 28.0 && total_atom_count > 0;
+
+    let mut warnings = Vec::new();
+    let mut unreachable_atom_indices = Vec::new();
+    let mut overhang_warning_count: usize = 0;
+
+    if heavy_atom_count < 16 {
+        warnings.push(format!(
+            "Too small for additive slicing ({heavy_atom_count} heavy atoms; need at least 16)."
+        ));
+    }
+    if estimated_layer_count < 3 {
+        warnings.push(format!(
+            "Too thin along +Z ({estimated_layer_count} layers; need at least 3 atomic layers)."
+        ));
+    }
+    if !is_cubic_diamond_001 && heavy_atom_count >= 16 {
+        warnings.push(format!(
+            "Primary crystal lattice is not aligned to cubic diamond (001) along +Z ({:.0}% tetrahedral match) — try Auto-Align (+Z).",
+            diamond_001_alignment_ratio * 100.0
+        ));
+    }
+    if !fits_workstation_chamber && total_atom_count > 0 {
+        warnings.push(format!(
+            "Part envelope ({:.1} Å × {:.1} Å) exceeds the 12 nm workstation build chamber (36 Å × 28 Å).",
+            lateral_span_xy_angstrom, height_z_angstrom
+        ));
+    }
+    if non_hydrocarbon_count > 0 {
+        warnings.push(format!(
+            "Contains {non_hydrocarbon_count} heteroatoms beyond C/H; standard DCB6Ge carbon tips will preserve seed heteroatoms or require custom tips."
+        ));
+    }
+
+    if heavy_atom_count >= 16 && total_atom_count <= 8_000 {
+        let dfm = run_atomic_dfm(
+            assembly,
+            &DfmConfig {
+                tooltip: TooltipKind::Dcb6Ge,
+                mode: DfmBuildMode::LayerByLayerZ,
+                approach_rays: 18,
+                layer_tolerance_angstrom: 0.9,
+                max_findings: 256,
+            },
+        );
+        for (idx, status) in dfm.per_atom_status.iter().enumerate() {
+            match status {
+                DfmSiteStatus::Blocked => {
+                    unreachable_atom_indices.push(idx);
+                    overhang_warning_count += 1;
+                }
+                DfmSiteStatus::Tight => {
+                    overhang_warning_count += 1;
+                }
+                DfmSiteStatus::Clear | DfmSiteStatus::Interior => {}
+            }
+        }
+        if !unreachable_atom_indices.is_empty() {
+            warnings.push(format!(
+                "{} surface site(s) are blocked for 5-axis DCB6Ge +Z additive approach (overhang or pocket).",
+                unreachable_atom_indices.len()
+            ));
+        } else if overhang_warning_count > 0 {
+            warnings.push(format!(
+                "{overhang_warning_count} surface site(s) have tight 5-axis tooltip clearance during +Z build."
+            ));
+        }
+    } else if total_atom_count > 8_000 {
+        warnings.push(
+            "Multi-part machine exceeds single-workpiece chamber scale; load or select a single printable component to run additive CAM."
+                .to_string(),
+        );
+    }
+
+    let can_compile = heavy_atom_count >= 16 && estimated_layer_count >= 3;
+    let summary = if !can_compile {
+        format!(
+            "Not printable yet ({heavy_atom_count} heavy atoms, {estimated_layer_count} Z layers)."
+        )
+    } else if warnings.is_empty() {
+        format!(
+            "Ready for +Z additive CAM · {estimated_layer_count} layers · {:.1} × {:.1} Å · 5-axis clear.",
+            lateral_span_xy_angstrom, height_z_angstrom
+        )
+    } else {
+        format!(
+            "Compilable with {} advisory note(s) · {estimated_layer_count} layers · {:.1} × {:.1} Å.",
+            warnings.len(),
+            lateral_span_xy_angstrom,
+            height_z_angstrom
+        )
+    };
+
+    CamPreflightReport {
+        target_name: assembly.name.clone(),
+        heavy_atom_count,
+        total_atom_count,
+        non_hydrocarbon_count,
+        is_cubic_diamond_001,
+        diamond_001_alignment_ratio,
+        estimated_layer_count,
+        lateral_span_xy_angstrom,
+        height_z_angstrom,
+        fits_workstation_chamber,
+        unreachable_atom_indices,
+        overhang_warning_count,
+        can_compile,
+        summary,
+        warnings,
+    }
+}
+
+/// Rotates and translates `assembly` in place to maximize cubic-diamond `(001)` `+Z` alignment,
+/// center the footprint at `XY = (0, 0)`, and seat `min_z = 0.0` flat on the factory build plate.
+///
+/// Returns `true` if the assembly coordinates were modified.
+pub fn auto_align_assembly_to_build_plate(assembly: &mut Assembly) -> bool {
+    if assembly.atoms.is_empty() {
+        return false;
+    }
+
+    // Evaluate identity plus standard crystallographic orientation candidates:
+    // 90° cardinal axes, (110) 45° tilts, and (111) -> (001) 54.7356° tilts.
+    let deg_54_7 = (1.0_f64 / 3.0_f64.sqrt()).acos();
+    let deg_45 = std::f64::consts::FRAC_PI_4;
+    let deg_90 = std::f64::consts::FRAC_PI_2;
+    let diag_xy = DVec3::new(1.0, 1.0, 0.0).normalize();
+    let diag_xy_neg = DVec3::new(1.0, -1.0, 0.0).normalize();
+    let candidates = [
+        DQuat::IDENTITY,
+        DQuat::from_rotation_x(deg_90),
+        DQuat::from_rotation_y(deg_90),
+        DQuat::from_rotation_x(deg_45),
+        DQuat::from_rotation_y(deg_45),
+        DQuat::from_axis_angle(diag_xy, deg_45),
+        DQuat::from_axis_angle(diag_xy, -deg_45),
+        DQuat::from_axis_angle(diag_xy, deg_54_7),
+        DQuat::from_axis_angle(diag_xy, -deg_54_7),
+        DQuat::from_axis_angle(diag_xy_neg, deg_54_7),
+        DQuat::from_axis_angle(diag_xy_neg, -deg_54_7),
+    ];
+
+    let (_, id_ratio) = measure_diamond_001_alignment(assembly, DQuat::IDENTITY);
+    let mut best_rot = DQuat::IDENTITY;
+    let mut best_score = id_ratio + 0.02; // slight stability preference for keeping current orientation if already optimal
+
+    if id_ratio < 0.85 {
+        for &q in candidates.iter().skip(1) {
+            let (_, ratio) = measure_diamond_001_alignment(assembly, q);
+            if ratio > best_score + 0.01 {
+                best_score = ratio;
+                best_rot = q;
+            }
+        }
+    }
+
+    // Rotate around current centroid, then seat XY centered at 0 and min_z = 0.0.
+    let mut sum = DVec3::ZERO;
+    for a in &assembly.atoms {
+        sum += DVec3::from_array(a.pos);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let centroid = sum / (assembly.atoms.len() as f64);
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut min_z = f64::INFINITY;
+
+    let mut rotated_positions: Vec<DVec3> = Vec::with_capacity(assembly.atoms.len());
+    for a in &assembly.atoms {
+        let p = best_rot * (DVec3::from_array(a.pos) - centroid);
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+        min_z = min_z.min(p.z);
+        rotated_positions.push(p);
+    }
+
+    let shift = DVec3::new(-0.5 * (min_x + max_x), -0.5 * (min_y + max_y), -min_z);
+    let mut max_disp = 0.0_f64;
+    for (a, p) in assembly.atoms.iter_mut().zip(rotated_positions.iter()) {
+        let next = *p + shift;
+        let prev = DVec3::from_array(a.pos);
+        max_disp = max_disp.max(prev.distance(next));
+        a.pos = next.to_array();
+    }
+
+    if max_disp <= 1.0e-3 {
+        return false;
+    }
+
+    // Keep kinematic mate axes/origins consistent with the rigid re-alignment.
+    for mate in &mut assembly.mates {
+        match mate {
+            KinematicMate::Fixed { .. } => {}
+            KinematicMate::Revolute {
+                axis_origin,
+                axis_dir,
+                ..
+            }
+            | KinematicMate::Helical {
+                axis_origin,
+                axis_dir,
+                ..
+            } => {
+                *axis_origin = best_rot * (*axis_origin - centroid) + shift;
+                *axis_dir = (best_rot * (*axis_dir)).normalize_or(DVec3::Z);
+            }
+            KinematicMate::Prismatic { axis_dir, .. } => {
+                *axis_dir = (best_rot * (*axis_dir)).normalize_or(DVec3::Z);
+            }
+        }
+    }
+
+    true
 }
 
 /// Configuration for [`compile_atomic_cam`].
@@ -1476,5 +1834,43 @@ mod tests {
             sig1.hash, sig_degraded.hash,
             "different compliance class must produce a distinct motif hash"
         );
+    }
+
+    #[test]
+    fn preflight_and_auto_align_detect_and_fix_tilted_diamond_part() {
+        let mut target = build_1000_atom_diamond_target();
+        let clean = preflight_cam_target(&target);
+        assert!(clean.can_compile);
+        assert!(clean.is_cubic_diamond_001);
+        assert!(clean.fits_workstation_chamber);
+        assert!(clean.diamond_001_alignment_ratio >= 0.90);
+
+        // Tilt the diamond part by 45° around X (putting (110) along +Z) and offset it.
+        let tilt = DQuat::from_rotation_x(std::f64::consts::FRAC_PI_4);
+        for a in &mut target.atoms {
+            let p = tilt * DVec3::from_array(a.pos) + DVec3::new(12.0, -8.0, 5.0);
+            a.pos = p.to_array();
+        }
+        let tilted = preflight_cam_target(&target);
+        assert!(
+            !tilted.is_cubic_diamond_001,
+            "45° tilted crystal should fail (001) alignment check (ratio={:.2})",
+            tilted.diamond_001_alignment_ratio
+        );
+
+        let changed = auto_align_assembly_to_build_plate(&mut target);
+        assert!(changed);
+        let realigned = preflight_cam_target(&target);
+        assert!(
+            realigned.is_cubic_diamond_001,
+            "auto_align should restore (001) orientation (ratio={:.2})",
+            realigned.diamond_001_alignment_ratio
+        );
+        let min_z = target
+            .atoms
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::INFINITY, f64::min);
+        assert!(min_z.abs() < 1e-6, "min_z should sit at 0.0, got {min_z}");
     }
 }

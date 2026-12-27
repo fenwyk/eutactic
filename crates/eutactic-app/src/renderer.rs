@@ -136,6 +136,24 @@ pub struct JointDriveOverlay {
     pub intensity: f32,
 }
 
+/// 3D 5-axis tooltip approach cone and 300 K thermal jitter sphere rendered on the active
+/// target site in `Place` mode.
+#[derive(Debug, Clone, Copy)]
+pub struct ApproachConeOverlay {
+    /// World-space target surface site coordinates (Ångströms).
+    pub site_pos: Vec3,
+    /// Unit outward approach vector pointing from the surface site toward the manipulator shank.
+    pub approach_dir: Vec3,
+    /// Half-angle of the tooltip steric cone in radians (e.g. `27°` for `DCB6Ge`, `16°` for H-Abstraction).
+    pub half_angle_rad: f32,
+    /// Standoff distance from target atom to reactive tip apex (Ångströms).
+    pub standoff_a: f32,
+    /// Accessibility status (`Clear` emerald, `Tight` amber, `Blocked` crimson).
+    pub status: eutactic_core::DfmSiteStatus,
+    /// 300 K 3D RMS thermal jitter radius in Ångströms (`0.15 Å` stiff 12 nm hexapod vs `2.3 Å` degraded arm).
+    pub jitter_radius_a: f32,
+}
+
 /// Borrowed per-atom diagnostics uploaded alongside an [`Assembly`] for active lens coloring.
 #[derive(Clone, Copy)]
 pub struct SceneDiagnostics<'a> {
@@ -153,6 +171,8 @@ pub struct SceneDiagnostics<'a> {
     pub broken_bonds: Option<&'a [(usize, usize)]>,
     /// Active 3D joint drive / torque arrows for `Simulate` mode.
     pub joint_drives: &'a [JointDriveOverlay],
+    /// Optional 3D 5-axis tooltip approach cone & 300 K thermal jitter sphere for `Place` mode.
+    pub approach_cone: Option<ApproachConeOverlay>,
     /// Per-atom strain energy (`eV/atom`).
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
@@ -1033,6 +1053,11 @@ impl AtomicRenderer {
             append_joint_drive_overlay_bonds(&mut gpu_bonds, diag.joint_drives);
         }
 
+        // Render 3D 5-axis tooltip approach cone & 300 K thermal jitter sphere in `Place` mode.
+        if let Some(cone) = diag.approach_cone {
+            append_approach_cone_overlay_bonds(&mut gpu_bonds, cone);
+        }
+
         // Always render bright warm-gold 3D caliper measurement struts between selected caliper atoms.
         let caliper_chain: Vec<usize> = settings.caliper_atoms.iter().flatten().copied().collect();
         for pair in caliper_chain.windows(2) {
@@ -1863,6 +1888,104 @@ fn append_joint_drive_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, drives: &[Join
                     part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
                 });
             }
+        }
+    }
+}
+
+/// Appends a wireframe 5-axis tooltip approach cone (colored by accessibility status) and a
+/// 3-plane orthogonal 300 K thermal jitter sphere around the target site for `Place` mode.
+fn append_approach_cone_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, cone: ApproachConeOverlay) {
+    let dir = cone.approach_dir.normalize_or(Vec3::Z);
+    let ref_v = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let u = dir.cross(ref_v).normalize_or(Vec3::Y);
+    let v = dir.cross(u).normalize_or(Vec3::X);
+
+    let cone_col = match cone.status {
+        eutactic_core::DfmSiteStatus::Clear => [0.18, 0.92, 0.58, 1.0],
+        eutactic_core::DfmSiteStatus::Tight => [0.96, 0.72, 0.20, 1.0],
+        eutactic_core::DfmSiteStatus::Blocked => [0.96, 0.30, 0.24, 1.0],
+        eutactic_core::DfmSiteStatus::Interior => [0.62, 0.74, 0.88, 1.0],
+    };
+    let jitter_col = if cone.jitter_radius_a > 0.60 {
+        [0.98, 0.42, 0.24, 1.0]
+    } else {
+        [0.24, 0.86, 0.94, 1.0]
+    };
+
+    let standoff = cone.standoff_a.clamp(1.2, 4.0);
+    let cone_len = 8.5_f32;
+    let half_ang = cone.half_angle_rad.clamp(0.18, 0.78);
+    let apex = cone.site_pos + dir * standoff;
+    let top_center = apex + dir * cone_len;
+    let top_r = (cone_len * half_ang.tan()).clamp(1.2, 6.5);
+    let mid_center = apex + dir * (cone_len * 0.45);
+    let mid_r = (cone_len * 0.45 * half_ang.tan()).clamp(0.65, 3.2);
+    let tube_r = 0.085_f32;
+
+    // 1. Central approach vector rod from top down to reactive standoff apex + inward chevron.
+    gpu_bonds.push(GpuBond {
+        a_pos: [top_center.x, top_center.y, top_center.z, tube_r * 1.2],
+        b_pos: [apex.x, apex.y, apex.z, 1.0],
+        color: cone_col,
+        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+    });
+    let head_len = 0.95_f32;
+    let head_w = 0.45_f32;
+    for side in [u, -u, v, -v] {
+        let base = apex + dir * head_len + side * head_w;
+        gpu_bonds.push(GpuBond {
+            a_pos: [apex.x, apex.y, apex.z, tube_r],
+            b_pos: [base.x, base.y, base.z, 1.0],
+            color: cone_col,
+            part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+        });
+    }
+
+    // 2. Wireframe 5-axis tooltip steric envelope: top rim ring, mid ring, and 4 generator rays.
+    let segs = 16usize;
+    for (center, radius, r_scale) in [(top_center, top_r, 0.95), (mid_center, mid_r, 0.75)] {
+        for k in 0..segs {
+            let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
+            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+            let p0 = center + (u * a0.cos() + v * a0.sin()) * radius;
+            let p1 = center + (u * a1.cos() + v * a1.sin()) * radius;
+            gpu_bonds.push(GpuBond {
+                a_pos: [p0.x, p0.y, p0.z, tube_r * r_scale],
+                b_pos: [p1.x, p1.y, p1.z, 0.92],
+                color: cone_col,
+                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+            });
+        }
+    }
+    for k in 0..4 {
+        let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
+        let rim = top_center + (u * ang.cos() + v * ang.sin()) * top_r;
+        gpu_bonds.push(GpuBond {
+            a_pos: [apex.x, apex.y, apex.z, tube_r * 0.85],
+            b_pos: [rim.x, rim.y, rim.z, 0.90],
+            color: cone_col,
+            part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+        });
+    }
+
+    // 3. 3-plane orthogonal 300 K thermal jitter sphere centered at the target surface atom.
+    // Enforce a minimum visual ring radius of 0.45 Å so stiff 14.7 pm (0.147 Å) jitter remains
+    // legible around the atom's vdW surface while degraded >2 Å jitter dramatically balloons out.
+    let jr = cone.jitter_radius_a.clamp(0.45, 3.8);
+    let j_segs = 14usize;
+    let j_tube = 0.065_f32;
+    for (e1, e2) in [(u, v), (u, dir), (v, dir)] {
+        for k in 0..j_segs {
+            let a0 = (k as f32) * std::f32::consts::TAU / (j_segs as f32);
+            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (j_segs as f32);
+            let p0 = cone.site_pos + (e1 * a0.cos() + e2 * a0.sin()) * jr;
+            let p1 = cone.site_pos + (e1 * a1.cos() + e2 * a1.sin()) * jr;
+            gpu_bonds.push(GpuBond {
+                a_pos: [p0.x, p0.y, p0.z, j_tube],
+                b_pos: [p1.x, p1.y, p1.z, 0.90],
+                color: jitter_col,
+                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+            });
         }
     }
 }

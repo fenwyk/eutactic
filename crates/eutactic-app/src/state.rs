@@ -7,18 +7,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, FactoryTargetKind, PresetKind, PresetParams, ReactiveArmScale,
-    ReactiveScenario, RecipeFormat, StewartWorkstationParams, build_preset,
+    AssemblyRecipe, BuildOutput, FactoryTarget, FactoryTargetKind, PresetKind, PresetParams,
+    ReactiveArmScale, ReactiveScenario, RecipeFormat, StewartWorkstationParams, build_preset,
 };
 use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
-    CamStepOp, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmBuildMode, DfmConfig, DfmReport,
-    DrcConfig, DrcReport, DynamicBond, Element, ImportOptions, ImportSummary, MechanosyntheticOp,
-    PartMeta, PartPairClearance, PassivationStats, SiteApproachCone, SweptDrcFinding,
-    SweptDrcReport, TooltipKind, TooltipRack, apply_atomic_edit, apply_cam_step,
-    diff_dynamic_bonds, evaluate_site_approach, find_diamond_100_epitaxial_pairs,
-    import_structure_str, infer_dynamic_bonds, resolve_dimer_partner,
-    resolve_mechanosynthetic_target, run_drc,
+    CamPreflightReport, CamStepOp, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmBuildMode,
+    DfmConfig, DfmReport, DrcConfig, DrcReport, DynamicBond, Element, ImportOptions, ImportSummary,
+    MechanosyntheticOp, PartMeta, PartPairClearance, PassivationStats, SiteApproachCone,
+    SweptDrcFinding, SweptDrcReport, TooltipKind, TooltipRack, apply_atomic_edit, apply_cam_step,
+    auto_align_assembly_to_build_plate, diff_dynamic_bonds, evaluate_site_approach,
+    find_diamond_100_epitaxial_pairs, import_structure_str, infer_dynamic_bonds,
+    preflight_cam_target, resolve_dimer_partner, resolve_mechanosynthetic_target, run_atomic_dfm,
+    run_drc,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, EnergyBreakdown, FactoryExecutionReport, FireConfig,
@@ -39,8 +40,8 @@ use web_time::{Duration, Instant};
 use crate::preferences::{MateGizmoMode, UserPreferences};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
-    AtomicRenderer, JointDriveOverlay, RenderStyle, SceneDiagnostics, ViewportLens,
-    ViewportSettings,
+    ApproachConeOverlay, AtomicRenderer, JointDriveOverlay, RenderStyle, SceneDiagnostics,
+    ViewportLens, ViewportSettings,
 };
 use crate::worker::{BuildWorker, WorkerPayload};
 
@@ -287,11 +288,21 @@ pub struct WorkbenchState {
     pub machine_substeps_per_frame: usize,
     /// Latest M11 thermodynamic, First-Law, and per-joint telemetry snapshot.
     pub machine_telemetry: Option<eutactic_phys::MultibodyTelemetry>,
+    /// Active top-level studio workflow mode (mirrored from `WorkbenchUi::workbench_mode`).
+    pub active_mode: WorkbenchMode,
+    /// Selected primary joint index for interactive setup controls in `Simulate`.
+    pub machine_selected_joint_idx: usize,
     /// Latest per-part `Mat4` GPU transforms emitted by `machine_sim`.
     pub machine_part_transforms: Vec<[[f32; 4]; 4]>,
     /// Lightweight GPU-only dirty flag for pushing `machine_part_transforms` without rewriting `atom_buf`.
     pub machine_transforms_dirty: bool,
-    /// Selected M12 additive nanofactory target part (`DiamondRod` or `SteppedAnvil`).
+    /// Selected Additive Nanofactory target (`ActiveAssembly` or built-in showcase preset).
+    pub factory_target: FactoryTarget,
+    /// Cached Atomic CAM preflight report for the user's active design assembly.
+    pub factory_preflight: Option<CamPreflightReport>,
+    /// Stashed user design assembly while the 17-part Factory workstation scene is mounted.
+    pub factory_saved_design_assembly: Option<Assembly>,
+    /// Selected built-in M12 showcase target preset (`DiamondRod` or `SteppedAnvil`).
     pub factory_target_kind: FactoryTargetKind,
     /// Selected M12 arm stiffness scale index (`0` = 12 nm 1.0×, `1` = 20 nm 0.35×, `2` = Degraded 0.002×).
     pub factory_stiffness_idx: usize,
@@ -533,8 +544,13 @@ impl WorkbenchState {
             pending_auto_play_machine: false,
             machine_substeps_per_frame: 40,
             machine_telemetry: None,
+            active_mode: WorkbenchMode::Design,
+            machine_selected_joint_idx: 0,
             machine_part_transforms: Vec::new(),
             machine_transforms_dirty: false,
+            factory_target: FactoryTarget::ActiveAssembly,
+            factory_preflight: None,
+            factory_saved_design_assembly: None,
             factory_target_kind: FactoryTargetKind::DiamondRod,
             factory_stiffness_idx: 0,
             factory_speed_idx: 1,
@@ -1481,29 +1497,128 @@ impl WorkbenchState {
             return Ok((0, h_idx));
         }
 
-        // 5. Fallback for general assemblies: any open radical C for H-Donation or top-most surface H for abstraction.
-        if let Some(rad_c) = self.assembly.atoms.iter().position(|a| {
-            a.element == Element::C
+        // 5. General assembly fallback: evaluate exposed surface sites with 5-axis DFM reachability
+        // so "Auto-Pick Best Exposed Site" works cleanly on any loaded bearing, gear, or custom part.
+        let cfg = DfmConfig {
+            tooltip: TooltipKind::HDonation,
+            mode: DfmBuildMode::FinalState,
+            approach_rays: 18,
+            ..DfmConfig::default()
+        };
+        let mut best_radical: Option<(usize, f32)> = None;
+        for (i, a) in self.assembly.atoms.iter().enumerate() {
+            if a.element == Element::C
                 && (a.flags.contains(AtomFlags::ACTIVE_SITE) || a.bond_count() < a.target_valence())
-        }) {
+            {
+                let score = evaluate_site_approach(&self.assembly, i, &cfg)
+                    .map_or(0.0, |c| c.accessibility_fraction);
+                if best_radical.is_none_or(|(_, s)| score > s) {
+                    best_radical = Some((i, score));
+                }
+            }
+        }
+        if let Some((rad_c, _)) = best_radical {
             self.mechanosynth_op_idx = 2;
             self.select_atom_for_caliper(Some(rad_c), false);
             return Ok((2, rad_c));
         }
-        let top_h = self
+
+        // Scan the most exposed surface hydrogens (highest Z and outermost radial distance) via 5-axis approach.
+        let mut h_candidates: Vec<(usize, f64)> = self
             .assembly
             .atoms
             .iter()
             .enumerate()
             .filter(|(_, a)| a.element == Element::H && !a.bonds.is_empty())
-            .max_by(|(_, a), (_, b)| a.pos[2].total_cmp(&b.pos[2]))
-            .map(|(i, _)| i);
-        if let Some(h_idx) = top_h {
+            .map(|(i, a)| {
+                let radial = a.pos[0].hypot(a.pos[1]);
+                (i, a.pos[2] + 0.35 * radial)
+            })
+            .collect();
+        h_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+        h_candidates.truncate(48);
+
+        let abs_cfg = DfmConfig {
+            tooltip: TooltipKind::HAbstraction,
+            mode: DfmBuildMode::FinalState,
+            approach_rays: 18,
+            ..DfmConfig::default()
+        };
+        let mut best_h: Option<(usize, f32, f64)> = None;
+        for (h_idx, height_score) in h_candidates {
+            if let Some(cone) = evaluate_site_approach(&self.assembly, h_idx, &abs_cfg) {
+                let acc = cone.accessibility_fraction;
+                let better = match best_h {
+                    None => true,
+                    Some((_, best_acc, best_h_score)) => {
+                        acc > best_acc + 0.02
+                            || ((acc - best_acc).abs() <= 0.02 && height_score > best_h_score)
+                    }
+                };
+                if better {
+                    best_h = Some((h_idx, acc, height_score));
+                }
+            }
+        }
+        if let Some((h_idx, _, _)) = best_h {
             self.mechanosynth_op_idx = 0;
             self.select_atom_for_caliper(Some(h_idx), false);
             return Ok((0, h_idx));
         }
-        Err("No suitable surface site found. Load the Diamond (100) 2×1 Seed preset.".to_string())
+        Err("No accessible surface hydrogen or radical site found on this assembly.".to_string())
+    }
+
+    /// Representative 300 K 3D RMS tip jitter (in picometers) for the active `Place` arm stiffness.
+    #[must_use]
+    pub const fn mechanosynth_arm_jitter_pm(&self) -> f64 {
+        match self.mechanosynth_stiffness_idx {
+            1 => 24.9,
+            2 => 235.0,
+            _ => 14.7,
+        }
+    }
+
+    /// Builds the live 3D 5-axis tooltip approach cone and 300 K thermal jitter sphere overlay
+    /// for the selected surface atom when `Place` mode is active.
+    #[must_use]
+    pub fn active_place_approach_overlay(&self) -> Option<ApproachConeOverlay> {
+        if self.active_mode != WorkbenchMode::Place
+            || self.factory_scene_mounted
+            || self.mechanosynth_preview_parent.is_some()
+        {
+            return None;
+        }
+        let target_idx = self
+            .caliper_atoms
+            .first()
+            .copied()
+            .or(self.view.selected_atom)
+            .filter(|&i| i < self.assembly.atoms.len())?;
+        let cone = self.preview_selected_approach_cone()?;
+        let posed = self.assembly.posed_positions();
+        let pos_d = posed.get(target_idx).copied()?;
+        let site_pos = Vec3::new(pos_d.x as f32, pos_d.y as f32, pos_d.z as f32);
+
+        let approach_dir = if let Some(d) = cone.best_approach_dir {
+            Vec3::new(d[0] as f32, d[1] as f32, d[2] as f32).normalize_or(Vec3::Z)
+        } else {
+            // Even when blocked, orient the crimson cone outward from the assembly center so
+            // the user sees why the tooltip envelope collides.
+            let bb_center = self.assembly.posed_bounds().map_or(Vec3::ZERO, |b| {
+                let c = 0.5 * (b.min + b.max);
+                Vec3::new(c.x as f32, c.y as f32, c.z as f32)
+            });
+            (site_pos - bb_center).normalize_or(Vec3::Z)
+        };
+        let env = self.mechanosynth_active_tooltip().envelope();
+        Some(ApproachConeOverlay {
+            site_pos,
+            approach_dir,
+            half_angle_rad: (env.shank_half_angle_deg as f32).to_radians(),
+            standoff_a: env.standoff_angstrom as f32,
+            status: cone.status,
+            jitter_radius_a: (self.mechanosynth_arm_jitter_pm() * 0.01) as f32,
+        })
     }
 
     /// Validates tooltip state and target chemistry, then submits a live background M10 stroke.
@@ -1645,6 +1760,9 @@ impl WorkbenchState {
                     self.machine_transforms_dirty = false;
                     self.factory_playing = false;
                     self.factory_scene_mounted = false;
+                    self.factory_saved_design_assembly = None;
+                    self.factory_preflight = None;
+                    self.machine_selected_joint_idx = 0;
                     self.view.selected_atom = None;
                     self.caliper_atoms.clear();
                     self.view.caliper_atoms = [None; 4];
@@ -2001,6 +2119,32 @@ impl WorkbenchState {
                     }
                     state_changed = true;
                 }
+                Ok(WorkerPayload::JointPmfMeasured {
+                    joint_idx,
+                    barrier_mev,
+                    model_label,
+                    force_model_notice,
+                }) => {
+                    self.force_model_notice = force_model_notice;
+                    let joint_name = if let Some(ref mut sim) = self.machine_sim {
+                        sim.set_joint_pmf_amplitude(joint_idx, barrier_mev);
+                        self.machine_telemetry = Some(sim.telemetry());
+                        sim.spec
+                            .joints
+                            .get(joint_idx)
+                            .map(|j| j.name().to_string())
+                            .unwrap_or_else(|| format!("Joint {}", joint_idx + 1))
+                    } else {
+                        format!("Joint {}", joint_idx + 1)
+                    };
+                    self.pending_toast = Some((
+                        false,
+                        format!(
+                            "Measured PMF barrier for '{joint_name}': {barrier_mev:.2} meV [{model_label}]"
+                        ),
+                    ));
+                    state_changed = true;
+                }
                 Err(err) => {
                     if !matches!(err, eutactic_core::MaterializeError::Cancelled) {
                         let msg = err.to_string();
@@ -2096,6 +2240,11 @@ impl WorkbenchState {
         } else {
             Vec::new()
         };
+        let place_cone_overlay = if self.gpu_dirty && !self.factory_scene_mounted {
+            self.active_place_approach_overlay()
+        } else {
+            None
+        };
         let cmd = if let Some(r) = self.renderer.as_mut() {
             if self.gpu_dirty {
                 if self.factory_scene_mounted
@@ -2137,6 +2286,7 @@ impl WorkbenchState {
                             formed_bonds: formed_slice,
                             broken_bonds: broken_slice,
                             joint_drives: &drive_overlays,
+                            approach_cone: place_cone_overlay,
                             per_atom_strain: &self.per_atom_strain_ev,
                             per_atom_force: &self.per_atom_force_mag,
                             reuse_cached_ao: self.traj_playing || self.factory_playing,
@@ -2379,7 +2529,7 @@ impl WorkbenchState {
     /// `Machine Sim` has an active multibody simulation.
     #[must_use]
     pub fn active_joint_drive_overlays(&self) -> Vec<JointDriveOverlay> {
-        if !self.view.overlay_joint_drives {
+        if !self.view.overlay_joint_drives || self.active_mode != WorkbenchMode::Simulate {
             return Vec::new();
         }
         let Some(ref sim) = self.machine_sim else {
@@ -2518,18 +2668,220 @@ impl WorkbenchState {
         }
     }
 
-    /// Submits a background M12 Atomic CAM compile + live LAMMPS/MLIP motif verification job.
+    /// Returns the user's underlying design assembly (even when the 17-part Factory workstation
+    /// scene is mounted in the 3D viewport).
+    #[must_use]
+    pub fn design_assembly_for_factory(&self) -> &Assembly {
+        self.factory_saved_design_assembly
+            .as_ref()
+            .unwrap_or(&self.assembly)
+    }
+
+    /// Computes and caches the Atomic CAM manufacturability preflight report on the active design assembly.
+    pub fn refresh_factory_preflight(&mut self) {
+        let rep = preflight_cam_target(self.design_assembly_for_factory());
+        self.factory_preflight = Some(rep);
+    }
+
+    /// Unmounts the 17-part Factory workstation scene and cleanly restores the user's stashed
+    /// design assembly without losing any edits, imports, or recipes.
+    pub fn unmount_factory_scene_restore_design(&mut self) {
+        self.factory_playing = false;
+        if !self.factory_scene_mounted {
+            return;
+        }
+        self.factory_scene_mounted = false;
+        if let Some(saved) = self.factory_saved_design_assembly.take() {
+            self.assembly = saved;
+            self.drc = run_drc(&self.assembly, &DrcConfig::default());
+            self.recompute_active_forces();
+            self.machine_part_transforms.clear();
+            self.machine_transforms_dirty = false;
+            self.gpu_dirty = true;
+            self.pending_refit = true;
+        }
+    }
+
+    /// Auto-aligns the active design assembly to cubic-diamond `(001)` `+Z` and seats `min_z = 0.0`
+    /// on the build plate, recording an undo snapshot and refreshing preflight.
+    pub fn auto_align_active_for_factory(&mut self) -> bool {
+        if self.factory_scene_mounted {
+            self.unmount_factory_scene_restore_design();
+        }
+        let snapshot = self.assembly.clone();
+        let changed = auto_align_assembly_to_build_plate(&mut self.assembly);
+        if changed {
+            if self.undo_stack.len() >= 20 {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(snapshot);
+            self.redo_stack.clear();
+            self.drc = run_drc(&self.assembly, &DrcConfig::default());
+            self.dfm = None;
+            self.recompute_active_forces();
+            self.gpu_dirty = true;
+            self.pending_refit = true;
+        }
+        self.refresh_factory_preflight();
+        changed
+    }
+
+    /// Highlights any unreachable / overhanging surface atoms from the latest CAM preflight directly
+    /// in the 3D viewport using the Atomic DFM lens (`LayerByLayerZ`).
+    pub fn highlight_unreachable_factory_atoms(&mut self) -> usize {
+        if self.factory_scene_mounted {
+            self.unmount_factory_scene_restore_design();
+        }
+        if self.factory_preflight.is_none() {
+            self.refresh_factory_preflight();
+        }
+        let unreachable = self
+            .factory_preflight
+            .as_ref()
+            .map(|p| p.unreachable_atom_indices.clone())
+            .unwrap_or_default();
+        self.dfm_config = DfmConfig {
+            tooltip: TooltipKind::Dcb6Ge,
+            mode: DfmBuildMode::LayerByLayerZ,
+            approach_rays: 18,
+            ..DfmConfig::default()
+        };
+        if self.assembly.atoms.len() <= 8_000 {
+            self.dfm = Some(run_atomic_dfm(&self.assembly, &self.dfm_config));
+        }
+        self.view.lens = ViewportLens::AtomicDfm;
+        self.batch_selected_atoms = unreachable.clone();
+        if let Some(&first) = unreachable.first() {
+            self.select_atom_for_caliper(Some(first), false);
+            if let Some(pos) = self.assembly.posed_positions().get(first).copied()
+                && let Some(r) = self.renderer.as_mut()
+            {
+                r.camera.focus_point([pos.x, pos.y, pos.z], 18.0);
+            }
+        }
+        self.gpu_dirty = true;
+        unreachable.len()
+    }
+
+    /// Loads the live-grown diamondoid workpiece directly back into `Design` mode as the active
+    /// assembly with full Atomic DRC, strain evaluation, and Undo history.
+    pub fn open_grown_part_in_design(&mut self) -> Result<String, String> {
+        let grown = self
+            .factory_report
+            .as_ref()
+            .and_then(|r| r.grown_assembly.clone())
+            .or_else(|| self.factory_workpiece.clone())
+            .ok_or_else(|| {
+                "No grown workpiece is ready yet. Run Compile & Verify first.".to_string()
+            })?;
+
+        let prev_design = self
+            .factory_saved_design_assembly
+            .take()
+            .unwrap_or_else(|| self.assembly.clone());
+        if self.undo_stack.len() >= 20 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(prev_design);
+        self.redo_stack.clear();
+
+        let part_name = grown.name.clone();
+        let n_atoms = grown.atoms.len();
+        self.assembly = grown;
+        self.active_recipe = None;
+        self.active_recipe_path = None;
+        self.last_import_summary = None;
+        self.last_import_filename = None;
+        self.factory_playing = false;
+        self.factory_scene_mounted = false;
+        self.machine_playing = false;
+        self.machine_sim = None;
+        self.machine_telemetry = None;
+        self.machine_part_transforms.clear();
+        self.machine_transforms_dirty = false;
+        self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        self.swept_drc = None;
+        self.dfm = None;
+        self.recompute_active_forces();
+        self.refresh_factory_preflight();
+        self.selected_part = self.assembly.parts.first().map(|p| p.id);
+        self.view.lens = ViewportLens::AtomicDrc;
+        self.gpu_dirty = true;
+        self.pending_refit = true;
+        Ok(format!(
+            "Opened grown '{part_name}' ({n_atoms} atoms · {} DRC errors) in Design.",
+            self.drc.error_count
+        ))
+    }
+
+    /// Submits a background M12 Atomic CAM compile + live LAMMPS/MLIP motif verification job for
+    /// either the user's active design assembly or a built-in showcase target.
     pub fn request_factory_build(&mut self) {
         self.build_error = None;
         self.factory_playing = false;
         self.machine_playing = false;
+        let active_target = match self.factory_target {
+            FactoryTarget::ActiveAssembly => Some(self.design_assembly_for_factory().clone()),
+            FactoryTarget::Preset { .. } => None,
+        };
+        let preset_kind = self
+            .factory_target
+            .preset_kind()
+            .unwrap_or(self.factory_target_kind);
         self.worker.submit_factory_build(
-            self.factory_target_kind,
+            active_target,
+            preset_kind,
             self.factory_stiffness_scale(),
             self.mechanosynth_backend,
             self.mlip_endpoint_url.clone(),
             self.factory_cache.clone(),
         );
+    }
+
+    /// Measures the real atomistic PMF corrugation barrier (`meV`) for `joint_idx` by sweeping its
+    /// corresponding `KinematicMate` on the background worker and writing the barrier straight into `machine_sim`.
+    pub fn request_measure_joint_pmf(&mut self, joint_idx: usize) -> Result<(), String> {
+        let Some(ref sim) = self.machine_sim else {
+            return Err("No active multibody simulation to calibrate.".to_string());
+        };
+        let part_id = sim
+            .spec
+            .joints
+            .get(joint_idx)
+            .and_then(|j| j.part_id())
+            .ok_or_else(|| "Selected joint does not map to a primary movable part.".to_string())?;
+        let mate_idx = self
+            .assembly
+            .mates
+            .iter()
+            .position(|m| m.part_id() == part_id && m.scalar_range().is_some())
+            .ok_or_else(|| {
+                format!(
+                    "Part {part_id} has no movable kinematic mate in the active assembly to sweep."
+                )
+            })?;
+        let delta = self.selected_delta();
+        self.worker
+            .submit_joint_pmf_measure(self.assembly.clone(), joint_idx, mate_idx, 19, delta);
+        Ok(())
+    }
+
+    /// Exports the live `MachineSpec` from `Simulate` back into a clean `[machine]` TOML section.
+    /// Returns `(toml_text, updated_active_recipe)`.
+    pub fn sync_machine_to_recipe(&mut self) -> Result<(String, bool), String> {
+        let Some(ref sim) = self.machine_sim else {
+            return Err("No active machine simulation to sync.".to_string());
+        };
+        let rm = eutactic_cad::recipe_machine_from_spec(self.active_recipe.as_ref(), &sim.spec);
+        if let Some(ref mut rec) = self.active_recipe {
+            rec.machine = Some(rm);
+            let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+            Ok((toml, true))
+        } else {
+            let snippet =
+                eutactic_cad::recipe_machine_to_toml_snippet(&rm).map_err(|e| e.to_string())?;
+            Ok((snippet, false))
+        }
     }
 
     /// Resets M12 factory playback to the starting passivated seed crystal (`step 0`).
@@ -2959,6 +3311,9 @@ impl WorkbenchState {
     /// Mounts the 17-part 6-DOF Stewart workstation + downward tooltip probe + growing diamondoid
     /// workpiece (`Part 17`) once into the workbench, using the fast GPU tail-patch architecture.
     pub fn mount_factory_scene(&mut self, refit: bool) {
+        if !self.factory_scene_mounted && self.factory_saved_design_assembly.is_none() {
+            self.factory_saved_design_assembly = Some(self.assembly.clone());
+        }
         let (Some(ws_base), Some(wp)) = (
             self.factory_workstation_base.as_ref(),
             self.factory_workpiece.as_ref(),
@@ -3689,68 +4044,40 @@ impl WorkbenchUi {
         self.drawer_open.set(true);
     }
 
-    /// Switches the top-level studio workflow mode (`Design`, `Place`, `Simulate`, `Factory`),
-    /// opening the matching workflow dock and loading a compatible starting assembly when helpful.
+    /// Switches the top-level studio workflow mode (`Design`, `Place`, `Simulate`, `Factory`)
+    /// **non-destructively**, preserving the user's active assembly across all four modes.
     pub fn set_workbench_mode(&self, mode: WorkbenchMode, state: &Rc<RefCell<WorkbenchState>>) {
         let prev = self.workbench_mode.get_untracked();
         self.workbench_mode.set(mode);
+        {
+            let mut st = state.borrow_mut();
+            st.active_mode = mode;
+            st.gpu_dirty = true;
+        }
         match mode {
             WorkbenchMode::Design => {
                 if self.drawer_tab.get_untracked() >= 6 {
                     self.drawer_tab.set(0);
                 }
                 if prev != WorkbenchMode::Design {
-                    let was_factory = state.borrow().factory_scene_mounted;
-                    if was_factory {
-                        let kind = state.borrow().params.kind();
-                        self.select_preset(kind, state);
-                    }
+                    state.borrow_mut().unmount_factory_scene_restore_design();
                     self.drawer_open.set(false);
                 }
             }
             WorkbenchMode::Place => {
                 self.drawer_tab.set(6);
                 self.drawer_open.set(true);
-                let should_load_seed = {
-                    let st = state.borrow();
-                    st.factory_scene_mounted
-                        || (st.active_recipe.is_none()
-                            && st.last_import_summary.is_none()
-                            && !matches!(st.params, PresetParams::Diamond100Seed(_)))
-                };
-                if should_load_seed {
-                    if let Some(idx) = PresetKind::ALL
-                        .iter()
-                        .position(|&k| k == PresetKind::Diamond100Seed)
-                    {
-                        self.preset_select.selected_signal().set(Some(idx));
-                    }
-                    self.select_preset_without_mode_override(PresetKind::Diamond100Seed, state);
-                }
+                let mut st = state.borrow_mut();
+                st.machine_playing = false;
+                st.unmount_factory_scene_restore_design();
             }
             WorkbenchMode::Simulate => {
                 self.drawer_tab.set(7);
                 self.drawer_open.set(true);
-                let should_load_machine = {
-                    let mut st = state.borrow_mut();
-                    st.factory_playing = false;
-                    let needs_machine = st.factory_scene_mounted
-                        || (st.active_recipe.is_none()
-                            && st.last_import_summary.is_none()
-                            && st.assembly.mates.is_empty());
-                    if !needs_machine && st.machine_sim.is_none() {
-                        st.init_machine_sim();
-                    }
-                    needs_machine
-                };
-                if should_load_machine {
-                    if let Some(idx) = PresetKind::ALL
-                        .iter()
-                        .position(|&k| k == PresetKind::PlanetaryReducer)
-                    {
-                        self.preset_select.selected_signal().set(Some(idx));
-                    }
-                    self.select_preset_without_mode_override(PresetKind::PlanetaryReducer, state);
+                let mut st = state.borrow_mut();
+                st.unmount_factory_scene_restore_design();
+                if st.machine_sim.is_none() {
+                    st.init_machine_sim();
                 }
             }
             WorkbenchMode::Factory => {
@@ -3758,12 +4085,57 @@ impl WorkbenchUi {
                 self.drawer_open.set(true);
                 let mut st = state.borrow_mut();
                 st.machine_playing = false;
-                if st.factory_workstation_base.is_some() && !st.factory_scene_mounted {
-                    st.mount_factory_scene(true);
+                st.refresh_factory_preflight();
+            }
+        }
+        self.bump_scene();
+    }
+
+    /// Opens the live-grown Factory workpiece back in `Design` mode with the Atomic DRC tab active.
+    pub fn open_grown_part_in_design(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let res = state.borrow_mut().open_grown_part_in_design();
+        match res {
+            Ok(msg) => {
+                self.preset_select.selected_signal().set(None);
+                self.workbench_mode.set(WorkbenchMode::Design);
+                state.borrow_mut().active_mode = WorkbenchMode::Design;
+                self.drawer_tab.set(0);
+                self.drawer_open.set(true);
+                let _ = self.toasts.success(msg);
+            }
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+        self.bump_scene();
+    }
+
+    /// Syncs the live `Simulate` joint/drive configuration cleanly back into the active `.eutactic.toml`
+    /// recipe (or opens a formatted `[machine]` snippet in the Live Recipe Editor).
+    pub fn sync_machine_to_recipe(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let res = state.borrow_mut().sync_machine_to_recipe();
+        match res {
+            Ok((toml_text, updated_recipe)) => {
+                if updated_recipe {
+                    self.sync_recipe_editor_text(&toml_text);
+                    self.recipe_editor_status.set(RecipeCompileStatus::Success(
+                        "Synced [machine] from Simulate".to_string(),
+                    ));
+                    let _ = self
+                        .toasts
+                        .success("Synced [machine] joints and drives into the active recipe.");
+                } else {
+                    self.sync_recipe_editor_text(&toml_text);
+                    self.recipe_editor_status.set(RecipeCompileStatus::Success(
+                        "Generated [machine] TOML snippet".to_string(),
+                    ));
+                    let _ = self.toasts.success(
+                        "Generated [machine] TOML snippet in the Recipe Editor (copy into any .eutactic.toml).",
+                    );
                 }
-                if st.factory_scene_mounted {
-                    self.preset_select.selected_signal().set(None);
-                }
+            }
+            Err(err) => {
+                let _ = self.toasts.error(err);
             }
         }
         self.bump_scene();

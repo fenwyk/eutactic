@@ -1809,6 +1809,123 @@ mod headless_tests {
                 summary.width >= 500.0 && summary.height >= 64.0,
                 "factory summary row collapsed at {w}x{h}: {summary:?}"
             );
+
+            let preflight = tree
+                .find_view_by_key("factory-preflight-bar")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("factory preflight bar must have layout when Active Assembly is targeted");
+            assert!(
+                preflight.width >= 500.0 && preflight.height >= 24.0,
+                "factory preflight bar collapsed at {w}x{h}: {preflight:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase2_non_destructive_mode_switching_and_unified_active_assembly_workflows() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        let original_name = state.borrow().assembly.name.clone();
+        let original_atoms = state.borrow().assembly.atoms.len();
+        assert!(original_atoms > 100);
+
+        // 1. Switching across all 4 modes must NEVER silently replace the active assembly.
+        for mode in [
+            WorkbenchMode::Place,
+            WorkbenchMode::Simulate,
+            WorkbenchMode::Factory,
+            WorkbenchMode::Design,
+        ] {
+            ui.set_workbench_mode(mode, &state);
+            let st = state.borrow();
+            assert_eq!(st.active_mode, mode);
+            assert_eq!(
+                st.assembly.name, original_name,
+                "mode switch to {mode:?} unexpectedly replaced active assembly"
+            );
+            assert_eq!(
+                st.assembly.atoms.len(),
+                original_atoms,
+                "mode switch to {mode:?} changed atom count"
+            );
+        }
+
+        // 2. Design -> Place on the default bearing (non-seed): Auto-Pick Best Exposed Site + 3D approach cone.
+        ui.set_workbench_mode(WorkbenchMode::Place, &state);
+        {
+            let mut st = state.borrow_mut();
+            let (_op, atom_idx) = st
+                .auto_pick_next_mechanosynth_site()
+                .expect("auto-pick best exposed site on bearing");
+            assert!(atom_idx < st.assembly.atoms.len());
+            let cone = st
+                .active_place_approach_overlay()
+                .expect("3D approach cone overlay must activate in Place mode");
+            assert!(cone.jitter_radius_a > 0.05);
+            assert!(cone.approach_dir.length() > 0.9);
+        }
+
+        // 3. Design -> Simulate on the default bearing: interactive per-joint setup + Sync to Recipe.
+        ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+        {
+            let mut st = state.borrow_mut();
+            let sim = st
+                .machine_sim
+                .as_mut()
+                .expect("bearing mates must auto-generate MachineSpec");
+            assert!(!sim.spec.joints.is_empty());
+            let was_driven = sim.is_joint_driven(0);
+            assert!(sim.set_joint_driven(0, !was_driven));
+            assert_eq!(sim.is_joint_driven(0), !was_driven);
+            let _ = sim.set_joint_pmf_amplitude(0, 18.5);
+        }
+        ui.sync_machine_to_recipe(&state);
+        let editor_txt = ui.recipe_editor.snapshot().to_string();
+        assert!(
+            editor_txt.contains("[machine]") && editor_txt.contains("pmf_amplitude_mev = 18.5"),
+            "Sync to Recipe must emit formatted [machine] TOML, got:\n{editor_txt}"
+        );
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("simulate setup view tree");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("simulate setup layout");
+        let setup_bar = tree
+            .find_view_by_key("machine-joint-setup-bar")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("machine-joint-setup-bar must have layout");
+        assert!(setup_bar.width >= 100.0 && setup_bar.height >= 20.0);
+
+        // 4. Design -> Factory preflight & Open Grown Part in Design round-trip.
+        ui.set_workbench_mode(WorkbenchMode::Factory, &state);
+        {
+            let st = state.borrow();
+            let pf = st
+                .factory_preflight
+                .as_ref()
+                .expect("Factory mode must compute CAM preflight on active assembly");
+            assert_eq!(pf.total_atom_count, original_atoms);
+        }
+        let grown_rod = eutactic_cad::build_factory_target(
+            eutactic_cad::FactoryTargetParams::default(),
+            &eutactic_core::BuildBudget::default(),
+        )
+        .expect("factory target")
+        .assembly;
+        let grown_atoms = grown_rod.atoms.len();
+        state.borrow_mut().factory_workpiece = Some(grown_rod);
+        ui.open_grown_part_in_design(&state);
+        {
+            let st = state.borrow();
+            assert_eq!(st.active_mode, WorkbenchMode::Design);
+            assert_eq!(st.assembly.atoms.len(), grown_atoms);
+            assert_eq!(st.drc.error_count, 0);
+            assert!(!st.undo_stack.is_empty());
         }
     }
 }

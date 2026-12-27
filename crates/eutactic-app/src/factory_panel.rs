@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eutactic_cad::FactoryTargetKind;
+use eutactic_cad::{FactoryTarget, FactoryTargetKind};
 use eutactic_core::CamStepOp;
 use eutactic_phys::ExecutionProvenance;
 use lumina::{AlignItems, Overflow, Space, View, clone};
@@ -24,6 +24,7 @@ use crate::icons;
 use crate::state::{WorkbenchState, WorkbenchUi};
 
 const TARGET_OPTIONS: &[&str] = &[
+    "Active Assembly",
     "Diamondoid Rod (1,200+ atoms)",
     "Stepped Diamondoid Anvil (1,450+ atoms)",
 ];
@@ -49,6 +50,9 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         is_busy,
         is_playing,
         has_plan,
+        target_sel_mode,
+        active_design_name,
+        preflight,
         step_idx,
         total_steps,
         current_atoms,
@@ -60,8 +64,14 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         recent_records,
         report_summary,
     ) = {
-        let st = state.borrow();
+        let mut st = state.borrow_mut();
+        if st.factory_preflight.is_none() {
+            st.refresh_factory_preflight();
+        }
         let has_plan = st.factory_plan.is_some() && st.factory_report.is_some();
+        let target_sel_mode = st.factory_target;
+        let active_design_name = st.design_assembly_for_factory().name.clone();
+        let preflight = st.factory_preflight.clone();
         let total_steps = st.factory_plan.as_ref().map_or(0, |p| p.steps.len());
         let seed_atoms = st.factory_plan.as_ref().map_or(0, |p| p.seed_atom_count);
         let target_atoms = st.factory_plan.as_ref().map_or(0, |p| p.target_atom_count);
@@ -114,6 +124,9 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             st.worker.is_busy(),
             st.factory_playing,
             has_plan,
+            target_sel_mode,
+            active_design_name,
+            preflight,
             st.factory_step_idx,
             total_steps,
             current_atoms,
@@ -127,16 +140,33 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
     };
 
+    let can_compile_active = preflight.as_ref().is_none_or(|p| p.can_compile);
+    let compile_disabled = is_busy || (target_sel_mode.is_active_assembly() && !can_compile_active);
+
     let controls = with_control_size(ControlSize::Small, || {
         let target_sel = select_with_state(TARGET_OPTIONS, &ui.factory_target_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
-                let kind = if idx == 1 {
-                    FactoryTargetKind::SteppedAnvil
-                } else {
-                    FactoryTargetKind::DiamondRod
-                };
-                state.borrow_mut().factory_target_kind = kind;
+                let mut st = state.borrow_mut();
+                match idx {
+                    1 => {
+                        st.factory_target = FactoryTarget::Preset {
+                            kind: FactoryTargetKind::DiamondRod,
+                        };
+                        st.factory_target_kind = FactoryTargetKind::DiamondRod;
+                    }
+                    2 => {
+                        st.factory_target = FactoryTarget::Preset {
+                            kind: FactoryTargetKind::SteppedAnvil,
+                        };
+                        st.factory_target_kind = FactoryTargetKind::SteppedAnvil;
+                    }
+                    _ => {
+                        st.factory_target = FactoryTarget::ActiveAssembly;
+                        st.refresh_factory_preflight();
+                    }
+                }
+                drop(st);
                 ui.bump_scene();
             }))
             .build()
@@ -158,7 +188,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         })
         .variant(ButtonVariant::Primary)
         .icon(icons::FACTORY)
-        .disabled(is_busy)
+        .disabled(compile_disabled)
         .on_click(clone!([state, ui], move || {
             state.borrow_mut().request_factory_build();
             ui.bump_scene();
@@ -240,6 +270,17 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .key("factory-focus-tip-btn")
             .no_shrink();
 
+        let open_design_btn = button("Open Grown Part in Design")
+            .variant(ButtonVariant::Secondary)
+            .icon(icons::EMBLEM)
+            .disabled(!has_plan || is_busy)
+            .on_click(clone!([state, ui], move || {
+                ui.open_grown_part_in_design(&state);
+            }))
+            .build()
+            .key("factory-open-in-design-btn")
+            .no_shrink();
+
         let speed_sel = select_with_state(SPEED_OPTIONS, &ui.factory_speed_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
@@ -258,6 +299,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             complete_btn,
             reset_btn,
             focus_tip_btn,
+            open_design_btn,
             spacer().build(),
             speed_sel,
         ])
@@ -268,6 +310,153 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .key("factory-controls-bar")
         .no_shrink()
     });
+
+    // Optional inline Preflight Strip when targeting the user's Active Assembly.
+    let preflight_banner: Option<View> = if target_sel_mode.is_active_assembly()
+        && let Some(ref pf) = preflight
+    {
+        let align_badge = badge(if pf.is_cubic_diamond_001 {
+            "(001) +Z Aligned"
+        } else {
+            "Tilt / Non-(001)"
+        })
+        .variant(if pf.is_cubic_diamond_001 {
+            BadgeVariant::Success
+        } else {
+            BadgeVariant::Warning
+        })
+        .build()
+        .no_shrink();
+
+        let chamber_badge = badge(if pf.fits_workstation_chamber {
+            "Fits Chamber"
+        } else {
+            "Exceeds Chamber"
+        })
+        .variant(if pf.fits_workstation_chamber {
+            BadgeVariant::Success
+        } else {
+            BadgeVariant::Warning
+        })
+        .build()
+        .no_shrink();
+
+        let reach_badge = if !pf.unreachable_atom_indices.is_empty() {
+            Some(
+                badge(format!("{} Blocked", pf.unreachable_atom_indices.len()))
+                    .variant(BadgeVariant::Error)
+                    .build()
+                    .no_shrink(),
+            )
+        } else if pf.overhang_warning_count > 0 {
+            Some(
+                badge(format!("{} Overhangs", pf.overhang_warning_count))
+                    .variant(BadgeVariant::Warning)
+                    .build()
+                    .no_shrink(),
+            )
+        } else {
+            None
+        };
+
+        let mut actions: Vec<View> = with_control_size(ControlSize::Small, || {
+            let mut btns = Vec::new();
+            let align_btn = button("Auto-Align (+Z)")
+                .variant(if pf.is_cubic_diamond_001 {
+                    ButtonVariant::Ghost
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    let changed = state.borrow_mut().auto_align_active_for_factory();
+                    if changed {
+                        let _ = ui.toasts.success(
+                            "Aligned active assembly to cubic diamond (001) +Z on the build plate.",
+                        );
+                    } else {
+                        let _ = ui
+                            .toasts
+                            .info("Active assembly is already seated flat on the +Z build plate.");
+                    }
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("factory-auto-align-btn")
+                .no_shrink();
+            btns.push(align_btn);
+
+            if !pf.unreachable_atom_indices.is_empty() || pf.overhang_warning_count > 0 {
+                let hl_btn = button("Highlight Unreachable")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        let count = state.borrow_mut().highlight_unreachable_factory_atoms();
+                        let _ = ui.toasts.info(format!(
+                            "Highlighted {count} blocked 5-axis surface site(s) in Atomic DFM +Z view."
+                        ));
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("factory-highlight-unreachable-btn")
+                    .no_shrink();
+                btns.push(hl_btn);
+            }
+
+            if !pf.can_compile || !pf.fits_workstation_chamber {
+                let use_ex_btn = button("Use Diamondoid Rod Example")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.factory_target = FactoryTarget::Preset {
+                                kind: FactoryTargetKind::DiamondRod,
+                            };
+                            st.factory_target_kind = FactoryTargetKind::DiamondRod;
+                        }
+                        ui.factory_target_select.selected_signal().set(Some(1));
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("factory-use-example-btn")
+                    .no_shrink();
+                btns.push(use_ex_btn);
+            }
+            btns
+        });
+
+        let mut row_items: Vec<View> = vec![
+            label(format!("Active Target: {active_design_name}"))
+                .caption()
+                .build()
+                .no_shrink(),
+            align_badge,
+            chamber_badge,
+        ];
+        if let Some(rb) = reach_badge {
+            row_items.push(rb);
+        }
+        row_items.push(label(&pf.summary).caption().secondary().build());
+        row_items.push(spacer().build());
+        row_items.append(&mut actions);
+
+        Some(
+            hstack(row_items)
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+                .build()
+                .key("factory-preflight-bar")
+                .with_style(move |s| {
+                    s.background(tc.surface_elevated)
+                        .border_bottom(1.0, tc.border)
+                })
+                .no_shrink(),
+        )
+    } else {
+        None
+    };
 
     // Card 1: Additive CAM Progress & Live Provenance Badge
     let pct = if total_steps > 0 {
@@ -579,7 +768,13 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         })
         .child(body_scroll);
 
-    vstack([controls, body_wrap])
+    let mut root_children = vec![controls];
+    if let Some(banner) = preflight_banner {
+        root_children.push(banner);
+    }
+    root_children.push(body_wrap);
+
+    vstack(root_children)
         .gap(Space::None)
         .build()
         .with_style(|s| {

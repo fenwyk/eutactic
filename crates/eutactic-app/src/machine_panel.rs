@@ -28,6 +28,15 @@ const DRIVE_OPTIONS: &[&str] = &[
     "Drive: 2.0× High",
 ];
 
+struct SelectedJointSetup {
+    spec_joint_idx: usize,
+    name: String,
+    is_driven: bool,
+    drive_target: Option<(f64, &'static str)>,
+    pmf_mev: Option<f64>,
+    has_mate: bool,
+}
+
 /// Builds the **Machine Sim** bottom drawer tab body (`drawer_tab == 7`).
 pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
@@ -49,6 +58,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         is_planetary_full,
         is_workstation_full,
         fps,
+        selected_joint_idx,
+        joint_driven_flags,
+        selected_joint_setup,
     ) = {
         let mut st = state.borrow_mut();
         if st.machine_sim.is_none() {
@@ -70,6 +82,36 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             st.params,
             PresetParams::StewartWorkstation(p) if p.full_scale_20nm
         );
+        let tel_joints_len = st.machine_telemetry.as_ref().map_or(0, |t| t.joints.len());
+        if tel_joints_len > 0 && st.machine_selected_joint_idx >= tel_joints_len {
+            st.machine_selected_joint_idx = 0;
+        }
+        let sel_row_idx = st.machine_selected_joint_idx;
+        let mut driven_flags = Vec::new();
+        let mut sel_setup: Option<SelectedJointSetup> = None;
+        if let (Some(sim), Some(tel)) = (st.machine_sim.as_ref(), st.machine_telemetry.as_ref()) {
+            for jt in &tel.joints {
+                driven_flags.push(sim.is_joint_driven(jt.joint_index));
+            }
+            if let Some(jt) = tel.joints.get(sel_row_idx) {
+                let spec_j_idx = jt.joint_index;
+                let part_id = sim.spec.joints.get(spec_j_idx).and_then(|j| j.part_id());
+                let has_mate = part_id.is_some_and(|pid| {
+                    st.assembly
+                        .mates
+                        .iter()
+                        .any(|m| m.part_id() == pid && m.scalar_range().is_some())
+                });
+                sel_setup = Some(SelectedJointSetup {
+                    spec_joint_idx: spec_j_idx,
+                    name: jt.name.clone(),
+                    is_driven: sim.is_joint_driven(spec_j_idx),
+                    drive_target: sim.joint_drive_target_si(spec_j_idx),
+                    pmf_mev: sim.joint_pmf_amplitude_mev(spec_j_idx),
+                    has_mate,
+                });
+            }
+        }
         (
             st.machine_playing,
             st.assembly.atoms.len(),
@@ -83,6 +125,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             p_full,
             w_full,
             st.fps,
+            sel_row_idx,
+            driven_flags,
+            sel_setup,
         )
     };
 
@@ -171,12 +216,23 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
+        let sync_recipe_btn = button("Sync to Recipe")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::FILE_CODE)
+            .disabled(!has_dofs || is_busy)
+            .on_click(clone!([state, ui], move || {
+                ui.sync_machine_to_recipe(&state);
+            }))
+            .build()
+            .key("machine-sync-recipe-btn")
+            .no_shrink();
+
         let load_planetary = button(if is_planetary_full {
             "Planetary (111k)"
         } else {
-            "Planetary Reducer"
+            "Planetary Example"
         })
-        .variant(ButtonVariant::Secondary)
+        .variant(ButtonVariant::Ghost)
         .icon(icons::MACHINE)
         .on_click(clone!([state, ui], move || {
             if let Some(idx) = PresetKind::ALL
@@ -185,7 +241,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             {
                 ui.preset_select.selected_signal().set(Some(idx));
             }
-            ui.select_preset(PresetKind::PlanetaryReducer, &state);
+            ui.select_preset_without_mode_override(PresetKind::PlanetaryReducer, &state);
         }))
         .build()
         .no_shrink();
@@ -217,7 +273,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         let load_workstation = button(if is_workstation_full {
             "20 nm Workstation"
         } else {
-            "Stewart Workstation"
+            "Stewart Example"
         })
         .variant(ButtonVariant::Ghost)
         .on_click(clone!([state, ui], move || {
@@ -243,6 +299,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             step_btn,
             reset_btn,
             check_env_btn,
+            sync_recipe_btn,
             temp_sel,
             drive_sel,
             spacer().build(),
@@ -368,7 +425,11 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             spacer().build(),
             badge(ratio_badge.unwrap_or_else(|| {
                 let n = telemetry.as_ref().map_or(0, |t| t.joints.len());
-                format!("{n} active DOFs")
+                if n == 1 {
+                    "1 active DOF".to_string()
+                } else {
+                    format!("{n} active DOFs")
+                }
             }))
             .variant(BadgeVariant::Info)
             .build()
@@ -382,13 +443,56 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     if let Some(ref tel) = telemetry {
         if tel.joints.is_empty() {
             joint_children.push(
-                label("Current assembly has no movable mates. Click Planetary Reducer or Stewart Workstation.")
-                    .caption()
-                    .secondary()
-                    .build(),
+                label(format!(
+                    "'{machine_name}' has no movable mates yet. Add a kinematic mate in Design, or load an example machine:"
+                ))
+                .caption()
+                .secondary()
+                .build(),
             );
+            let ex_row = with_control_size(ControlSize::Small, || {
+                let p_btn = button("Load Planetary Reducer")
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(clone!([state, ui], move || {
+                        if let Some(idx) = PresetKind::ALL
+                            .iter()
+                            .position(|&k| k == PresetKind::PlanetaryReducer)
+                        {
+                            ui.preset_select.selected_signal().set(Some(idx));
+                        }
+                        ui.select_preset_without_mode_override(
+                            PresetKind::PlanetaryReducer,
+                            &state,
+                        );
+                    }))
+                    .build()
+                    .no_shrink();
+                let s_btn = button("Load Stewart Workstation")
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(clone!([state, ui], move || {
+                        if let Some(idx) = PresetKind::ALL
+                            .iter()
+                            .position(|&k| k == PresetKind::StewartWorkstation)
+                        {
+                            ui.preset_select.selected_signal().set(Some(idx));
+                        }
+                        ui.select_preset_without_mode_override(
+                            PresetKind::StewartWorkstation,
+                            &state,
+                        );
+                    }))
+                    .build()
+                    .no_shrink();
+                hstack([p_btn, s_btn])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+            });
+            joint_children.push(ex_row);
         } else {
-            for j in tel.joints.iter().take(4) {
+            for (row_idx, j) in tel.joints.iter().take(4).enumerate() {
+                let is_sel = row_idx == selected_joint_idx;
+                let is_driven = joint_driven_flags.get(row_idx).copied().unwrap_or(false);
                 let val_str = if j.is_rotational {
                     format!(
                         "{:>6.1}° · {:>5.2} GHz",
@@ -402,23 +506,190 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         j.velocity_si
                     )
                 };
+                let row_inner = hstack([
+                    label(if is_sel {
+                        format!("▸ {}", j.name)
+                    } else {
+                        j.name.clone()
+                    })
+                    .caption()
+                    .build(),
+                    badge(if is_driven { "Driven" } else { "Free" })
+                        .variant(if is_driven {
+                            BadgeVariant::Info
+                        } else {
+                            BadgeVariant::Default
+                        })
+                        .build()
+                        .no_shrink(),
+                    spacer().build(),
+                    label(val_str)
+                        .caption()
+                        .secondary()
+                        .monospace()
+                        .tabular_nums()
+                        .build()
+                        .no_shrink(),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width();
+
                 joint_children.push(
-                    hstack([
-                        label(&j.name).caption().build(),
-                        spacer().build(),
-                        label(val_str)
-                            .caption()
-                            .secondary()
-                            .monospace()
-                            .tabular_nums()
-                            .build()
-                            .no_shrink(),
-                    ])
-                    .gap(Space::Sm)
-                    .align(AlignItems::Center)
-                    .build()
-                    .fill_width(),
+                    interactive_surface(row_inner)
+                        .key(format!("machine-joint-row-{row_idx}"))
+                        .role(Role::Button)
+                        .label(format!("Configure joint {}", j.name))
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().machine_selected_joint_idx = row_idx;
+                            ui.bump_scene();
+                        }))
+                        .build(),
                 );
+            }
+
+            if let Some(ref setup) = selected_joint_setup {
+                let spec_j_idx = setup.spec_joint_idx;
+                let j_name = &setup.name;
+                let is_driven = setup.is_driven;
+                let drive_target = setup.drive_target;
+                let pmf_opt = setup.pmf_mev;
+                let has_mate = setup.has_mate;
+                let setup_strip = with_control_size(ControlSize::Small, || {
+                    let mut items: Vec<View> = Vec::new();
+                    let toggle_btn = button(if is_driven { "Driven" } else { "Free" })
+                        .variant(if is_driven {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .on_click(clone!([state, ui], move || {
+                            let mut st = state.borrow_mut();
+                            if let Some(ref mut sim) = st.machine_sim {
+                                sim.set_joint_driven(spec_j_idx, !is_driven);
+                                st.machine_telemetry = Some(sim.telemetry());
+                                st.gpu_dirty = true;
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("machine-joint-drive-toggle")
+                        .no_shrink();
+                    items.push(toggle_btn);
+
+                    if let Some((val, unit_str)) = drive_target {
+                        let slow_btn = button("−")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    sim.scale_joint_drive_target(spec_j_idx, 0.5);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                    st.gpu_dirty = true;
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .no_shrink();
+                        let fast_btn = button("+")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    sim.scale_joint_drive_target(spec_j_idx, 2.0);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                    st.gpu_dirty = true;
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .no_shrink();
+                        items.push(slow_btn);
+                        items.push(
+                            label(format!("{val:.1e} {unit_str}"))
+                                .caption()
+                                .secondary()
+                                .monospace()
+                                .tabular_nums()
+                                .build()
+                                .no_shrink(),
+                        );
+                        items.push(fast_btn);
+                    }
+
+                    if let Some(pmf_mev) = pmf_opt {
+                        let pmf_down = button("−")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    sim.set_joint_pmf_amplitude(
+                                        spec_j_idx,
+                                        (pmf_mev - 2.0).max(0.0),
+                                    );
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .no_shrink();
+                        let pmf_up = button("+")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    sim.set_joint_pmf_amplitude(spec_j_idx, pmf_mev + 2.0);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .no_shrink();
+                        items.push(
+                            label(format!("PMF {pmf_mev:.1} meV"))
+                                .caption()
+                                .secondary()
+                                .monospace()
+                                .tabular_nums()
+                                .build()
+                                .no_shrink(),
+                        );
+                        items.push(pmf_down);
+                        items.push(pmf_up);
+                    }
+
+                    if has_mate {
+                        let j_label = j_name.clone();
+                        let meas_btn = button("Measure PMF")
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(is_busy)
+                            .on_click(clone!([state, ui], move || {
+                                let res = state.borrow_mut().request_measure_joint_pmf(spec_j_idx);
+                                if let Err(msg) = res {
+                                    let _ = ui.toasts.error(format!("{j_label}: {msg}"));
+                                }
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("machine-measure-pmf-btn")
+                            .no_shrink();
+                        items.push(meas_btn);
+                    }
+
+                    hstack(items)
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .key("machine-joint-setup-bar")
+                        .fill_width()
+                });
+                joint_children.push(setup_strip);
             }
         }
     }

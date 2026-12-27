@@ -20,6 +20,46 @@ use thiserror::Error;
 
 use crate::presets::{BuildOutput, prune_undercoordinated_stubs};
 
+/// Target selection for the Additive Nanofactory CAM pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "kebab-case")]
+pub enum FactoryTarget {
+    /// Compile and grow the user's currently active assembly from Design mode.
+    #[default]
+    ActiveAssembly,
+    /// Compile and grow one of the built-in `>= 1,000`-atom diamondoid showcase targets.
+    Preset {
+        /// Built-in target preset.
+        kind: FactoryTargetKind,
+    },
+}
+
+impl FactoryTarget {
+    /// Returns the built-in [`FactoryTargetKind`] when a showcase preset is selected.
+    #[must_use]
+    pub const fn preset_kind(self) -> Option<FactoryTargetKind> {
+        match self {
+            Self::ActiveAssembly => None,
+            Self::Preset { kind } => Some(kind),
+        }
+    }
+
+    /// Returns `true` when targeting the user's own active design assembly.
+    #[must_use]
+    pub const fn is_active_assembly(self) -> bool {
+        matches!(self, Self::ActiveAssembly)
+    }
+
+    /// Plain-language display label for dropdowns and banners.
+    #[must_use]
+    pub fn display_name(self, active_assembly_name: &str) -> String {
+        match self {
+            Self::ActiveAssembly => format!("Active Assembly ({active_assembly_name})"),
+            Self::Preset { kind } => kind.display_name().to_string(),
+        }
+    }
+}
+
 /// Catalog of `>= 1,000`-atom diamondoid target geometries for the M12 Additive Nanofactory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

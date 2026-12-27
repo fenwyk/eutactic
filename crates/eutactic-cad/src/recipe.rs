@@ -1960,6 +1960,259 @@ pub fn compile_recipe_machine(
     }))
 }
 
+fn slugify_identifier(raw: &str, fallback_prefix: &str, index: usize) -> String {
+    let mut slug = String::with_capacity(raw.len());
+    let mut prev_sep = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep {
+            slug.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        format!("{fallback_prefix}_{index}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Converts a live [`eutactic_phys::MachineSpec`] back into a declarative [`RecipeMachine`]
+/// section referencing part `id` slugs from `recipe` (or `part_N` fallback slugs if `recipe` is
+/// `None`), suitable for serializing cleanly back into `.eutactic.toml`.
+#[must_use]
+pub fn recipe_machine_from_spec(
+    recipe: Option<&AssemblyRecipe>,
+    spec: &eutactic_phys::MachineSpec,
+) -> RecipeMachine {
+    let part_slug = |part_id: u16| -> String {
+        recipe
+            .and_then(|r| r.parts.get(usize::from(part_id)).map(|p| p.id.clone()))
+            .unwrap_or_else(|| format!("part_{part_id}"))
+    };
+
+    // Assign deterministic unique slugs for every joint in `spec.joints`.
+    let mut used_slugs = std::collections::BTreeSet::new();
+    let mut joint_slugs: Vec<String> = Vec::with_capacity(spec.joints.len());
+    for (idx, j) in spec.joints.iter().enumerate() {
+        let base = slugify_identifier(j.name(), "joint", idx);
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while !used_slugs.insert(candidate.clone()) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        joint_slugs.push(candidate);
+    }
+
+    let lit_vec3 = |v: [f64; 3]| -> Vec3Expr {
+        [
+            ScalarExpr::Literal(v[0]),
+            ScalarExpr::Literal(v[1]),
+            ScalarExpr::Literal(v[2]),
+        ]
+    };
+
+    let mut joints = Vec::with_capacity(spec.joints.len());
+    for (idx, j) in spec.joints.iter().enumerate() {
+        let id = joint_slugs[idx].clone();
+        match j {
+            eutactic_phys::MachineJointSpec::RevoluteBearing {
+                name,
+                part_id,
+                parent_joint,
+                axis_origin_a,
+                axis_dir,
+                pmf_amplitude_mev,
+                pmf_harmonics,
+                radial_stiffness_npm,
+                drag_coeff_nms_rad,
+                ..
+            } => joints.push(RecipeMachineJoint::RevoluteBearing {
+                id,
+                name: name.clone(),
+                part: part_slug(*part_id),
+                parent: parent_joint.and_then(|p| joint_slugs.get(p).cloned()),
+                axis_origin: lit_vec3(*axis_origin_a),
+                axis_dir: lit_vec3(*axis_dir),
+                pmf_amplitude_mev: Some(ScalarExpr::Literal(*pmf_amplitude_mev)),
+                pmf_harmonics: Some(*pmf_harmonics),
+                radial_stiffness_npm: Some(ScalarExpr::Literal(*radial_stiffness_npm)),
+                drag_coeff_nms_rad: Some(ScalarExpr::Literal(*drag_coeff_nms_rad)),
+            }),
+            eutactic_phys::MachineJointSpec::PrismaticSlide {
+                name,
+                part_id,
+                parent_joint,
+                axis_dir,
+                pmf_amplitude_mev,
+                pmf_period_a,
+                lateral_stiffness_npm,
+                drag_coeff_ns_m,
+                ..
+            } => joints.push(RecipeMachineJoint::PrismaticSlide {
+                id,
+                name: name.clone(),
+                part: part_slug(*part_id),
+                parent: parent_joint.and_then(|p| joint_slugs.get(p).cloned()),
+                axis_dir: lit_vec3(*axis_dir),
+                pmf_amplitude_mev: Some(ScalarExpr::Literal(*pmf_amplitude_mev)),
+                pmf_period_a: Some(ScalarExpr::Literal(*pmf_period_a)),
+                lateral_stiffness_npm: Some(ScalarExpr::Literal(*lateral_stiffness_npm)),
+                drag_coeff_ns_m: Some(ScalarExpr::Literal(*drag_coeff_ns_m)),
+            }),
+            eutactic_phys::MachineJointSpec::HelicalScrew {
+                name,
+                part_id,
+                parent_joint,
+                axis_origin_a,
+                axis_dir,
+                pitch_a_per_rev,
+                pmf_amplitude_mev,
+                pmf_harmonics,
+                drag_coeff_nms_rad,
+                ..
+            } => joints.push(RecipeMachineJoint::HelicalScrew {
+                id,
+                name: name.clone(),
+                part: part_slug(*part_id),
+                parent: parent_joint.and_then(|p| joint_slugs.get(p).cloned()),
+                axis_origin: lit_vec3(*axis_origin_a),
+                axis_dir: lit_vec3(*axis_dir),
+                pitch_a_per_rev: ScalarExpr::Literal(*pitch_a_per_rev),
+                pmf_amplitude_mev: Some(ScalarExpr::Literal(*pmf_amplitude_mev)),
+                pmf_harmonics: Some(*pmf_harmonics),
+                drag_coeff_nms_rad: Some(ScalarExpr::Literal(*drag_coeff_nms_rad)),
+            }),
+            eutactic_phys::MachineJointSpec::GearMesh {
+                name,
+                driving_joint,
+                driven_joint,
+                carrier_joint,
+                ratio,
+                tooth_stiffness_nm_rad,
+                backlash_rad,
+                mesh_damping_nms_rad,
+                ..
+            } => {
+                if let Some(driven) = joint_slugs.get(*driven_joint).cloned() {
+                    joints.push(RecipeMachineJoint::GearMesh {
+                        name: name.clone(),
+                        driving: driving_joint.and_then(|d| joint_slugs.get(d).cloned()),
+                        driven,
+                        carrier: carrier_joint.and_then(|c| joint_slugs.get(c).cloned()),
+                        ratio: ScalarExpr::Literal(*ratio),
+                        tooth_stiffness_nm_rad: Some(ScalarExpr::Literal(*tooth_stiffness_nm_rad)),
+                        backlash_rad: Some(ScalarExpr::Literal(*backlash_rad)),
+                        mesh_damping_nms_rad: Some(ScalarExpr::Literal(*mesh_damping_nms_rad)),
+                    });
+                }
+            }
+            eutactic_phys::MachineJointSpec::CompliantFlexure {
+                name,
+                part_id,
+                axis_origin_a,
+                axis_dir,
+                is_rotational,
+                stiffness_si,
+                cubic_stiffness_si,
+                drag_coeff_si,
+                ..
+            } => joints.push(RecipeMachineJoint::CompliantFlexure {
+                id,
+                name: name.clone(),
+                part: part_slug(*part_id),
+                axis_origin: lit_vec3(*axis_origin_a),
+                axis_dir: lit_vec3(*axis_dir),
+                is_rotational: *is_rotational,
+                stiffness_si: ScalarExpr::Literal(*stiffness_si),
+                cubic_stiffness_si: Some(ScalarExpr::Literal(*cubic_stiffness_si)),
+                drag_coeff_si: Some(ScalarExpr::Literal(*drag_coeff_si)),
+            }),
+            eutactic_phys::MachineJointSpec::HardStop {
+                name,
+                target_joint,
+                min_q,
+                max_q,
+                wall_stiffness_si,
+                ..
+            } => {
+                if let Some(target) = joint_slugs.get(*target_joint).cloned() {
+                    joints.push(RecipeMachineJoint::HardStop {
+                        name: name.clone(),
+                        target,
+                        min_q: ScalarExpr::Literal(*min_q),
+                        max_q: ScalarExpr::Literal(*max_q),
+                        wall_stiffness_si: ScalarExpr::Literal(*wall_stiffness_si),
+                    });
+                }
+            }
+            eutactic_phys::MachineJointSpec::StewartStrut { .. } => {
+                // Stewart hexapod strut linkages are bound by the parametric workstation preset.
+            }
+        }
+    }
+
+    let mut drives = Vec::with_capacity(spec.drives.len());
+    for d in &spec.drives {
+        let Some(target) = joint_slugs.get(d.target_joint()).cloned() else {
+            continue;
+        };
+        match d {
+            eutactic_phys::MachineDriveSpec::ConstantTorque {
+                name, effort_si, ..
+            } => drives.push(RecipeMachineDrive::ConstantTorque {
+                name: name.clone(),
+                target,
+                effort_si: ScalarExpr::Literal(*effort_si),
+            }),
+            eutactic_phys::MachineDriveSpec::VelocityServo {
+                name,
+                target_vel_si,
+                kp_si,
+                max_effort_si,
+                ..
+            } => drives.push(RecipeMachineDrive::VelocityServo {
+                name: name.clone(),
+                target,
+                target_vel_si: ScalarExpr::Literal(*target_vel_si),
+                kp_si: ScalarExpr::Literal(*kp_si),
+                max_effort_si: ScalarExpr::Literal(*max_effort_si),
+            }),
+            eutactic_phys::MachineDriveSpec::HarmonicOscillator {
+                name,
+                amplitude_si,
+                frequency_hz,
+                ..
+            } => drives.push(RecipeMachineDrive::HarmonicOscillator {
+                name: name.clone(),
+                target,
+                amplitude_si: ScalarExpr::Literal(*amplitude_si),
+                frequency_hz: ScalarExpr::Literal(*frequency_hz),
+            }),
+        }
+    }
+
+    RecipeMachine {
+        temperature_k: spec.temperature_k,
+        dt_fs: spec.dt_fs,
+        joints,
+        drives,
+    }
+}
+
+/// Formats a standalone `[machine]` TOML snippet for copying into any `.eutactic.toml` recipe.
+pub fn recipe_machine_to_toml_snippet(machine: &RecipeMachine) -> Result<String, RecipeError> {
+    #[derive(Serialize)]
+    struct Wrapper<'a> {
+        machine: &'a RecipeMachine,
+    }
+    Ok(toml::to_string_pretty(&Wrapper { machine })?)
+}
+
 fn build_motif(
     spec: &RecipeMotif,
     params: &BTreeMap<String, f64>,
@@ -2773,5 +3026,17 @@ ratio = -0.5
         let q_fol = sim.joint_position(1).expect("follower");
         assert!(q_drv > 0.2);
         assert!((q_fol / q_drv + 1.0).abs() < 0.05);
+
+        // Verify reverse conversion (`MachineSpec` -> `RecipeMachine` -> TOML -> `MachineSpec`).
+        let mut synced = recipe.clone();
+        synced.machine = Some(recipe_machine_from_spec(Some(&recipe), &sim.spec));
+        let toml_out = synced.to_toml_string().expect("serialize synced recipe");
+        let reparsed = AssemblyRecipe::parse_str(&toml_out, Some(RecipeFormat::Toml))
+            .expect("reparse synced recipe");
+        let recompiled = compile_recipe_machine(&reparsed)
+            .expect("recompile machine")
+            .expect("has machine");
+        assert_eq!(recompiled.joints.len(), sim.spec.joints.len());
+        assert_eq!(recompiled.drives.len(), sim.spec.drives.len());
     }
 }

@@ -1224,6 +1224,158 @@ impl MultibodySimulation {
         }
     }
 
+    /// Returns `true` if any external mechanical drive currently targets `joint_index`.
+    #[must_use]
+    pub fn is_joint_driven(&self, joint_index: usize) -> bool {
+        self.spec
+            .drives
+            .iter()
+            .any(|d| d.target_joint() == joint_index)
+    }
+
+    /// Toggles whether `joint_index` is actively driven or free-coasting, adding a physically
+    /// scaled default drive when enabling a previously unpowered primary DOF joint.
+    pub fn set_joint_driven(&mut self, joint_index: usize, driven: bool) -> bool {
+        let Some(Some(_)) = self.joint_to_dof.get(joint_index) else {
+            return false;
+        };
+        let currently_driven = self.is_joint_driven(joint_index);
+        if currently_driven == driven {
+            return false;
+        }
+        if !driven {
+            self.spec.drives.retain(|d| d.target_joint() != joint_index);
+        } else if let Some(joint) = self.spec.joints.get(joint_index) {
+            let drive = if joint.is_rotational() {
+                MachineDriveSpec::VelocityServo {
+                    name: format!("{} Motor", joint.name()),
+                    target_joint: joint_index,
+                    target_vel_si: 6.0e8,
+                    kp_si: 3.0e-27,
+                    max_effort_si: 2.0e-18,
+                }
+            } else {
+                MachineDriveSpec::ConstantTorque {
+                    name: format!("{} Actuator", joint.name()),
+                    target_joint: joint_index,
+                    effort_si: 1.5e-10,
+                }
+            };
+            self.spec.drives.push(drive);
+        }
+        self.evaluate_forces();
+        true
+    }
+
+    /// Returns the corrugation PMF barrier (`meV`) for a bearing, slide, or screw joint.
+    #[must_use]
+    pub fn joint_pmf_amplitude_mev(&self, joint_index: usize) -> Option<f64> {
+        match self.spec.joints.get(joint_index)? {
+            MachineJointSpec::RevoluteBearing {
+                pmf_amplitude_mev, ..
+            }
+            | MachineJointSpec::PrismaticSlide {
+                pmf_amplitude_mev, ..
+            }
+            | MachineJointSpec::HelicalScrew {
+                pmf_amplitude_mev, ..
+            } => Some(*pmf_amplitude_mev),
+            _ => None,
+        }
+    }
+
+    /// Updates the corrugation PMF barrier (`meV`) for a bearing, slide, or screw joint while
+    /// shifting `initial_mech_j` by the instantaneous potential jump so First-Law drift remains clean.
+    pub fn set_joint_pmf_amplitude(&mut self, joint_index: usize, amplitude_mev: f64) -> bool {
+        let clamped = amplitude_mev.clamp(0.0, 5000.0);
+        let old_u = self.potential_j;
+        let updated = match self.spec.joints.get_mut(joint_index) {
+            Some(
+                MachineJointSpec::RevoluteBearing {
+                    pmf_amplitude_mev, ..
+                }
+                | MachineJointSpec::PrismaticSlide {
+                    pmf_amplitude_mev, ..
+                }
+                | MachineJointSpec::HelicalScrew {
+                    pmf_amplitude_mev, ..
+                },
+            ) => {
+                *pmf_amplitude_mev = clamped;
+                true
+            }
+            _ => false,
+        };
+        if updated {
+            self.evaluate_forces();
+            self.initial_mech_j += self.potential_j - old_u;
+        }
+        updated
+    }
+
+    /// Returns `(value, unit_label)` for the primary drive target acting on `joint_index`.
+    #[must_use]
+    pub fn joint_drive_target_si(&self, joint_index: usize) -> Option<(f64, &'static str)> {
+        let is_rot = self
+            .spec
+            .joints
+            .get(joint_index)
+            .map(MachineJointSpec::is_rotational)
+            .unwrap_or(true);
+        let drive = self
+            .spec
+            .drives
+            .iter()
+            .find(|d| d.target_joint() == joint_index)?;
+        match drive {
+            MachineDriveSpec::VelocityServo { target_vel_si, .. } => {
+                Some((*target_vel_si, if is_rot { "rad/s" } else { "m/s" }))
+            }
+            MachineDriveSpec::ConstantTorque { effort_si, .. } => {
+                Some((*effort_si, if is_rot { "N·m" } else { "N" }))
+            }
+            MachineDriveSpec::HarmonicOscillator { amplitude_si, .. } => {
+                Some((*amplitude_si, if is_rot { "N·m" } else { "N" }))
+            }
+        }
+    }
+
+    /// Multiplies the drive target (speed, torque, or force amplitude) on `joint_index` by `factor`.
+    pub fn scale_joint_drive_target(&mut self, joint_index: usize, factor: f64) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let mut changed = false;
+        for drive in &mut self.spec.drives {
+            if drive.target_joint() != joint_index {
+                continue;
+            }
+            match drive {
+                MachineDriveSpec::VelocityServo { target_vel_si, .. } => {
+                    let sign = if *target_vel_si < 0.0 { -1.0 } else { 1.0 };
+                    let mag = (target_vel_si.abs().max(1.0e5) * factor).clamp(1.0e5, 5.0e11);
+                    *target_vel_si = sign * mag;
+                    changed = true;
+                }
+                MachineDriveSpec::ConstantTorque { effort_si, .. } => {
+                    let sign = if *effort_si < 0.0 { -1.0 } else { 1.0 };
+                    let mag = (effort_si.abs().max(1.0e-21) * factor).clamp(1.0e-21, 1.0e-7);
+                    *effort_si = sign * mag;
+                    changed = true;
+                }
+                MachineDriveSpec::HarmonicOscillator { amplitude_si, .. } => {
+                    *amplitude_si =
+                        (amplitude_si.abs().max(1.0e-21) * factor).clamp(1.0e-21, 1.0e-7);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.evaluate_forces();
+        }
+        changed
+    }
+
     /// Total instantaneous kinetic energy in Joules.
     #[must_use]
     pub fn kinetic_energy_j(&self) -> f64 {
@@ -2250,5 +2402,69 @@ mod tests {
             "HardStop bounce broke energy conservation: {:.3e}",
             sim.telemetry().first_law_residual
         );
+    }
+
+    #[test]
+    fn interactive_joint_drive_and_pmf_mutators_preserve_energy_accounting() {
+        let mut asm = Assembly::new("Interactive Joint Setup Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Rotor".to_string(),
+            material_summary: "CNT".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        for i in 0..24 {
+            let th = TAU * (i as f64) / 24.0;
+            asm.atoms.push(Atom::new(
+                [5.0 * th.cos(), 5.0 * th.sin(), 0.0],
+                Element::C,
+                Hybridization::Sp2,
+                0,
+                i + 1,
+            ));
+        }
+        let spec = MachineSpec {
+            name: "Rotor Test".to_string(),
+            temperature_k: 0.0,
+            dt_fs: 5.0,
+            seed: 42,
+            joints: vec![MachineJointSpec::RevoluteBearing {
+                name: "Rotor Bearing".to_string(),
+                part_id: 0,
+                parent_joint: None,
+                axis_origin_a: [0.0, 0.0, 0.0],
+                axis_dir: [0.0, 0.0, 1.0],
+                pmf_amplitude_mev: 10.0,
+                pmf_harmonics: 6,
+                radial_stiffness_npm: 250.0,
+                drag_coeff_nms_rad: 0.0,
+                q_init_rad: 0.3,
+                v_init_rad_s: 0.0,
+            }],
+            drives: Vec::new(),
+            stewart_binding: None,
+        };
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        assert!(!sim.is_joint_driven(0));
+        assert!(sim.set_joint_pmf_amplitude(0, 28.0));
+        assert!((sim.joint_pmf_amplitude_mev(0).expect("pmf") - 28.0).abs() < 1e-9);
+        sim.step_n(200).expect("step after pmf change");
+        assert!(
+            sim.telemetry().first_law_residual < 1.0e-3,
+            "PMF update broke First-Law residual: {:.3e}",
+            sim.telemetry().first_law_residual
+        );
+
+        assert!(sim.set_joint_driven(0, true));
+        assert!(sim.is_joint_driven(0));
+        let (v0, unit) = sim.joint_drive_target_si(0).expect("drive target");
+        assert_eq!(unit, "rad/s");
+        assert!(sim.scale_joint_drive_target(0, 2.0));
+        let (v1, _) = sim.joint_drive_target_si(0).expect("scaled target");
+        assert!((v1 - v0 * 2.0).abs() < 1e-3);
+        sim.step_n(200).expect("step driven");
+        assert!(sim.set_joint_driven(0, false));
+        assert!(!sim.is_joint_driven(0));
     }
 }
