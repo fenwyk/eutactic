@@ -8,14 +8,14 @@
   <link data-trunk rel="rust" href="../crates/eutactic-app/Cargo.toml" data-bin="eutactic-app" data-cargo-profile="wasm-release" data-wasm-opt="z" />
   <style>
     :root {
-      --bg: #141517;
-      --surface: #1D1F22;
-      --surface-elevated: #25282D;
-      --border: #35383E;
-      --accent: #5294FF;
-      --accent-soft: rgba(82, 148, 255, 0.16);
-      --text: #E6E8EB;
-      --muted: #9BA1A6;
+      --bg: #0B0F14;
+      --surface: #11161D;
+      --surface-elevated: #181F28;
+      --border: #2A3542;
+      --accent: #38C6D4;
+      --accent-soft: rgba(56, 198, 212, 0.16);
+      --text: #E6EDF3;
+      --muted: #8FA0B2;
       --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
       --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
     }
@@ -149,7 +149,7 @@
       max-width: 276px;
       padding: 10px 12px;
       border-radius: 10px;
-      background: rgba(29, 31, 34, 0.92);
+      background: rgba(17, 22, 29, 0.92);
       border: 1px solid var(--border);
       backdrop-filter: blur(12px);
       -webkit-backdrop-filter: blur(12px);
@@ -280,16 +280,20 @@
         <strong>2. 6-DOF Stewart Arm</strong>
         <span>Diamondoid hexapod · interactive IK poses</span>
       </button>
+      <button type="button" class="tour-btn" data-tour="simulate">
+        <strong>3. Machine Co-Simulator</strong>
+        <span>4:1 planetary gearbox · live 60 fps BAOAB</span>
+      </button>
       <button type="button" class="tour-btn" data-tour="dfm">
-        <strong>3. Atomic DFM Audit</strong>
+        <strong>4. Atomic DFM Audit</strong>
         <span>5-axis mechanosynthetic tooltip clearance</span>
       </button>
       <button type="button" class="tour-btn" data-tour="reactive">
-        <strong>4. Reactive Sub-Box</strong>
+        <strong>5. Reactive Sub-Box</strong>
         <span>Boundary spring coupling &amp; active zone</span>
       </button>
       <button type="button" class="tour-btn" data-tour="recipe">
-        <strong>5. Live Recipe Editor</strong>
+        <strong>6. Live Recipe Editor</strong>
         <span>Edit .eutactic.toml · ⌘Enter to build</span>
       </button>
     </div>

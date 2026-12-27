@@ -441,6 +441,8 @@ pub enum WebTourStop {
     Bearing,
     /// 6-DOF Stewart Mechanical Arm (Hexapod) with live IK poses.
     Stewart,
+    /// Live 60 fps Coupled BAOAB Planetary Diamondoid Reducer in `Simulate` mode.
+    Simulate,
     /// Atomic DFM 5-axis mechanosynthetic tooltip reachability lens and audit tab.
     Dfm,
     /// Multiscale Reactive Sub-Box (`M5b`) coupling lens and drawer tab.
@@ -454,6 +456,7 @@ fn parse_web_tour_key(raw: &str) -> Option<WebTourStop> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "bearing" | "hetero" | "shell" => Some(WebTourStop::Bearing),
         "stewart" | "hexapod" | "arm" => Some(WebTourStop::Stewart),
+        "simulate" | "machine" | "planetary" | "gearbox" => Some(WebTourStop::Simulate),
         "dfm" | "tooltip" | "reachability" => Some(WebTourStop::Dfm),
         "reactive" | "subbox" | "m5b" => Some(WebTourStop::Reactive),
         "recipe" | "editor" | "toml" => Some(WebTourStop::Recipe),
@@ -536,6 +539,21 @@ fn apply_web_tour(stop: WebTourStop, state: &Rc<RefCell<WorkbenchState>>, ui: &W
             set_cutaway(1.0, false);
             ui.drawer_open.set(false);
         }
+        WebTourStop::Simulate => {
+            if let Some(idx) = PresetKind::ALL
+                .iter()
+                .position(|&k| k == PresetKind::PlanetaryReducer)
+            {
+                ui.preset_select.selected_signal().set(Some(idx));
+            }
+            state.borrow_mut().pending_auto_play_machine = true;
+            ui.select_preset(PresetKind::PlanetaryReducer, state);
+            ui.lens_select
+                .selected_signal()
+                .set(Some(ViewportLens::Subassembly as usize));
+            ui.select_lens(ViewportLens::Subassembly as usize, state);
+            set_cutaway(1.0, false);
+        }
         WebTourStop::Dfm => {
             if let Some(idx) = PresetKind::ALL
                 .iter()
@@ -594,9 +612,11 @@ mod web_tour_tests {
     use super::*;
 
     #[test]
-    fn web_tour_key_parsing_covers_all_five_stops() {
+    fn web_tour_key_parsing_covers_all_six_stops() {
         assert_eq!(parse_web_tour_key("bearing"), Some(WebTourStop::Bearing));
         assert_eq!(parse_web_tour_key("stewart"), Some(WebTourStop::Stewart));
+        assert_eq!(parse_web_tour_key("simulate"), Some(WebTourStop::Simulate));
+        assert_eq!(parse_web_tour_key("machine"), Some(WebTourStop::Simulate));
         assert_eq!(parse_web_tour_key("dfm"), Some(WebTourStop::Dfm));
         assert_eq!(parse_web_tour_key("reactive"), Some(WebTourStop::Reactive));
         assert_eq!(parse_web_tour_key("recipe"), Some(WebTourStop::Recipe));
@@ -604,17 +624,26 @@ mod web_tour_tests {
     }
 
     #[test]
-    fn apply_web_tour_transitions_all_five_stops_cleanly() {
+    fn apply_web_tour_transitions_all_six_stops_cleanly() {
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let ui = WorkbenchUi::new();
         for stop in [
             WebTourStop::Bearing,
             WebTourStop::Stewart,
+            WebTourStop::Simulate,
             WebTourStop::Dfm,
             WebTourStop::Reactive,
             WebTourStop::Recipe,
         ] {
             apply_web_tour(stop, &state, &ui);
+            if stop == WebTourStop::Simulate {
+                assert_eq!(
+                    ui.workbench_mode.get_untracked(),
+                    crate::state::WorkbenchMode::Simulate
+                );
+                assert!(ui.drawer_open.get_untracked());
+                assert!(state.borrow().pending_auto_play_machine);
+            }
         }
         assert!(ui.drawer_open.get_untracked());
         assert_eq!(ui.drawer_tab.get_untracked(), 5);

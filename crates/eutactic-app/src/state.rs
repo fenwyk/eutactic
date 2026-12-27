@@ -277,6 +277,8 @@ pub struct WorkbenchState {
     pub machine_sim: Option<eutactic_phys::MultibodySimulation>,
     /// Whether live M11 multibody dynamics are actively stepping each render frame.
     pub machine_playing: bool,
+    /// When `true`, automatically initializes and starts `machine_sim` as soon as the pending build lands (used by `?tour=simulate`).
+    pub pending_auto_play_machine: bool,
     /// Number of BAOAB substeps integrated per display frame during live M11 playback.
     pub machine_substeps_per_frame: usize,
     /// Latest M11 thermodynamic, First-Law, and per-joint telemetry snapshot.
@@ -509,6 +511,7 @@ impl WorkbenchState {
             mechanosynth_history: Vec::new(),
             machine_sim: None,
             machine_playing: false,
+            pending_auto_play_machine: false,
             machine_substeps_per_frame: 40,
             machine_telemetry: None,
             machine_part_transforms: Vec::new(),
@@ -1619,6 +1622,11 @@ impl WorkbenchState {
                     self.view.caliper_atoms = [None; 4];
                     self.selected_part = self.assembly.parts.first().map(|p| p.id);
                     self.gpu_dirty = true;
+                    if self.pending_auto_play_machine {
+                        self.pending_auto_play_machine = false;
+                        self.init_machine_sim();
+                        self.machine_playing = true;
+                    }
                     state_changed = true;
                 }
                 Ok(WorkerPayload::Relaxed {
