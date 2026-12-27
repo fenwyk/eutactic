@@ -4,10 +4,12 @@ pub mod factory;
 pub mod heteroatomic;
 pub mod machine_presets;
 pub mod presets;
+pub mod project;
 pub mod reactive_subbox;
 pub mod recipe;
 pub mod recipe_builder;
 pub mod recipe_expr;
+pub mod report;
 pub mod standard_parts;
 pub mod stewart_platform;
 
@@ -23,6 +25,10 @@ pub use machine_presets::{
 pub use presets::{
     BuildOutput, ConcaveChannelParams, Diamond100SeedParams, PresetKind, PresetParams,
     SleeveBearingParams, TelescopingStrutParams, build_preset, default_machine_spec_for_preset,
+};
+pub use project::{
+    CameraBookmark, PROJECT_SCHEMA_VERSION, ProjectBundle, ProjectEdits, ProjectError,
+    ProjectViewState,
 };
 pub use reactive_subbox::{
     ReactiveArmScale, ReactiveScenario, ReactiveSubboxBuild, ReactiveSubboxParams,
@@ -42,6 +48,11 @@ pub use recipe_builder::{
     recipe_translate_part, recipe_update_part_material,
 };
 pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_locals, eval_vec3};
+pub use report::{
+    EngineeringPackageSummary, EngineeringReport, EngineeringReportConfig, PresetAuditEntry,
+    ReportDfmSummary, ReportMachineSummary, ReportPartRow, audit_all_builtin_presets,
+    generate_engineering_report, write_engineering_package,
+};
 pub use standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
     select_concentric_cnt_pair,

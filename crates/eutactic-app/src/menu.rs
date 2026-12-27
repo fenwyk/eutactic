@@ -70,6 +70,22 @@ pub fn build_app_menu_bar(
     let file_menu = menu_bar_item(
         "File",
         vec![
+            menu_item("Save Project…")
+                .shortcut(Shortcut::new(Modifier::Primary, Key::S))
+                .action(clone!([state, ui], move || {
+                    ui.save_project_via_dialog(&state);
+                }))
+                .into(),
+            menu_item("Open Project…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::O,
+                ))
+                .action(clone!([state, ui], move || {
+                    ui.open_project_via_dialog(&state);
+                }))
+                .into(),
+            menu_separator(),
             menu_item("Open Recipe…")
                 .shortcut(Shortcut::open())
                 .action(clone!([state, ui], move || {
@@ -107,6 +123,15 @@ pub fn build_app_menu_bar(
                 }))
                 .into(),
             menu_separator(),
+            menu_item("Export Engineering Package…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::P,
+                ))
+                .action(clone!([state, ui], move || {
+                    ui.export_engineering_package_via_dialog(&state);
+                }))
+                .into(),
             menu_item("Export…")
                 .shortcut(Shortcut::new(Modifier::Primary, Key::E))
                 .action(clone!([state, ui], move || {

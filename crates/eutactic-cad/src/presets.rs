@@ -376,6 +376,57 @@ pub fn default_machine_spec_for_preset(
     match *params {
         PresetParams::PlanetaryReducer(p) => planetary_reducer_machine_spec(p),
         PresetParams::StewartWorkstation(p) => stewart_workstation_machine_spec(p),
+        PresetParams::Pdk0Interlock(_) => {
+            let mut spec = eutactic_phys::MachineSpec::from_assembly_mates(assembly);
+            // Physical repulsive steric barrier of Rod A's knob stops Rod B before interpenetration.
+            if let Some(eutactic_phys::MachineJointSpec::PrismaticSlide { min_m, max_m, .. }) =
+                spec.joints.first_mut()
+            {
+                *min_m = Some(0.0);
+                *max_m = Some(0.75 * eutactic_phys::ANGSTROM_TO_M);
+            }
+            if let Some(eutactic_phys::MachineDriveSpec::HarmonicOscillator {
+                amplitude_si, ..
+            }) = spec.drives.first_mut()
+            {
+                *amplitude_si = 0.15e-9;
+            }
+            spec.joints.push(eutactic_phys::MachineJointSpec::HardStop {
+                name: "Rod A steric interlock stop".to_string(),
+                target_joint: 0,
+                min_q: 0.0,
+                max_q: 0.75 * eutactic_phys::ANGSTROM_TO_M,
+                wall_stiffness_si: 420.0,
+                cubic_wall_si: 2.0e22,
+            });
+            spec
+        }
+        PresetParams::ReactiveSubbox(_) => {
+            let mut spec = eutactic_phys::MachineSpec::from_assembly_mates(assembly);
+            // Keep non-reactive multibody probing in the safe pre-capture standoff band above the
+            // 4.5 Å radical cold-weld horizon (Place / Reactive MD drives the full reactive stroke).
+            if let Some(eutactic_phys::MachineJointSpec::PrismaticSlide { min_m, max_m, .. }) =
+                spec.joints.first_mut()
+            {
+                *min_m = Some(-1.6 * eutactic_phys::ANGSTROM_TO_M);
+                *max_m = Some(0.05 * eutactic_phys::ANGSTROM_TO_M);
+            }
+            if let Some(eutactic_phys::MachineDriveSpec::HarmonicOscillator {
+                amplitude_si, ..
+            }) = spec.drives.first_mut()
+            {
+                *amplitude_si = 0.15e-9;
+            }
+            spec.joints.push(eutactic_phys::MachineJointSpec::HardStop {
+                name: "Pre-capture approach stop".to_string(),
+                target_joint: 0,
+                min_q: -1.6 * eutactic_phys::ANGSTROM_TO_M,
+                max_q: 0.05 * eutactic_phys::ANGSTROM_TO_M,
+                wall_stiffness_si: 420.0,
+                cubic_wall_si: 2.0e22,
+            });
+            spec
+        }
         _ => eutactic_phys::MachineSpec::from_assembly_mates(assembly),
     }
 }

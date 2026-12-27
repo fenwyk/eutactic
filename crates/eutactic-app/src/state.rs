@@ -7,12 +7,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, FactoryTarget, FactoryTargetKind, PresetKind, PresetParams,
+    AssemblyRecipe, BuildOutput, CameraBookmark, EngineeringReportConfig, FactoryTarget,
+    FactoryTargetKind, PresetKind, PresetParams, ProjectBundle, ProjectEdits, ProjectViewState,
     ReactiveArmScale, ReactiveScenario, RecipeFormat, RecipeMotif, RecipePassivantKind,
     StewartWorkstationParams, VisualBooleanOp, VisualMateKind, VisualPartTemplate, build_preset,
-    compute_coaxial_auto_align, preset_to_editable_recipe, recipe_add_imported_part,
-    recipe_add_mate, recipe_add_part, recipe_apply_boolean, recipe_delete_part, recipe_rotate_part,
-    recipe_translate_part, recipe_update_part_material,
+    compile_recipe_machine, compute_coaxial_auto_align, default_machine_spec_for_preset,
+    preset_to_editable_recipe, recipe_add_imported_part, recipe_add_mate, recipe_add_part,
+    recipe_apply_boolean, recipe_delete_part, recipe_rotate_part, recipe_translate_part,
+    recipe_update_part_material,
 };
 use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
@@ -110,6 +112,28 @@ impl WorkbenchMode {
             Self::Place => crate::icons::ATOM_PLACE,
             Self::Simulate => crate::icons::MACHINE,
             Self::Factory => crate::icons::FACTORY,
+        }
+    }
+
+    /// Stable lowercase slug for `.eutactic` project bundle serialization.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Design => "design",
+            Self::Place => "place",
+            Self::Simulate => "simulate",
+            Self::Factory => "factory",
+        }
+    }
+
+    /// Parses a `.eutactic` project bundle mode slug into a [`WorkbenchMode`].
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Self {
+        match slug {
+            "place" => Self::Place,
+            "simulate" => Self::Simulate,
+            "factory" => Self::Factory,
+            _ => Self::Design,
         }
     }
 }
@@ -482,6 +506,10 @@ pub struct WorkbenchState {
     pub persist_preferences: bool,
     /// Expiration timestamp for temporary mate-axis gizmo illumination in `WhileScrubbing` mode.
     pub mate_gizmo_until: Option<Instant>,
+    /// Named 3D camera bookmarks persisted inside `.eutactic` project bundles.
+    pub camera_bookmarks: Vec<CameraBookmark>,
+    /// Filesystem path of the most recently saved or opened `.eutactic` project bundle.
+    pub active_project_path: Option<PathBuf>,
 }
 
 impl WorkbenchState {
@@ -665,6 +693,8 @@ impl WorkbenchState {
             prefs_snapshot: None,
             persist_preferences,
             mate_gizmo_until: None,
+            camera_bookmarks: Vec::new(),
+            active_project_path: None,
         };
         if st.force_model != ForceModelKind::UffBaseline {
             st.recompute_active_forces();
@@ -677,6 +707,206 @@ impl WorkbenchState {
         if self.persist_preferences {
             let _ = self.preferences.save();
         }
+    }
+
+    /// Exports the complete active workbench session into a portable `.eutactic` [`ProjectBundle`].
+    #[must_use]
+    pub fn export_project_bundle(&self, mode: WorkbenchMode) -> ProjectBundle {
+        let recipe_toml = self
+            .active_recipe
+            .as_ref()
+            .and_then(|r| r.to_toml_string().ok());
+        let preset_params = if self.active_recipe.is_none() && self.last_import_summary.is_none() {
+            Some(self.params)
+        } else {
+            None
+        };
+        let has_direct_overrides = !self.undo_stack.is_empty()
+            || self.last_import_summary.is_some()
+            || self.is_relaxed
+            || !self.mechanosynth_history.is_empty();
+        let assembly_override = if has_direct_overrides {
+            Some(self.assembly.clone())
+        } else {
+            None
+        };
+
+        let (cam_target, cam_yaw, cam_pitch, cam_dist) =
+            self.renderer
+                .as_ref()
+                .map_or(([0.0, 0.0, 0.0], 0.65, 0.42, 78.0), |r| {
+                    (
+                        r.camera.target.to_array(),
+                        r.camera.yaw,
+                        r.camera.pitch,
+                        r.camera.distance,
+                    )
+                });
+
+        ProjectBundle {
+            schema_version: eutactic_cad::PROJECT_SCHEMA_VERSION,
+            name: self.assembly.name.clone(),
+            recipe_toml,
+            preset_params,
+            edits: ProjectEdits {
+                caliper_atoms: self.caliper_atoms.clone(),
+                selected_part: self.selected_part,
+                active_mate_idx: self.active_mate_idx,
+                has_direct_overrides,
+                assembly_override,
+            },
+            motif_cache: self.factory_cache.clone(),
+            view: ProjectViewState {
+                workbench_mode: mode.slug().to_string(),
+                camera_target: cam_target,
+                camera_yaw: cam_yaw,
+                camera_pitch: cam_pitch,
+                camera_distance: cam_dist,
+                bookmarks: self.camera_bookmarks.clone(),
+                slices: [self.view.slice_x, self.view.slice_y, self.view.slice_z],
+                cut_housing_only: self.view.cut_housing_only,
+                hide_hydrogens: self.view.hide_hydrogens,
+                render_style_idx: self.view.render_style as usize,
+                lens_idx: self.view.lens as usize,
+                overlay_bearing_clearance: self.view.overlay_bearing_clearance,
+                overlay_joint_drives: self.view.overlay_joint_drives,
+                overlay_reactive_events: self.view.overlay_reactive_events,
+            },
+        }
+    }
+
+    /// Loads a `.eutactic` [`ProjectBundle`] into the workbench and returns the restored [`WorkbenchMode`].
+    pub fn load_project_bundle(&mut self, bundle: ProjectBundle) -> Result<WorkbenchMode, String> {
+        let budget = BuildBudget::default();
+        self.factory_cache = bundle.motif_cache;
+        self.camera_bookmarks = bundle.view.bookmarks;
+        self.active_recipe = None;
+        self.active_recipe_path = None;
+        self.recipe_live_watch = false;
+        self.recipe_error = None;
+        self.last_import_summary = None;
+        self.last_import_filename = None;
+
+        if let Some(ref toml_src) = bundle.recipe_toml {
+            let rec = AssemblyRecipe::parse_str(toml_src, Some(RecipeFormat::Toml))
+                .map_err(|e| format!("Invalid recipe inside project bundle: {e}"))?;
+            if let Some(asm_override) = bundle.edits.assembly_override {
+                self.active_recipe = Some(rec);
+                self.assembly = asm_override;
+                self.drc = run_drc(&self.assembly, &DrcConfig::default());
+            } else {
+                let built = eutactic_cad::build_recipe(&rec, &budget)
+                    .map_err(|e| format!("Failed to compile project recipe: {e}"))?;
+                self.active_recipe = Some(rec);
+                self.assembly = built.assembly;
+                self.drc = built.drc;
+                self.passivation = built.passivation;
+            }
+        } else if let Some(asm_override) = bundle.edits.assembly_override {
+            if let Some(p) = bundle.preset_params {
+                self.params = p;
+            }
+            self.assembly = asm_override;
+            self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        } else if let Some(p) = bundle.preset_params {
+            self.params = p;
+            let built = build_preset(&p, &budget)
+                .map_err(|e| format!("Failed to build project preset: {e}"))?;
+            self.assembly = built.assembly;
+            self.drc = built.drc;
+            self.passivation = built.passivation;
+        } else {
+            return Err(
+                "Project bundle contains neither a recipe, preset, nor assembly snapshot."
+                    .to_string(),
+            );
+        }
+
+        let n_atoms = self.assembly.atoms.len();
+        self.caliper_atoms = bundle
+            .edits
+            .caliper_atoms
+            .into_iter()
+            .filter(|&i| i < n_atoms)
+            .take(4)
+            .collect();
+        self.selected_part = bundle.edits.selected_part;
+        self.active_mate_idx = bundle
+            .edits
+            .active_mate_idx
+            .min(self.assembly.mates.len().saturating_sub(1));
+
+        self.view.slice_x = bundle.view.slices[0].clamp(0.05, 1.0);
+        self.view.slice_y = bundle.view.slices[1].clamp(0.05, 1.0);
+        self.view.slice_z = bundle.view.slices[2].clamp(0.05, 1.0);
+        self.view.cut_housing_only = bundle.view.cut_housing_only;
+        self.view.hide_hydrogens = bundle.view.hide_hydrogens;
+        self.view.render_style = RenderStyle::from_index(bundle.view.render_style_idx);
+        self.view.lens = ViewportLens::from_index(bundle.view.lens_idx);
+        self.view.overlay_bearing_clearance = bundle.view.overlay_bearing_clearance;
+        self.view.overlay_joint_drives = bundle.view.overlay_joint_drives;
+        self.view.overlay_reactive_events = bundle.view.overlay_reactive_events;
+        self.view.active_mate_idx = self.active_mate_idx;
+
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.camera.target = Vec3::from_array(bundle.view.camera_target);
+            renderer.camera.yaw = bundle.view.camera_yaw;
+            renderer.camera.pitch = bundle.view.camera_pitch.clamp(-1.52, 1.52);
+            renderer.camera.distance = bundle.view.camera_distance.clamp(5.0, 2_000.0);
+            self.pending_refit = false;
+        } else {
+            self.pending_refit = true;
+        }
+
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.recipe_undo_stack.clear();
+        self.recipe_redo_stack.clear();
+        self.swept_drc = None;
+        self.dfm = None;
+        self.pmf_curve = None;
+        self.trajectory = None;
+        self.recompute_active_forces();
+        self.gpu_dirty = true;
+
+        Ok(WorkbenchMode::from_slug(&bundle.view.workbench_mode))
+    }
+
+    /// Saves the current 3D camera viewpoint as a named bookmark for `.eutactic` projects.
+    pub fn add_camera_bookmark(&mut self, name: impl Into<String>) {
+        let (target, yaw, pitch, distance) =
+            self.renderer
+                .as_ref()
+                .map_or(([0.0, 0.0, 0.0], 0.65, 0.42, 78.0), |r| {
+                    (
+                        r.camera.target.to_array(),
+                        r.camera.yaw,
+                        r.camera.pitch,
+                        r.camera.distance,
+                    )
+                });
+        self.camera_bookmarks.push(CameraBookmark {
+            name: name.into(),
+            target,
+            yaw,
+            pitch,
+            distance,
+        });
+    }
+
+    /// Moves the live 3D camera to a previously saved [`CameraBookmark`].
+    pub fn jump_to_camera_bookmark(&mut self, idx: usize) -> bool {
+        let Some(bm) = self.camera_bookmarks.get(idx).cloned() else {
+            return false;
+        };
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.camera.target = Vec3::from_array(bm.target);
+            renderer.camera.yaw = bm.yaw;
+            renderer.camera.pitch = bm.pitch.clamp(-1.52, 1.52);
+            renderer.camera.distance = bm.distance.clamp(5.0, 2_000.0);
+            return true;
+        }
+        false
     }
 
     /// Applies updated [`UserPreferences`] to the active workbench state.
@@ -5059,6 +5289,191 @@ impl WorkbenchUi {
         st.gpu_dirty = true;
         drop(st);
         self.bump_scene();
+    }
+
+    /// Saves the complete active session (recipe, edits, calipers, verified motif cache, camera,
+    /// cutaways, overlays, and mode) as a portable `.eutactic` project bundle.
+    pub fn save_project_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let mode = self.workbench_mode.get_untracked();
+        let (default_name, bundle) = {
+            let st = state.borrow();
+            let slug = st.active_export_slug();
+            (format!("{slug}.eutactic"), st.export_project_bundle(mode))
+        };
+        match crate::platform_io::save_project_file(&default_name, &bundle) {
+            Ok(Some(path)) => {
+                state.borrow_mut().active_project_path = Some(path.clone());
+                let _ = self
+                    .toasts
+                    .success(format!("Saved project bundle to {}", path.display()));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+    }
+
+    /// Opens a `.eutactic` project bundle and restores recipe, direct overrides, calipers, motif
+    /// cache, camera pose, cutaways, diagnostic lens, physics overlays, and active workflow mode.
+    pub fn open_project_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        match crate::platform_io::open_project_file() {
+            Ok(Some((path, bundle))) => {
+                let name = bundle.name.clone();
+                let res = state.borrow_mut().load_project_bundle(bundle);
+                match res {
+                    Ok(restored_mode) => {
+                        state.borrow_mut().active_project_path = Some(path);
+                        let (style_idx, lens_idx, recipe_opt, preset_idx) = {
+                            let st = state.borrow();
+                            let p_idx =
+                                if st.active_recipe.is_none() && st.last_import_summary.is_none() {
+                                    PresetKind::ALL.iter().position(|&k| k == st.params.kind())
+                                } else {
+                                    None
+                                };
+                            (
+                                st.view.render_style as usize,
+                                st.view.lens as usize,
+                                st.active_recipe.clone(),
+                                p_idx,
+                            )
+                        };
+                        self.style_select.selected_signal().set(Some(style_idx));
+                        self.lens_select.selected_signal().set(Some(lens_idx));
+                        self.preset_select.selected_signal().set(preset_idx);
+                        if let Some(ref rec) = recipe_opt {
+                            self.sync_recipe_param_inputs(rec);
+                            if let Ok(toml) = rec.to_toml_string() {
+                                self.sync_recipe_editor_text(&toml);
+                            }
+                        }
+                        self.set_workbench_mode(restored_mode, state);
+                        let _ = self.toasts.success(format!("Opened project '{name}'."));
+                        self.bump_scene();
+                    }
+                    Err(err) => {
+                        let _ = self.toasts.error(err);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+    }
+
+    /// Exports a self-contained Engineering Review Package (`REPORT.md`, `report.json`, PDB, MMP,
+    /// LAMMPS deck, recipe TOML, and GPU Perspective + Top-Down PNG renders).
+    pub fn export_engineering_package_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let folder_name = format!("{}_review_package", state.borrow().active_export_slug());
+            let out_dir = match crate::platform_io::pick_engineering_package_dir(&folder_name) {
+                Ok(Some(dir)) => dir,
+                Ok(None) => return,
+                Err(err) => {
+                    let _ = self.toasts.error(err);
+                    return;
+                }
+            };
+
+            let (assembly, recipe_opt, machine_spec, png_buffers) = {
+                let mut st = state.borrow_mut();
+                let asm = st.assembly.clone();
+                let rec = st.active_recipe.clone();
+                let spec = rec
+                    .as_ref()
+                    .and_then(|r| compile_recipe_machine(r).ok().flatten())
+                    .unwrap_or_else(|| default_machine_spec_for_preset(&st.params, &asm));
+                let settings = st.view;
+                let mut snaps: Vec<(&'static str, Vec<u8>)> = Vec::new();
+                if let Some(ref mut renderer) = st.renderer {
+                    if let Ok(persp) = renderer.capture_view_png(settings, None) {
+                        snaps.push(("perspective.png", persp));
+                    }
+                    let mut top_cam = renderer.camera;
+                    top_cam.yaw = 0.0;
+                    top_cam.pitch = 1.48;
+                    if let Ok(top) = renderer.capture_view_png(settings, Some(top_cam)) {
+                        snaps.push(("top_down.png", top));
+                    }
+                }
+                (asm, rec, spec, snaps)
+            };
+
+            let render_refs: Vec<(&str, &[u8])> = png_buffers
+                .iter()
+                .map(|(name, bytes)| (*name, bytes.as_slice()))
+                .collect();
+            let cfg = EngineeringReportConfig::default();
+            match eutactic_cad::write_engineering_package(
+                &assembly,
+                recipe_opt.as_ref(),
+                Some(&machine_spec),
+                &cfg,
+                &render_refs,
+                &out_dir,
+            ) {
+                Ok(summary) => {
+                    state.borrow_mut().export_snapshot = None;
+                    self.export_open.set(false);
+                    let gate = if summary.report.passed_all_gates {
+                        "PASS"
+                    } else {
+                        "REVIEW NEEDED"
+                    };
+                    let _ = self.toasts.success(format!(
+                        "Exported Engineering Review Package ({} files · {gate}) to {}",
+                        summary.files_written,
+                        out_dir.display()
+                    ));
+                }
+                Err(err) => {
+                    let _ = self.toasts.error(err);
+                }
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (slug, assembly, machine_spec) = {
+                let st = state.borrow();
+                let asm = st.assembly.clone();
+                let spec = st
+                    .active_recipe
+                    .as_ref()
+                    .and_then(|r| compile_recipe_machine(r).ok().flatten())
+                    .unwrap_or_else(|| default_machine_spec_for_preset(&st.params, &asm));
+                (st.active_export_slug(), asm, spec)
+            };
+            let report = eutactic_cad::generate_engineering_report(
+                &assembly,
+                Some(&machine_spec),
+                &EngineeringReportConfig::default(),
+            );
+            let md = report.to_markdown();
+            let json = match serde_json::to_string_pretty(&report) {
+                Ok(j) => j,
+                Err(e) => {
+                    let _ = self.toasts.error(e.to_string());
+                    return;
+                }
+            };
+            match crate::platform_io::download_engineering_report_web(&slug, &md, &json) {
+                Ok(names) => {
+                    state.borrow_mut().export_snapshot = None;
+                    self.export_open.set(false);
+                    let _ = self
+                        .toasts
+                        .success(format!("Downloaded Engineering Report ({names})."));
+                }
+                Err(err) => {
+                    let _ = self.toasts.error(err);
+                }
+            }
+        }
     }
 }
 

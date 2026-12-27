@@ -146,7 +146,9 @@ impl Default for ReactiveSubboxParams {
             scenario: ReactiveScenario::C2Deposition,
             arm_scale: ReactiveArmScale::Interactive12nm,
             patch_radius_angstrom: 8.2,
-            approach_gap_angstrom: 2.65,
+            // Staged pre-approach standoff just outside the 4.5 Å radical cold-weld capture horizon
+            // so the assembly starts 100% DRC-clean before the approach stroke engages.
+            approach_gap_angstrom: 4.2,
         }
     }
 }

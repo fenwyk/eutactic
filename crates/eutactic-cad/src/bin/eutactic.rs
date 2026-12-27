@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, FactoryTargetKind, FactoryTargetParams, PlanetaryReducerParams,
-    PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams,
-    RecipeTemplate, StewartPlatformParams, StewartWorkstationParams, build_factory_target,
-    build_preset, build_reactive_subbox_full, build_recipe, build_stewart_platform,
-    compile_recipe_machine, default_machine_spec_for_preset,
-    generate_stewart_pick_and_place_trajectory,
+    AssemblyRecipe, BuildOutput, EngineeringReportConfig, FactoryTargetKind, FactoryTargetParams,
+    PlanetaryReducerParams, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario,
+    ReactiveSubboxParams, RecipeTemplate, StewartPlatformParams, StewartWorkstationParams,
+    audit_all_builtin_presets, build_factory_target, build_preset, build_reactive_subbox_full,
+    build_recipe, build_stewart_platform, compile_recipe_machine, default_machine_spec_for_preset,
+    generate_stewart_pick_and_place_trajectory, write_engineering_package,
 };
 use eutactic_core::{
     AtomicCamPlan, BuildBudget, CamConfig, ComplianceClass, DfmBuildMode, DfmConfig, DrcConfig,
@@ -63,6 +63,8 @@ fn main() -> ExitCode {
         "machine" => run_machine_cli(&args[1..]),
         "cam" => run_cam_cli(&args[1..]),
         "factory" => run_factory_cli(&args[1..]),
+        "report" => run_report_cli(&args[1..]),
+        "audit-presets" => run_audit_presets_cli(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
         "export-gromacs" => run_export_gromacs(&args[1..]),
         "export-psf" => run_export_psf(&args[1..]),
@@ -131,6 +133,10 @@ fn print_usage() {
     println!(
         "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend lammps|mlip] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
     );
+    println!(
+        "  report             (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--set key=val ...] [--skip-dfm] [--swept-samples <n>] [--json]"
+    );
+    println!("  audit-presets      [--include-million] [--json]");
     println!(
         "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
     );
@@ -2701,6 +2707,210 @@ fn run_factory_cli(args: &[String]) -> ExitCode {
     }
 
     if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn run_report_cli(args: &[String]) -> ExitCode {
+    let Some(out_dir_str) = flag_value(args, "--out") else {
+        eprintln!("Missing --out <dir> for engineering review package.");
+        return ExitCode::from(2);
+    };
+    let swept_samples = match parse_usize_flag(args, "--swept-samples", 13) {
+        Ok(v) => v.max(3),
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let include_dfm = !has_flag(args, "--skip-dfm");
+
+    let max_atoms = match parse_usize_flag(args, "--max-atoms", BuildBudget::default().max_atoms) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let budget = BuildBudget {
+        max_atoms,
+        ..BuildBudget::default()
+    };
+
+    let (built, recipe_opt, machine_spec) = if let Some(recipe_path) = flag_value(args, "--recipe")
+    {
+        let mut recipe = match AssemblyRecipe::from_file(&PathBuf::from(recipe_path)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let overrides = match parse_set_overrides(args) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        };
+        if let Err(e) = recipe.apply_param_overrides(&overrides) {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+        let built = match build_recipe(&recipe, &budget) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let spec = compile_recipe_machine(&recipe)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| MachineSpec::from_assembly_mates(&built.assembly));
+        (built, Some(recipe), Some(spec))
+    } else if flag_value(args, "--input").is_some() {
+        let built = match build_from_cli_source(args) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let spec = MachineSpec::from_assembly_mates(&built.assembly);
+        (built, None, Some(spec))
+    } else {
+        let params = match parse_preset(args) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        };
+        let built = match build_preset(&params, &budget) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let spec = default_machine_spec_for_preset(&params, &built.assembly);
+        let recipe = eutactic_cad::preset_to_editable_recipe(&params);
+        (built, Some(recipe), Some(spec))
+    };
+
+    let cfg = EngineeringReportConfig {
+        include_swept_drc: true,
+        swept_samples,
+        include_dfm,
+        include_machine_check: true,
+        ..EngineeringReportConfig::default()
+    };
+
+    let out_dir = PathBuf::from(out_dir_str);
+    let summary = match write_engineering_package(
+        &built.assembly,
+        recipe_opt.as_ref(),
+        machine_spec.as_ref(),
+        &cfg,
+        &[],
+        &out_dir,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to write engineering review package: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if has_flag(args, "--json") {
+        if let Ok(text) = serde_json::to_string_pretty(&summary.report) {
+            println!("{text}");
+        }
+    } else {
+        let rep = &summary.report;
+        println!(
+            "Engineering Review Package: {} ({} files -> {})",
+            rep.assembly_name,
+            summary.files_written,
+            out_dir.display()
+        );
+        println!(
+            "  Structure:   {} atoms · {} parts · {} mates · {:.2} kDa",
+            rep.atom_count, rep.part_count, rep.mate_count, rep.molecular_mass_kda
+        );
+        println!(
+            "  Static DRC:  {} errors, {} warnings (min clearance: {})",
+            rep.static_drc.error_count,
+            rep.static_drc.warning_count,
+            rep.static_drc
+                .min_inter_part_clearance_angstrom
+                .map_or_else(|| "n/a".to_string(), |c| format!("{:.3} nm", c * 0.1))
+        );
+        if let Some(ref sw) = rep.swept_drc {
+            println!(
+                "  Swept DRC:   {} errors, {} warnings ({} poses · worst clearance: {})",
+                sw.error_count,
+                sw.warning_count,
+                sw.sample_count,
+                sw.worst_clearance_angstrom
+                    .map_or_else(|| "n/a".to_string(), |c| format!("{:.3} nm", c * 0.1))
+            );
+        }
+        println!(
+            "  Gate Status: {}",
+            if rep.passed_all_gates { "PASS" } else { "FAIL" }
+        );
+    }
+
+    if summary.report.passed_all_gates {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn run_audit_presets_cli(args: &[String]) -> ExitCode {
+    let include_million = has_flag(args, "--include-million");
+    let entries = audit_all_builtin_presets(include_million);
+    let all_passed = entries.iter().all(|e| e.passed);
+
+    if has_flag(args, "--json") {
+        if let Ok(text) = serde_json::to_string_pretty(&entries) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "{:<22} {:>8} {:>5} {:>6} {:>6} {:>9} {:>5} {:>5} {:>6}",
+            "PRESET", "ATOMS", "PARTS", "STATIC", "SWEPT", "MIN_CLR", "FORK", "MODES", "STATUS"
+        );
+        for e in &entries {
+            let clr = e
+                .worst_clearance_angstrom
+                .map_or_else(|| "—".to_string(), |c| format!("{:.3}nm", c * 0.1));
+            println!(
+                "{:<22} {:>8} {:>5} {:>6} {:>6} {:>9} {:>5} {:>5} {:>6}",
+                e.slug,
+                e.atom_count,
+                e.part_count,
+                e.static_drc_errors,
+                e.swept_drc_errors,
+                clr,
+                if e.forks_cleanly { "ok" } else { "FAIL" },
+                e.compatible_modes,
+                if e.passed { "PASS" } else { "FAIL" }
+            );
+        }
+        let passed_n = entries.iter().filter(|e| e.passed).count();
+        println!(
+            "\nAudit summary: {passed_n}/{} presets passed.",
+            entries.len()
+        );
+    }
+
+    if all_passed {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)

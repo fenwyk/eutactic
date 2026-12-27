@@ -30,6 +30,9 @@ pub fn build_shortcuts_modal(ui: &WorkbenchUi) -> Option<View> {
 
 /// Builds the inner `dialog_shell` view for the Keyboard Shortcuts directory (exposed for headless tests).
 pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
+    let sc_save_proj = Shortcut::new(Modifier::Primary, Key::S).display();
+    let sc_open_proj =
+        Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::O).display();
     let sc_open = Shortcut::open().display();
     let sc_recipe_ed =
         Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::R).display();
@@ -37,6 +40,8 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
     let sc_import =
         Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::I).display();
     let sc_traj = Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::T).display();
+    let sc_review_pkg =
+        Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::P).display();
     let sc_export = Shortcut::new(Modifier::Primary, Key::E).display();
     let sc_prefs = Shortcut::new(Modifier::Primary, Key::Comma).display();
     let sc_help = Shortcut::new(Modifier::Primary, Key::Slash).display();
@@ -64,11 +69,14 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
         let files_section = shortcut_group(
             "FILES & DIALOGS",
             &[
+                ("Save project bundle", &sc_save_proj),
+                ("Open project bundle", &sc_open_proj),
                 ("Open assembly recipe", &sc_open),
                 ("Open live recipe editor", &sc_recipe_ed),
                 ("Build & load recipe (in editor)", &sc_recipe_build),
                 ("Import atomic structure", &sc_import),
                 ("Load trajectory", &sc_traj),
+                ("Export engineering review package", &sc_review_pkg),
                 ("Export deck or topology", &sc_export),
                 ("Open preferences", &sc_prefs),
                 ("Keyboard shortcuts directory", &format!("{sc_help}  or  ?")),

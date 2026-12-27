@@ -238,6 +238,28 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .with_style(|s| s.flex_grow(1.0))
             .key("export-pdb-btn");
 
+        let review_pkg_btn = button("Engineering Review Package…")
+            .variant(ButtonVariant::Secondary)
+            .on_click(clone!([state, ui], move || {
+                ui.export_engineering_package_via_dialog(&state);
+            }))
+            .build()
+            .fill_width()
+            .key("export-review-package-btn");
+
+        rows.push(
+            vstack([
+                label("One-Click Review Bundle (Report + DRC + Topologies + GPU Renders)")
+                    .caption()
+                    .secondary()
+                    .build(),
+                review_pkg_btn,
+            ])
+            .gap(Space::Xs)
+            .build()
+            .fill_width(),
+        );
+
         rows.push(
             vstack([
                 label("Streaming MD Topologies & Atomic CAD Round-Trip")
@@ -319,8 +341,10 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .build();
 
     dialog_shell("Export Assembly", body)
-        .subtitle("Streams LAMMPS, GROMACS, OpenMM/NAMD, MMP, PDB, XYZ, or steric PDK JSON")
-        .size(620.0, 465.0)
+        .subtitle(
+            "Streams LAMMPS, GROMACS, OpenMM/NAMD, MMP, PDB, XYZ, or Engineering Review Packages",
+        )
+        .size(620.0, 525.0)
         .body_padding(Space::Md)
         .footer_leading(leading_actions)
         .cancel_label("Cancel")

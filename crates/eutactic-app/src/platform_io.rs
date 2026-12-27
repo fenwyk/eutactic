@@ -413,6 +413,89 @@ end
     )))
 }
 
+/// Saves a unified `.eutactic` project bundle to disk on desktop, or downloads it on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_project_file(
+    default_name: &str,
+    bundle: &eutactic_cad::ProjectBundle,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Save Eutactic Project Bundle (.eutactic)")
+        .set_file_name(default_name)
+        .add_filter("Eutactic Project", &["eutactic", "json"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    let json = bundle.to_json_string().map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(Some(path))
+}
+
+/// Downloads a unified `.eutactic` project bundle via browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_project_file(
+    default_name: &str,
+    bundle: &eutactic_cad::ProjectBundle,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let json = bundle.to_json_string().map_err(|e| e.to_string())?;
+    download_text(default_name, &json)?;
+    Ok(Some(std::path::PathBuf::from(default_name)))
+}
+
+/// Opens a unified `.eutactic` project file (or `.eutactic/` directory bundle) on desktop.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_project_file()
+-> Result<Option<(std::path::PathBuf, eutactic_cad::ProjectBundle)>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Open Eutactic Project Bundle (.eutactic)")
+        .add_filter("Eutactic Project", &["eutactic", "json"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let bundle = eutactic_cad::ProjectBundle::read_path(&path).map_err(|e| e.to_string())?;
+    Ok(Some((path, bundle)))
+}
+
+/// Browser placeholder for opening local `.eutactic` project files.
+#[cfg(target_arch = "wasm32")]
+pub fn open_project_file()
+-> Result<Option<(std::path::PathBuf, eutactic_cad::ProjectBundle)>, String> {
+    Err(
+        "Use Save Project to download a portable .eutactic bundle, or open local project files on desktop."
+            .to_string(),
+    )
+}
+
+/// Picks an output directory for a self-contained Engineering Review Package on desktop.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_engineering_package_dir(
+    default_folder_name: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(parent) = rfd::FileDialog::new()
+        .set_title("Choose Folder for Engineering Review Package")
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    Ok(Some(parent.join(default_folder_name)))
+}
+
+/// Downloads `REPORT.md` and `report.json` via browser Blobs on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn download_engineering_report_web(
+    slug: &str,
+    markdown: &str,
+    json: &str,
+) -> Result<String, String> {
+    let md_name = format!("{slug}_REPORT.md");
+    let json_name = format!("{slug}_report.json");
+    download_text(&md_name, markdown)?;
+    download_text(&json_name, json)?;
+    Ok(format!("{md_name} + {json_name}"))
+}
+
 #[cfg(target_arch = "wasm32")]
 fn download_text(filename: &str, content: &str) -> Result<(), String> {
     use wasm_bindgen::JsCast;
