@@ -98,7 +98,62 @@ pub fn run() {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(startup_input) = parse_startup_input_arg() {
+    if let Some(startup_project) = parse_startup_project_arg() {
+        match eutactic_cad::ProjectBundle::read_path(&startup_project) {
+            Ok(bundle) => {
+                let name = bundle.name.clone();
+                let load_res = state.borrow_mut().load_project_bundle(bundle);
+                match load_res {
+                    Ok(restored_mode) => {
+                        state.borrow_mut().active_project_path = Some(startup_project);
+                        let (style_idx, lens_idx, recipe_opt, preset_idx, restored_params) = {
+                            let st = state.borrow();
+                            let p_idx =
+                                if st.active_recipe.is_none() && st.last_import_summary.is_none() {
+                                    eutactic_cad::PresetKind::ALL
+                                        .iter()
+                                        .position(|&k| k == st.params.kind())
+                                } else {
+                                    None
+                                };
+                            (
+                                st.view.render_style as usize,
+                                st.view.lens as usize,
+                                st.active_recipe.clone(),
+                                p_idx,
+                                st.params,
+                            )
+                        };
+                        ui.style_select.selected_signal().set(Some(style_idx));
+                        ui.lens_select.selected_signal().set(Some(lens_idx));
+                        ui.preset_select.selected_signal().set(preset_idx);
+                        ui.sync_inspector_from_params(restored_params);
+                        if let Some(ref rec) = recipe_opt {
+                            ui.sync_recipe_param_inputs(rec);
+                            if let Ok(toml) = rec.to_toml_string() {
+                                ui.sync_recipe_editor_text(&toml);
+                            }
+                        }
+                        ui.set_workbench_mode(restored_mode, &state);
+                        state.borrow_mut().pending_toast =
+                            Some((false, format!("Opened project '{name}'.")));
+                    }
+                    Err(err) => {
+                        state.borrow_mut().pending_toast = Some((true, err));
+                    }
+                }
+            }
+            Err(err) => {
+                state.borrow_mut().pending_toast = Some((
+                    true,
+                    format!(
+                        "Failed to open project '{}': {err}",
+                        startup_project.display()
+                    ),
+                ));
+            }
+        }
+    } else if let Some(startup_input) = parse_startup_input_arg() {
         match std::fs::read_to_string(&startup_input) {
             Ok(text) => {
                 let fname = startup_input
@@ -315,12 +370,21 @@ pub fn run() {
                     let mut st = st_slot.borrow_mut();
                     let gpu_solver =
                         eutactic_phys::GpuFireSolver::new(Arc::clone(&device), Arc::clone(&queue));
-                    let renderer = AtomicRenderer::new(device, queue, 800, 640);
+                    let mut renderer = AtomicRenderer::new(device, queue, 800, 640);
+                    let had_pending_cam = if let Some(bm) = st.pending_camera_pose.take() {
+                        renderer.camera.target = glam::Vec3::from_array(bm.target);
+                        renderer.camera.yaw = bm.yaw;
+                        renderer.camera.pitch = bm.pitch.clamp(-1.52, 1.52);
+                        renderer.camera.distance = bm.distance.clamp(5.0, 2_000.0);
+                        true
+                    } else {
+                        false
+                    };
                     let view = renderer.color_view();
                     st.renderer = Some(renderer);
                     st.gpu_solver = Some(Arc::new(gpu_solver));
                     st.gpu_dirty = true;
-                    st.pending_refit = true;
+                    st.pending_refit = !had_pending_cam;
                     view
                 };
                 if let Ok(id) = ctx.register_foreign_texture(Arc::new(view)) {
@@ -406,6 +470,32 @@ fn parse_startup_delta_arg() -> Option<String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_startup_project_arg() -> Option<std::path::PathBuf> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(val) = args
+        .windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--project"))
+        .and_then(|w| w.get(1))
+    {
+        return Some(std::path::PathBuf::from(val));
+    }
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--delta-potential" || a == "--recipe" || a == "--input" || a == "--project" {
+            i += 2;
+            continue;
+        }
+        let lower = a.to_ascii_lowercase();
+        if !a.starts_with('-') && lower.ends_with(".eutactic") {
+            return Some(std::path::PathBuf::from(a));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_startup_input_arg() -> Option<std::path::PathBuf> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(val) = args
@@ -418,7 +508,7 @@ fn parse_startup_input_arg() -> Option<std::path::PathBuf> {
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if a == "--delta-potential" || a == "--recipe" || a == "--input" {
+        if a == "--delta-potential" || a == "--recipe" || a == "--input" || a == "--project" {
             i += 2;
             continue;
         }
@@ -452,7 +542,7 @@ fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if a == "--delta-potential" || a == "--recipe" || a == "--input" {
+        if a == "--delta-potential" || a == "--recipe" || a == "--input" || a == "--project" {
             i += 2;
             continue;
         }

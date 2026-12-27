@@ -7,12 +7,13 @@
 
 use std::path::Path;
 
-use eutactic_core::Assembly;
-use eutactic_phys::MotifCache;
+use eutactic_core::{Assembly, BuildBudget, DrcConfig, PassivationStats, run_drc};
+use eutactic_phys::{MachineSpec, MotifCache};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::presets::PresetParams;
+use crate::presets::{BuildOutput, PresetParams, build_preset, default_machine_spec_for_preset};
+use crate::recipe::{AssemblyRecipe, RecipeFormat, build_recipe, compile_recipe_machine};
 
 /// Current `.eutactic` project bundle schema version.
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
@@ -295,6 +296,71 @@ impl ProjectBundle {
         } else {
             let text = std::fs::read_to_string(path)?;
             Self::from_json_str(&text)
+        }
+    }
+
+    /// Compiles or hydrates this project bundle into a [`BuildOutput`], optional [`AssemblyRecipe`],
+    /// and calibrated [`MachineSpec`], honoring any CLI `--set` parameter overrides when a recipe
+    /// is present.
+    pub fn compile_assembly(
+        &self,
+        overrides: &[(String, f64)],
+        budget: &BuildBudget,
+    ) -> Result<(BuildOutput, Option<AssemblyRecipe>, MachineSpec), ProjectError> {
+        if let Some(ref toml_src) = self.recipe_toml {
+            let mut recipe = AssemblyRecipe::parse_str(toml_src, Some(RecipeFormat::Toml))
+                .map_err(|e| ProjectError::Invalid(format!("Invalid project recipe: {e}")))?;
+            if !overrides.is_empty() {
+                recipe
+                    .apply_param_overrides(overrides)
+                    .map_err(|e| ProjectError::Invalid(e.to_string()))?;
+            }
+            let built = if overrides.is_empty()
+                && let Some(ref asm_override) = self.edits.assembly_override
+            {
+                let drc = run_drc(asm_override, &DrcConfig::default());
+                BuildOutput {
+                    assembly: asm_override.clone(),
+                    drc,
+                    passivation: PassivationStats::default(),
+                }
+            } else {
+                build_recipe(&recipe, budget).map_err(|e| {
+                    ProjectError::Invalid(format!("Failed to build project recipe: {e}"))
+                })?
+            };
+            let spec = compile_recipe_machine(&recipe)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| MachineSpec::from_assembly_mates(&built.assembly));
+            Ok((built, Some(recipe), spec))
+        } else if let Some(ref asm_override) = self.edits.assembly_override {
+            let drc = run_drc(asm_override, &DrcConfig::default());
+            let spec = self.preset_params.map_or_else(
+                || MachineSpec::from_assembly_mates(asm_override),
+                |p| default_machine_spec_for_preset(&p, asm_override),
+            );
+            Ok((
+                BuildOutput {
+                    assembly: asm_override.clone(),
+                    drc,
+                    passivation: PassivationStats::default(),
+                },
+                None,
+                spec,
+            ))
+        } else if let Some(p) = self.preset_params {
+            let built = build_preset(&p, budget).map_err(|e| {
+                ProjectError::Invalid(format!("Failed to build project preset: {e}"))
+            })?;
+            let spec = default_machine_spec_for_preset(&p, &built.assembly);
+            let recipe = crate::recipe_builder::preset_to_editable_recipe(&p);
+            Ok((built, Some(recipe), spec))
+        } else {
+            Err(ProjectError::Invalid(
+                "Project bundle contains neither a recipe, preset, nor assembly snapshot."
+                    .to_string(),
+            ))
         }
     }
 }

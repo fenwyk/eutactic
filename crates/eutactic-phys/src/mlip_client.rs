@@ -84,6 +84,20 @@ pub struct MlipClientConfig {
     pub timeout_ms: u64,
     /// Whether non-loopback hosts are permitted (default `false` — localhost-only by default).
     pub allow_remote: bool,
+    /// Maximum automatic retry attempts on transient transport or HTTP `429`/`502`/`503`/`504` errors (default `2`).
+    #[serde(default = "default_mlip_max_retries")]
+    pub max_retries: u32,
+    /// Base exponential backoff delay between retries in milliseconds (default `250` ms).
+    #[serde(default = "default_mlip_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+}
+
+const fn default_mlip_max_retries() -> u32 {
+    2
+}
+
+const fn default_mlip_retry_backoff_ms() -> u64 {
+    250
 }
 
 impl Default for MlipClientConfig {
@@ -92,6 +106,8 @@ impl Default for MlipClientConfig {
             endpoint_url: "http://127.0.0.1:8765/evaluate".to_string(),
             timeout_ms: 15_000,
             allow_remote: false,
+            max_retries: default_mlip_max_retries(),
+            retry_backoff_ms: default_mlip_retry_backoff_ms(),
         }
     }
 }
@@ -134,6 +150,9 @@ pub enum MlipError {
         /// Force vector count in response.
         got: usize,
     },
+    /// Server returned `NaN` or infinite energy/force values.
+    #[error("MLIP server returned non-finite energy or force values: {0}")]
+    NonFiniteOutput(String),
     /// Attempted to invoke native TCP MLIP transport in a WebAssembly build.
     #[error("Direct localhost MLIP sockets are only available in the native desktop app and CLI.")]
     UnsupportedOnWasm,
@@ -249,6 +268,44 @@ impl MlipHttpClient {
         path: &str,
         json_body: Option<&str>,
     ) -> Result<String, MlipError> {
+        let max_attempts = self.config.max_retries.saturating_add(1).min(6);
+        let base_backoff_ms = self.config.retry_backoff_ms.min(5_000);
+        let mut last_err = None;
+        for attempt in 0..max_attempts {
+            match self.send_http_once(method, path, json_body) {
+                Ok(body) => return Ok(body),
+                Err(err) => {
+                    let retryable = match &err {
+                        MlipError::Transport { .. } => true,
+                        MlipError::HttpStatus { status, .. } => {
+                            matches!(*status, 429 | 502 | 503 | 504)
+                        }
+                        _ => false,
+                    };
+                    if !retryable || attempt + 1 >= max_attempts {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                    if base_backoff_ms > 0 {
+                        let delay_ms = base_backoff_ms.saturating_mul(1u64 << attempt.min(4));
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| MlipError::Transport {
+            endpoint: self.config.endpoint_url.clone(),
+            reason: "exhausted MLIP retry budget".to_string(),
+        }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn send_http_once(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<&str>,
+    ) -> Result<String, MlipError> {
         use std::io::Write;
         use std::net::{TcpStream, ToSocketAddrs};
         use std::time::Duration;
@@ -332,6 +389,20 @@ impl MlipEvaluator for MlipHttpClient {
                     expected: request.positions_angstrom.len(),
                     got: parsed.forces_ev_per_angstrom.len(),
                 });
+            }
+            if !parsed.energy_ev.is_finite() {
+                return Err(MlipError::NonFiniteOutput(format!(
+                    "energy_ev = {}",
+                    parsed.energy_ev
+                )));
+            }
+            for (idx, f) in parsed.forces_ev_per_angstrom.iter().enumerate() {
+                if !f[0].is_finite() || !f[1].is_finite() || !f[2].is_finite() {
+                    return Err(MlipError::NonFiniteOutput(format!(
+                        "atom {idx} force = [{}, {}, {}]",
+                        f[0], f[1], f[2]
+                    )));
+                }
             }
             Ok(parsed)
         }
@@ -575,6 +646,7 @@ mod tests {
             endpoint_url: format!("http://127.0.0.1:{port}/evaluate"),
             timeout_ms: 5_000,
             allow_remote: false,
+            ..MlipClientConfig::default()
         })
         .expect("client");
 
@@ -600,6 +672,7 @@ mod tests {
             endpoint_url: "http://192.168.1.50:8765/evaluate".to_string(),
             timeout_ms: 2_000,
             allow_remote: false,
+            ..MlipClientConfig::default()
         })
         .expect_err("must block remote host");
         assert!(matches!(err, MlipError::RemoteHostBlocked(_)));
@@ -641,11 +714,62 @@ mod tests {
             endpoint_url: format!("http://127.0.0.1:{port}/api/v1/evaluate"),
             timeout_ms: 2_000,
             allow_remote: false,
+            ..MlipClientConfig::default()
         })
         .expect("client");
         let health = client.health_check().expect("keepalive health check");
         assert_eq!(health.model_name.as_deref(), Some("keepalive-mock"));
         let _ = done_tx.send(());
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn retries_transient_503_and_does_not_retry_400() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind retry mock");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = std::thread::spawn(move || {
+            // 1st attempt: transient 503 Service Unavailable
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            );
+            // 2nd attempt: 200 OK
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            let _ = s2.read(&mut buf);
+            let ok_body = r#"{"status":"ok","model_name":"retry-recovered"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            );
+            let _ = s2.write_all(resp.as_bytes());
+            // 3rd request: 400 Bad Request (must fail immediately without retrying)
+            let (mut s3, _) = listener.accept().expect("accept 3");
+            let _ = s3.read(&mut buf);
+            let _ = s3.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbad input",
+            );
+        });
+
+        let client = MlipHttpClient::new(MlipClientConfig {
+            endpoint_url: format!("http://127.0.0.1:{port}/evaluate"),
+            timeout_ms: 2_000,
+            allow_remote: false,
+            max_retries: 2,
+            retry_backoff_ms: 10,
+        })
+        .expect("client");
+
+        let health = client.health_check().expect("should recover after 503");
+        assert_eq!(health.model_name.as_deref(), Some("retry-recovered"));
+
+        let err = client
+            .health_check()
+            .expect_err("400 must fail immediately");
+        assert!(matches!(err, MlipError::HttpStatus { status: 400, .. }));
         server.join().expect("server thread");
     }
 }

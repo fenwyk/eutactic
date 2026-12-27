@@ -5,11 +5,12 @@ use std::process::ExitCode;
 
 use eutactic_cad::{
     AssemblyRecipe, BuildOutput, EngineeringReportConfig, FactoryTargetKind, FactoryTargetParams,
-    PlanetaryReducerParams, PresetKind, PresetParams, ReactiveArmScale, ReactiveScenario,
-    ReactiveSubboxParams, RecipeTemplate, StewartPlatformParams, StewartWorkstationParams,
-    audit_all_builtin_presets, build_factory_target, build_preset, build_reactive_subbox_full,
-    build_recipe, build_stewart_platform, compile_recipe_machine, default_machine_spec_for_preset,
-    generate_stewart_pick_and_place_trajectory, write_engineering_package,
+    PlanetaryReducerParams, PresetKind, PresetParams, ProjectBundle, ReactiveArmScale,
+    ReactiveScenario, ReactiveSubboxParams, RecipeTemplate, StewartPlatformParams,
+    StewartWorkstationParams, audit_all_builtin_presets, build_factory_target, build_preset,
+    build_reactive_subbox_full, build_recipe, build_stewart_platform, compile_recipe_machine,
+    default_machine_spec_for_preset, generate_stewart_pick_and_place_trajectory,
+    write_engineering_package,
 };
 use eutactic_core::{
     AtomicCamPlan, BuildBudget, CamConfig, ComplianceClass, DfmBuildMode, DfmConfig, DrcConfig,
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         "factory" => run_factory_cli(&args[1..]),
         "report" => run_report_cli(&args[1..]),
         "audit-presets" => run_audit_presets_cli(&args[1..]),
+        "project" => run_project_cli(&args[1..]),
         "export-lammps" => run_export_lammps(&args[1..]),
         "export-gromacs" => run_export_gromacs(&args[1..]),
         "export-psf" => run_export_psf(&args[1..]),
@@ -134,9 +136,10 @@ fn print_usage() {
         "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend lammps|mlip] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
     );
     println!(
-        "  report             (--preset <slug> | --recipe <file> | --input <file>) --out <dir> [--set key=val ...] [--skip-dfm] [--swept-samples <n>] [--json]"
+        "  report             (--preset <slug> | --recipe <file> | --project <path> | --input <file>) --out <dir> [--set key=val ...] [--skip-dfm] [--swept-samples <n>] [--json]"
     );
     println!("  audit-presets      [--include-million] [--json]");
+    println!("  project            (info | pack | unpack) --in <path> [--out <path>] [--json]");
     println!(
         "  export-lammps      (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded] [--potential-dir <dir>] [--steps <n>] [--skip-drc] [--max-atoms <n>] [--json]"
     );
@@ -227,6 +230,15 @@ fn build_from_cli_source(args: &[String]) -> Result<BuildOutput, String> {
         max_atoms,
         ..BuildBudget::default()
     };
+    if let Some(project_path) = flag_value(args, "--project") {
+        let bundle =
+            ProjectBundle::read_path(&PathBuf::from(project_path)).map_err(|e| e.to_string())?;
+        let overrides = parse_set_overrides(args)?;
+        let (built, _, _) = bundle
+            .compile_assembly(&overrides, &budget)
+            .map_err(|e| e.to_string())?;
+        return Ok(built);
+    }
     if let Some(input_path) = flag_value(args, "--input") {
         let path = PathBuf::from(input_path);
         let text = std::fs::read_to_string(&path)
@@ -2092,6 +2104,7 @@ fn run_mechanosynth_grow_dimer_sequence(
 fn run_machine_cli(args: &[String]) -> ExitCode {
     let mut preset_slug = String::from("planetary-reducer");
     let mut recipe_path: Option<PathBuf> = None;
+    let mut project_path: Option<PathBuf> = None;
     let mut overrides: Vec<(String, f64)> = Vec::new();
     let mut full_scale = false;
     let mut steps: usize = 2_000;
@@ -2111,6 +2124,10 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
             }
             "--recipe" if i + 1 < args.len() => {
                 recipe_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--project" if i + 1 < args.len() => {
+                project_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--set" if i + 1 < args.len() => {
@@ -2198,7 +2215,22 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
         ..BuildBudget::default()
     };
 
-    let (built, mut spec) = if let Some(ref rpath) = recipe_path {
+    let (built, mut spec) = if let Some(ref ppath) = project_path {
+        let bundle = match ProjectBundle::read_path(ppath) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        match bundle.compile_assembly(&overrides, &budget) {
+            Ok((b, _, s)) => (b, s),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if let Some(ref rpath) = recipe_path {
         let mut recipe = match AssemblyRecipe::from_file(rpath) {
             Ok(r) => r,
             Err(e) => {
@@ -2400,7 +2432,8 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
 }
 
 fn build_cam_target_from_args(args: &[String]) -> Result<BuildOutput, String> {
-    if flag_value(args, "--input").is_some()
+    if flag_value(args, "--project").is_some()
+        || flag_value(args, "--input").is_some()
         || flag_value(args, "--recipe").is_some()
         || flag_value(args, "--preset").is_some()
     {
@@ -2607,6 +2640,14 @@ fn run_factory_cli(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    } else if let Some(project_path) = flag_value(args, "--project") {
+        match ProjectBundle::read_path(&PathBuf::from(project_path)) {
+            Ok(bundle) => bundle.motif_cache,
+            Err(e) => {
+                eprintln!("Failed to load motif cache from project '{project_path}': {e}");
+                return ExitCode::from(1);
+            }
+        }
     } else {
         MotifCache::new()
     };
@@ -2739,67 +2780,89 @@ fn run_report_cli(args: &[String]) -> ExitCode {
         ..BuildBudget::default()
     };
 
-    let (built, recipe_opt, machine_spec) = if let Some(recipe_path) = flag_value(args, "--recipe")
-    {
-        let mut recipe = match AssemblyRecipe::from_file(&PathBuf::from(recipe_path)) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
+    let (built, recipe_opt, machine_spec) =
+        if let Some(project_path) = flag_value(args, "--project") {
+            let bundle = match ProjectBundle::read_path(&PathBuf::from(project_path)) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let overrides = match parse_set_overrides(args) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match bundle.compile_assembly(&overrides, &budget) {
+                Ok((b, r, s)) => (b, r, Some(s)),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
             }
-        };
-        let overrides = match parse_set_overrides(args) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(2);
-            }
-        };
-        if let Err(e) = recipe.apply_param_overrides(&overrides) {
-            eprintln!("{e}");
-            return ExitCode::from(2);
-        }
-        let built = match build_recipe(&recipe, &budget) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
-        };
-        let spec = compile_recipe_machine(&recipe)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| MachineSpec::from_assembly_mates(&built.assembly));
-        (built, Some(recipe), Some(spec))
-    } else if flag_value(args, "--input").is_some() {
-        let built = match build_from_cli_source(args) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
-        };
-        let spec = MachineSpec::from_assembly_mates(&built.assembly);
-        (built, None, Some(spec))
-    } else {
-        let params = match parse_preset(args) {
-            Ok(p) => p,
-            Err(e) => {
+        } else if let Some(recipe_path) = flag_value(args, "--recipe") {
+            let mut recipe = match AssemblyRecipe::from_file(&PathBuf::from(recipe_path)) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let overrides = match parse_set_overrides(args) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if let Err(e) = recipe.apply_param_overrides(&overrides) {
                 eprintln!("{e}");
                 return ExitCode::from(2);
             }
+            let built = match build_recipe(&recipe, &budget) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let spec = compile_recipe_machine(&recipe)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| MachineSpec::from_assembly_mates(&built.assembly));
+            (built, Some(recipe), Some(spec))
+        } else if flag_value(args, "--input").is_some() {
+            let built = match build_from_cli_source(args) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let spec = MachineSpec::from_assembly_mates(&built.assembly);
+            (built, None, Some(spec))
+        } else {
+            let params = match parse_preset(args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let built = match build_preset(&params, &budget) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let spec = default_machine_spec_for_preset(&params, &built.assembly);
+            let recipe = eutactic_cad::preset_to_editable_recipe(&params);
+            (built, Some(recipe), Some(spec))
         };
-        let built = match build_preset(&params, &budget) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
-        };
-        let spec = default_machine_spec_for_preset(&params, &built.assembly);
-        let recipe = eutactic_cad::preset_to_editable_recipe(&params);
-        (built, Some(recipe), Some(spec))
-    };
 
     let cfg = EngineeringReportConfig {
         include_swept_drc: true,
@@ -2914,5 +2977,106 @@ fn run_audit_presets_cli(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+fn run_project_cli(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!(
+            "Usage: eutactic project (info | pack | unpack) --in <path> [--out <path>] [--json]"
+        );
+        return ExitCode::from(2);
+    };
+    let rest = &args[1..];
+    let Some(in_path) = flag_value(rest, "--in") else {
+        eprintln!("Missing --in <path> for `eutactic project {sub}`.");
+        return ExitCode::from(2);
+    };
+    let bundle = match ProjectBundle::read_path(&PathBuf::from(in_path)) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed to read project '{in_path}': {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match sub {
+        "info" => {
+            if has_flag(rest, "--json") {
+                let summary = serde_json::json!({
+                    "schema_version": bundle.schema_version,
+                    "name": bundle.name,
+                    "has_recipe": bundle.recipe_toml.is_some(),
+                    "has_preset": bundle.preset_params.is_some(),
+                    "has_assembly_override": bundle.edits.assembly_override.is_some(),
+                    "caliper_atoms": bundle.edits.caliper_atoms.len(),
+                    "cached_motifs": bundle.motif_cache.len(),
+                    "camera_bookmarks": bundle.view.bookmarks.len(),
+                    "workbench_mode": bundle.view.workbench_mode,
+                });
+                if let Ok(text) = serde_json::to_string_pretty(&summary) {
+                    println!("{text}");
+                }
+            } else {
+                println!(
+                    "Project:    {} (schema v{})",
+                    bundle.name, bundle.schema_version
+                );
+                println!(
+                    "Sources:    recipe={} · preset={} · direct_override={}",
+                    bundle.recipe_toml.is_some(),
+                    bundle.preset_params.is_some(),
+                    bundle.edits.assembly_override.is_some()
+                );
+                println!(
+                    "Session:    mode={} · {} caliper atom(s) · {} camera bookmark(s) · {} verified motif(s)",
+                    bundle.view.workbench_mode,
+                    bundle.edits.caliper_atoms.len(),
+                    bundle.view.bookmarks.len(),
+                    bundle.motif_cache.len()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "pack" => {
+            let Some(out_path) = flag_value(rest, "--out") else {
+                eprintln!("Missing --out <file.eutactic> for `eutactic project pack`.");
+                return ExitCode::from(2);
+            };
+            match bundle
+                .to_json_string()
+                .map_err(|e| e.to_string())
+                .and_then(|json| std::fs::write(out_path, json).map_err(|e| e.to_string()))
+            {
+                Ok(()) => {
+                    println!("Packed project '{}' -> {out_path}", bundle.name);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Failed to pack project: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "unpack" => {
+            let Some(out_dir) = flag_value(rest, "--out") else {
+                eprintln!("Missing --out <dir.eutactic> for `eutactic project unpack`.");
+                return ExitCode::from(2);
+            };
+            match bundle.write_dir(&PathBuf::from(out_dir)) {
+                Ok(()) => {
+                    println!("Unpacked project '{}' -> {out_dir}/", bundle.name);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Failed to unpack project: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        other => {
+            eprintln!("Unknown project subcommand '{other}'. Use info, pack, or unpack.");
+            ExitCode::from(2)
+        }
     }
 }

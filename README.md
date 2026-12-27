@@ -69,6 +69,8 @@ cargo run --release -p eutactic-cad --bin eutactic -- cam --target stepped-anvil
 cargo run --release -p eutactic-cad --bin eutactic -- factory --plan ./anvil.eutactic-build.json --out ./grown_anvil.xyz --report ./reliability.json
 cargo run --release -p eutactic-cad --bin eutactic -- report --preset heteroatomic-bearing --out ./review_package
 cargo run --release -p eutactic-cad --bin eutactic -- audit-presets
+cargo run --release -p eutactic-cad --bin eutactic -- project unpack --in ./my_design.eutactic --out ./my_design_dir.eutactic
+cargo run --release -p eutactic-cad --bin eutactic -- drc --project ./my_design.eutactic
 cargo run --release -p eutactic-cad --bin eutactic -- export-gromacs --preset heteroatomic-bearing --out ./gromacs_topology
 cargo run --release -p eutactic-cad --bin eutactic -- export-psf --preset heteroatomic-bearing --out ./psf_topology
 cargo run --release -p eutactic-cad --bin eutactic -- export-mmp --preset heteroatomic-bearing --out ./bearing.mmp

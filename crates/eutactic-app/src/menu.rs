@@ -44,11 +44,13 @@ pub fn build_app_menu_bar(
         has_selection,
         is_busy,
         has_mate,
+        bookmark_names,
     ) = {
         let st = state.borrow();
         let has_sel = !st.caliper_atoms.is_empty()
             || !st.batch_selected_atoms.is_empty()
             || st.view.selected_atom.is_some();
+        let bms: Vec<String> = st.camera_bookmarks.iter().map(|b| b.name.clone()).collect();
         (
             st.length_unit,
             st.view.render_style,
@@ -63,6 +65,7 @@ pub fn build_app_menu_bar(
             has_sel,
             st.worker.is_busy(),
             st.clamped_mate_index().is_some(),
+            bms,
         )
     };
 
@@ -74,6 +77,15 @@ pub fn build_app_menu_bar(
                 .shortcut(Shortcut::new(Modifier::Primary, Key::S))
                 .action(clone!([state, ui], move || {
                     ui.save_project_via_dialog(&state);
+                }))
+                .into(),
+            menu_item("Save Project As…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::S,
+                ))
+                .action(clone!([state, ui], move || {
+                    ui.save_project_as_via_dialog(&state);
                 }))
                 .into(),
             menu_item("Open Project…")
@@ -193,6 +205,36 @@ pub fn build_app_menu_bar(
         })
         .collect();
 
+    let mut bookmark_entries: Vec<MenuEntry> = vec![
+        menu_item("Save Current Camera View")
+            .action(clone!([state, ui], move || {
+                let mut st = state.borrow_mut();
+                let next_n = st.camera_bookmarks.len() + 1;
+                let name = format!("View {next_n}");
+                st.add_camera_bookmark(name.clone());
+                drop(st);
+                let _ = ui
+                    .toasts
+                    .success(format!("Saved camera bookmark '{name}'."));
+                ui.bump_scene();
+            }))
+            .into(),
+    ];
+    if !bookmark_names.is_empty() {
+        bookmark_entries.push(menu_separator());
+        for (idx, bm_name) in bookmark_names.into_iter().enumerate() {
+            bookmark_entries.push(
+                menu_item(bm_name)
+                    .action(clone!([state, ui], move || {
+                        if state.borrow_mut().jump_to_camera_bookmark(idx) {
+                            ui.bump_scene();
+                        }
+                    }))
+                    .into(),
+            );
+        }
+    }
+
     let view_menu = menu_bar_item(
         "View",
         vec![
@@ -202,6 +244,7 @@ pub fn build_app_menu_bar(
                     ui.toggle_theme(&state);
                 }))
                 .into(),
+            menu_item("Camera Views").submenu(bookmark_entries).into(),
             menu_item("Units")
                 .submenu(vec![
                     menu_item("Nanometers (nm)")

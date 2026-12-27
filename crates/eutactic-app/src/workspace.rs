@@ -263,6 +263,19 @@ pub fn build_3d_viewport(
                                     r.camera.orbit(dx, dy);
                                 }
                             }
+                        } else if !st.gizmo_dragging
+                            && !st.pointer_down
+                            && e.buttons_down == 0
+                            && e.view_width > 0.0
+                            && e.view_height > 0.0
+                        {
+                            let u = e.local_x / e.view_width;
+                            let v = e.local_y / e.view_height;
+                            if st.update_gizmo_hover(u, v) {
+                                drop(st);
+                                ui.bump_hud();
+                                return EventResult::Consume;
+                            }
                         }
                         EventResult::Consume
                     }
@@ -483,6 +496,14 @@ fn build_viewport_transform_gizmo_chip(
                         .no_shrink(),
                 );
             }
+        } else if let Some(axis) = active_axis {
+            items.push(
+                badge(format!("{} Axis", axis.label()))
+                    .variant(BadgeVariant::Warning)
+                    .build()
+                    .key("viewport-gizmo-hover-badge")
+                    .no_shrink(),
+            );
         }
 
         hstack(items)
@@ -2390,5 +2411,40 @@ mod headless_tests {
             .and_then(|id| tree.get_bounds(id))
             .expect("export dialog footer must exist");
         assert!(footer.height >= 36.0, "export footer collapsed: {footer:?}");
+
+        // 4. Verify Camera Bookmarks card & Gizmo hover badge lay out cleanly in the main shell.
+        ui.export_open.set(false);
+        {
+            let mut st = fresh.borrow_mut();
+            st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Translate);
+            st.transform_gizmo_axis = Some(crate::renderer::TransformGizmoAxis::Z);
+            st.gizmo_dragging = false;
+        }
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let shell_root = build_workbench_shell(&fresh, &ui, placeholder_vp);
+        let mut main_tree = ViewTree::new(shell_root).expect("hardening main tree");
+        main_tree
+            .compute_layout(1360.0, 840.0)
+            .expect("hardening main layout");
+        let bm_card = main_tree
+            .find_view_by_key("inspector-camera-bookmarks-card")
+            .and_then(|id| main_tree.get_bounds(id))
+            .expect("inspector-camera-bookmarks-card must have layout");
+        assert!(
+            bm_card.width >= 160.0 && bm_card.height >= 40.0,
+            "camera bookmarks card collapsed: {bm_card:?}"
+        );
+        let bm_btn = main_tree
+            .find_view_by_key("inspector-camera-bookmark-0")
+            .and_then(|id| main_tree.get_bounds(id))
+            .expect("saved camera bookmark button must have layout");
+        assert!(bm_btn.width >= 100.0 && bm_btn.height >= 24.0);
+        let hover_badge = main_tree
+            .find_view_by_key("viewport-gizmo-hover-badge")
+            .and_then(|id| main_tree.get_bounds(id))
+            .expect("gizmo hover badge must appear when hovering an axis");
+        assert!(hover_badge.width >= 10.0 && hover_badge.height >= 14.0);
     }
 }

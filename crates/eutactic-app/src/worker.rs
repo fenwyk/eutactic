@@ -172,6 +172,15 @@ pub enum WorkerPayload {
         /// Plain-language fallback notice if the selected Δ-potential skipped unsupported elements.
         force_model_notice: Option<String>,
     },
+    /// Completed off-thread self-contained Engineering Review Package export.
+    EngineeringPackageExported {
+        /// Destination output folder path.
+        out_dir: std::path::PathBuf,
+        /// Number of files written to disk.
+        files_written: usize,
+        /// Whether all quantitative DRC/DFM/swept gates passed.
+        passed_all_gates: bool,
+    },
 }
 
 /// Completed background job envelope.
@@ -1058,6 +1067,42 @@ impl BuildWorker {
                 force_mag,
                 energy,
                 force_model_notice,
+            })
+        });
+        job_id
+    }
+
+    /// Submits an off-thread self-contained Engineering Review Package export so static/swept DRC,
+    /// 5-axis DFM, multibody check, and streaming PDB/MMP/LAMMPS writes never block the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn submit_engineering_package(
+        &mut self,
+        assembly: Assembly,
+        recipe: Option<AssemblyRecipe>,
+        machine_spec: eutactic_phys::MachineSpec,
+        png_renders: Vec<(&'static str, Vec<u8>)>,
+        out_dir: std::path::PathBuf,
+    ) -> u64 {
+        let (job_id, _cancel) = self.alloc_job("Exporting Review Package…");
+        self.dispatch(job_id, move || {
+            let render_refs: Vec<(&str, &[u8])> = png_renders
+                .iter()
+                .map(|(name, bytes)| (*name, bytes.as_slice()))
+                .collect();
+            let cfg = eutactic_cad::EngineeringReportConfig::default();
+            let summary = eutactic_cad::write_engineering_package(
+                &assembly,
+                recipe.as_ref(),
+                Some(&machine_spec),
+                &cfg,
+                &render_refs,
+                &out_dir,
+            )
+            .map_err(MaterializeError::InvalidParameters)?;
+            Ok(WorkerPayload::EngineeringPackageExported {
+                out_dir,
+                files_written: summary.files_written,
+                passed_all_gates: summary.report.passed_all_gates,
             })
         });
         job_id

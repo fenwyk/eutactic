@@ -18,7 +18,7 @@ use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, NumberInputState, button, number_input, scroll_view,
+    ButtonVariant, ControlSize, NumberInputState, button, icon_button, number_input, scroll_view,
     select_with_state, slider, toggle, with_control_size,
 };
 
@@ -2149,6 +2149,88 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             .build()
             .fill_width(),
         );
+
+        // Section 3b: Camera Bookmarks (persisted inside .eutactic project bundles)
+        sections.push(divider().build());
+        {
+            let bookmarks: Vec<String> = state
+                .borrow()
+                .camera_bookmarks
+                .iter()
+                .map(|b| b.name.clone())
+                .collect();
+            let mut bm_rows: Vec<View> = vec![
+                hstack([
+                    section_heading("CAMERA VIEWS"),
+                    spacer().build(),
+                    button("Save View")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::FIT_VIEW)
+                        .on_click(clone!([state, ui], move || {
+                            let mut st = state.borrow_mut();
+                            let next_n = st.camera_bookmarks.len() + 1;
+                            let name = format!("View {next_n}");
+                            st.add_camera_bookmark(name.clone());
+                            drop(st);
+                            let _ = ui.toasts.success(format!("Saved camera view '{name}'."));
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("inspector-save-camera-view-btn"),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            ];
+            if bookmarks.is_empty() {
+                bm_rows.push(
+                    label("Save viewpoints to jump back or persist inside .eutactic projects.")
+                        .caption()
+                        .secondary()
+                        .build(),
+                );
+            } else {
+                for (idx, bm_name) in bookmarks.into_iter().enumerate() {
+                    let jump_name = bm_name.clone();
+                    bm_rows.push(
+                        hstack([
+                            button(bm_name)
+                                .variant(ButtonVariant::Secondary)
+                                .icon(icons::FIT_VIEW)
+                                .on_click(clone!([state, ui, jump_name], move || {
+                                    if state.borrow_mut().jump_to_camera_bookmark(idx) {
+                                        let _ = ui.toasts.info(format!("Jumped to '{jump_name}'."));
+                                        ui.bump_scene();
+                                    }
+                                }))
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0))
+                                .key(format!("inspector-camera-bookmark-{idx}")),
+                            icon_button(icons::CLOSE, "Remove camera view")
+                                .on_click(clone!([state, ui], move || {
+                                    if state.borrow_mut().remove_camera_bookmark(idx).is_some() {
+                                        ui.bump_scene();
+                                    }
+                                }))
+                                .build()
+                                .key(format!("inspector-camera-bookmark-del-{idx}")),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+                }
+            }
+            sections.push(
+                vstack(bm_rows)
+                    .gap(Space::Xs)
+                    .build()
+                    .fill_width()
+                    .key("inspector-camera-bookmarks-card"),
+            );
+        }
 
         // Section 4: Force Model & Energetics Summary
         sections.push(divider().build());

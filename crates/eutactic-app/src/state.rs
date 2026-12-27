@@ -6,15 +6,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(target_arch = "wasm32")]
+use eutactic_cad::EngineeringReportConfig;
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, CameraBookmark, EngineeringReportConfig, FactoryTarget,
-    FactoryTargetKind, PresetKind, PresetParams, ProjectBundle, ProjectEdits, ProjectViewState,
-    ReactiveArmScale, ReactiveScenario, RecipeFormat, RecipeMotif, RecipePassivantKind,
-    StewartWorkstationParams, VisualBooleanOp, VisualMateKind, VisualPartTemplate, build_preset,
-    compile_recipe_machine, compute_coaxial_auto_align, default_machine_spec_for_preset,
-    preset_to_editable_recipe, recipe_add_imported_part, recipe_add_mate, recipe_add_part,
-    recipe_apply_boolean, recipe_delete_part, recipe_rotate_part, recipe_translate_part,
-    recipe_update_part_material,
+    AssemblyRecipe, BuildOutput, CameraBookmark, FactoryTarget, FactoryTargetKind, PresetKind,
+    PresetParams, ProjectBundle, ProjectEdits, ProjectViewState, ReactiveArmScale,
+    ReactiveScenario, RecipeFormat, RecipeMotif, RecipePassivantKind, StewartWorkstationParams,
+    VisualBooleanOp, VisualMateKind, VisualPartTemplate, build_preset, compile_recipe_machine,
+    compute_coaxial_auto_align, default_machine_spec_for_preset, preset_to_editable_recipe,
+    recipe_add_imported_part, recipe_add_mate, recipe_add_part, recipe_apply_boolean,
+    recipe_delete_part, recipe_rotate_part, recipe_translate_part, recipe_update_part_material,
 };
 use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
@@ -515,6 +516,8 @@ pub struct WorkbenchState {
     pub camera_bookmarks: Vec<CameraBookmark>,
     /// Filesystem path of the most recently saved or opened `.eutactic` project bundle.
     pub active_project_path: Option<PathBuf>,
+    /// Deferred 3D camera pose loaded from a startup `--project` bundle before GPU setup finishes.
+    pub pending_camera_pose: Option<CameraBookmark>,
 }
 
 impl WorkbenchState {
@@ -702,6 +705,7 @@ impl WorkbenchState {
             mate_gizmo_until: None,
             camera_bookmarks: Vec::new(),
             active_project_path: None,
+            pending_camera_pose: None,
         };
         if st.force_model != ForceModelKind::UffBaseline {
             st.recompute_active_forces();
@@ -861,8 +865,16 @@ impl WorkbenchState {
             renderer.camera.pitch = bundle.view.camera_pitch.clamp(-1.52, 1.52);
             renderer.camera.distance = bundle.view.camera_distance.clamp(5.0, 2_000.0);
             self.pending_refit = false;
+            self.pending_camera_pose = None;
         } else {
-            self.pending_refit = true;
+            self.pending_refit = false;
+            self.pending_camera_pose = Some(CameraBookmark {
+                name: "Startup Pose".to_string(),
+                target: bundle.view.camera_target,
+                yaw: bundle.view.camera_yaw,
+                pitch: bundle.view.camera_pitch,
+                distance: bundle.view.camera_distance,
+            });
         }
 
         self.undo_stack.clear();
@@ -914,6 +926,15 @@ impl WorkbenchState {
             return true;
         }
         false
+    }
+
+    /// Removes a saved [`CameraBookmark`] by index.
+    pub fn remove_camera_bookmark(&mut self, idx: usize) -> Option<CameraBookmark> {
+        if idx < self.camera_bookmarks.len() {
+            Some(self.camera_bookmarks.remove(idx))
+        } else {
+            None
+        }
     }
 
     /// Applies updated [`UserPreferences`] to the active workbench state.
@@ -1857,6 +1878,27 @@ impl WorkbenchState {
             mode: self.transform_gizmo_mode,
             active_axis: self.transform_gizmo_axis,
         })
+    }
+
+    /// Updates hovered 3D transform gizmo axis highlight (`gold`) while moving pointer without dragging.
+    /// Returns `true` only when the hovered axis actually changed, avoiding redundant GPU uploads.
+    pub fn update_gizmo_hover(&mut self, u: f32, v: f32) -> bool {
+        if self.gizmo_dragging || self.transform_gizmo_mode == TransformGizmoMode::Off {
+            return false;
+        }
+        let hit = self
+            .selected_part_centroid_and_scale()
+            .and_then(|(_, origin, scale)| {
+                self.renderer.as_ref().and_then(|r| {
+                    r.pick_transform_gizmo_axis(u, v, origin, scale, self.transform_gizmo_mode)
+                })
+            });
+        if hit != self.transform_gizmo_axis {
+            self.transform_gizmo_axis = hit;
+            self.gpu_dirty = true;
+            return true;
+        }
+        false
     }
 
     /// Attempts to begin an interactive 3D gizmo drag at normalized viewport UV `(u, v)`.
@@ -3151,6 +3193,25 @@ impl WorkbenchState {
                     if lens_needs_colors {
                         self.gpu_dirty = true;
                     }
+                    state_changed = true;
+                }
+                Ok(WorkerPayload::EngineeringPackageExported {
+                    out_dir,
+                    files_written,
+                    passed_all_gates,
+                }) => {
+                    let gate = if passed_all_gates {
+                        "PASS"
+                    } else {
+                        "REVIEW NEEDED"
+                    };
+                    self.pending_toast = Some((
+                        false,
+                        format!(
+                            "Exported Engineering Review Package ({files_written} files · {gate}) to {}",
+                            out_dir.display()
+                        ),
+                    ));
                     state_changed = true;
                 }
                 Err(err) => {
@@ -5440,9 +5501,43 @@ impl WorkbenchUi {
         self.bump_scene();
     }
 
-    /// Saves the complete active session (recipe, edits, calipers, verified motif cache, camera,
-    /// cutaways, overlays, and mode) as a portable `.eutactic` project bundle.
+    /// Saves the complete active session in place when a `.eutactic` project path is already active,
+    /// or prompts via [`Self::save_project_as_via_dialog`] for a new project file.
     pub fn save_project_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let existing = state.borrow().active_project_path.clone();
+            if let Some(path) = existing {
+                let mode = self.workbench_mode.get_untracked();
+                let bundle = state.borrow().export_project_bundle(mode);
+                let res = if path.is_dir() {
+                    bundle.write_dir(&path).map_err(|e| e.to_string())
+                } else {
+                    bundle
+                        .to_json_string()
+                        .map_err(|e| e.to_string())
+                        .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                };
+                match res {
+                    Ok(()) => {
+                        let label = path
+                            .file_name()
+                            .map(|f| f.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let _ = self.toasts.success(format!("Saved project '{label}'."));
+                    }
+                    Err(err) => {
+                        let _ = self.toasts.error(err);
+                    }
+                }
+                return;
+            }
+        }
+        self.save_project_as_via_dialog(state);
+    }
+
+    /// Prompts for a destination path and saves the complete active session as a `.eutactic` project bundle.
+    pub fn save_project_as_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
         let mode = self.workbench_mode.get_untracked();
         let (default_name, bundle) = {
             let st = state.borrow();
@@ -5473,7 +5568,7 @@ impl WorkbenchUi {
                 match res {
                     Ok(restored_mode) => {
                         state.borrow_mut().active_project_path = Some(path);
-                        let (style_idx, lens_idx, recipe_opt, preset_idx) = {
+                        let (style_idx, lens_idx, recipe_opt, preset_idx, restored_params) = {
                             let st = state.borrow();
                             let p_idx =
                                 if st.active_recipe.is_none() && st.last_import_summary.is_none() {
@@ -5486,11 +5581,13 @@ impl WorkbenchUi {
                                 st.view.lens as usize,
                                 st.active_recipe.clone(),
                                 p_idx,
+                                st.params,
                             )
                         };
                         self.style_select.selected_signal().set(Some(style_idx));
                         self.lens_select.selected_signal().set(Some(lens_idx));
                         self.preset_select.selected_signal().set(preset_idx);
+                        self.sync_inspector_from_params(restored_params);
                         if let Some(ref rec) = recipe_opt {
                             self.sync_recipe_param_inputs(rec);
                             if let Ok(toml) = rec.to_toml_string() {
@@ -5552,37 +5649,22 @@ impl WorkbenchUi {
                 (asm, rec, spec, snaps)
             };
 
-            let render_refs: Vec<(&str, &[u8])> = png_buffers
-                .iter()
-                .map(|(name, bytes)| (*name, bytes.as_slice()))
-                .collect();
-            let cfg = EngineeringReportConfig::default();
-            match eutactic_cad::write_engineering_package(
-                &assembly,
-                recipe_opt.as_ref(),
-                Some(&machine_spec),
-                &cfg,
-                &render_refs,
-                &out_dir,
-            ) {
-                Ok(summary) => {
-                    state.borrow_mut().export_snapshot = None;
-                    self.export_open.set(false);
-                    let gate = if summary.report.passed_all_gates {
-                        "PASS"
-                    } else {
-                        "REVIEW NEEDED"
-                    };
-                    let _ = self.toasts.success(format!(
-                        "Exported Engineering Review Package ({} files · {gate}) to {}",
-                        summary.files_written,
-                        out_dir.display()
-                    ));
-                }
-                Err(err) => {
-                    let _ = self.toasts.error(err);
-                }
+            {
+                let mut st = state.borrow_mut();
+                st.export_snapshot = None;
+                st.worker.submit_engineering_package(
+                    assembly,
+                    recipe_opt,
+                    machine_spec,
+                    png_buffers,
+                    out_dir,
+                );
             }
+            self.export_open.set(false);
+            let _ = self
+                .toasts
+                .info("Exporting Engineering Review Package in background…");
+            self.bump_scene();
         }
 
         #[cfg(target_arch = "wasm32")]
