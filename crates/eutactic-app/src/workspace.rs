@@ -63,6 +63,7 @@ const LENS_LABELS: &[&str] = &[
     ViewportLens::ResidualForce.display_name(),
     ViewportLens::AtomicDfm.display_name(),
     ViewportLens::SubboxCoupling.display_name(),
+    ViewportLens::RelaxedDrift.display_name(),
 ];
 
 /// Builds the full workbench shell. Kept pure so headless layout tests verify the exact
@@ -286,17 +287,22 @@ pub fn build_3d_viewport(
                     ViewportEvent::PointerUp(e) => {
                         let mut st = state.borrow_mut();
                         if st.gizmo_dragging {
+                            let was_click_only = st.drag_distance < 5.0;
                             st.pointer_down = false;
                             let committed = st.finish_gizmo_drag();
-                            drop(st);
-                            if let Some((desc, toml_opt)) = committed {
-                                if let Some(toml) = toml_opt {
-                                    ui.sync_recipe_editor_text(&toml);
+                            if !was_click_only {
+                                drop(st);
+                                if let Some((desc, toml_opt)) = committed {
+                                    if let Some(toml) = toml_opt {
+                                        ui.sync_recipe_editor_text(&toml);
+                                    }
+                                    let _ = ui.toasts.success(desc);
                                 }
-                                let _ = ui.toasts.success(desc);
+                                ui.bump_scene();
+                                return EventResult::Consume;
                             }
-                            ui.bump_scene();
-                            return EventResult::Consume;
+                            // Plain click without dragging falls through to 3D atom/part selection!
+                            st.pointer_down = true;
                         }
                         let was_click = st.pointer_down && st.drag_distance < 5.0;
                         st.pointer_down = false;
@@ -318,7 +324,13 @@ pub fn build_3d_viewport(
                                     .iter()
                                     .position(|&cand| cand == el)
                             });
+                            if !extend_caliper && picked.is_some() {
+                                ui.sync_selected_part_inputs(&st);
+                            }
                             drop(st);
+                            if !extend_caliper && picked.is_some() {
+                                ui.sync_chemistry_preview(&state);
+                            }
                             if let Some(el_idx) = picked_elem_idx {
                                 ui.transmute_select.selected_signal().set(Some(el_idx));
                             }
@@ -1026,7 +1038,9 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                                 st.transform_gizmo_axis = None;
                                 st.gpu_dirty = true;
                             }
+                            ui.sync_selected_part_inputs(&st);
                         }
+                        ui.sync_chemistry_preview(&state);
                         ui.bump_scene();
                     }))
                     .build()
@@ -1077,7 +1091,9 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                         st.transform_gizmo_axis = None;
                         st.gpu_dirty = true;
                     }
+                    ui.sync_selected_part_inputs(&st);
                 }
+                ui.sync_chemistry_preview(&state);
                 ui.bump_scene();
             }
             EventResult::Consume
@@ -2230,6 +2246,7 @@ mod headless_tests {
             assert!(st.gizmo_drag_min_clearance_a.is_some());
         }
 
+        ui.sec_mate_open.set(true);
         for (w, h) in [(1360.0, 840.0), (960.0, 600.0)] {
             let placeholder_vp = View::new()
                 .key("eutactic-3d-viewport")
@@ -2529,6 +2546,7 @@ mod headless_tests {
             st.assembly = built.assembly;
             st.drc = built.drc;
         }
+        ui.sec_mate_open.set(true);
         let placeholder_vp = View::new()
             .key("eutactic-3d-viewport")
             .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
@@ -2664,6 +2682,7 @@ mod headless_tests {
             st.assembly = built.assembly;
             st.drc = built.drc;
         }
+        ui.sec_chemistry_open.set(true);
         let placeholder_vp = View::new()
             .key("eutactic-3d-viewport")
             .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
@@ -2697,5 +2716,93 @@ mod headless_tests {
             link_btn.width >= 24.0 && link_btn.height >= 24.0,
             "link_btn collapsed: {link_btn:?}"
         );
+    }
+
+    #[test]
+    fn ux_ergonomics_3d_pick_accordions_drift_lens_and_zone_preview() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        {
+            let mut st = state.borrow_mut();
+            let _ = st
+                .create_new_machine(eutactic_cad::NewMachineTemplate::RotaryBearing, None)
+                .expect("create rotary bearing");
+            let rec = st.active_recipe.clone().expect("active recipe");
+            let built = eutactic_cad::build_recipe(&rec, &eutactic_core::BuildBudget::default())
+                .expect("build bearing");
+            st.assembly = built.assembly;
+            st.drc = built.drc;
+
+            // 1. Plain-clicking an atom on Part 1 (CNT shaft) selects Part 1 directly!
+            let shaft_atom = st
+                .assembly
+                .atoms
+                .iter()
+                .position(|a| a.part_id == 1)
+                .expect("shaft atom must exist");
+            st.select_atom_for_caliper(Some(shaft_atom), false);
+            assert_eq!(st.selected_part, Some(1));
+
+            // Shift+Click appends to caliper without changing selected_part.
+            let housing_atom = st
+                .assembly
+                .atoms
+                .iter()
+                .position(|a| a.part_id == 0)
+                .expect("housing atom must exist");
+            st.select_atom_for_caliper(Some(housing_atom), true);
+            assert_eq!(st.selected_part, Some(1));
+
+            // 2. Round-trip comparison populates per-atom displacements for RelaxedDrift lens.
+            let mol2 = eutactic_phys::export_mol2_string(&st.assembly).expect("export mol2");
+            let rep = st
+                .compare_relaxed_structure_text(&mol2, "bearing_relaxed.mol2")
+                .expect("compare relaxed");
+            assert_eq!(rep.per_atom_disp_a.len(), st.assembly.atoms.len());
+        }
+
+        // 3. Expanding Surface Chemistry activates live 3D zone boundary wireframe preview.
+        ui.sec_chemistry_open.set(true);
+        ui.sync_chemistry_preview(&state);
+        assert!(state.borrow().chem_zone_preview.is_some());
+        ui.sec_chemistry_open.set(false);
+        ui.sync_chemistry_preview(&state);
+        assert!(state.borrow().chem_zone_preview.is_none());
+
+        // 4. Round-trip modal surfaces the 3D Drift Map button cleanly.
+        ui.roundtrip_open.set(true);
+        let rt_shell = crate::roundtrip_dialog::build_roundtrip_shell(&state, &ui);
+        let mut rt_tree = ViewTree::new(rt_shell).expect("rt tree");
+        rt_tree.compute_layout(640.0, 490.0).expect("rt layout");
+        let drift_btn = rt_tree
+            .find_view_by_key("roundtrip-drift-lens-btn")
+            .and_then(|id| rt_tree.get_bounds(id))
+            .expect("roundtrip-drift-lens-btn must appear");
+        assert!(drift_btn.width >= 24.0 && drift_btn.height >= 24.0);
+
+        // 5. Collapsed accordions keep Inspector compact with all header toggles visible.
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("accordion tree");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("accordion layout");
+        for key in [
+            "part-props-accordion-btn",
+            "cad-mate-accordion-btn",
+            "chem-accordion-btn",
+            "cutaway-accordion-btn",
+        ] {
+            let b = tree
+                .find_view_by_key(key)
+                .and_then(|id| tree.get_bounds(id))
+                .expect("accordion header must have layout");
+            assert!(
+                b.width >= 80.0 && b.height >= 20.0,
+                "{key} collapsed: {b:?}"
+            );
+        }
     }
 }

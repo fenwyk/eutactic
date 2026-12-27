@@ -60,15 +60,25 @@ pub fn build_selected_part_properties_section(
         EditablePartGeometry::Cnt { .. } | EditablePartGeometry::Imported { .. }
     );
 
+    let is_open = ui.sec_part_props_open.get();
     let mut card_rows: Vec<View> = Vec::new();
 
-    // Header: Selected part name + Duplicate + Auto-Fit CNT Sleeve
+    // Header: Collapsible Selected Part Properties + Duplicate
     card_rows.push(
         hstack([
-            label(format!("PART PROPERTIES · {}", snap.name))
-                .caption()
-                .secondary()
+            button("PART PROPERTIES")
+                .variant(ButtonVariant::Ghost)
+                .icon(if is_open {
+                    icons::CHEVRON_DOWN
+                } else {
+                    icons::CHEVRON_RIGHT
+                })
+                .on_click(clone!([ui], move || {
+                    ui.sec_part_props_open
+                        .set(!ui.sec_part_props_open.get_untracked());
+                }))
                 .build()
+                .key("part-props-accordion-btn")
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
             Tooltip::new("Duplicate selected part with a clean clearance offset")
                 .trigger(
@@ -91,12 +101,37 @@ pub fn build_selected_part_properties_section(
                         .build()
                         .key("part-duplicate-btn"),
                 )
-                .build(),
+                .build()
+                .no_shrink(),
         ])
         .gap(Space::Xs)
         .align(AlignItems::Center)
         .build()
         .fill_width(),
+    );
+
+    if !is_open {
+        let card = vstack(card_rows)
+            .gap(Space::Xs)
+            .align(AlignItems::Stretch)
+            .build()
+            .fill_width()
+            .with_style(move |s| {
+                s.background(tc.surface_elevated)
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Sm)
+                    .padding_edges(Space::Sm, Space::Sm, Space::Sm, Space::Sm)
+            })
+            .key("part-properties-card");
+        return vec![card];
+    }
+
+    card_rows.push(
+        label(snap.name.clone())
+            .caption()
+            .tertiary()
+            .build()
+            .fill_width(),
     );
 
     // 1. Contextual Geometry Dimension Controls

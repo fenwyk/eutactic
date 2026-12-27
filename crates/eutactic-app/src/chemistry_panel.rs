@@ -78,22 +78,61 @@ pub fn build_chemistry_weld_and_links_section(
 
     let tc = ThemeContext::current_theme().colors().clone();
     let part_idx = snap.part_idx;
+    let is_open = ui.sec_chemistry_open.get();
+    let active_rule_count = snap.passivation_regions.len() + snap.substitutions.len();
+    let header_title = if active_rule_count == 0 {
+        "SURFACE CHEMISTRY, WELD & SCALE".to_string()
+    } else if active_rule_count == 1 {
+        "SURFACE CHEMISTRY · 1 rule".to_string()
+    } else {
+        format!("SURFACE CHEMISTRY · {active_rule_count} rules")
+    };
     let mut rows: Vec<View> = Vec::new();
 
-    // 1. Surface Region Passivation & Heteroatomic Doping
+    // Collapsible header (toggles live 3D chemistry zone wireframe preview!)
     rows.push(
         Tooltip::new(
-            "Coat specific surface zones with passivating atoms (to prevent cold-welding) or swap carbons for valence-matched dopants.",
+            "Coat spatial surface zones with passivants (H/F/Cl/Bare), apply valence-safe heteroatomic doping, weld crystals via SmoothUnion, or link & scale clearances. Expanding shows a live 3D zone boundary wireframe.",
         )
         .trigger(
-            label(format!("SURFACE CHEMISTRY & DOPING · {}", snap.name))
-                .caption()
-                .secondary()
-                .build(),
+            button(header_title)
+                .variant(ButtonVariant::Ghost)
+                .icon(if is_open {
+                    icons::CHEVRON_DOWN
+                } else {
+                    icons::CHEVRON_RIGHT
+                })
+                .on_click(clone!([state, ui], move || {
+                    let next = !ui.sec_chemistry_open.get_untracked();
+                    ui.sec_chemistry_open.set(next);
+                    ui.sync_chemistry_preview(&state);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("chem-accordion-btn")
+                .fill_width(),
         )
-        .build(),
+        .build()
+        .fill_width(),
     );
 
+    if !is_open {
+        let card = vstack(rows)
+            .gap(Space::Xs)
+            .align(AlignItems::Stretch)
+            .build()
+            .fill_width()
+            .with_style(move |s| {
+                s.background(tc.surface_elevated)
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Sm)
+                    .padding_edges(Space::Sm, Space::Sm, Space::Sm, Space::Sm)
+            })
+            .key("wave3-chemistry-links-card");
+        return vec![card];
+    }
+
+    // 1. Surface Region Passivation & Heteroatomic Doping
     let zone_idx = ui.chem_zone_select.selected_signal().get().unwrap_or(0);
     let (z_min, z_max) = if zone_idx >= 2 {
         (-80.0_f32, 80.0_f32)
@@ -103,11 +142,11 @@ pub fn build_chemistry_weld_and_links_section(
     rows.push(
         hstack([
             Tooltip::new(
-                "Spatial zone to modify: inner bearing bore (≤ R), outer rim (≥ R), or top/bottom end caps (z threshold in Å).",
+                "Spatial zone to modify: inner bearing bore (≤ R, emerald preview), outer rim (≥ R, amber preview), or top/bottom end caps (cyan z plane).",
             )
             .trigger(
                 select_with_state(SURFACE_ZONE_OPTIONS, &ui.chem_zone_select)
-                    .on_change(clone!([ui], move |idx, _| {
+                    .on_change(clone!([state, ui], move |idx, _| {
                         let default_val = match idx {
                             1 => 14.5_f32,
                             2 => 4.0,
@@ -115,6 +154,8 @@ pub fn build_chemistry_weld_and_links_section(
                             _ => 12.5,
                         };
                         ui.chem_zone_value.sync(default_val);
+                        ui.sync_chemistry_preview(&state);
+                        ui.bump_scene();
                     }))
                     .build()
                     .key("chem-zone-select")
@@ -122,12 +163,15 @@ pub fn build_chemistry_weld_and_links_section(
             )
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            Tooltip::new("Zone radial or axial boundary in Ångströms (10 Å = 1 nm)")
+            Tooltip::new("Zone radial or axial boundary in Ångströms (10 Å = 1 nm) — updates the 3D boundary ring live")
                 .trigger(
                     number_input(&ui.chem_zone_value)
                         .key("chem-zone-value")
                         .range(z_min, z_max)
                         .step(0.5)
+                        .on_change(clone!([state, ui], move |_| {
+                            ui.sync_chemistry_preview(&state);
+                        }))
                         .build()
                         .with_style(|s| s.width(74.0).flex_shrink(0.0)),
                 )
@@ -432,11 +476,10 @@ pub fn build_chemistry_weld_and_links_section(
                             ui.bump_scene();
                         }))
                         .build()
-                        .key("chem-weld-parts-btn")
-                        .fill_width(),
+                        .key("chem-weld-parts-btn"),
                 )
                 .build()
-                .with_style(|s| s.flex_grow(1.0)),
+                .with_style(|s| s.flex(1.0).min_width(0.0)),
             ])
             .gap(Space::Xs)
             .align(AlignItems::Center)
@@ -531,11 +574,10 @@ pub fn build_chemistry_weld_and_links_section(
                             ui.bump_scene();
                         }))
                         .build()
-                        .key("chem-link-gap-btn")
-                        .fill_width(),
+                        .key("chem-link-gap-btn"),
                 )
                 .build()
-                .with_style(|s| s.flex_grow(1.0)),
+                .with_style(|s| s.flex(1.0).min_width(0.0)),
             ])
             .gap(Space::Xs)
             .align(AlignItems::Center)

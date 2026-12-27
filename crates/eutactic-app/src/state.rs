@@ -56,8 +56,9 @@ use web_time::{Duration, Instant};
 use crate::preferences::{MateGizmoMode, UserPreferences};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
-    ApproachConeOverlay, AtomicRenderer, JointDriveOverlay, RenderStyle, SceneDiagnostics,
-    TransformGizmoAxis, TransformGizmoMode, TransformGizmoOverlay, ViewportLens, ViewportSettings,
+    ApproachConeOverlay, AtomicRenderer, ChemistryZoneOverlay, JointDriveOverlay, RenderStyle,
+    SceneDiagnostics, TransformGizmoAxis, TransformGizmoMode, TransformGizmoOverlay, ViewportLens,
+    ViewportSettings,
 };
 use crate::worker::{BuildWorker, WorkerPayload};
 
@@ -487,6 +488,8 @@ pub struct WorkbenchState {
     pub gizmo_drag_angle_deg: Vec3,
     /// Live minimum inter-part atomic clearance (`Å`) computed during an active gizmo drag.
     pub gizmo_drag_min_clearance_a: Option<f64>,
+    /// Live 3D wireframe boundary preview for the active Surface Chemistry & Doping zone.
+    pub chem_zone_preview: Option<ChemistryZoneOverlay>,
     /// Last normalized viewport UV during an active gizmo drag.
     pub gizmo_last_uv: [f32; 2],
     /// Active kinematic mate index for Inspector scrubbing, PMF sweeps, steric calibration, and 3D gizmos.
@@ -705,6 +708,7 @@ impl WorkbenchState {
             gizmo_drag_delta_a: Vec3::ZERO,
             gizmo_drag_angle_deg: Vec3::ZERO,
             gizmo_drag_min_clearance_a: None,
+            chem_zone_preview: None,
             gizmo_last_uv: [0.0, 0.0],
             active_mate_idx: 0,
             last_import_summary: None,
@@ -1365,6 +1369,9 @@ impl WorkbenchState {
                 if !append {
                     self.caliper_atoms.clear();
                     self.caliper_atoms.push(idx);
+                    if let Some(atom) = self.assembly.atoms.get(idx) {
+                        self.selected_part = Some(atom.part_id);
+                    }
                 } else if let Some(pos) = self.caliper_atoms.iter().position(|&a| a == idx) {
                     self.caliper_atoms.remove(pos);
                 } else {
@@ -2258,6 +2265,57 @@ impl WorkbenchState {
         // arrows and rotation rings stay completely unobstructed and easy to grab.
         let scale = (max_half + 10.0).clamp(14.0, 62.0);
         Some((pid, centroid, scale))
+    }
+
+    /// Updates the live 3D wireframe boundary overlay for the Surface Chemistry & Doping zone.
+    pub fn sync_chemistry_zone_preview(&mut self, open: bool, zone_idx: usize, zone_val: f64) {
+        if !open || self.active_recipe.is_none() {
+            if self.chem_zone_preview.is_some() {
+                self.chem_zone_preview = None;
+                self.gpu_dirty = true;
+            }
+            return;
+        }
+        let pid = self
+            .selected_part
+            .or_else(|| self.assembly.parts.first().map(|p| p.id))
+            .unwrap_or(0);
+        let posed = self.assembly.posed_positions();
+        let mut min_p = DVec3::splat(f64::INFINITY);
+        let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+        let mut count = 0usize;
+        for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+            if a.part_id == pid {
+                min_p = min_p.min(p);
+                max_p = max_p.max(p);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            self.chem_zone_preview = None;
+            self.gpu_dirty = true;
+            return;
+        }
+        let c = 0.5 * (min_p + max_p);
+        let half_h = (0.5 * (max_p.z - min_p.z)).max(4.0) as f32;
+        let outer_r = (0.5 * (max_p.x - min_p.x).max(max_p.y - min_p.y)).max(5.0) as f32;
+        let is_planar = zone_idx >= 2;
+        let next = Some(ChemistryZoneOverlay {
+            origin: Vec3::new(c.x as f32, c.y as f32, c.z as f32),
+            radius_a: if is_planar {
+                outer_r + 1.5
+            } else {
+                zone_val.clamp(2.0, 120.0) as f32
+            },
+            half_height_a: half_h + 1.0,
+            plane_z_a: zone_val.clamp(-120.0, 120.0) as f32,
+            is_planar,
+            is_outer: zone_idx == 1,
+        });
+        if self.chem_zone_preview != next {
+            self.chem_zone_preview = next;
+            self.gpu_dirty = true;
+        }
     }
 
     /// Returns the live 3D Part Transform Gizmo overlay descriptor for `SceneDiagnostics`.
@@ -3753,6 +3811,10 @@ impl WorkbenchState {
                     let roles_slice = self.active_subbox.as_ref().and_then(|sb| {
                         (sb.roles.len() == self.assembly.atoms.len()).then_some(sb.roles.as_slice())
                     });
+                    let drift_slice = self
+                        .roundtrip_report
+                        .as_ref()
+                        .map_or(&[][..], |rep| rep.per_atom_disp_a.as_slice());
                     r.upload_assembly(
                         &self.assembly,
                         SceneDiagnostics {
@@ -3765,8 +3827,10 @@ impl WorkbenchState {
                             joint_drives: &drive_overlays,
                             approach_cone: place_cone_overlay,
                             transform_gizmo: transform_gizmo_overlay,
+                            chemistry_zone: self.chem_zone_preview,
                             per_atom_strain: &self.per_atom_strain_ev,
                             per_atom_force: &self.per_atom_force_mag,
+                            per_atom_drift_a: drift_slice,
                             geometry_rev: self.geometry_rev,
                             reuse_cached_ao: self.trajectory.is_some() || self.factory_playing,
                         },
@@ -5137,6 +5201,14 @@ pub struct WorkbenchUi {
     pub chem_link_part_select: SelectState,
     /// Wave 3 parametric clearance link target gap (`Å`).
     pub chem_link_gap: NumberInputState,
+    /// Collapsible Inspector accordion state: Selected Part Properties.
+    pub sec_part_props_open: Signal<bool>,
+    /// Collapsible Inspector accordion state: Click-to-Mate.
+    pub sec_mate_open: Signal<bool>,
+    /// Collapsible Inspector accordion state: Surface Chemistry, Welding & Scaling.
+    pub sec_chemistry_open: Signal<bool>,
+    /// Collapsible Inspector accordion state: Cutaway Planes.
+    pub sec_cutaway_open: Signal<bool>,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
     pub caliper_mode: Signal<bool>,
     /// Toast notification host.
@@ -5283,9 +5355,27 @@ impl WorkbenchUi {
             chem_weld_fillet: NumberInputState::new(2.0),
             chem_link_part_select: SelectState::new(Some(0)),
             chem_link_gap: NumberInputState::new(3.4),
+            sec_part_props_open: Signal::new(true),
+            sec_mate_open: Signal::new(false),
+            sec_chemistry_open: Signal::new(false),
+            sec_cutaway_open: Signal::new(false),
             caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
         }
+    }
+
+    /// Synchronizes the live 3D Surface Chemistry zone preview wireframe from current UI controls.
+    pub fn sync_chemistry_preview(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let open = self.sec_chemistry_open.get_untracked();
+        let z_idx = self
+            .chem_zone_select
+            .selected_signal()
+            .get_untracked()
+            .unwrap_or(0);
+        let z_val = f64::from(self.chem_zone_value.get_untracked());
+        state
+            .borrow_mut()
+            .sync_chemistry_zone_preview(open, z_idx, z_val);
     }
 
     /// Returns `true` when any modal dialog is currently open.

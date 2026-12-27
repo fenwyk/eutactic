@@ -2020,12 +2020,34 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             );
         }
 
-        // Section 3: Cross-Section Cutaway Planes
+        // Section 3: Cross-Section Cutaway Planes (collapsible accordion)
         sections.push(divider().build());
+        let cut_open = ui.sec_cutaway_open.get();
+        let cut_active = ui.slice_x.get() < 0.999
+            || ui.slice_y.get() < 0.999
+            || ui.slice_z.get() < 0.999
+            || ui.hide_h_toggle.get();
+        let cut_title = if cut_active {
+            "CUTAWAY PLANES · Active"
+        } else {
+            "CUTAWAY PLANES"
+        };
         sections.push(
             hstack([
-                section_heading("CUTAWAY PLANES"),
-                spacer().build(),
+                button(cut_title)
+                    .variant(ButtonVariant::Ghost)
+                    .icon(if cut_open {
+                        icons::CHEVRON_DOWN
+                    } else {
+                        icons::CHEVRON_RIGHT
+                    })
+                    .on_click(clone!([ui], move || {
+                        ui.sec_cutaway_open
+                            .set(!ui.sec_cutaway_open.get_untracked());
+                    }))
+                    .build()
+                    .key("cutaway-accordion-btn")
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 button("Reset")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::RESET)
@@ -2041,114 +2063,119 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         drop(st);
                         ui.bump_scene();
                     }))
-                    .build(),
-            ])
-            .build()
-            .fill_width(),
-        );
-        sections.push(slice_row(
-            "inspector-slice-x",
-            "X slice",
-            &ui.slice_x,
-            clone!([state], move |v| {
-                let mut st = state.borrow_mut();
-                st.view.slice_x = v;
-                if st.view.show_cutaway_frame {
-                    st.gpu_dirty = true;
-                }
-            }),
-        ));
-        sections.push(slice_row(
-            "inspector-slice-y",
-            "Y slice",
-            &ui.slice_y,
-            clone!([state], move |v| {
-                let mut st = state.borrow_mut();
-                st.view.slice_y = v;
-                if st.view.show_cutaway_frame {
-                    st.gpu_dirty = true;
-                }
-            }),
-        ));
-        sections.push(slice_row(
-            "inspector-slice-z",
-            "Z slice",
-            &ui.slice_z,
-            clone!([state], move |v| {
-                let mut st = state.borrow_mut();
-                st.view.slice_z = v;
-                if st.view.show_cutaway_frame {
-                    st.gpu_dirty = true;
-                }
-            }),
-        ));
-        sections.push(
-            hstack([
-                label("Show cutaway frame")
-                    .caption()
-                    .secondary()
                     .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                toggle(&ui.show_cutaway_frame_toggle, "")
-                    .on_change(clone!([state, ui], move |enabled| {
-                        state.borrow_mut().set_cutaway_frame(enabled);
-                        ui.bump_scene();
-                    }))
-                    .build(),
+                    .no_shrink(),
             ])
-            .gap(Space::Sm)
+            .gap(Space::Xs)
             .align(AlignItems::Center)
             .build()
             .fill_width(),
         );
-        sections.push(
-            hstack([
-                label("Slice housing only")
-                    .caption()
-                    .secondary()
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                toggle(&ui.cut_housing_toggle, "")
-                    .on_change(clone!([state, ui], move |enabled| {
-                        {
-                            let mut st = state.borrow_mut();
-                            st.view.cut_housing_only = enabled;
-                            st.preferences.cut_housing_only = enabled;
-                            st.save_preferences_if_enabled();
-                        }
-                        ui.bump_scene();
-                    }))
-                    .build(),
-            ])
-            .gap(Space::Sm)
-            .align(AlignItems::Center)
-            .build()
-            .fill_width(),
-        );
-        sections.push(
-            hstack([
-                label("Hide surface hydrogens")
-                    .caption()
-                    .secondary()
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                toggle(&ui.hide_h_toggle, "")
-                    .on_change(clone!([state, ui], move |enabled| {
-                        let mut st = state.borrow_mut();
-                        st.view.hide_hydrogens = enabled;
-                        st.preferences.hide_hydrogens = enabled;
+        if cut_open {
+            sections.push(slice_row(
+                "inspector-slice-x",
+                "X slice",
+                &ui.slice_x,
+                clone!([state], move |v| {
+                    let mut st = state.borrow_mut();
+                    st.view.slice_x = v;
+                    if st.view.show_cutaway_frame {
                         st.gpu_dirty = true;
-                        st.save_preferences_if_enabled();
-                        drop(st);
-                        ui.bump_scene();
-                    }))
-                    .build(),
-            ])
-            .gap(Space::Sm)
-            .align(AlignItems::Center)
-            .build()
-            .fill_width(),
-        );
+                    }
+                }),
+            ));
+            sections.push(slice_row(
+                "inspector-slice-y",
+                "Y slice",
+                &ui.slice_y,
+                clone!([state], move |v| {
+                    let mut st = state.borrow_mut();
+                    st.view.slice_y = v;
+                    if st.view.show_cutaway_frame {
+                        st.gpu_dirty = true;
+                    }
+                }),
+            ));
+            sections.push(slice_row(
+                "inspector-slice-z",
+                "Z slice",
+                &ui.slice_z,
+                clone!([state], move |v| {
+                    let mut st = state.borrow_mut();
+                    st.view.slice_z = v;
+                    if st.view.show_cutaway_frame {
+                        st.gpu_dirty = true;
+                    }
+                }),
+            ));
+            sections.push(
+                hstack([
+                    label("Show cutaway frame")
+                        .caption()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    toggle(&ui.show_cutaway_frame_toggle, "")
+                        .on_change(clone!([state, ui], move |enabled| {
+                            state.borrow_mut().set_cutaway_frame(enabled);
+                            ui.bump_scene();
+                        }))
+                        .build(),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+            sections.push(
+                hstack([
+                    label("Slice housing only")
+                        .caption()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    toggle(&ui.cut_housing_toggle, "")
+                        .on_change(clone!([state, ui], move |enabled| {
+                            {
+                                let mut st = state.borrow_mut();
+                                st.view.cut_housing_only = enabled;
+                                st.preferences.cut_housing_only = enabled;
+                                st.save_preferences_if_enabled();
+                            }
+                            ui.bump_scene();
+                        }))
+                        .build(),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+            sections.push(
+                hstack([
+                    label("Hide surface hydrogens")
+                        .caption()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    toggle(&ui.hide_h_toggle, "")
+                        .on_change(clone!([state, ui], move |enabled| {
+                            let mut st = state.borrow_mut();
+                            st.view.hide_hydrogens = enabled;
+                            st.preferences.hide_hydrogens = enabled;
+                            st.gpu_dirty = true;
+                            st.save_preferences_if_enabled();
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .build(),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+        }
 
         // Section 3b: Camera Bookmarks (persisted inside .eutactic project bundles)
         sections.push(divider().build());

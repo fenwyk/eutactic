@@ -489,11 +489,10 @@ pub fn build_visual_cad_and_mate_sections(
                 }
                 ui.bump_scene();
             }))
-            .build()
-            .fill_width(),
+            .build(),
         )
         .build()
-        .with_style(|s| s.flex_grow(1.0)),
+        .with_style(|s| s.flex(1.0).min_width(0.0)),
         button("Delete Part")
             .variant(ButtonVariant::Ghost)
             .icon(icons::TRASH)
@@ -514,7 +513,7 @@ pub fn build_visual_cad_and_mate_sections(
                 ui.bump_scene();
             }))
             .build()
-            .with_style(|s| s.flex_grow(1.0)),
+            .with_style(|s| s.flex(1.0).min_width(0.0)),
     ])
     .gap(Space::Xs)
     .align(AlignItems::Center)
@@ -522,70 +521,94 @@ pub fn build_visual_cad_and_mate_sections(
     .fill_width();
     sections.push(part_ops_row);
 
-    // Click-to-Mate, Custom Axis/Ratio/Clearance & Active Mates Management
+    // Click-to-Mate, Custom Axis/Ratio/Clearance & Active Mates Management (collapsible accordion)
     sections.push(divider().build());
+    let mate_open = ui.sec_mate_open.get();
+    let mate_title = if recipe_mates.is_empty() {
+        "CLICK-TO-MATE".to_string()
+    } else if recipe_mates.len() == 1 {
+        "CLICK-TO-MATE · 1 mate".to_string()
+    } else {
+        format!("CLICK-TO-MATE · {} mates", recipe_mates.len())
+    };
     sections.push(
         Tooltip::new(
             "Define mechanical joints (bearing rotation, linear slide, helical screw, or coupled gear mesh) to scrub motion, check swept clearances, and emit LAMMPS drives.",
         )
-        .trigger(label("CLICK-TO-MATE").caption().secondary().build())
-        .build(),
+        .trigger(
+            button(mate_title)
+                .variant(ButtonVariant::Ghost)
+                .icon(if mate_open {
+                    icons::CHEVRON_DOWN
+                } else {
+                    icons::CHEVRON_RIGHT
+                })
+                .on_click(clone!([ui], move || {
+                    ui.sec_mate_open.set(!ui.sec_mate_open.get_untracked());
+                }))
+                .build()
+                .key("cad-mate-accordion-btn")
+                .fill_width(),
+        )
+        .build()
+        .fill_width(),
     );
 
-    let mut ref_labels: Vec<String> = vec!["Ground (Fixed Frame)".to_string()];
-    let mut ref_ids: Vec<Option<u16>> = vec![None];
-    for (pid, name) in &parts {
-        if *pid != selected_part_id {
-            ref_labels.push(name.clone());
-            ref_ids.push(Some(*pid));
+    if mate_open {
+        let mut ref_labels: Vec<String> = vec!["Ground (Fixed Frame)".to_string()];
+        let mut ref_ids: Vec<Option<u16>> = vec![None];
+        for (pid, name) in &parts {
+            if *pid != selected_part_id {
+                ref_labels.push(name.clone());
+                ref_ids.push(Some(*pid));
+            }
         }
-    }
-    let ref_label_slices: Vec<&str> = ref_labels.iter().map(String::as_str).collect();
-    let cur_ref_sel = ui
-        .mate_ref_part_select
-        .selected_signal()
-        .get_untracked()
-        .unwrap_or(0);
-    if cur_ref_sel >= ref_label_slices.len() {
-        ui.mate_ref_part_select.selected_signal().set(Some(0));
-    }
-
-    let mate_kind_idx = ui.mate_kind_select.selected_signal().get().unwrap_or(0);
-    let (param_lbl, p_min, p_max, p_step) = match mate_kind_idx {
-        1 => ("Stroke ±Å", 1.0_f32, 60.0_f32, 1.0_f32),
-        2 => ("Pitch Å", 1.0, 24.0, 0.5),
-        3 => ("Ratio", -12.0, 12.0, 0.25),
-        _ => ("Gap Å", 2.0, 12.0, 0.1),
-    };
-
-    let read_mate_options = clone!([ui], move || -> VisualMateOptions {
-        let axis_idx = ui
-            .mate_axis_select
+        let ref_label_slices: Vec<&str> = ref_labels.iter().map(String::as_str).collect();
+        let cur_ref_sel = ui
+            .mate_ref_part_select
             .selected_signal()
             .get_untracked()
             .unwrap_or(0);
-        let kind_idx = ui
-            .mate_kind_select
-            .selected_signal()
-            .get_untracked()
-            .unwrap_or(0);
-        let clr = f64::from(ui.mate_clearance_input.get_untracked());
-        let pval = f64::from(ui.mate_param_input.get_untracked());
-        let mut opts = VisualMateOptions {
-            axis_dir: axis_from_index(axis_idx),
-            clearance_a: clr,
-            ..VisualMateOptions::default()
+        if cur_ref_sel >= ref_label_slices.len() {
+            ui.mate_ref_part_select.selected_signal().set(Some(0));
+        }
+
+        let mate_kind_idx = ui.mate_kind_select.selected_signal().get().unwrap_or(0);
+        let (param_lbl, p_min, p_max, p_step) = match mate_kind_idx {
+            1 => ("Stroke ±Å", 1.0_f32, 60.0_f32, 1.0_f32),
+            2 => ("Pitch Å", 1.0, 24.0, 0.5),
+            3 => ("Ratio", -12.0, 12.0, 0.25),
+            _ => ("Gap Å", 2.0, 12.0, 0.1),
         };
-        match kind_idx {
-            1 => opts.stroke_limit_a = pval,
-            2 => opts.screw_pitch_a = pval,
-            3 => opts.gear_ratio = pval,
-            _ => opts.clearance_a = clr,
-        }
-        opts
-    });
 
-    let mut mate_rows = vec![
+        let read_mate_options = clone!([ui], move || -> VisualMateOptions {
+            let axis_idx = ui
+                .mate_axis_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0);
+            let kind_idx = ui
+                .mate_kind_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0);
+            let clr = f64::from(ui.mate_clearance_input.get_untracked());
+            let pval = f64::from(ui.mate_param_input.get_untracked());
+            let mut opts = VisualMateOptions {
+                axis_dir: axis_from_index(axis_idx),
+                clearance_a: clr,
+                ..VisualMateOptions::default()
+            };
+            match kind_idx {
+                1 => opts.stroke_limit_a = pval,
+                2 => opts.screw_pitch_a = pval,
+                3 => opts.gear_ratio = pval,
+                _ => opts.clearance_a = clr,
+            }
+            opts
+        });
+
+        let mut mate_rows = vec![
         label(format!("Moving: {selected_part_name}"))
             .caption()
             .secondary()
@@ -748,53 +771,54 @@ pub fn build_visual_cad_and_mate_sections(
         .fill_width(),
     ];
 
-    if !recipe_mates.is_empty() {
-        mate_rows.push(label("AUTHORED MATES").caption().tertiary().build());
-        for (midx, mlabel) in recipe_mates.iter().enumerate() {
-            mate_rows.push(
-                hstack([
-                    label(mlabel.clone())
-                        .caption()
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    Tooltip::new("Remove this kinematic mate from the recipe")
-                        .trigger(
-                            icon_button(icons::CLOSE, format!("Remove {mlabel}"))
-                                .disabled(is_busy)
-                                .on_click(clone!([state, ui], move || {
-                                    let res = state.borrow_mut().visual_remove_mate(midx);
-                                    match res {
-                                        Ok((desc, toml)) => {
-                                            ui.sync_recipe_editor_text(&toml);
-                                            let _ = ui.toasts.info(desc);
+        if !recipe_mates.is_empty() {
+            mate_rows.push(label("AUTHORED MATES").caption().tertiary().build());
+            for (midx, mlabel) in recipe_mates.iter().enumerate() {
+                mate_rows.push(
+                    hstack([
+                        label(mlabel.clone())
+                            .caption()
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        Tooltip::new("Remove this kinematic mate from the recipe")
+                            .trigger(
+                                icon_button(icons::CLOSE, format!("Remove {mlabel}"))
+                                    .disabled(is_busy)
+                                    .on_click(clone!([state, ui], move || {
+                                        let res = state.borrow_mut().visual_remove_mate(midx);
+                                        match res {
+                                            Ok((desc, toml)) => {
+                                                ui.sync_recipe_editor_text(&toml);
+                                                let _ = ui.toasts.info(desc);
+                                            }
+                                            Err(err) => {
+                                                let _ = ui.toasts.error(err);
+                                            }
                                         }
-                                        Err(err) => {
-                                            let _ = ui.toasts.error(err);
-                                        }
-                                    }
-                                    ui.bump_scene();
-                                }))
-                                .build()
-                                .key(format!("cad-mate-remove-{midx}")),
-                        )
-                        .build(),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .fill_width(),
-            );
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key(format!("cad-mate-remove-{midx}")),
+                            )
+                            .build(),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                );
+            }
         }
+
+        let mate_card = vstack(mate_rows)
+            .gap(Space::Xs)
+            .align(AlignItems::Stretch)
+            .build()
+            .key("cad-click-to-mate-card")
+            .fill_width();
+
+        sections.push(mate_card);
     }
-
-    let mate_card = vstack(mate_rows)
-        .gap(Space::Xs)
-        .align(AlignItems::Stretch)
-        .build()
-        .key("cad-click-to-mate-card")
-        .fill_width();
-
-    sections.push(mate_card);
     sections.extend(build_chemistry_weld_and_links_section(state, ui));
     sections
 }

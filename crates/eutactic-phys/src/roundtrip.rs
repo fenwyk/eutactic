@@ -90,6 +90,9 @@ pub struct RelaxedComparisonReport {
     /// Relaxed atomic coordinates (`Å`, matching `assembly.atoms` order) ready for one-click apply.
     #[serde(skip)]
     pub relaxed_positions: Vec<[f64; 3]>,
+    /// Per-atom displacement magnitudes (`Å`, matching `assembly.atoms` order) for the 3D Relaxed Drift lens.
+    #[serde(skip)]
+    pub per_atom_disp_a: Vec<f32>,
 }
 
 /// Parses an external relaxed structure (or final `.lammpstrj` frame) and compares it against `cad`.
@@ -145,6 +148,7 @@ pub fn compare_relaxed_structure(
     }
 
     let overall_rmsd_a = (sum_sq / (cad.atoms.len() as f64)).sqrt();
+    let per_atom_disp_a: Vec<f32> = displacements.iter().map(|&d| d as f32).collect();
     displacements.sort_by(f64::total_cmp);
     let p95_idx = ((displacements.len() as f64) * 0.95).floor() as usize;
     let p95_disp_a = displacements
@@ -214,6 +218,7 @@ pub fn compare_relaxed_structure(
         parts,
         verdict,
         relaxed_positions: relaxed_coords,
+        per_atom_disp_a,
     })
 }
 

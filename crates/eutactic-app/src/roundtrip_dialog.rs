@@ -18,6 +18,7 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
+use crate::renderer::ViewportLens;
 use crate::state::{WorkbenchState, WorkbenchUi, format_count};
 
 /// Builds the Relaxed-Structure Verification modal when `ui.roundtrip_open` is `true`.
@@ -268,13 +269,45 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
     )
     .build();
 
+    let drift_lens_btn = Tooltip::new(
+        "Color every atom in the 3D viewport by its displacement from ideal CAD (cool slate 0 Å → amber 0.2 Å → crimson ≥ 0.5 Å).",
+    )
+    .trigger(
+        button("3D Drift Map")
+            .variant(ButtonVariant::Secondary)
+            .icon(icons::ACTIVITY)
+            .on_click(clone!([state, ui], move || {
+                {
+                    let mut st = state.borrow_mut();
+                    st.view.lens = ViewportLens::RelaxedDrift;
+                    st.gpu_dirty = true;
+                }
+                ui.lens_select
+                    .selected_signal()
+                    .set(Some(ViewportLens::RelaxedDrift as usize));
+                ui.roundtrip_open.set(false);
+                let _ = ui
+                    .toasts
+                    .info("Switched 3D viewport to Relaxed Drift heatmap");
+                ui.bump_scene();
+            }))
+            .build()
+            .key("roundtrip-drift-lens-btn"),
+    )
+    .build();
+
     dialog_shell("Relaxed-Structure Verification", body)
         .subtitle(
             "Quantitative LAMMPS / SAMSON round-trip check against ideal CAD geometry and Atomic DRC.",
         )
         .size(640.0, 490.0)
         .body_padding(Space::Md)
-        .footer_leading(hstack([inspect_btn, spacer().build()]).build())
+        .footer_leading(
+            hstack([inspect_btn, drift_lens_btn, spacer().build()])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build(),
+        )
         .cancel_label("Close")
         .confirm_label("Apply Relaxed Coordinates")
         .on_cancel(clone!([ui], move || {

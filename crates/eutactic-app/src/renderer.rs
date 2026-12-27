@@ -32,11 +32,13 @@ pub enum ViewportLens {
     AtomicDfm = 6,
     /// M5b Multiscale sub-box boundary roles (Active / Arm Spring-Coupled / Fixed Base / Cap H).
     SubboxCoupling = 7,
+    /// Per-atom displacement heatmap from `Compare Relaxed Structure…` (LAMMPS / SAMSON round-trip).
+    RelaxedDrift = 8,
 }
 
 impl ViewportLens {
     /// Ordered list of all lenses for toolbar selectors.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ElementCpk,
         Self::Subassembly,
         Self::ClearanceMap,
@@ -45,6 +47,7 @@ impl ViewportLens {
         Self::ResidualForce,
         Self::AtomicDfm,
         Self::SubboxCoupling,
+        Self::RelaxedDrift,
     ];
 
     /// Plain-language display label for UI selectors.
@@ -59,6 +62,7 @@ impl ViewportLens {
             Self::ResidualForce => "Residual Force",
             Self::AtomicDfm => "Atomic DFM (Reach)",
             Self::SubboxCoupling => "Sub-Box Coupling",
+            Self::RelaxedDrift => "Relaxed Drift",
         }
     }
 
@@ -73,6 +77,7 @@ impl ViewportLens {
             5 => Self::ResidualForce,
             6 => Self::AtomicDfm,
             7 => Self::SubboxCoupling,
+            8 => Self::RelaxedDrift,
             _ => Self::ElementCpk,
         }
     }
@@ -215,6 +220,24 @@ pub struct ApproachConeOverlay {
     pub jitter_radius_a: f32,
 }
 
+/// Live 3D wireframe preview of the active Surface Chemistry / Heteroatomic Doping zone boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChemistryZoneOverlay {
+    /// World-space center of the selected part (`Å`).
+    pub origin: Vec3,
+    /// Radial boundary (`Å`) for cylindrical zones (`Inner Bore ≤ R` or `Outer Rim ≥ R`), or outer
+    /// ring radius for planar Z-cap previews.
+    pub radius_a: f32,
+    /// Axial half-span (`Å`) of the selected part for cylindrical preview rings.
+    pub half_height_a: f32,
+    /// Local Z threshold (`Å`) relative to `origin.z` for `Top Cap` / `Bottom Cap` previews.
+    pub plane_z_a: f32,
+    /// `true` = horizontal Z-cap plane preview, `false` = cylindrical radial boundary preview.
+    pub is_planar: bool,
+    /// `true` = outer rim (`≥ R`, warm amber), `false` = inner bore (`≤ R`, emerald).
+    pub is_outer: bool,
+}
+
 /// Borrowed per-atom diagnostics uploaded alongside an [`Assembly`] for active lens coloring.
 #[derive(Clone, Copy)]
 pub struct SceneDiagnostics<'a> {
@@ -236,10 +259,14 @@ pub struct SceneDiagnostics<'a> {
     pub approach_cone: Option<ApproachConeOverlay>,
     /// Optional interactive 3D Part Transform Gizmo (`Translate` / `Rotate`) for the selected part.
     pub transform_gizmo: Option<TransformGizmoOverlay>,
+    /// Optional live 3D boundary wireframe for the Surface Chemistry & Doping zone editor.
+    pub chemistry_zone: Option<ChemistryZoneOverlay>,
     /// Per-atom strain energy (`eV/atom`).
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
     pub per_atom_force: &'a [f32],
+    /// Per-atom displacement (`Å`) from the active LAMMPS/SAMSON relaxed round-trip report.
+    pub per_atom_drift_a: &'a [f32],
     /// Monotonic revision bumped only when rest atom coordinates or topology change, so
     /// selection/lens/gizmo/overlay re-uploads reuse baked cavity AO without rebuilding the spatial hash.
     pub geometry_rev: u64,
@@ -875,8 +902,18 @@ impl AtomicRenderer {
                         }
                     }
                 }
+                ViewportLens::RelaxedDrift => {
+                    if let Some(&disp_a) = diag.per_atom_drift_a.get(idx) {
+                        // 0.00 Å (cool teal-slate) -> 0.25 Å (amber) -> >= 0.55 Å (crimson)
+                        let t = (disp_a / 0.55).clamp(0.0, 1.0);
+                        heat_ramp(t)
+                    } else {
+                        [0.34, 0.36, 0.40]
+                    }
+                }
             };
 
+            let drift_a = diag.per_atom_drift_a.get(idx).copied().unwrap_or(0.0);
             let is_caliper = settings.caliper_atoms.contains(&Some(idx));
             let is_reactive_evt = reactive_atom_mark.get(idx).copied().unwrap_or(false);
             let state = if settings.selected_atom == Some(idx) || is_caliper {
@@ -884,10 +921,12 @@ impl AtomicRenderer {
             } else if (settings.lens == ViewportLens::AtomicDrc && drc_lvl == 2)
                 || (settings.lens == ViewportLens::AtomicDfm
                     && dfm_status == DfmSiteStatus::Blocked)
+                || (settings.lens == ViewportLens::RelaxedDrift && drift_a >= 0.40)
             {
                 2u32
             } else if (settings.lens == ViewportLens::AtomicDrc && drc_lvl == 1)
                 || (settings.lens == ViewportLens::AtomicDfm && dfm_status == DfmSiteStatus::Tight)
+                || (settings.lens == ViewportLens::RelaxedDrift && drift_a >= 0.18)
             {
                 3u32
             } else if is_reactive_evt {
@@ -1145,6 +1184,74 @@ impl AtomicRenderer {
             && gizmo.mode != TransformGizmoMode::Off
         {
             append_transform_gizmo_bonds(&mut gpu_bonds, gizmo);
+        }
+
+        // Render live 3D Surface Chemistry & Doping zone boundary wireframe preview.
+        if let Some(zone) = diag.chemistry_zone {
+            let wire_r = (zone.radius_a * 0.014).clamp(0.09, 0.24);
+            let col = if zone.is_planar {
+                [0.30, 0.86, 0.98, 1.0]
+            } else if zone.is_outer {
+                [0.98, 0.74, 0.24, 1.0]
+            } else {
+                [0.24, 0.94, 0.64, 1.0]
+            };
+            let r = zone.radius_a.max(1.5);
+            let segs = 36usize;
+            let push_ring = |bonds: &mut Vec<GpuBond>, z_val: f32| {
+                for s in 0..segs {
+                    let a0 = std::f32::consts::TAU * (s as f32) / (segs as f32);
+                    let a1 = std::f32::consts::TAU * ((s + 1) as f32) / (segs as f32);
+                    let p0 = Vec3::new(
+                        zone.origin.x + r * a0.cos(),
+                        zone.origin.y + r * a0.sin(),
+                        z_val,
+                    );
+                    let p1 = Vec3::new(
+                        zone.origin.x + r * a1.cos(),
+                        zone.origin.y + r * a1.sin(),
+                        z_val,
+                    );
+                    bonds.push(GpuBond {
+                        a_pos: [p0.x, p0.y, p0.z, wire_r],
+                        b_pos: [p1.x, p1.y, p1.z, 0.92],
+                        color: col,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                    });
+                }
+            };
+            if zone.is_planar {
+                let z = zone.origin.z + zone.plane_z_a;
+                push_ring(&mut gpu_bonds, z);
+                for (dx, dy) in [(r, 0.0), (0.0, r)] {
+                    let p0 = Vec3::new(zone.origin.x - dx, zone.origin.y - dy, z);
+                    let p1 = Vec3::new(zone.origin.x + dx, zone.origin.y + dy, z);
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [p0.x, p0.y, p0.z, wire_r * 0.75],
+                        b_pos: [p1.x, p1.y, p1.z, 0.72],
+                        color: col,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                    });
+                }
+            } else {
+                let hh = zone.half_height_a.max(4.0);
+                push_ring(&mut gpu_bonds, zone.origin.z - hh);
+                push_ring(&mut gpu_bonds, zone.origin.z);
+                push_ring(&mut gpu_bonds, zone.origin.z + hh);
+                for rib in 0..8usize {
+                    let ang = std::f32::consts::TAU * (rib as f32) / 8.0;
+                    let x = zone.origin.x + r * ang.cos();
+                    let y = zone.origin.y + r * ang.sin();
+                    let p0 = Vec3::new(x, y, zone.origin.z - hh);
+                    let p1 = Vec3::new(x, y, zone.origin.z + hh);
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [p0.x, p0.y, p0.z, wire_r * 0.72],
+                        b_pos: [p1.x, p1.y, p1.z, 0.70],
+                        color: col,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                    });
+                }
+            }
         }
 
         // Always render bright warm-gold 3D caliper measurement struts between selected caliper atoms.
