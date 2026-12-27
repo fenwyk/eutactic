@@ -28,15 +28,14 @@ pub fn build_export_modal(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         return None;
     }
 
-    let shell = build_export_shell(state, ui);
-    let shell_cell = Rc::new(RefCell::new(Some(shell)));
     let modal = Modal::new(&ui.export_open)
+        .key("export-modal")
         .dismiss_on_escape(true)
         .dismiss_on_outside(false)
         .on_cancel(clone!([state, ui], move || {
             ui.cancel_export_dialog(&state);
         }))
-        .content(move || shell_cell.borrow_mut().take().unwrap_or_default())
+        .content(clone!([state, ui], move || build_export_shell(&state, &ui)))
         .build();
 
     Some(modal)

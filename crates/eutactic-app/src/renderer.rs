@@ -1261,10 +1261,10 @@ impl AtomicRenderer {
                     let v = dir.cross(u).normalize_or(Vec3::X);
 
                     if is_rotary {
-                        // Draw a crisp 12-segment rotation arc ring around the +dir end of the axis.
+                        // Draw a smooth 24-segment rotation arc ring around the +dir end of the axis.
                         let ring_r = (diag * 0.08).clamp(1.2, 5.5);
                         let ring_c = p1 - dir * (half_span * 0.12);
-                        let segs = 12usize;
+                        let segs = 24usize;
                         for k in 0..segs {
                             let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
                             let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
@@ -1278,20 +1278,25 @@ impl AtomicRenderer {
                             });
                         }
                     } else {
-                        // Draw dual chevron arrowheads at both ends for prismatic slide axes.
-                        let head_len = (diag * 0.09).clamp(1.2, 5.0);
-                        let head_w = head_len * 0.55;
-                        for (tip, back_dir) in [(p1, -dir), (p0, dir)] {
-                            for side in [u, -u, v, -v] {
-                                let base = tip + back_dir * head_len + side * head_w;
-                                gpu_bonds.push(GpuBond {
-                                    a_pos: [tip.x, tip.y, tip.z, gizmo_r * 0.85],
-                                    b_pos: [base.x, base.y, base.z, 0.95],
-                                    color: teal,
-                                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                                });
-                            }
-                        }
+                        // Draw crisp solid machined cone arrowheads at both ends for prismatic slide axes.
+                        let head_len = (diag * 0.09).clamp(1.4, 5.2);
+                        let head_r = (gizmo_r * 2.75).max(head_len * 0.28);
+                        push_cone_arrowhead(
+                            &mut gpu_bonds,
+                            p1 - dir * head_len,
+                            p1,
+                            head_r,
+                            teal,
+                            0.98,
+                        );
+                        push_cone_arrowhead(
+                            &mut gpu_bonds,
+                            p0 + dir * head_len,
+                            p0,
+                            head_r,
+                            teal,
+                            0.98,
+                        );
                     }
                 }
             }
@@ -2113,6 +2118,24 @@ fn part_palette(part_id: u16) -> [f32; 3] {
     }
 }
 
+/// Appends a solid analytical ray-traced 3D machined cone arrowhead (`part_ids.w = 1`) from
+/// circular base center `base` (radius `base_radius`) to sharp apex `tip`.
+fn push_cone_arrowhead(
+    gpu_bonds: &mut Vec<GpuBond>,
+    base: Vec3,
+    tip: Vec3,
+    base_radius: f32,
+    color: [f32; 4],
+    brightness: f32,
+) {
+    gpu_bonds.push(GpuBond {
+        a_pos: [base.x, base.y, base.z, base_radius],
+        b_pos: [tip.x, tip.y, tip.z, brightness],
+        color,
+        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 1],
+    });
+}
+
 /// Appends crisp 3D directional torque arcs (revolute/helical) and axial thrust arrows (prismatic)
 /// for actively driven machine joints directly into `gpu_bonds` (`WORLD_OVERLAY_PART`).
 fn append_joint_drive_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, drives: &[JointDriveOverlay]) {
@@ -2135,9 +2158,11 @@ fn append_joint_drive_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, drives: &[Join
         let v = axis.cross(u).normalize_or(Vec3::X);
 
         if d.is_rotational {
-            // Draw two symmetric 120° directional torque arcs with arrowheads around the joint axis.
-            let segs = 10usize;
-            let arc_span = 2.1_f32;
+            // Draw two symmetric 120° smooth torque arcs with solid machined cone arrowheads.
+            let segs = 20usize;
+            let arc_span = 2.0_f32;
+            let head_len = (r * 0.26).clamp(1.5, 5.8);
+            let head_r = (tube_r * 2.65).max(head_len * 0.30);
             for arc_idx in 0..2 {
                 let base_ang = (arc_idx as f32) * std::f32::consts::PI;
                 for k in 0..segs {
@@ -2157,46 +2182,26 @@ fn append_joint_drive_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, drives: &[Join
                 let tip_ang = base_ang + sign * arc_span;
                 let radial = (u * tip_ang.cos() + v * tip_ang.sin()).normalize_or(u);
                 let tangent = (axis.cross(radial) * sign).normalize_or(v);
-                let tip = d.origin + radial * r;
-                let head_len = (r * 0.24).clamp(1.2, 5.5);
-                let head_w = head_len * 0.55;
-                for wing in [
-                    radial * head_w,
-                    -radial * head_w,
-                    axis * head_w,
-                    -axis * head_w,
-                ] {
-                    let base = tip - tangent * head_len + wing;
-                    gpu_bonds.push(GpuBond {
-                        a_pos: [tip.x, tip.y, tip.z, tube_r * 0.9],
-                        b_pos: [base.x, base.y, base.z, 1.0],
-                        color: col,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
-                }
+                let arc_end = d.origin + radial * r;
+                let cone_base = arc_end - tangent * (head_len * 0.20);
+                let cone_tip = cone_base + tangent * head_len;
+                push_cone_arrowhead(gpu_bonds, cone_base, cone_tip, head_r, col, 1.0);
             }
         } else {
-            // Draw directional axial thrust arrow along `axis * sign`.
+            // Draw directional axial thrust shaft + solid machined cone arrowhead along `axis * sign`.
             let dir_s = axis * sign;
+            let head_len = (r * 0.30).clamp(1.6, 6.2);
+            let head_r = (tube_r * 2.75).max(head_len * 0.30);
             let p0 = d.origin - dir_s * (r * 0.65);
             let p1 = d.origin + dir_s * (r * 0.85);
+            let shaft_end = p1 - dir_s * (head_len * 0.90);
             gpu_bonds.push(GpuBond {
                 a_pos: [p0.x, p0.y, p0.z, tube_r * 1.1],
-                b_pos: [p1.x, p1.y, p1.z, 1.0],
+                b_pos: [shaft_end.x, shaft_end.y, shaft_end.z, 1.0],
                 color: col,
                 part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
             });
-            let head_len = (r * 0.30).clamp(1.5, 6.0);
-            let head_w = head_len * 0.55;
-            for side in [u, -u, v, -v] {
-                let base = p1 - dir_s * head_len + side * head_w;
-                gpu_bonds.push(GpuBond {
-                    a_pos: [p1.x, p1.y, p1.z, tube_r * 0.95],
-                    b_pos: [base.x, base.y, base.z, 1.0],
-                    color: col,
-                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                });
-            }
+            push_cone_arrowhead(gpu_bonds, p1 - dir_s * head_len, p1, head_r, col, 1.0);
         }
     }
 }
@@ -2231,24 +2236,24 @@ fn append_approach_cone_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, cone: Approa
     let mid_r = (cone_len * 0.45 * half_ang.tan()).clamp(0.65, 3.2);
     let tube_r = 0.085_f32;
 
-    // 1. Central approach vector rod from top down to reactive standoff apex + inward chevron.
+    // 1. Central approach vector rod from top down to reactive standoff apex + solid machined cone.
+    let head_len = 1.05_f32;
+    let head_r = 0.36_f32;
+    let rod_end = apex + dir * (head_len * 0.90);
     gpu_bonds.push(GpuBond {
         a_pos: [top_center.x, top_center.y, top_center.z, tube_r * 1.2],
-        b_pos: [apex.x, apex.y, apex.z, 1.0],
+        b_pos: [rod_end.x, rod_end.y, rod_end.z, 1.0],
         color: cone_col,
         part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
     });
-    let head_len = 0.95_f32;
-    let head_w = 0.45_f32;
-    for side in [u, -u, v, -v] {
-        let base = apex + dir * head_len + side * head_w;
-        gpu_bonds.push(GpuBond {
-            a_pos: [apex.x, apex.y, apex.z, tube_r],
-            b_pos: [base.x, base.y, base.z, 1.0],
-            color: cone_col,
-            part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-        });
-    }
+    push_cone_arrowhead(
+        gpu_bonds,
+        apex + dir * head_len,
+        apex,
+        head_r,
+        cone_col,
+        1.0,
+    );
 
     // 2. Wireframe 5-axis tooltip steric envelope: top rim ring, mid ring, and 4 generator rays.
     let segs = 16usize;
@@ -2299,11 +2304,11 @@ fn append_approach_cone_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, cone: Approa
     }
 }
 
-/// Appends crisp RGB `X / Y / Z` translation arrows or orthogonal rotation rings for the
-/// interactive 3D Part Transform Gizmo (`WORLD_OVERLAY_PART`, never clipped by cutaways).
+/// Appends crisp RGB `X / Y / Z` translation arrows (with solid analytical machined 3D cones) or
+/// smooth orthogonal rotation rings for the interactive 3D Part Transform Gizmo (`WORLD_OVERLAY_PART`).
 fn append_transform_gizmo_bonds(gpu_bonds: &mut Vec<GpuBond>, gizmo: TransformGizmoOverlay) {
     let s = gizmo.scale.clamp(8.0, 72.0);
-    let tube_r = (s * 0.032).clamp(0.14, 0.55);
+    let tube_r = (s * 0.028).clamp(0.14, 0.50);
     let gold = [0.98, 0.84, 0.24, 1.0];
 
     for axis in TransformGizmoAxis::ALL {
@@ -2318,7 +2323,7 @@ fn append_transform_gizmo_bonds(gpu_bonds: &mut Vec<GpuBond>, gizmo: TransformGi
                 TransformGizmoAxis::Z => [0.30, 0.62, 0.98, 1.0],
             }
         };
-        let r = if is_active { tube_r * 1.45 } else { tube_r };
+        let r = if is_active { tube_r * 1.40 } else { tube_r };
         let ref_v = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
         let u = dir.cross(ref_v).normalize_or(Vec3::Y);
         let v = dir.cross(u).normalize_or(Vec3::X);
@@ -2327,27 +2332,20 @@ fn append_transform_gizmo_bonds(gpu_bonds: &mut Vec<GpuBond>, gizmo: TransformGi
             TransformGizmoMode::Off => {}
             TransformGizmoMode::Translate => {
                 let tip = gizmo.origin + dir * s;
+                let head_len = (s * 0.25).clamp(2.0, 7.2);
+                let head_r = (r * 2.85).max(head_len * 0.30);
+                let shaft_end = tip - dir * (head_len * 0.90);
                 gpu_bonds.push(GpuBond {
                     a_pos: [gizmo.origin.x, gizmo.origin.y, gizmo.origin.z, r],
-                    b_pos: [tip.x, tip.y, tip.z, 1.0],
+                    b_pos: [shaft_end.x, shaft_end.y, shaft_end.z, 1.0],
                     color: col,
                     part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
                 });
-                let head_len = (s * 0.22).clamp(1.2, 5.5);
-                let head_w = head_len * 0.46;
-                for side in [u, -u, v, -v] {
-                    let base = tip - dir * head_len + side * head_w;
-                    gpu_bonds.push(GpuBond {
-                        a_pos: [tip.x, tip.y, tip.z, r * 0.95],
-                        b_pos: [base.x, base.y, base.z, 1.0],
-                        color: col,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
-                }
+                push_cone_arrowhead(gpu_bonds, tip - dir * head_len, tip, head_r, col, 1.0);
             }
             TransformGizmoMode::Rotate => {
                 let ring_r = s * 0.92;
-                let segs = 24usize;
+                let segs = 36usize;
                 for k in 0..segs {
                     let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
                     let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);

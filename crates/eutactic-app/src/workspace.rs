@@ -1705,6 +1705,14 @@ mod headless_tests {
             grid.width >= 500.0 && grid.height >= 100.0,
             "shortcuts directory grid collapsed: {grid:?}"
         );
+        let vp = tree
+            .find_view_by_key("shortcuts-scroll-scroll-viewport")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("shortcuts scroll viewport must have layout");
+        assert!(
+            vp.width >= 500.0 && vp.height >= 200.0,
+            "shortcuts scroll viewport collapsed: vp={vp:?}"
+        );
         let footer = tree
             .find_view_by_key("dialog-shell-footer")
             .and_then(|id| tree.get_bounds(id))

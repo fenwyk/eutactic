@@ -222,7 +222,12 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
 struct BondVsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) normal_u: f32,
-    @location(1) base_color: vec3<f32>,
+    @location(1) @interpolate(flat) base_color: vec3<f32>,
+    @location(2) view_ray: vec3<f32>,
+    @location(3) @interpolate(flat) va: vec3<f32>,
+    @location(4) @interpolate(flat) vb: vec3<f32>,
+    @location(5) @interpolate(flat) radius: f32,
+    @location(6) @interpolate(flat) is_cone: f32,
 }
 
 @vertex
@@ -254,6 +259,7 @@ fn vs_bond(
     );
     let mid = (pa + pb) * 0.5;
     let radius = b.a_pos.w;
+    let is_cone = b.part_ids.w == 1u;
     let exempt = (u.params.z > 0.5) && (b.color.w > 0.5);
     let cutaway_active = u.clip_min.w > 0.5;
 
@@ -267,11 +273,64 @@ fn vs_bond(
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.normal_u = 0.0;
         out.base_color = vec3<f32>(0.0);
+        out.view_ray = vec3<f32>(0.0, 0.0, -1.0);
+        out.va = vec3<f32>(0.0);
+        out.vb = vec3<f32>(0.0);
+        out.radius = 0.0;
+        out.is_cone = 0.0;
         return out;
     }
 
     let va = (u.view * vec4<f32>(pa, 1.0)).xyz;
     let vb = (u.view * vec4<f32>(pb, 1.0)).xyz;
+    out.va = va;
+    out.vb = vb;
+    out.radius = radius;
+    out.base_color = b.color.xyz * b.b_pos.w;
+
+    if (is_cone) {
+        let near_z = u.clip_max.w;
+        let pad_base = vec3<f32>(radius * 1.04, radius * 1.04, radius * 1.04);
+        let pad_tip = vec3<f32>(radius * 0.12, radius * 0.12, radius * 0.12);
+        let bmin = min(va - pad_base, vb - pad_tip);
+        let bmax = max(va + pad_base, vb + pad_tip);
+        if (bmin.z >= -near_z) {
+            out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+            out.normal_u = 0.0;
+            out.view_ray = vec3<f32>(0.0, 0.0, -1.0);
+            out.is_cone = 1.0;
+            return out;
+        }
+        let z_front = min(bmax.z, -near_z - 0.02);
+        let z_back = min(bmin.z, z_front);
+
+        var ndc_min = vec2<f32>(1e9, 1e9);
+        var ndc_max = vec2<f32>(-1e9, -1e9);
+        for (var c = 0u; c < 8u; c = c + 1u) {
+            let cx = select(bmin.x, bmax.x, (c & 1u) != 0u);
+            let cy = select(bmin.y, bmax.y, (c & 2u) != 0u);
+            let cz = select(z_back, z_front, (c & 4u) != 0u);
+            let cp = u.proj * vec4<f32>(cx, cy, cz, 1.0);
+            let ndc = cp.xy / max(cp.w, 1e-5);
+            ndc_min = min(ndc_min, ndc);
+            ndc_max = max(ndc_max, ndc);
+        }
+        ndc_min = clamp(ndc_min - vec2<f32>(0.004, 0.004), vec2<f32>(-1.2), vec2<f32>(1.2));
+        ndc_max = clamp(ndc_max + vec2<f32>(0.004, 0.004), vec2<f32>(-1.2), vec2<f32>(1.2));
+
+        let nx = mix(ndc_min.x, ndc_max.x, q.x);
+        let ny = mix(ndc_min.y, ndc_max.y, q.y * 0.5 + 0.5);
+        let vx = nx * (-z_front) / max(u.proj[0][0], 1e-5);
+        let vy = ny * (-z_front) / max(u.proj[1][1], 1e-5);
+        let view_p = vec3<f32>(vx, vy, z_front);
+
+        out.clip_pos = u.proj * vec4<f32>(view_p, 1.0);
+        out.normal_u = q.y;
+        out.view_ray = view_p;
+        out.is_cone = 1.0;
+        return out;
+    }
+
     let axis = vb - va;
     let side_2d = normalize(vec2<f32>(-axis.y, axis.x) + vec2<f32>(1e-5, 0.0));
     let offset_v = vec3<f32>(side_2d.x * q.y * radius, side_2d.y * q.y * radius, 0.0);
@@ -279,13 +338,122 @@ fn vs_bond(
 
     out.clip_pos = u.proj * vec4<f32>(view_p, 1.0);
     out.normal_u = q.y;
-    out.base_color = b.color.xyz * b.b_pos.w;
+    out.view_ray = view_p;
+    out.is_cone = 0.0;
     return out;
 }
 
 @fragment
-fn fs_bond(in: BondVsOut) -> @location(0) vec4<f32> {
+fn fs_bond(in: BondVsOut) -> FragOut {
+    var out: FragOut;
+    if (in.is_cone > 0.5) {
+        // Exact analytical ray-traced 3D solid machined cone + circular base cap in view space.
+        let rd = normalize(in.view_ray);
+        let base_c = in.va;
+        let apex = in.vb;
+        let r = in.radius;
+        let axis_vec = base_c - apex;
+        let h = length(axis_vec);
+        if (h < 1e-4) {
+            discard;
+        }
+        let v = axis_vec / h;
+        let cos2 = (h * h) / (h * h + r * r);
+
+        let co = -apex;
+        let dv = dot(rd, v);
+        let cov = dot(co, v);
+        let qa = dv * dv - cos2;
+        let qb = 2.0 * (dv * cov - dot(rd, co) * cos2);
+        let qc = cov * cov - dot(co, co) * cos2;
+
+        var best_t = 1e9;
+        var best_n = vec3<f32>(0.0, 0.0, 1.0);
+
+        if (abs(qa) > 1e-6) {
+            let disc = qb * qb - 4.0 * qa * qc;
+            if (disc >= 0.0) {
+                let sdisc = sqrt(disc);
+                let inv2a = 0.5 / qa;
+                let t0 = (-qb - sdisc) * inv2a;
+                let t1 = (-qb + sdisc) * inv2a;
+                for (var k = 0u; k < 2u; k = k + 1u) {
+                    let t = select(t1, t0, k == 0u);
+                    if (t > 0.0 && t < best_t) {
+                        let p = rd * t;
+                        let ap = p - apex;
+                        let m = dot(ap, v);
+                        if (m >= 0.0 && m <= h) {
+                            let radial = ap - v * m;
+                            let rlen = length(radial);
+                            if (rlen > 1e-5) {
+                                let n = normalize((radial / rlen) * h - v * r);
+                                best_t = t;
+                                best_n = select(n, -n, dot(n, rd) > 0.0);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (abs(qb) > 1e-6) {
+            let t = -qc / qb;
+            if (t > 0.0 && t < best_t) {
+                let p = rd * t;
+                let ap = p - apex;
+                let m = dot(ap, v);
+                if (m >= 0.0 && m <= h) {
+                    let radial = ap - v * m;
+                    let rlen = length(radial);
+                    if (rlen > 1e-5) {
+                        let n = normalize((radial / rlen) * h - v * r);
+                        best_t = t;
+                        best_n = select(n, -n, dot(n, rd) > 0.0);
+                    }
+                }
+            }
+        }
+
+        // Circular base cap disk at `base_c` with outward normal `v`.
+        if (abs(dv) > 1e-5) {
+            let t_cap = dot(base_c, v) / dv;
+            if (t_cap > 0.0 && t_cap < best_t) {
+                let p_cap = rd * t_cap;
+                let d_base = p_cap - base_c;
+                if (dot(d_base, d_base) <= r * r) {
+                    best_t = t_cap;
+                    best_n = select(v, -v, dv > 0.0);
+                }
+            }
+        }
+
+        if (best_t > 1e8) {
+            discard;
+        }
+
+        let hit_p = rd * best_t;
+        let view_dir = -rd;
+        let key_l = normalize(u.light_dir.xyz);
+        let fill_l = normalize(vec3<f32>(-0.6, -0.3, 0.7));
+        let ndl_key = max(dot(best_n, key_l), 0.0);
+        let ndl_fill = max(dot(best_n, fill_l), 0.0);
+        let half_v = normalize(key_l + view_dir);
+        let spec = pow(max(dot(best_n, half_v), 0.0), 48.0) * 0.34;
+        let rim = pow(1.0 - max(dot(best_n, view_dir), 0.0), 2.4);
+
+        let shade = 0.32 + 0.60 * ndl_key + 0.22 * ndl_fill;
+        var col = in.base_color * shade + vec3<f32>(spec);
+        col *= mix(1.0, 0.76, rim);
+
+        let clip_p = u.proj * vec4<f32>(hit_p, 1.0);
+        out.color = vec4<f32>(col, 1.0);
+        out.depth = clamp(clip_p.z / clip_p.w, 0.0, 1.0);
+        return out;
+    }
+
     let shade = sqrt(max(0.15, 1.0 - in.normal_u * in.normal_u));
     let col = in.base_color * (0.38 + 0.62 * shade);
-    return vec4<f32>(col, 1.0);
+    let clip_p = u.proj * vec4<f32>(in.view_ray, 1.0);
+    out.color = vec4<f32>(col, 1.0);
+    out.depth = clamp(clip_p.z / clip_p.w, 0.0, 1.0);
+    return out;
 }

@@ -14,15 +14,14 @@ pub fn build_shortcuts_modal(ui: &WorkbenchUi) -> Option<View> {
         return None;
     }
 
-    let shell = build_shortcuts_shell(ui);
-    let shell_cell = std::rc::Rc::new(std::cell::RefCell::new(Some(shell)));
     let modal = Modal::new(&ui.shortcuts_open)
+        .key("shortcuts-modal")
         .dismiss_on_escape(true)
         .dismiss_on_outside(true)
         .on_cancel(clone!([ui], move || {
             ui.shortcuts_open.set(false);
         }))
-        .content(move || shell_cell.borrow_mut().take().unwrap_or_default())
+        .content(clone!([ui], move || build_shortcuts_shell(&ui)))
         .build();
 
     Some(modal)
@@ -121,6 +120,7 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
             .align(AlignItems::Start)
             .build()
             .fill_width()
+            .with_style(|s| s.padding_right(Space::Md))
             .key("shortcuts-directory-grid");
 
         scroll_view(grid)

@@ -38,15 +38,16 @@ pub fn build_preferences_modal(
         return None;
     }
 
-    let shell = build_preferences_shell(state, ui);
-    let shell_cell = Rc::new(RefCell::new(Some(shell)));
     let modal = Modal::new(&ui.prefs_open)
+        .key("prefs-modal")
         .dismiss_on_escape(true)
         .dismiss_on_outside(false)
         .on_cancel(clone!([state, ui], move || {
             ui.cancel_preferences_dialog(&state);
         }))
-        .content(move || shell_cell.borrow_mut().take().unwrap_or_default())
+        .content(clone!([state, ui], move || {
+            build_preferences_shell(&state, &ui)
+        }))
         .build();
 
     Some(modal)
@@ -125,7 +126,8 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         ])
         .gap(Space::Md)
         .build()
-        .fill_width();
+        .fill_width()
+        .with_style(|s| s.padding_right(Space::Md));
 
         scroll_view(content)
             .controller(&ui.prefs_scroll)
