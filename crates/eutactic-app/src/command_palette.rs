@@ -81,6 +81,12 @@ pub enum CommandId {
     CompareRelaxed,
     /// Save unified `.eutactic` project bundle (`⌘S`).
     SaveProject,
+    /// Snap selected part along closest atom normal to exact `0.34 nm` vdW clearance.
+    SnapPartTo034Nm,
+    /// Open Parametric Design-Space Sweep & Auto-Optimizer tab.
+    OpenDesignSweep,
+    /// Toggle the interactive Guided Nanomachine Build Playbook HUD.
+    ToggleGuidedPlaybook,
     /// Open Keyboard Shortcuts directory (`?`).
     OpenShortcuts,
 }
@@ -337,6 +343,30 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         keywords: "save project bundle file archive",
     },
     PaletteCommand {
+        id: CommandId::SnapPartTo034Nm,
+        title: "Snap Selected Part to 0.34 nm vdW Contact",
+        subtitle: "Slide selected part along exact closest-atom normal to hit 3.40 Å sliding clearance",
+        category: "Parts",
+        shortcut: "",
+        keywords: "snap contact 0.34 3.4 clearance align gap closest beam",
+    },
+    PaletteCommand {
+        id: CommandId::OpenDesignSweep,
+        title: "Open Parametric Design-Space Sweep & Auto-Optimizer",
+        subtitle: "Sweep any recipe [params] slider to plot DRC, clearance, and energy/atom",
+        category: "Physics",
+        shortcut: "",
+        keywords: "sweep optimize trade space chart curve bore clearance parameter",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleGuidedPlaybook,
+        title: "Toggle Guided Nanomachine Build Playbook",
+        subtitle: "Show or hide the interactive 5-step newcomer checklist HUD",
+        category: "View",
+        shortcut: "",
+        keywords: "guide tutorial onboarding playbook learn steps beginner newcomer",
+    },
+    PaletteCommand {
         id: CommandId::OpenShortcuts,
         title: "Keyboard Shortcuts Directory",
         subtitle: "Browse all navigation, physics, editing, and authoring shortcuts",
@@ -520,6 +550,22 @@ pub fn execute_palette_command(
         CommandId::ExportModal => ui.open_export_dialog(state),
         CommandId::CompareRelaxed => ui.compare_relaxed_structure_via_dialog(state),
         CommandId::SaveProject => ui.save_project_via_dialog(state),
+        CommandId::SnapPartTo034Nm => {
+            let pid = selected_part_id(state);
+            let res = state.borrow_mut().visual_snap_part_to_clearance(pid, 3.4);
+            report_visual_result(res, state, ui);
+        }
+        CommandId::OpenDesignSweep => {
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
+            ui.drawer_open.set(true);
+            ui.drawer_tab.set(6);
+            if ui.drawer_height.get_untracked() < 260.0 {
+                ui.drawer_height.set(280.0);
+            }
+        }
+        CommandId::ToggleGuidedPlaybook => {
+            ui.playbook_open.set(!ui.playbook_open.get_untracked());
+        }
         CommandId::OpenShortcuts => ui.shortcuts_open.set(true),
     }
 }

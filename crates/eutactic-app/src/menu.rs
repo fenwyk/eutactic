@@ -501,6 +501,11 @@ pub fn build_app_menu_bar(
     let help_menu = menu_bar_item(
         "Help",
         vec![
+            menu_item("Guided Nanomachine Build Playbook")
+                .action(clone!([ui], move || {
+                    ui.playbook_open.set(!ui.playbook_open.get_untracked());
+                }))
+                .into(),
             menu_item("Keyboard Shortcuts…")
                 .shortcut(Shortcut::new(Modifier::Primary, Key::Slash))
                 .action(clone!([state, ui], move || {

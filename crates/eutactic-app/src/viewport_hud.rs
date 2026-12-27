@@ -341,6 +341,36 @@ pub fn build_viewport_part_context_menu(
 
                 if has_recipe {
                     rows.push(divider().build());
+                    if part_count > 1 {
+                        rows.push(
+                            button("Snap to 0.34 nm")
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::CLEARANCE_GLOW)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui], move || {
+                                    ui.part_context_menu.set(None);
+                                    let res = state
+                                        .borrow_mut()
+                                        .visual_snap_part_to_clearance(part_id, 3.4);
+                                    match res {
+                                        Ok((desc, toml)) => {
+                                            if !toml.is_empty() {
+                                                ui.sync_recipe_editor_text(&toml);
+                                            }
+                                            ui.sync_selected_part_inputs(&state.borrow());
+                                            let _ = ui.toasts.success(desc);
+                                        }
+                                        Err(err) => {
+                                            let _ = ui.toasts.error(err);
+                                        }
+                                    }
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .key("ctx-snap-034-btn")
+                                .fill_width(),
+                        );
+                    }
                     rows.push(
                         button("Duplicate Part")
                             .variant(ButtonVariant::Ghost)

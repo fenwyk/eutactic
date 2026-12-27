@@ -37,6 +37,38 @@ use eutactic_phys::{
 };
 use web_time::Instant;
 
+/// One evaluated point in a Parametric Design-Space Sweep (`Design Sweep` tab).
+#[derive(Debug, Clone)]
+pub struct DesignSweepPoint {
+    /// Swept parameter value.
+    pub value: f64,
+    /// Built atom count at this parameter value.
+    pub atom_count: usize,
+    /// Hard Atomic DRC error count (`0` = structurally valid).
+    pub drc_errors: usize,
+    /// Atomic DRC warning count.
+    pub drc_warnings: usize,
+    /// Minimum inter-part atomic clearance (`Å`), if multi-part.
+    pub min_clearance_a: Option<f64>,
+    /// UFF/Δ-NN potential energy normalized per atom (`eV/atom`).
+    pub energy_per_atom_ev: f64,
+}
+
+/// Completed Parametric Design-Space Sweep & Auto-Optimization report.
+#[derive(Debug, Clone)]
+pub struct DesignSweepReport {
+    /// Recipe `[params]` key swept.
+    pub param_name: String,
+    /// Plain-language display label.
+    pub param_label: String,
+    /// Unit string (e.g. `"Å"`).
+    pub unit: String,
+    /// Evaluated design points in ascending parameter order.
+    pub points: Vec<DesignSweepPoint>,
+    /// Index of the recommended optimal DRC-clean design point.
+    pub best_idx: Option<usize>,
+}
+
 /// Payload returned by a completed background job.
 #[derive(Debug)]
 pub enum WorkerPayload {
@@ -181,6 +213,8 @@ pub enum WorkerPayload {
         /// Whether all quantitative DRC/DFM/swept gates passed.
         passed_all_gates: bool,
     },
+    /// Completed off-thread Parametric Design-Space Sweep & Auto-Optimizer report.
+    DesignSweepCompleted(DesignSweepReport),
 }
 
 /// Completed background job envelope.
@@ -1104,6 +1138,107 @@ impl BuildWorker {
                 files_written: summary.files_written,
                 passed_all_gates: summary.report.passed_all_gates,
             })
+        });
+        job_id
+    }
+
+    /// Evaluates a Parametric Design-Space Sweep across `samples` evenly spaced values of
+    /// `param_name` in `[min_val, max_val]`, recording Atomic DRC, min clearance, and energy/atom.
+    pub fn submit_design_sweep(
+        &mut self,
+        recipe: AssemblyRecipe,
+        param_name: String,
+        min_val: f64,
+        max_val: f64,
+        samples: usize,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Sweeping Design Space…");
+        self.dispatch(job_id, move || {
+            let n = samples.clamp(3, 15);
+            let lo = min_val.min(max_val);
+            let hi = min_val.max(max_val);
+            let (param_label, unit) = recipe.params.get(&param_name).map_or_else(
+                || (param_name.clone(), String::new()),
+                |p| {
+                    (
+                        p.label.clone().unwrap_or_else(|| param_name.clone()),
+                        p.unit.clone().unwrap_or_default(),
+                    )
+                },
+            );
+            let budget = BuildBudget::default();
+            let mut points = Vec::with_capacity(n);
+            for i in 0..n {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::InvalidParameters(
+                        "Design sweep cancelled.".to_string(),
+                    ));
+                }
+                let t = if n <= 1 {
+                    0.0
+                } else {
+                    (i as f64) / ((n - 1) as f64)
+                };
+                let val = lo + (hi - lo) * t;
+                let mut trial = recipe.clone();
+                if let Some(p) = trial.params.get_mut(&param_name) {
+                    p.value = val;
+                    if let Some(mn) = p.min
+                        && val < mn
+                    {
+                        p.min = Some(val);
+                    }
+                    if let Some(mx) = p.max
+                        && val > mx
+                    {
+                        p.max = Some(val);
+                    }
+                }
+                let built = eutactic_cad::build_recipe(&trial, &budget)
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                let atom_count = built.assembly.atoms.len();
+                let topo = ForceFieldTopology::from_assembly(&built.assembly, &[]);
+                let posed = built.assembly.posed_positions();
+                let eval = evaluate_forces(&topo, &posed);
+                let energy_per_atom_ev = if atom_count > 0 {
+                    eval.energy.total_ev / (atom_count as f64)
+                } else {
+                    0.0
+                };
+                points.push(DesignSweepPoint {
+                    value: val,
+                    atom_count,
+                    drc_errors: built.drc.error_count,
+                    drc_warnings: built.drc.warning_count,
+                    min_clearance_a: built.drc.min_inter_part_clearance_angstrom,
+                    energy_per_atom_ev,
+                });
+            }
+
+            // Pick optimal point: lowest DRC errors first, then closest clearance to 3.45 Å sweet spot,
+            // then lowest potential energy per atom.
+            let best_idx = points
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    a.drc_errors
+                        .cmp(&b.drc_errors)
+                        .then_with(|| {
+                            let ga = a.min_clearance_a.map_or(0.0, |g| (g - 3.45).abs());
+                            let gb = b.min_clearance_a.map_or(0.0, |g| (g - 3.45).abs());
+                            ga.total_cmp(&gb)
+                        })
+                        .then_with(|| a.energy_per_atom_ev.total_cmp(&b.energy_per_atom_ev))
+                })
+                .map(|(i, _)| i);
+
+            Ok(WorkerPayload::DesignSweepCompleted(DesignSweepReport {
+                param_name,
+                param_label,
+                unit,
+                points,
+                best_idx,
+            }))
         });
         job_id
     }

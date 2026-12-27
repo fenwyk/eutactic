@@ -26,6 +26,7 @@ use crate::export_dialog::build_export_modal;
 use crate::icons;
 use crate::inspector::build_inspector_pane;
 use crate::new_machine_dialog::build_new_machine_modal;
+use crate::playbook_hud::build_guided_playbook_hud;
 use crate::prefs_dialog::build_preferences_modal;
 use crate::renderer::{RenderStyle, ViewportLens};
 use crate::roundtrip_dialog::build_roundtrip_modal;
@@ -90,6 +91,7 @@ pub fn build_workbench_shell(
     let gizmo_chip = build_viewport_transform_gizmo_chip(state, ui);
     let lens_legend = build_viewport_lens_legend_hud(state, ui);
     let part_ctx_menu = build_viewport_part_context_menu(state, ui);
+    let guided_playbook = build_guided_playbook_hud(state, ui);
     let center_host = View::new()
         .key("eutactic-viewport-host")
         .with_style(|s| {
@@ -105,6 +107,7 @@ pub fn build_workbench_shell(
             gizmo_chip,
             overlay_chip,
             lens_legend,
+            guided_playbook,
             part_ctx_menu,
         ]);
 
@@ -428,8 +431,25 @@ fn build_viewport_transform_gizmo_chip(
     let tc = theme.colors().clone();
     let inset = theme.spacing().sm;
     let _hud = ui.hud_rev.get();
-    let (mode, dragging, active_axis, delta_a, angle_deg, min_clr_a, unit, visible) = {
+    let (
+        mode,
+        dragging,
+        active_axis,
+        delta_a,
+        angle_deg,
+        min_clr_a,
+        unit,
+        visible,
+        can_snap,
+        is_busy,
+        sel_pid,
+        static_gap_a,
+    ) = {
         let st = state.borrow();
+        let pid = st
+            .selected_part
+            .or_else(|| st.assembly.parts.first().map(|p| p.id))
+            .unwrap_or(0);
         (
             st.transform_gizmo_mode,
             st.gizmo_dragging,
@@ -439,6 +459,10 @@ fn build_viewport_transform_gizmo_chip(
             st.gizmo_drag_min_clearance_a,
             st.length_unit,
             st.active_mode == WorkbenchMode::Design && !st.factory_scene_mounted,
+            st.active_recipe.is_some() && st.assembly.parts.len() > 1,
+            st.worker.is_busy(),
+            pid,
+            st.drc.min_inter_part_clearance_angstrom,
         )
     };
     if !visible {
@@ -495,6 +519,59 @@ fn build_viewport_transform_gizmo_chip(
                 .build();
 
         let mut items = vec![move_btn, rotate_btn];
+
+        if can_snap && (move_on || rot_on) {
+            let snap_btn = Tooltip::new(
+                "Snap selected part along exact closest-atom normal to hit 0.34 nm (3.40 Å) vdW sliding contact",
+            )
+            .trigger(
+                button("Snap 0.34 nm")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::CLEARANCE_GLOW)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        let res = state
+                            .borrow_mut()
+                            .visual_snap_part_to_clearance(sel_pid, 3.4);
+                        match res {
+                            Ok((desc, toml)) => {
+                                if !toml.is_empty() {
+                                    ui.sync_recipe_editor_text(&toml);
+                                }
+                                ui.sync_selected_part_inputs(&state.borrow());
+                                let _ = ui.toasts.success(desc);
+                            }
+                            Err(err) => {
+                                let _ = ui.toasts.error(err);
+                            }
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("viewport-gizmo-snap-btn")
+                    .no_shrink(),
+            )
+            .build();
+            items.push(snap_btn);
+            if !dragging && let Some(gap_a) = static_gap_a {
+                let var = if gap_a < 2.6 {
+                    BadgeVariant::Error
+                } else if gap_a < 3.2 {
+                    BadgeVariant::Warning
+                } else if gap_a <= 3.85 {
+                    BadgeVariant::Success
+                } else {
+                    BadgeVariant::Info
+                };
+                items.push(
+                    badge(format!("Gap {}", unit.format_angstrom(gap_a)))
+                        .variant(var)
+                        .build()
+                        .key("viewport-gizmo-gap-badge")
+                        .no_shrink(),
+                );
+            }
+        }
 
         if dragging {
             let axis_lbl = active_axis.map_or("Axis", |a| a.label());
@@ -1204,6 +1281,23 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             };
             let fps_txt = format!("{fps:.0} fps");
 
+            let guide_open = ui.playbook_open.get();
+            let guide_btn = with_control_size(ControlSize::Small, || {
+                Tooltip::new("Guided Nanomachine Build Playbook: interactive 5-step checklist")
+                    .trigger(
+                        button("Guide")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::CHECK_CIRCLE)
+                            .active(guide_open)
+                            .on_click(clone!([ui], move || {
+                                ui.playbook_open.set(!ui.playbook_open.get_untracked());
+                            }))
+                            .build()
+                            .key("status-guide-btn"),
+                    )
+                    .build()
+            });
+
             let shortcuts_btn = with_control_size(ControlSize::Small, || {
                 Tooltip::new("Keyboard shortcuts directory (?)")
                     .trigger(
@@ -1256,6 +1350,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             status_bar()
                 .left(left_items)
                 .right(vec![
+                    guide_btn,
                     shortcuts_btn,
                     unit_btn,
                     label(&fps_txt)
@@ -2948,5 +3043,106 @@ mod headless_tests {
             .and_then(|id| tree.get_bounds(id))
             .expect("drc-fix-btn-0 must have layout");
         assert!(drc_fix.width >= 40.0 && drc_fix.height >= 20.0);
+    }
+
+    #[test]
+    fn final_form_snap_beam_design_sweep_and_guided_playbook() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        {
+            let mut st = state.borrow_mut();
+            let _ = st
+                .create_new_machine(eutactic_cad::NewMachineTemplate::SpurGearTrain, None)
+                .expect("create spur gear train");
+            let rec = st.active_recipe.clone().expect("active recipe");
+            let built = eutactic_cad::build_recipe(&rec, &eutactic_core::BuildBudget::default())
+                .expect("build gear train");
+            st.assembly = built.assembly;
+            st.drc = built.drc;
+
+            // 1. Live 3D closest-pair clearance beam activates when Move gizmo is ON.
+            st.selected_part = Some(1);
+            st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Translate);
+            let beam = st
+                .active_closest_pair_overlay()
+                .expect("closest-pair clearance beam must activate for multi-part Move gizmo");
+            assert!(beam.distance_a > 1.5 && beam.distance_a < 15.0);
+
+            // 2. Snap to 0.34 nm translates gear 1 cleanly along exact closest-pair normal.
+            let (snap_desc, _toml) = st
+                .visual_snap_part_to_clearance(1, 3.4)
+                .expect("snap gear to 0.34 nm");
+            assert!(snap_desc.contains("3.40") || snap_desc.contains("ideal"));
+            assert!(st.playbook_optimized);
+
+            // 3. Populate a synthetic Design Sweep report and verify Design Sweep tab + Playbook HUD!
+            st.active_recipe = Some(eutactic_cad::build_new_machine_recipe(
+                eutactic_cad::NewMachineTemplate::RotaryBearing,
+                None,
+            ));
+            st.design_sweep = Some(crate::worker::DesignSweepReport {
+                param_name: "bore_radius".to_string(),
+                param_label: "Bore radius".to_string(),
+                unit: "Å".to_string(),
+                points: vec![
+                    crate::worker::DesignSweepPoint {
+                        value: 10.5,
+                        atom_count: 9800,
+                        drc_errors: 4,
+                        drc_warnings: 12,
+                        min_clearance_a: Some(2.35),
+                        energy_per_atom_ev: 0.14,
+                    },
+                    crate::worker::DesignSweepPoint {
+                        value: 11.9,
+                        atom_count: 10244,
+                        drc_errors: 0,
+                        drc_warnings: 0,
+                        min_clearance_a: Some(3.52),
+                        energy_per_atom_ev: 0.08,
+                    },
+                    crate::worker::DesignSweepPoint {
+                        value: 13.5,
+                        atom_count: 11050,
+                        drc_errors: 0,
+                        drc_warnings: 0,
+                        min_clearance_a: Some(4.10),
+                        energy_per_atom_ev: 0.09,
+                    },
+                ],
+                best_idx: Some(1),
+            });
+        }
+
+        ui.playbook_open.set(true);
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(6);
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("final form tree");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("final form layout");
+
+        for key in [
+            "viewport-gizmo-snap-btn",
+            "viewport-guided-playbook-card",
+            "drawer-tab-design-sweep",
+            "design-sweep-chart",
+            "sweep-apply-best-btn",
+            "sweep-apply-row-1",
+            "status-guide-btn",
+        ] {
+            let b = tree
+                .find_view_by_key(key)
+                .and_then(|id| tree.get_bounds(id))
+                .unwrap_or_else(|| panic!("final form widget '{key}' must have layout"));
+            assert!(
+                b.width >= 20.0 && b.height >= 18.0,
+                "{key} collapsed: {b:?}"
+            );
+        }
     }
 }

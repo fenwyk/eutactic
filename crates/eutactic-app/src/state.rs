@@ -56,11 +56,11 @@ use web_time::{Duration, Instant};
 use crate::preferences::{MateGizmoMode, UserPreferences};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
-    ApproachConeOverlay, AtomicRenderer, ChemistryZoneOverlay, JointDriveOverlay, RenderStyle,
-    SceneDiagnostics, TransformGizmoAxis, TransformGizmoMode, TransformGizmoOverlay, ViewportLens,
-    ViewportSettings,
+    ApproachConeOverlay, AtomicRenderer, ChemistryZoneOverlay, ClosestPairOverlay,
+    JointDriveOverlay, RenderStyle, SceneDiagnostics, TransformGizmoAxis, TransformGizmoMode,
+    TransformGizmoOverlay, ViewportLens, ViewportSettings,
 };
-use crate::worker::{BuildWorker, WorkerPayload};
+use crate::worker::{BuildWorker, DesignSweepReport, WorkerPayload};
 
 /// Top-level studio workflow mode surfaced in the toolbar mode switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -490,6 +490,14 @@ pub struct WorkbenchState {
     pub gizmo_drag_min_clearance_a: Option<f64>,
     /// Live 3D wireframe boundary preview for the active Surface Chemistry & Doping zone.
     pub chem_zone_preview: Option<ChemistryZoneOverlay>,
+    /// Most recent Parametric Design-Space Sweep & Auto-Optimizer report.
+    pub design_sweep: Option<DesignSweepReport>,
+    /// Guided Build Playbook milestone: user picked or isolated a part in 3D.
+    pub playbook_picked_3d: bool,
+    /// Guided Build Playbook milestone: user snapped clearance, linked/scaled, or ran Design Sweep.
+    pub playbook_optimized: bool,
+    /// Guided Build Playbook milestone: user ran physics verification or exported.
+    pub playbook_verified: bool,
     /// Last normalized viewport UV during an active gizmo drag.
     pub gizmo_last_uv: [f32; 2],
     /// Active kinematic mate index for Inspector scrubbing, PMF sweeps, steric calibration, and 3D gizmos.
@@ -711,6 +719,10 @@ impl WorkbenchState {
             gizmo_drag_angle_deg: Vec3::ZERO,
             gizmo_drag_min_clearance_a: None,
             chem_zone_preview: None,
+            design_sweep: None,
+            playbook_picked_3d: false,
+            playbook_optimized: false,
+            playbook_verified: false,
             gizmo_last_uv: [0.0, 0.0],
             active_mate_idx: 0,
             last_import_summary: None,
@@ -1374,6 +1386,7 @@ impl WorkbenchState {
                     self.caliper_atoms.push(idx);
                     if let Some(atom) = self.assembly.atoms.get(idx) {
                         self.selected_part = Some(atom.part_id);
+                        self.playbook_picked_3d = true;
                     }
                 } else if let Some(pos) = self.caliper_atoms.iter().position(|&a| a == idx) {
                     self.caliper_atoms.remove(pos);
@@ -1691,6 +1704,7 @@ impl WorkbenchState {
             p.visible = already_isolated || p.id == part_id;
         }
         self.gpu_dirty = true;
+        self.playbook_picked_3d = true;
         if already_isolated {
             format!("Showing all {} parts", self.assembly.parts.len())
         } else {
@@ -2662,6 +2676,222 @@ impl WorkbenchState {
             }
             _ => None,
         }
+    }
+
+    /// Computes the exact closest inter-part atom pair `(pos_on_part, pos_on_neighbor, dist_a)`
+    /// between `pid` and all other visible parts (applying any active gizmo drag when `apply_drag`).
+    #[must_use]
+    pub fn compute_part_closest_interpart_pair(
+        &self,
+        pid: u16,
+        apply_drag: bool,
+    ) -> Option<(Vec3, Vec3, f64)> {
+        if self.assembly.parts.len() < 2 {
+            return None;
+        }
+        let rot = if apply_drag {
+            Quat::from_euler(
+                glam::EulerRot::XYZ,
+                self.gizmo_drag_angle_deg.x.to_radians(),
+                self.gizmo_drag_angle_deg.y.to_radians(),
+                self.gizmo_drag_angle_deg.z.to_radians(),
+            )
+        } else {
+            Quat::IDENTITY
+        };
+        let o = self.gizmo_drag_origin;
+        let delta = if apply_drag {
+            self.gizmo_drag_delta_a
+        } else {
+            Vec3::ZERO
+        };
+        let posed = self.assembly.posed_positions();
+        let vis: Vec<bool> = self.assembly.parts.iter().map(|p| p.visible).collect();
+
+        let mut moved_pts: Vec<Vec3> = Vec::new();
+        let mut moved_min = Vec3::splat(f32::INFINITY);
+        let mut moved_max = Vec3::splat(f32::NEG_INFINITY);
+        for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+            if a.part_id == pid {
+                let pf = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+                let tp = if apply_drag {
+                    rot * (pf - o) + o + delta
+                } else {
+                    pf
+                };
+                moved_min = moved_min.min(tp);
+                moved_max = moved_max.max(tp);
+                moved_pts.push(tp);
+            }
+        }
+        if moved_pts.is_empty() {
+            return None;
+        }
+        let mut pad = Vec3::splat(8.0);
+        let mut other_pts: Vec<Vec3> = Vec::new();
+        for _ in 0..2 {
+            let box_min = moved_min - pad;
+            let box_max = moved_max + pad;
+            other_pts.clear();
+            for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+                if a.part_id != pid && vis.get(usize::from(a.part_id)).copied().unwrap_or(true) {
+                    let pf = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+                    if pf.cmpge(box_min).all() && pf.cmple(box_max).all() {
+                        other_pts.push(pf);
+                    }
+                }
+            }
+            if !other_pts.is_empty() {
+                break;
+            }
+            pad = Vec3::splat(80.0);
+        }
+        if other_pts.is_empty() {
+            return None;
+        }
+        let step_m = (moved_pts.len() / 800).max(1);
+        let step_o = (other_pts.len() / 800).max(1);
+        let mut best_d2 = f32::INFINITY;
+        let mut best_a = moved_pts[0];
+        let mut best_b = other_pts[0];
+        for &mp in moved_pts.iter().step_by(step_m) {
+            for &op in other_pts.iter().step_by(step_o) {
+                let d2 = mp.distance_squared(op);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_a = mp;
+                    best_b = op;
+                }
+            }
+        }
+        // Local refinement around the coarse winner so Snap 0.34 nm is exact!
+        if step_m > 1 || step_o > 1 {
+            let refine_r2 = (best_d2.sqrt() + 3.5).powi(2);
+            let near_m: Vec<Vec3> = moved_pts
+                .iter()
+                .copied()
+                .filter(|p| p.distance_squared(best_b) <= refine_r2)
+                .collect();
+            let near_o: Vec<Vec3> = other_pts
+                .iter()
+                .copied()
+                .filter(|p| p.distance_squared(best_a) <= refine_r2)
+                .collect();
+            for &mp in &near_m {
+                for &op in &near_o {
+                    let d2 = mp.distance_squared(op);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_a = mp;
+                        best_b = op;
+                    }
+                }
+            }
+        }
+        best_d2
+            .is_finite()
+            .then(|| (best_a, best_b, f64::from(best_d2.sqrt())))
+    }
+
+    /// Returns the live 3D closest-pair clearance laser overlay when the Transform Gizmo is active.
+    #[must_use]
+    pub fn active_closest_pair_overlay(&self) -> Option<ClosestPairOverlay> {
+        if self.transform_gizmo_mode == TransformGizmoMode::Off
+            || self.active_mode != WorkbenchMode::Design
+            || self.factory_scene_mounted
+            || self.assembly.parts.len() < 2
+        {
+            return None;
+        }
+        let pid = if self.gizmo_dragging {
+            self.gizmo_drag_part_id
+        } else {
+            self.selected_part
+                .or_else(|| self.assembly.parts.first().map(|p| p.id))?
+        };
+        let (pos_a, pos_b, dist) =
+            self.compute_part_closest_interpart_pair(pid, self.gizmo_dragging)?;
+        Some(ClosestPairOverlay {
+            pos_a,
+            pos_b,
+            distance_a: dist as f32,
+        })
+    }
+
+    /// Snaps `part_id` along the exact closest inter-part atom normal to hit `target_gap_a` (`3.40 Å`).
+    pub fn visual_snap_part_to_clearance(
+        &mut self,
+        part_id: u16,
+        target_gap_a: f64,
+    ) -> Result<(String, String), String> {
+        let Some((pa, pb, dist)) = self.compute_part_closest_interpart_pair(part_id, false) else {
+            return Err(
+                "Need at least two visible parts to snap inter-part van der Waals clearance."
+                    .to_string(),
+            );
+        };
+        let sep = pa - pb;
+        let dir = if sep.length_squared() > 1.0e-6 {
+            sep.normalize()
+        } else {
+            Vec3::X
+        };
+        let shift = (target_gap_a - dist).clamp(-25.0, 25.0);
+        if shift.abs() < 0.02 {
+            self.playbook_optimized = true;
+            let toml = self
+                .active_recipe
+                .as_ref()
+                .and_then(|r| r.to_toml_string().ok())
+                .unwrap_or_default();
+            return Ok((
+                format!(
+                    "Part already at ideal {:.2} Å ({:.3} nm) clearance",
+                    dist,
+                    dist * 0.1
+                ),
+                toml,
+            ));
+        }
+        let delta = [
+            f64::from(dir.x) * shift,
+            f64::from(dir.y) * shift,
+            f64::from(dir.z) * shift,
+        ];
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        recipe_translate_part(rec, usize::from(part_id), delta)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.playbook_optimized = true;
+        self.request_rebuild_preserving_undo(false);
+        Ok((
+            format!(
+                "Snapped part clearance {:.2} Å → {:.2} Å (Δ {:.2} Å)",
+                dist, target_gap_a, shift
+            ),
+            toml,
+        ))
+    }
+
+    /// Submits an off-thread Parametric Design-Space Sweep across `param_name`.
+    pub fn request_design_sweep(
+        &mut self,
+        param_name: String,
+        min_val: f64,
+        max_val: f64,
+        samples: usize,
+    ) {
+        let Some(rec) = self.active_recipe.clone() else {
+            self.pending_toast = Some((
+                true,
+                "Fork the preset as an editable recipe to run a Parametric Design Sweep."
+                    .to_string(),
+            ));
+            return;
+        };
+        self.playbook_optimized = true;
+        self.worker
+            .submit_design_sweep(rec, param_name, min_val, max_val, samples);
     }
 
     /// Fast real-time minimum inter-part atomic clearance (`Å`) between the currently dragged part
@@ -3775,6 +4005,7 @@ impl WorkbenchState {
                     } else {
                         "REVIEW NEEDED"
                     };
+                    self.playbook_verified = true;
                     self.pending_toast = Some((
                         false,
                         format!(
@@ -3782,6 +4013,25 @@ impl WorkbenchState {
                             out_dir.display()
                         ),
                     ));
+                    state_changed = true;
+                }
+                Ok(WorkerPayload::DesignSweepCompleted(report)) => {
+                    let clean_cnt = report.points.iter().filter(|p| p.drc_errors == 0).count();
+                    let best_txt = report
+                        .best_idx
+                        .and_then(|i| report.points.get(i))
+                        .map_or_else(String::new, |p| {
+                            format!(" · optimal {} = {:.2}", report.param_label, p.value)
+                        });
+                    self.pending_toast = Some((
+                        false,
+                        format!(
+                            "Design Sweep finished ({clean_cnt}/{} DRC-clean{best_txt})",
+                            report.points.len()
+                        ),
+                    ));
+                    self.design_sweep = Some(report);
+                    self.playbook_optimized = true;
                     state_changed = true;
                 }
                 Err(err) => {
@@ -3897,6 +4147,11 @@ impl WorkbenchState {
         } else {
             None
         };
+        let closest_pair_overlay = if self.gpu_dirty && !self.factory_scene_mounted {
+            self.active_closest_pair_overlay()
+        } else {
+            None
+        };
         let cmd = if let Some(r) = self.renderer.as_mut() {
             if self.gpu_dirty {
                 if self.factory_scene_mounted
@@ -3945,6 +4200,7 @@ impl WorkbenchState {
                             approach_cone: place_cone_overlay,
                             transform_gizmo: transform_gizmo_overlay,
                             chemistry_zone: self.chem_zone_preview,
+                            closest_pair: closest_pair_overlay,
                             per_atom_strain: &self.per_atom_strain_ev,
                             per_atom_force: &self.per_atom_force_mag,
                             per_atom_drift_a: drift_slice,
@@ -5072,8 +5328,22 @@ fn rigid_to_mat4(translation: DVec3, rotation: DQuat) -> [[f32; 4]; 4] {
 }
 
 /// Reactive UI signal bundle driving `lumina-ui` components cleanly without duplicating state.
+///
+/// Internally reference-counted (`8` bytes on stack per `Clone`) so every reactive UI closure
+/// clones in O(1) without bloating stack frames.
 #[derive(Clone)]
-pub struct WorkbenchUi {
+pub struct WorkbenchUi(Rc<WorkbenchUiInner>);
+
+impl std::ops::Deref for WorkbenchUi {
+    type Target = WorkbenchUiInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Inner storage for [`WorkbenchUi`] signals and persistent widget controllers.
+pub struct WorkbenchUiInner {
     /// Active dark/light appearance mode.
     pub dark_mode: Signal<bool>,
     /// Active top-level studio workflow mode (`Design`, `Place`, `Simulate`, or `Factory`).
@@ -5336,6 +5606,20 @@ pub struct WorkbenchUi {
     pub cmd_palette_scroll: ScrollController,
     /// Active floating 3D right-click part context menu `(part_id, x_px, y_px)` inside viewport host.
     pub part_context_menu: Signal<Option<(u16, f32, f32)>>,
+    /// Floating Guided Nanomachine Build Playbook visibility.
+    pub playbook_open: Signal<bool>,
+    /// Design Sweep parameter selector dropdown.
+    pub sweep_param_select: SelectState,
+    /// Last parameter name seeded into `sweep_min_input`/`sweep_max_input`.
+    pub sweep_last_param: Rc<RefCell<Option<String>>>,
+    /// Design Sweep minimum value input.
+    pub sweep_min_input: NumberInputState,
+    /// Design Sweep maximum value input.
+    pub sweep_max_input: NumberInputState,
+    /// Design Sweep sample count (`3..=11`).
+    pub sweep_steps_input: NumberInputState,
+    /// Scroll controller for Design Sweep table.
+    pub sweep_scroll: ScrollController,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
     pub caliper_mode: Signal<bool>,
     /// Toast notification host.
@@ -5359,7 +5643,7 @@ impl WorkbenchUi {
         let recipe_editor =
             CodeEditorState::new(eutactic_cad::RecipeTemplate::SleeveBearing.toml_source());
         install_toml_highlighter(&recipe_editor);
-        Self {
+        Self(Rc::new(WorkbenchUiInner {
             dark_mode: Signal::new(prefs.dark_mode),
             workbench_mode: Signal::new(WorkbenchMode::Design),
             drawer_open: Signal::new(false),
@@ -5491,9 +5775,16 @@ impl WorkbenchUi {
             cmd_palette_idx: Signal::new(0),
             cmd_palette_scroll: ScrollController::new(0.0, 0.0),
             part_context_menu: Signal::new(None),
+            playbook_open: Signal::new(false),
+            sweep_param_select: SelectState::new(Some(0)),
+            sweep_last_param: Rc::new(RefCell::new(None)),
+            sweep_min_input: NumberInputState::new(9.5),
+            sweep_max_input: NumberInputState::new(14.5),
+            sweep_steps_input: NumberInputState::new(5.0),
+            sweep_scroll: ScrollController::new(0.0, 0.0),
             caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
-        }
+        }))
     }
 
     /// Synchronizes the live 3D Surface Chemistry zone preview wireframe from current UI controls.

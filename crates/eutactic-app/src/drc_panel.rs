@@ -23,6 +23,7 @@ use crate::pmf_panel::build_pmf_tab_body;
 use crate::reactive_panel::build_reactive_tab_body;
 use crate::recipe_editor::build_recipe_editor_tab_body;
 use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi};
+use crate::sweep_panel::build_design_sweep_tab_body;
 use crate::traj_panel::build_trajectory_tab_body;
 
 /// Builds the collapsible bottom dock (`Design`: 6-tab diagnostic/authoring strip; `Place` / `Simulate` / `Factory`: dedicated studio workflow dock).
@@ -128,6 +129,19 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .build()
                     .key("drawer-tab-recipe-editor");
 
+                let sweep_tab = button("Design Sweep")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::GAUGE)
+                    .active(active_tab == 6)
+                    .on_click(clone!([ui], move || {
+                        if ui.drawer_height.get_untracked() < 260.0 {
+                            ui.drawer_height.set(280.0);
+                        }
+                        ui.drawer_tab.set(6);
+                    }))
+                    .build()
+                    .key("drawer-tab-design-sweep");
+
                 let mut items = vec![
                     drc_tab.no_shrink(),
                     pmf_tab.no_shrink(),
@@ -135,6 +149,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     dfm_tab.no_shrink(),
                     reactive_tab.no_shrink(),
                     recipe_tab.no_shrink(),
+                    sweep_tab.no_shrink(),
                 ];
                 if active_tab == 0 {
                     items.push(err_badge);
@@ -315,6 +330,8 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 .min_height(0.0)
                 .overflow(Overflow::Hidden)
         })
+    } else if active_tab == 6 {
+        build_design_sweep_tab_body(state, ui)
     } else {
         let mut rows: Vec<View> = Vec::new();
         if let Some(ref env) = swept_drc {

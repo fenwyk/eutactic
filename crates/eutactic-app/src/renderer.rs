@@ -220,6 +220,17 @@ pub struct ApproachConeOverlay {
     pub jitter_radius_a: f32,
 }
 
+/// Live 3D closest-atom clearance beam drawn between the selected/dragged part and its nearest neighbor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClosestPairOverlay {
+    /// World-space position of the closest atom on the selected/moving part (`Å`).
+    pub pos_a: Vec3,
+    /// World-space position of the closest atom on the neighboring part (`Å`).
+    pub pos_b: Vec3,
+    /// Exact center-to-center distance (`Å`) used for semantic color coding.
+    pub distance_a: f32,
+}
+
 /// Live 3D wireframe preview of the active Surface Chemistry / Heteroatomic Doping zone boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChemistryZoneOverlay {
@@ -261,6 +272,8 @@ pub struct SceneDiagnostics<'a> {
     pub transform_gizmo: Option<TransformGizmoOverlay>,
     /// Optional live 3D boundary wireframe for the Surface Chemistry & Doping zone editor.
     pub chemistry_zone: Option<ChemistryZoneOverlay>,
+    /// Optional live 3D closest-pair clearance beam while the Transform Gizmo is active.
+    pub closest_pair: Option<ClosestPairOverlay>,
     /// Per-atom strain energy (`eV/atom`).
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
@@ -1184,6 +1197,66 @@ impl AtomicRenderer {
             && gizmo.mode != TransformGizmoMode::Off
         {
             append_transform_gizmo_bonds(&mut gpu_bonds, gizmo);
+        }
+
+        // Render live 3D closest-pair inter-part clearance beam, halo rings, and caliper arch
+        // while Move/Rotate gizmo is active.
+        if let Some(pair) = diag.closest_pair {
+            let col = if pair.distance_a < 2.6 {
+                [0.98, 0.24, 0.24, 1.0]
+            } else if pair.distance_a < 3.2 {
+                [0.98, 0.72, 0.18, 1.0]
+            } else if pair.distance_a <= 3.85 {
+                [0.20, 0.94, 0.58, 1.0]
+            } else {
+                [0.32, 0.82, 0.98, 1.0]
+            };
+            // Primary clearance strut between exact closest atom centers.
+            gpu_bonds.push(GpuBond {
+                a_pos: [pair.pos_a.x, pair.pos_a.y, pair.pos_a.z, 0.34],
+                b_pos: [pair.pos_b.x, pair.pos_b.y, pair.pos_b.z, 1.0],
+                color: col,
+                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+            });
+            let dir = (pair.pos_b - pair.pos_a).normalize_or(Vec3::X);
+            let ref_up = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
+            let u_vec = dir.cross(ref_up).normalize_or(Vec3::Y);
+            let v_vec = dir.cross(u_vec).normalize_or(Vec3::Z);
+            // Caliper arch lifted perpendicular (+Z preferred) to the beam so it rises cleanly
+            // above large vdW space-filling spheres and meshing gear teeth.
+            let up_vec = if v_vec.z < 0.0 { -v_vec } else { v_vec };
+            let lift = up_vec * 5.2;
+            let top_a = pair.pos_a + lift;
+            let top_b = pair.pos_b + lift;
+            for (p0, p1, rad) in [
+                (pair.pos_a, top_a, 0.22_f32),
+                (pair.pos_b, top_b, 0.22_f32),
+                (top_a, top_b, 0.30_f32),
+            ] {
+                gpu_bonds.push(GpuBond {
+                    a_pos: [p0.x, p0.y, p0.z, rad],
+                    b_pos: [p1.x, p1.y, p1.z, 0.98],
+                    color: col,
+                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                });
+            }
+            // End-cap halo rings clearing carbon/hydrogen vdW radii (1.70 Å) in Space-Filling view.
+            let ring_r = 2.05_f32;
+            let segs = 20usize;
+            for center in [pair.pos_a, pair.pos_b] {
+                for s in 0..segs {
+                    let a0 = std::f32::consts::TAU * (s as f32) / (segs as f32);
+                    let a1 = std::f32::consts::TAU * ((s + 1) as f32) / (segs as f32);
+                    let p0 = center + (u_vec * a0.cos() + v_vec * a0.sin()) * ring_r;
+                    let p1 = center + (u_vec * a1.cos() + v_vec * a1.sin()) * ring_r;
+                    gpu_bonds.push(GpuBond {
+                        a_pos: [p0.x, p0.y, p0.z, 0.18],
+                        b_pos: [p1.x, p1.y, p1.z, 0.98],
+                        color: col,
+                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                    });
+                }
+            }
         }
 
         // Render live 3D Surface Chemistry & Doping zone boundary wireframe preview.
