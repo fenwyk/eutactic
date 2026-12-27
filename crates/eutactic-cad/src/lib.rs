@@ -11,8 +11,8 @@ pub mod standard_parts;
 pub mod stewart_platform;
 
 pub use factory::{
-    FactoryBuildError, FactoryTargetKind, FactoryTargetParams, build_factory_target,
-    compile_and_execute_factory,
+    FactoryBuildError, FactoryTargetKind, FactoryTargetParams, attach_factory_downward_tooltip,
+    build_factory_target, compile_and_execute_factory,
 };
 pub use heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
 pub use machine_presets::{

@@ -5,9 +5,10 @@
 //! starting seed crystal and the final grown target).
 
 use eutactic_core::{
-    Assembly, AtomicCamPlan, BuildBudget, CamConfig, CamError, ConcavePolicy, CrystalFrame,
-    DrcConfig, Element, MaterializeError, Motif, PartMeta, Passivant, PassivationOptions,
-    VolumeExpr, compile_atomic_cam, infer_part_bonds, materialize_crystal, passivate_part, run_drc,
+    Assembly, Atom, AtomFlags, AtomicCamPlan, BuildBudget, CamConfig, CamError, ConcavePolicy,
+    CrystalFrame, DrcConfig, Element, Hybridization, InlineBond, MaterializeError, Motif, PartMeta,
+    Passivant, PassivationOptions, VolumeExpr, compile_atomic_cam, infer_part_bonds,
+    materialize_crystal, passivate_part, run_drc,
 };
 use eutactic_phys::{
     FactoryExecutionConfig, FactoryExecutionReport, MotifCache, MotifCacheError,
@@ -141,6 +142,159 @@ pub fn build_factory_target(
     })
 }
 
+/// Attaches a real, downward-facing tapered diamondoid + Germanium (`DCB6Ge`-class)
+/// mechanosynthetic tooltip probe to the underside of the 6-DOF Stewart workstation's
+/// End-Effector Platform (`Part 1`).
+///
+/// The probe is appended as a dedicated part (moving rigidly with `Part 1`'s 6-DOF transform)
+/// reaching down through the hexapod interior so its sharp apex physically contacts the growing
+/// diamondoid workpiece during deposition strokes and the rotary feedstock carousel during recharges.
+/// Returns `(probe_part_id, rest_apex_z_angstrom)`.
+pub fn attach_factory_downward_tooltip(
+    workstation: &mut Assembly,
+    budget: &BuildBudget,
+) -> Result<(u16, f64), MaterializeError> {
+    let plat_min_z = workstation
+        .atoms
+        .iter()
+        .filter(|a| a.part_id == 1)
+        .map(|a| a.pos[2])
+        .fold(f64::INFINITY, f64::min);
+    let top_z = if plat_min_z.is_finite() {
+        plat_min_z - 1.2
+    } else {
+        60.5
+    };
+    let tip_base_z = (top_z - 25.0).max(32.5);
+    let probe_height = (top_z - tip_base_z).max(16.0);
+
+    let probe_part_id = u16::try_from(workstation.parts.len()).unwrap_or(16);
+    let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+    // Tapered diamondoid shank hanging downward from the underside of the End-Effector Platform.
+    let shank_center_z = 0.5 * (tip_base_z + top_z);
+    let shank = VolumeExpr::cone(
+        DVec3::new(0.0, 0.0, shank_center_z),
+        DVec3::Z,
+        2.4,
+        5.4,
+        0.5 * probe_height,
+    );
+    // Short lower conical apex narrowing to the active tooltip head.
+    let apex_cone =
+        VolumeExpr::cylinder(DVec3::new(0.0, 0.0, tip_base_z - 1.2), DVec3::Z, 2.1, 1.6);
+    let vol = shank.union(apex_cone);
+
+    let mut probe_atoms = materialize_crystal(
+        &frame,
+        &vol,
+        probe_part_id,
+        workstation.next_stable_id,
+        budget,
+    )?;
+    workstation.next_stable_id = workstation
+        .next_stable_id
+        .wrapping_add(u32::try_from(probe_atoms.len()).unwrap_or(0));
+    prune_undercoordinated_stubs(&mut probe_atoms, probe_part_id, 2);
+    infer_part_bonds(&mut probe_atoms, probe_part_id);
+    let pass_opts = PassivationOptions {
+        reconstruct_100_dimers: false,
+        default_passivant: Passivant::Hydrogen,
+        concave_policy: ConcavePolicy::FillWith(Element::C),
+        ..PassivationOptions::default()
+    };
+    let _ = passivate_part(
+        &mut probe_atoms,
+        probe_part_id,
+        &pass_opts,
+        &mut workstation.next_stable_id,
+        budget,
+    )?;
+
+    // Accent the lower active mechanosynthetic tooltip head: gold Sulfur collar + vibrant teal
+    // Germanium DCB6Ge cage + sharp glowing active carbon dimer apex so the working tip is
+    // unmistakable even in Space-Filling (vdW) mode.
+    let min_z_raw = probe_atoms
+        .iter()
+        .map(|a| a.pos[2])
+        .fold(f64::INFINITY, f64::min);
+    // Strip terminal hydrogens from the bare active Ge head so the Ge cage isn't veiled by white H shells.
+    probe_atoms.retain(|a| !(a.element == Element::H && a.pos[2] <= min_z_raw + 3.8));
+    // Re-infer bonds cleanly after pruning active-head hydrogens.
+    for a in &mut probe_atoms {
+        a.bonds.clear();
+    }
+    infer_part_bonds(&mut probe_atoms, probe_part_id);
+    for a in &mut probe_atoms {
+        if a.element == Element::C {
+            if a.pos[2] <= min_z_raw + 4.4 {
+                a.element = Element::Ge;
+            } else if a.pos[2] <= min_z_raw + 7.8 {
+                a.element = Element::S;
+            }
+        }
+    }
+    // Add the sharp active C₂ tooltip apex protruding cleanly below the Germanium cage.
+    let apex_z = if min_z_raw.is_finite() {
+        min_z_raw - 1.9
+    } else {
+        tip_base_z - 3.5
+    };
+    let sid_a = workstation.next_stable_id;
+    let sid_b = sid_a.wrapping_add(1);
+    workstation.next_stable_id = sid_b.wrapping_add(1);
+    let mut tip_c1 = Atom::new(
+        [-0.65, 0.0, apex_z],
+        Element::C,
+        Hybridization::Sp,
+        probe_part_id,
+        sid_a,
+    );
+    tip_c1.flags = AtomFlags::ACTIVE_SITE;
+    let mut tip_c2 = Atom::new(
+        [0.65, 0.0, apex_z],
+        Element::C,
+        Hybridization::Sp,
+        probe_part_id,
+        sid_b,
+    );
+    tip_c2.flags = AtomFlags::ACTIVE_SITE;
+    let idx_c1 = probe_atoms.len();
+    let idx_c2 = idx_c1 + 1;
+    if let (Ok(u1), Ok(u2)) = (u32::try_from(idx_c1), u32::try_from(idx_c2)) {
+        if let Some(b12) = InlineBond::new(u2, eutactic_core::BondOrder::Triple) {
+            tip_c1.bonds.push(b12);
+        }
+        if let Some(b21) = InlineBond::new(u1, eutactic_core::BondOrder::Triple) {
+            tip_c2.bonds.push(b21);
+        }
+    }
+    probe_atoms.push(tip_c1);
+    probe_atoms.push(tip_c2);
+
+    let offset = workstation.atoms.len();
+    for mut a in probe_atoms {
+        a.bonds = a
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                u32::try_from(b.target() + offset)
+                    .ok()
+                    .and_then(|t| InlineBond::new(t, b.order()))
+            })
+            .collect();
+        workstation.atoms.push(a);
+    }
+    workstation.parts.push(PartMeta {
+        id: probe_part_id,
+        name: "Mechanosynthetic Tooltip Probe (DCB6Ge)".to_string(),
+        material_summary: "Diamondoid shank · Ge/S active C₂ apex".to_string(),
+        visible: true,
+        frozen: false,
+    });
+
+    Ok((probe_part_id, apex_z))
+}
+
 /// Compiles `target` into an [`AtomicCamPlan`] and runs it through [`execute_cam_plan_with_cache`]
 /// so every novel 2-hop surface motif is verified live in reactive physics (`lmp_serial` / MLIP).
 pub fn compile_and_execute_factory(
@@ -193,5 +347,25 @@ mod tests {
             assert!(plan.additive_layer_count >= 10);
             assert!(plan.unique_motif_count >= 3);
         }
+    }
+
+    #[test]
+    fn downward_factory_tooltip_mounts_beneath_stewart_platform() {
+        let budget = BuildBudget::default();
+        let mut ws =
+            crate::build_stewart_workstation(crate::StewartWorkstationParams::default(), &budget)
+                .expect("workstation")
+                .assembly;
+        let (probe_pid, apex_z) =
+            attach_factory_downward_tooltip(&mut ws, &budget).expect("attach tooltip");
+        assert_eq!(probe_pid, 16);
+        assert!(
+            apex_z > 24.0 && apex_z < 42.0,
+            "downward tooltip apex should hang cleanly in the build chamber (24..42 Å), got {apex_z:.2}"
+        );
+        assert!(
+            ws.part_atom_count(probe_pid) > 100,
+            "expected substantial diamondoid tooltip probe"
+        );
     }
 }

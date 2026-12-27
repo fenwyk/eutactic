@@ -80,6 +80,9 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         .no_shrink();
 
     let body = with_control_size(ControlSize::Small, || {
+        if ui.workbench_mode.get() == WorkbenchMode::Factory {
+            let _ = ui.hud_rev.get();
+        }
         let mut sections: Vec<View> = Vec::new();
         let (
             params,
@@ -838,7 +841,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         {
             sections.push(section_heading("ADDITIVE NANOFACTORY"));
             sections.push(kv_row("Target part", target_name.clone()));
-            sections.push(kv_row("Workstation", "16-part Stewart + Chuck".to_string()));
+            sections.push(kv_row(
+                "Workstation",
+                "17-part Stewart + Tooltip + Chuck".to_string(),
+            ));
             sections.push(kv_row(
                 "Workpiece",
                 format!(

@@ -312,6 +312,14 @@ pub struct AtomicRenderer {
     cached_ao: Vec<f32>,
     cached_bulk_interior: Vec<bool>,
     cached_ao_key: Option<(usize, bool, Vec<bool>)>,
+    /// Start index of the live growing workpiece tail inside `atom_buf` during M12 Factory mode.
+    factory_static_surface_len: Option<usize>,
+    /// Pre-allocated tail slot capacity for the growing workpiece inside `atom_buf`.
+    factory_wp_slot_cap: usize,
+    /// Number of workpiece atoms written in the previous Factory patch (used to zero shrunk slots).
+    factory_prev_wp_len: usize,
+    /// Number of static workstation atoms in `cached_positions`/`cached_radii` for picking.
+    factory_base_atom_count: usize,
     upload_rev: u64,
     last_render_key: Option<RenderStateKey>,
 }
@@ -522,6 +530,10 @@ impl AtomicRenderer {
             cached_ao: Vec::new(),
             cached_bulk_interior: Vec::new(),
             cached_ao_key: None,
+            factory_static_surface_len: None,
+            factory_wp_slot_cap: 0,
+            factory_prev_wp_len: 0,
+            factory_base_atom_count: 0,
             upload_rev: 0,
             last_render_key: None,
         }
@@ -563,6 +575,10 @@ impl AtomicRenderer {
         let dfm = diag.dfm;
         let per_atom_strain = diag.per_atom_strain;
         let per_atom_force = diag.per_atom_force;
+        self.factory_static_surface_len = None;
+        self.factory_wp_slot_cap = 0;
+        self.factory_prev_wp_len = 0;
+        self.factory_base_atom_count = 0;
         let positions = assembly.posed_positions();
         let n = assembly.atoms.len();
         self.scene_bounds = assembly.posed_bounds();
@@ -1133,6 +1149,280 @@ impl AtomicRenderer {
         }
     }
 
+    /// Zero-rebuild GPU base upload for M12 Additive Nanofactory playback.
+    ///
+    /// Packs `atom_buf` into three contiguous regions:
+    /// - `[0..static_surf_len]`: static workstation + downward tooltip surface atoms (baked cavity AO once)
+    /// - `[static_surf_len..static_surf_len + wp_slot_cap]`: pre-allocated live growing workpiece tail
+    /// - `[static_surf_len + wp_slot_cap..]`: static workstation bulk-interior atoms (revealed on cutaway)
+    ///
+    /// Subsequent growth steps call [`patch_factory_workpiece`](Self::patch_factory_workpiece) to write
+    /// only the tiny workpiece tail (`< 0.1 ms`), keeping live playback locked at `60–120 fps`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_factory_base(
+        &mut self,
+        workstation: &Assembly,
+        workpiece: &Assembly,
+        workpiece_part_id: u16,
+        workpiece_z_offset: f64,
+        highlight_sids: &[u32],
+        settings: ViewportSettings,
+        refit_camera: bool,
+    ) {
+        let positions = workstation.posed_positions();
+        let ws_n = workstation.atoms.len();
+        let mut bounds = workstation.posed_bounds();
+        for a in &workpiece.atoms {
+            let p = DVec3::new(a.pos[0], a.pos[1], a.pos[2] + workpiece_z_offset);
+            bounds = Some(match bounds {
+                Some(mut bb) => {
+                    bb.min = bb.min.min(p);
+                    bb.max = bb.max.max(p);
+                    bb
+                }
+                None => Aabb { min: p, max: p },
+            });
+        }
+        self.scene_bounds = bounds;
+        if refit_camera && let Some(bb) = self.scene_bounds {
+            self.camera.fit_bounds(bb);
+            // Frame cleanly through the wide open front bay between hexapod struts 0 & 1 (`yaw = 0.0`)
+            // so the downward tooltip probe and growing crystal are unobstructed from the first frame.
+            self.camera.yaw = 0.0;
+            self.camera.pitch = 0.28;
+        }
+
+        let mut visible_parts = vec![true; workstation.parts.len().max(1)];
+        let mut frozen_parts = vec![false; workstation.parts.len().max(1)];
+        let mut any_frozen_part = false;
+        for part in &workstation.parts {
+            if let Some(slot) = visible_parts.get_mut(usize::from(part.id)) {
+                *slot = part.visible;
+            }
+            if let Some(slot) = frozen_parts.get_mut(usize::from(part.id)) {
+                *slot = part.frozen;
+                any_frozen_part |= part.frozen;
+            }
+        }
+
+        let ao_key = (ws_n, settings.hide_hydrogens, visible_parts.clone());
+        let can_reuse_ao = self.cached_ao.len() == ws_n
+            && self.cached_bulk_interior.len() == ws_n
+            && self.cached_ao_key.as_ref() == Some(&ao_key);
+        if !can_reuse_ao {
+            let (ao_vals, interior_flags) = compute_baked_cavity_ao_and_interior(
+                workstation,
+                &positions,
+                &visible_parts,
+                settings.hide_hydrogens,
+            );
+            self.cached_ao = ao_vals;
+            self.cached_bulk_interior = interior_flags;
+            self.cached_ao_key = Some(ao_key);
+        }
+        let ao_values = &self.cached_ao;
+        let bulk_interior = &self.cached_bulk_interior;
+
+        let mut surface_atoms = Vec::with_capacity(ws_n);
+        let mut interior_atoms = Vec::new();
+        let total_pick_cap = ws_n + workpiece.atoms.len() + 2048;
+        self.cached_positions.clear();
+        self.cached_positions.reserve(total_pick_cap);
+        self.cached_radii.clear();
+        self.cached_radii.reserve(total_pick_cap);
+        self.cached_cut_exempt.clear();
+        self.cached_cut_exempt.reserve(total_pick_cap);
+        self.cached_part_ids.clear();
+        self.cached_part_ids.reserve(total_pick_cap);
+
+        for (idx, (atom, pos)) in workstation.atoms.iter().zip(positions.iter()).enumerate() {
+            let p3 = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
+            let is_vis = visible_parts
+                .get(usize::from(atom.part_id))
+                .copied()
+                .unwrap_or(true)
+                && !(settings.hide_hydrogens && atom.element == Element::H);
+            let radius = if is_vis {
+                match settings.render_style {
+                    RenderStyle::SpaceFilling => (atom.element.vdw_radius_angstrom() as f32) * 0.94,
+                    RenderStyle::BallAndStick => atom.element.display_radius_angstrom(),
+                    RenderStyle::CovalentLattice => 0.21,
+                }
+            } else {
+                0.0
+            };
+
+            self.cached_positions.push(p3);
+            self.cached_radii.push(radius);
+            self.cached_part_ids.push(atom.part_id);
+
+            let rgb = match settings.lens {
+                ViewportLens::Subassembly => part_palette(atom.part_id),
+                _ => atom.element.cpk_rgb(),
+            };
+            let is_tip_active = atom.flags.contains(AtomFlags::ACTIVE_SITE);
+            let state = u32::from(is_tip_active);
+            let part_is_housing = if any_frozen_part {
+                frozen_parts
+                    .get(usize::from(atom.part_id))
+                    .copied()
+                    .unwrap_or(false)
+            } else {
+                atom.part_id == 0
+            };
+            let cut_exempt = u32::from(!part_is_housing);
+            self.cached_cut_exempt.push(!part_is_housing);
+            let ao = ao_values.get(idx).copied().unwrap_or(1.0);
+            let is_interior = bulk_interior.get(idx).copied().unwrap_or(false) && state == 0;
+
+            let gpu_atom = GpuAtom {
+                pos_radius: [p3.x, p3.y, p3.z, radius],
+                color_ao: [rgb[0], rgb[1], rgb[2], ao],
+                flags: [
+                    state,
+                    cut_exempt,
+                    u32::from(is_interior),
+                    u32::from(atom.part_id),
+                ],
+            };
+            if is_interior {
+                interior_atoms.push(gpu_atom);
+            } else {
+                surface_atoms.push(gpu_atom);
+            }
+        }
+
+        let static_surface_len = surface_atoms.len();
+        let wp_slot_cap = (workpiece.atoms.len() + 2048).max(4096);
+        let wp_gpu = build_factory_workpiece_gpu_atoms(
+            workpiece,
+            workpiece_part_id,
+            workpiece_z_offset,
+            highlight_sids,
+            settings,
+            &mut self.cached_positions,
+            &mut self.cached_radii,
+            &mut self.cached_part_ids,
+            &mut self.cached_cut_exempt,
+        );
+
+        let total_atoms = static_surface_len + wp_slot_cap + interior_atoms.len();
+        let mut gpu_atoms = Vec::with_capacity(total_atoms);
+        gpu_atoms.extend_from_slice(&surface_atoms);
+        gpu_atoms.extend_from_slice(&wp_gpu);
+        gpu_atoms.resize(static_surface_len + wp_slot_cap, GpuAtom::zeroed());
+        gpu_atoms.extend_from_slice(&interior_atoms);
+
+        let mut rebind = false;
+        if gpu_atoms.len() > self.atom_capacity {
+            self.atom_capacity = gpu_atoms.len().next_power_of_two().max(16_384);
+            self.atom_buf = create_storage_buf(
+                &self.device,
+                "eutactic-atoms",
+                self.atom_capacity,
+                std::mem::size_of::<GpuAtom>(),
+            );
+            rebind = true;
+        }
+        if !gpu_atoms.is_empty() {
+            self.queue
+                .write_buffer(&self.atom_buf, 0, bytemuck::cast_slice(&gpu_atoms));
+        }
+
+        self.factory_static_surface_len = Some(static_surface_len);
+        self.factory_wp_slot_cap = wp_slot_cap;
+        self.factory_prev_wp_len = workpiece.atoms.len();
+        self.factory_base_atom_count = ws_n;
+        self.surface_atom_count =
+            u32::try_from(static_surface_len + workpiece.atoms.len()).unwrap_or(0);
+        self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
+        self.bond_count = 0;
+
+        let needed_parts = usize::from(workpiece_part_id) + 1;
+        if needed_parts > self.part_transform_capacity {
+            self.part_transform_capacity = needed_parts.next_power_of_two().max(64);
+            self.part_transform_buf = create_storage_buf(
+                &self.device,
+                "eutactic-part-transforms",
+                self.part_transform_capacity,
+                std::mem::size_of::<[[f32; 4]; 4]>(),
+            );
+            rebind = true;
+        }
+        self.cached_part_transforms
+            .resize(self.part_transform_capacity, IDENTITY_MAT4);
+        self.cached_part_transforms.fill(IDENTITY_MAT4);
+        self.queue.write_buffer(
+            &self.part_transform_buf,
+            0,
+            bytemuck::cast_slice(&self.cached_part_transforms),
+        );
+
+        if rebind {
+            self.bind_group = create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                &self.atom_buf,
+                &self.bond_buf,
+                &self.part_transform_buf,
+            );
+        }
+
+        self.upload_rev = self.upload_rev.wrapping_add(1);
+        self.last_render_key = None;
+    }
+
+    /// Patches ONLY the growing workpiece tail inside `atom_buf` (`< 0.1 ms`, zero workstation rebuild
+    /// and zero cavity-AO recomputation). Returns `false` if a full base upload is required.
+    pub fn patch_factory_workpiece(
+        &mut self,
+        workpiece: &Assembly,
+        workpiece_part_id: u16,
+        workpiece_z_offset: f64,
+        highlight_sids: &[u32],
+        settings: ViewportSettings,
+    ) -> bool {
+        let Some(static_surf) = self.factory_static_surface_len else {
+            return false;
+        };
+        if workpiece.atoms.len() > self.factory_wp_slot_cap {
+            return false;
+        }
+        self.cached_positions.truncate(self.factory_base_atom_count);
+        self.cached_radii.truncate(self.factory_base_atom_count);
+        self.cached_part_ids.truncate(self.factory_base_atom_count);
+        self.cached_cut_exempt
+            .truncate(self.factory_base_atom_count);
+
+        let mut wp_gpu = build_factory_workpiece_gpu_atoms(
+            workpiece,
+            workpiece_part_id,
+            workpiece_z_offset,
+            highlight_sids,
+            settings,
+            &mut self.cached_positions,
+            &mut self.cached_radii,
+            &mut self.cached_part_ids,
+            &mut self.cached_cut_exempt,
+        );
+        let new_len = wp_gpu.len();
+        if new_len < self.factory_prev_wp_len {
+            wp_gpu.resize(self.factory_prev_wp_len, GpuAtom::zeroed());
+        }
+        if !wp_gpu.is_empty() {
+            let byte_offset = (static_surf * std::mem::size_of::<GpuAtom>()) as u64;
+            self.queue
+                .write_buffer(&self.atom_buf, byte_offset, bytemuck::cast_slice(&wp_gpu));
+        }
+
+        self.factory_prev_wp_len = new_len;
+        self.surface_atom_count = u32::try_from(static_surf + new_len).unwrap_or(0);
+        self.upload_rev = self.upload_rev.wrapping_add(1);
+        self.last_render_key = None;
+        true
+    }
+
     /// Zero-CPU-vertex-rewrite GPU transform update for M11 live multibody co-simulation.
     ///
     /// Uploads only `transforms.len() × 64` bytes directly to `impostors.wgsl`'s
@@ -1356,6 +1646,66 @@ fn part_palette(part_id: u16) -> [f32; 3] {
         4 => [0.58, 0.48, 0.78],
         _ => [0.66, 0.64, 0.58],
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_factory_workpiece_gpu_atoms(
+    workpiece: &Assembly,
+    workpiece_part_id: u16,
+    workpiece_z_offset: f64,
+    highlight_sids: &[u32],
+    settings: ViewportSettings,
+    cached_positions: &mut Vec<Vec3>,
+    cached_radii: &mut Vec<f32>,
+    cached_part_ids: &mut Vec<u16>,
+    cached_cut_exempt: &mut Vec<bool>,
+) -> Vec<GpuAtom> {
+    let mut out = Vec::with_capacity(workpiece.atoms.len());
+    for atom in &workpiece.atoms {
+        let p3 = Vec3::new(
+            atom.pos[0] as f32,
+            atom.pos[1] as f32,
+            (atom.pos[2] + workpiece_z_offset) as f32,
+        );
+        let is_vis = !(settings.hide_hydrogens && atom.element == Element::H);
+        let radius = if is_vis {
+            match settings.render_style {
+                RenderStyle::SpaceFilling => (atom.element.vdw_radius_angstrom() as f32) * 0.94,
+                RenderStyle::BallAndStick => atom.element.display_radius_angstrom(),
+                RenderStyle::CovalentLattice => 0.21,
+            }
+        } else {
+            0.0
+        };
+        cached_positions.push(p3);
+        cached_radii.push(radius);
+        cached_part_ids.push(workpiece_part_id);
+        cached_cut_exempt.push(true);
+
+        let is_highlighted = highlight_sids.contains(&atom.stable_id);
+        let rgb = if is_highlighted {
+            [0.20, 0.90, 0.80]
+        } else {
+            match settings.lens {
+                ViewportLens::Subassembly => part_palette(workpiece_part_id),
+                _ => atom.element.cpk_rgb(),
+            }
+        };
+        let state = u32::from(is_highlighted);
+        let ao = if is_highlighted {
+            1.0
+        } else if atom.element == Element::H {
+            0.96
+        } else {
+            0.88
+        };
+        out.push(GpuAtom {
+            pos_radius: [p3.x, p3.y, p3.z, radius],
+            color_ao: [rgb[0], rgb[1], rgb[2], ao],
+            flags: [state, 1, 0, u32::from(workpiece_part_id)],
+        });
+    }
+    out
 }
 
 /// Computes fast spatial-hash baked per-atom cavity Ambient Occlusion (`[0.24, 1.0]`)

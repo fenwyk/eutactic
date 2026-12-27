@@ -9,8 +9,8 @@ use eutactic_cad::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use eutactic_cad::{
-    FactoryTargetParams, StewartWorkstationParams, build_factory_target, build_stewart_workstation,
-    compile_and_execute_factory,
+    FactoryTargetParams, StewartWorkstationParams, attach_factory_downward_tooltip,
+    build_factory_target, build_stewart_workstation, compile_and_execute_factory,
 };
 use eutactic_core::{
     Assembly, AtomicCamPlan, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
@@ -125,8 +125,12 @@ pub enum WorkerPayload {
         report: Box<FactoryExecutionReport>,
         /// Updated symmetry-hashed motif cache retaining all live-verified entries.
         cache: Box<MotifCache>,
-        /// 16-part 6-DOF Stewart workstation hosting the live-growing diamondoid workpiece.
+        /// 17-part 6-DOF Stewart workstation + downward mechanosynthetic tooltip probe hosting the workpiece.
         workstation: Box<Assembly>,
+        /// Part ID of the downward tooltip probe rigidly attached to the End-Effector Platform (`Part 1`).
+        tooltip_part_id: u16,
+        /// Rest-pose Z coordinate (`Å`) of the downward tooltip's active apex.
+        tooltip_apex_z: f64,
     },
     /// Completed background `steric` PDK calibration ready to save to disk or browser download.
     StericCalibrated {
@@ -824,14 +828,18 @@ impl BuildWorker {
                     return Err(MaterializeError::Cancelled);
                 }
 
-                let ws_out =
+                let mut ws_out =
                     build_stewart_workstation(StewartWorkstationParams::default(), &budget)?;
+                let (tooltip_part_id, tooltip_apex_z) =
+                    attach_factory_downward_tooltip(&mut ws_out.assembly, &budget)?;
 
                 Ok(WorkerPayload::FactoryBuildCompleted {
                     plan: Box::new(plan),
                     report: Box::new(report),
                     cache: Box::new(cache),
                     workstation: Box::new(ws_out.assembly),
+                    tooltip_part_id,
+                    tooltip_apex_z,
                 })
             }
         });

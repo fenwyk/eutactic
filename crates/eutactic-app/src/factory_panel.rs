@@ -32,7 +32,11 @@ const STIFFNESS_OPTIONS: &[&str] = &[
     "20 nm Arm (0.35×)",
     "Degraded Arm (0.002×)",
 ];
-const SPEED_OPTIONS: &[&str] = &["Speed: 1×", "Speed: 10×", "Speed: 50×"];
+const SPEED_OPTIONS: &[&str] = &[
+    "Speed: 1× (Inspect)",
+    "Speed: 10× (Fast)",
+    "Speed: 50× (Lapse)",
+];
 
 /// Builds the **Factory** bottom drawer tab body (`drawer_tab == 8`).
 pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
@@ -181,6 +185,9 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                     st.reset_factory_to_seed();
                 }
                 st.factory_playing = !st.factory_playing;
+                if !st.factory_playing {
+                    st.refresh_factory_drc();
+                }
                 st.machine_playing = false;
                 drop(st);
                 ui.bump_scene();
@@ -221,6 +228,18 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
+        let focus_tip_btn = button("Focus Tip")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::CROSSHAIR)
+            .disabled(!has_plan || is_busy)
+            .on_click(clone!([state, ui], move || {
+                state.borrow_mut().focus_factory_tip();
+                ui.bump_scene();
+            }))
+            .build()
+            .key("factory-focus-tip-btn")
+            .no_shrink();
+
         let speed_sel = select_with_state(SPEED_OPTIONS, &ui.factory_speed_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
@@ -238,6 +257,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             step_btn,
             complete_btn,
             reset_btn,
+            focus_tip_btn,
             spacer().build(),
             speed_sel,
         ])
