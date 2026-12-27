@@ -2616,4 +2616,80 @@ mod headless_tests {
             "inspect worst button collapsed: {worst_btn:?}"
         );
     }
+
+    #[test]
+    fn wave3_surface_chemistry_doping_weld_and_linked_scaling_card_layout() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        {
+            let mut st = state.borrow_mut();
+            let (_name, _toml) = st
+                .create_new_machine(eutactic_cad::NewMachineTemplate::RotaryBearing, None)
+                .expect("create rotary bearing");
+            let _ = st
+                .visual_add_passivation_region(
+                    0,
+                    eutactic_cad::VisualSurfaceZone::InnerBoreRaceway { radius_a: 12.5 },
+                    eutactic_cad::RecipePassivantKind::Fluorine,
+                )
+                .expect("add F raceway");
+            let _ = st
+                .visual_add_substitution(
+                    0,
+                    eutactic_cad::VisualSurfaceZone::OuterRimBand {
+                        inner_radius_a: 15.0,
+                    },
+                    eutactic_cad::VisualDopingPreset::SiliconTensionBand,
+                )
+                .expect("add Si band");
+            let _ = st
+                .visual_link_concentric_clearance(0, 1, 3.4)
+                .expect("link clearance");
+            let rec = st.active_recipe.clone().expect("active recipe");
+            ui.sync_recipe_param_inputs(&rec);
+            let built = eutactic_cad::build_recipe(&rec, &eutactic_core::BuildBudget::default())
+                .expect("build wave3 bearing");
+            assert_eq!(
+                built.drc.error_count,
+                0,
+                "wave3 bearing DRC findings: {:?}",
+                built.drc.findings.iter().take(8).collect::<Vec<_>>()
+            );
+            st.assembly = built.assembly;
+            st.drc = built.drc;
+        }
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("wave3 tree");
+        tree.compute_layout(1360.0, 840.0).expect("wave3 layout");
+
+        let chem_card = tree
+            .find_view_by_key("wave3-chemistry-links-card")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("wave3-chemistry-links-card must have layout");
+        assert!(
+            chem_card.width >= 160.0 && chem_card.height >= 120.0,
+            "wave3 card collapsed: {chem_card:?}"
+        );
+        let pass_rm = tree
+            .find_view_by_key("chem-pass-remove-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("chem-pass-remove-0 must appear");
+        assert!(pass_rm.width >= 18.0 && pass_rm.height >= 18.0);
+        let sub_rm = tree
+            .find_view_by_key("chem-sub-remove-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("chem-sub-remove-0 must appear");
+        assert!(sub_rm.width >= 18.0 && sub_rm.height >= 18.0);
+        let link_btn = tree
+            .find_view_by_key("chem-link-gap-btn")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("chem-link-gap-btn must appear");
+        assert!(
+            link_btn.width >= 24.0 && link_btn.height >= 24.0,
+            "link_btn collapsed: {link_btn:?}"
+        );
+    }
 }

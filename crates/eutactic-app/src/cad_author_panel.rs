@@ -15,6 +15,7 @@ use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::widgets::{ButtonVariant, button, icon_button, number_input, select_with_state};
 
+use crate::chemistry_panel::build_chemistry_weld_and_links_section;
 use crate::icons;
 use crate::part_properties_panel::build_selected_part_properties_section;
 use crate::platform_io;
@@ -757,5 +758,6 @@ pub fn build_visual_cad_and_mate_sections(
         .fill_width();
 
     sections.push(mate_card);
+    sections.extend(build_chemistry_weld_and_links_section(state, ui));
     sections
 }

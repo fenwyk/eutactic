@@ -14,7 +14,7 @@ use crate::presets::PresetParams;
 use crate::recipe::{
     AssemblyRecipe, RECIPE_SCHEMA_VERSION, RecipeConcavePolicy, RecipeGeometry, RecipeMachineJoint,
     RecipeMate, RecipeMotif, RecipeParam, RecipePart, RecipePassivantKind, RecipePassivation,
-    RecipeRepeat, RecipeVolume,
+    RecipePassivationRegion, RecipeRepeat, RecipeSubstitution, RecipeVolume,
 };
 use crate::recipe_expr::{ScalarExpr, Vec3Expr, eval_expr_str, eval_vec3};
 
@@ -244,6 +244,111 @@ pub struct CsgFeatureItem {
     pub label: String,
 }
 
+/// One surface chemistry rule (passivation region or heteroatomic substitution) on a [`RecipePart`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceRuleItem {
+    /// Zero-based index inside the part's rule list.
+    pub index: usize,
+    /// Plain-language summary (e.g. `"Fluorine (F) · Inner Bore ≤ 12.5 Å"`).
+    pub label: String,
+}
+
+/// Spatial target zone for visual surface-region passivation and substitutional heteroatomic doping.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum VisualSurfaceZone {
+    /// Cylindrical zone around the part's local Z-axis (`r <= radius_a`, e.g. bearing bore raceway).
+    InnerBoreRaceway {
+        /// Outer cutoff radius around the part axis (`Å`).
+        radius_a: f64,
+    },
+    /// Hollow exterior shell (`r >= inner_radius_a`, e.g. outer gear teeth or housing rim).
+    OuterRimBand {
+        /// Inner cutoff radius from the part axis (`Å`).
+        inner_radius_a: f64,
+    },
+    /// Upper axial cap (`z >= z_offset_a` relative to part center).
+    TopFaceCap {
+        /// Local Z threshold (`Å`).
+        z_offset_a: f64,
+    },
+    /// Lower axial cap (`z <= z_offset_a` relative to part center).
+    BottomFaceCap {
+        /// Local Z threshold (`Å`).
+        z_offset_a: f64,
+    },
+}
+
+impl VisualSurfaceZone {
+    /// Builds a zone from a UI dropdown index (`0..=3`) and threshold value (`Å`).
+    #[must_use]
+    pub fn from_index(idx: usize, value_a: f64) -> Self {
+        match idx {
+            1 => Self::OuterRimBand {
+                inner_radius_a: value_a.clamp(3.0, 80.0),
+            },
+            2 => Self::TopFaceCap {
+                z_offset_a: value_a.clamp(-80.0, 80.0),
+            },
+            3 => Self::BottomFaceCap {
+                z_offset_a: value_a.clamp(-80.0, 80.0),
+            },
+            _ => Self::InnerBoreRaceway {
+                radius_a: value_a.clamp(3.0, 80.0),
+            },
+        }
+    }
+}
+
+/// Valence-safe heteroatomic substitutional doping presets for visual nanomechanical design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VisualDopingPreset {
+    /// Bulk tetrahedral Silicon (`Si`) substitution for compressive/tensile strained shells.
+    SiliconTensionBand,
+    /// Bulk tetrahedral Germanium (`Ge`) substitution for high-inertia / stiffener cores.
+    GermaniumCore,
+    /// Divalent Oxygen (`O`) substitution on 2-bond sites (`C–O–C` ether bridges, 0 DRC errors).
+    OxygenBridge,
+    /// Divalent Sulfur (`S`) substitution on 2-bond sites (`C–S–C` low-friction raceways, 0 DRC errors).
+    SulfurRaceway,
+    /// Trivalent Nitrogen (`N`) substitution on 3-bond sites (drive splines & stiffeners, 0 DRC errors).
+    NitrogenSpline,
+}
+
+impl VisualDopingPreset {
+    /// All doping presets in UI dropdown order.
+    pub const ALL: [Self; 5] = [
+        Self::SiliconTensionBand,
+        Self::GermaniumCore,
+        Self::OxygenBridge,
+        Self::SulfurRaceway,
+        Self::NitrogenSpline,
+    ];
+
+    /// Plain-language display label for UI dropdowns.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::SiliconTensionBand => "Silicon (Si) Tension Band",
+            Self::GermaniumCore => "Germanium (Ge) Core",
+            Self::OxygenBridge => "Oxygen (O) 2-Bond Bridges",
+            Self::SulfurRaceway => "Sulfur (S) 2-Bond Raceway",
+            Self::NitrogenSpline => "Nitrogen (N) 3-Bond Spline",
+        }
+    }
+
+    /// Converts a dropdown index into a [`VisualDopingPreset`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::GermaniumCore,
+            2 => Self::OxygenBridge,
+            3 => Self::SulfurRaceway,
+            4 => Self::NitrogenSpline,
+            _ => Self::SiliconTensionBand,
+        }
+    }
+}
+
 /// Complete visual property snapshot for a selected [`RecipePart`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartInspectorSnapshot {
@@ -267,6 +372,10 @@ pub struct PartInspectorSnapshot {
     pub geometry: EditablePartGeometry,
     /// Ordered outer CSG boolean stack (`0` = outermost / newest feature).
     pub csg_features: Vec<CsgFeatureItem>,
+    /// Ordered region-scoped surface passivation overrides on this part.
+    pub passivation_regions: Vec<SurfaceRuleItem>,
+    /// Ordered region-scoped heteroatomic doping rules on this part.
+    pub substitutions: Vec<SurfaceRuleItem>,
 }
 
 /// Custom parameters for visual Click-to-Mate alignment and joint creation.
@@ -1300,6 +1409,10 @@ fn describe_csg_feature(vol: &RecipeVolume, env: &BTreeMap<String, f64>) -> Opti
             }
             _ => Some("∩ Boolean Intersect".to_string()),
         },
+        RecipeVolume::SmoothUnion { k, items } if items.len() == 2 => {
+            let fillet = eval_scalar(k, env, 2.0);
+            Some(format!("+ Covalent Weld (fillet {fillet:.1} Å)"))
+        }
         RecipeVolume::Union { items }
             if items.len() == 2 && matches!(items.get(1), Some(RecipeVolume::Cylinder { .. })) =>
         {
@@ -1309,6 +1422,9 @@ fn describe_csg_feature(vol: &RecipeVolume, env: &BTreeMap<String, f64>) -> Opti
             } else {
                 Some("+ Boolean Union".to_string())
             }
+        }
+        RecipeVolume::Union { items } if items.len() == 2 => {
+            Some("+ Covalent Weld (hard union)".to_string())
         }
         _ => None,
     }
@@ -1321,7 +1437,9 @@ fn unwrap_csg_step<'a>(
     let label = describe_csg_feature(vol, env)?;
     let inner = match vol {
         RecipeVolume::Subtract { base, .. } => base.as_ref(),
-        RecipeVolume::Intersect { items } | RecipeVolume::Union { items } => items.first()?,
+        RecipeVolume::Intersect { items }
+        | RecipeVolume::Union { items }
+        | RecipeVolume::SmoothUnion { items, .. } => items.first()?,
         _ => return None,
     };
     Some((inner, label))
@@ -1404,7 +1522,39 @@ fn inspect_base_crystal_volume(
     }
 }
 
-/// Extracts all visual property inspector fields, transforms, and CSG history for `recipe.parts[part_idx]`.
+fn summarize_zone_volume(vol: &RecipeVolume, env: &BTreeMap<String, f64>) -> String {
+    match vol {
+        RecipeVolume::Cylinder { radius, .. } => {
+            let r = eval_scalar(radius, env, 12.0);
+            format!("Inner Bore ≤ {r:.1} Å")
+        }
+        RecipeVolume::Tube { inner_radius, .. } => {
+            let r = eval_scalar(inner_radius, env, 14.0);
+            format!("Outer Rim ≥ {r:.1} Å")
+        }
+        RecipeVolume::HalfSpace { normal, offset } => {
+            let n = eval_vec3(normal, env).unwrap_or(DVec3::Z);
+            let d = eval_scalar(offset, env, 0.0);
+            if n.z < 0.0 {
+                format!("Top Cap z ≥ {:.1} Å", -d)
+            } else {
+                format!("Bottom Cap z ≤ {d:.1} Å")
+            }
+        }
+        _ => "Custom Zone".to_string(),
+    }
+}
+
+fn passivant_short_label(p: RecipePassivantKind) -> &'static str {
+    match p {
+        RecipePassivantKind::Hydrogen => "Hydrogen (H)",
+        RecipePassivantKind::Fluorine => "Fluorine (F)",
+        RecipePassivantKind::Chlorine => "Chlorine (Cl)",
+        RecipePassivantKind::Bare => "Bare Active Site",
+    }
+}
+
+/// Extracts all visual property inspector fields, transforms, CSG history, and surface rules for `recipe.parts[part_idx]`.
 #[must_use]
 pub fn recipe_inspect_part(
     recipe: &AssemblyRecipe,
@@ -1418,6 +1568,42 @@ pub fn recipe_inspect_part(
         }
         _ => 1,
     };
+    let passivation_regions: Vec<SurfaceRuleItem> = part
+        .passivation
+        .as_ref()
+        .map(|p| {
+            p.regions
+                .iter()
+                .enumerate()
+                .map(|(index, r)| SurfaceRuleItem {
+                    index,
+                    label: format!(
+                        "{} · {}",
+                        passivant_short_label(r.passivant),
+                        summarize_zone_volume(&r.volume, &env)
+                    ),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let substitutions: Vec<SurfaceRuleItem> = part
+        .substitutions
+        .iter()
+        .enumerate()
+        .map(|(index, s)| {
+            let bond_tag = s
+                .only_bond_count
+                .map_or_else(String::new, |b| format!(" ({b}-bond)"));
+            SurfaceRuleItem {
+                index,
+                label: format!(
+                    "{}{bond_tag} · {}",
+                    s.to.symbol(),
+                    summarize_zone_volume(&s.volume, &env)
+                ),
+            }
+        })
+        .collect();
 
     match &part.geometry {
         RecipeGeometry::Crystal {
@@ -1461,6 +1647,8 @@ pub fn recipe_inspect_part(
                 polar_repeat_count,
                 geometry,
                 csg_features,
+                passivation_regions,
+                substitutions,
             })
         }
         RecipeGeometry::Cnt {
@@ -1509,6 +1697,8 @@ pub fn recipe_inspect_part(
                     target_clearance_a: clr,
                 },
                 csg_features: Vec::new(),
+                passivation_regions,
+                substitutions,
             })
         }
         RecipeGeometry::Import {
@@ -1536,6 +1726,8 @@ pub fn recipe_inspect_part(
                 polar_repeat_count,
                 geometry: EditablePartGeometry::Imported { path: path.clone() },
                 csg_features: Vec::new(),
+                passivation_regions,
+                substitutions,
             })
         }
     }
@@ -1552,7 +1744,9 @@ fn replace_base_volume_mut(
                 replace_base_volume_mut(base.as_mut(), env, replacement);
                 return;
             }
-            RecipeVolume::Intersect { items } | RecipeVolume::Union { items } => {
+            RecipeVolume::Intersect { items }
+            | RecipeVolume::Union { items }
+            | RecipeVolume::SmoothUnion { items, .. } => {
                 if let Some(first) = items.first_mut() {
                     replace_base_volume_mut(first, env, replacement);
                     return;
@@ -1783,7 +1977,9 @@ pub fn recipe_remove_csg_feature(
     for _ in 0..depth {
         cursor = match cursor {
             RecipeVolume::Subtract { base, .. } => base.as_mut(),
-            RecipeVolume::Intersect { items } | RecipeVolume::Union { items } => items
+            RecipeVolume::Intersect { items }
+            | RecipeVolume::Union { items }
+            | RecipeVolume::SmoothUnion { items, .. } => items
                 .first_mut()
                 .ok_or_else(|| "CSG feature index out of range.".to_string())?,
             _ => return Err("CSG feature index out of range.".to_string()),
@@ -1794,7 +1990,9 @@ pub fn recipe_remove_csg_feature(
     };
     let inner = match cursor {
         RecipeVolume::Subtract { base, .. } => (**base).clone(),
-        RecipeVolume::Intersect { items } | RecipeVolume::Union { items } => items
+        RecipeVolume::Intersect { items }
+        | RecipeVolume::Union { items }
+        | RecipeVolume::SmoothUnion { items, .. } => items
             .first()
             .cloned()
             .ok_or_else(|| "CSG feature has no inner base volume.".to_string())?,
@@ -1935,6 +2133,619 @@ pub fn recipe_remove_mate(recipe: &mut AssemblyRecipe, mate_idx: usize) -> Resul
         | RecipeMate::Helical { name, .. } => name,
     };
     Ok(format!("Removed mate '{name}'"))
+}
+
+fn part_world_center(part: &RecipePart, env: &BTreeMap<String, f64>) -> DVec3 {
+    match &part.geometry {
+        RecipeGeometry::Crystal { translation, .. }
+        | RecipeGeometry::Cnt { translation, .. }
+        | RecipeGeometry::Import { translation, .. } => translation
+            .as_ref()
+            .and_then(|v| eval_vec3(v, env).ok())
+            .unwrap_or(DVec3::ZERO),
+    }
+}
+
+fn build_zone_volume(zone: VisualSurfaceZone, center: DVec3) -> RecipeVolume {
+    match zone {
+        VisualSurfaceZone::InnerBoreRaceway { radius_a } => RecipeVolume::Cylinder {
+            center: lit_vec3(center.to_array()),
+            axis: lit_vec3([0.0, 0.0, 1.0]),
+            radius: ScalarExpr::Literal(radius_a.clamp(3.0, 80.0)),
+            half_length: ScalarExpr::Literal(200.0),
+        },
+        VisualSurfaceZone::OuterRimBand { inner_radius_a } => RecipeVolume::Tube {
+            center: lit_vec3(center.to_array()),
+            axis: lit_vec3([0.0, 0.0, 1.0]),
+            inner_radius: ScalarExpr::Literal(inner_radius_a.clamp(3.0, 80.0)),
+            outer_radius: ScalarExpr::Literal(200.0),
+            half_length: ScalarExpr::Literal(200.0),
+        },
+        VisualSurfaceZone::TopFaceCap { z_offset_a } => RecipeVolume::HalfSpace {
+            normal: lit_vec3([0.0, 0.0, -1.0]),
+            offset: ScalarExpr::Literal(-(center.z + z_offset_a)),
+        },
+        VisualSurfaceZone::BottomFaceCap { z_offset_a } => RecipeVolume::HalfSpace {
+            normal: lit_vec3([0.0, 0.0, 1.0]),
+            offset: ScalarExpr::Literal(center.z + z_offset_a),
+        },
+    }
+}
+
+/// Adds a region-scoped surface passivation override (e.g. fluorinated inner bore) to `part_idx`.
+pub fn recipe_add_passivation_region(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    zone: VisualSurfaceZone,
+    passivant: RecipePassivantKind,
+) -> Result<String, String> {
+    let env = recipe.resolved_env().unwrap_or_default();
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    let center = part_world_center(part, &env);
+    let volume = build_zone_volume(zone, center);
+    let zone_lbl = summarize_zone_volume(&volume, &env);
+    let rule = RecipePassivationRegion { volume, passivant };
+    match part.passivation {
+        Some(ref mut pass) => pass.regions.push(rule),
+        None => {
+            part.passivation = Some(RecipePassivation {
+                default: RecipePassivantKind::Hydrogen,
+                reconstruct_100_dimers: false,
+                dimer_axis: None,
+                concave_policy: Some(RecipeConcavePolicy::FillCarbon),
+                regions: vec![rule],
+            });
+        }
+    }
+    Ok(format!(
+        "Added {} passivation on '{}' ({zone_lbl})",
+        passivant_short_label(passivant),
+        part.name
+    ))
+}
+
+/// Removes passivation region rule `region_idx` from `part_idx`.
+pub fn recipe_remove_passivation_region(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    region_idx: usize,
+) -> Result<String, String> {
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    let Some(ref mut pass) = part.passivation else {
+        return Err("Selected part has no passivation rules.".to_string());
+    };
+    if region_idx >= pass.regions.len() {
+        return Err("Passivation region index is out of range.".to_string());
+    }
+    pass.regions.remove(region_idx);
+    Ok(format!(
+        "Removed surface passivation region from '{}'",
+        part.name
+    ))
+}
+
+/// Adds a valence-safe heteroatomic substitutional doping rule to `part_idx`.
+pub fn recipe_add_substitution(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    zone: VisualSurfaceZone,
+    preset: VisualDopingPreset,
+) -> Result<String, String> {
+    let env = recipe.resolved_env().unwrap_or_default();
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    let center = part_world_center(part, &env);
+    let volume = build_zone_volume(zone, center);
+    let zone_lbl = summarize_zone_volume(&volume, &env);
+    let (to, only_bond_count) = match preset {
+        VisualDopingPreset::SiliconTensionBand => (Element::Si, Some(4)),
+        VisualDopingPreset::GermaniumCore => (Element::Ge, Some(4)),
+        VisualDopingPreset::OxygenBridge => (Element::O, Some(2)),
+        VisualDopingPreset::SulfurRaceway => (Element::S, Some(2)),
+        VisualDopingPreset::NitrogenSpline => (Element::N, Some(3)),
+    };
+    part.substitutions.push(RecipeSubstitution {
+        volume,
+        from: Some(Element::C),
+        to,
+        only_bond_count,
+    });
+    Ok(format!(
+        "Added {} on '{}' ({zone_lbl})",
+        preset.display_name(),
+        part.name
+    ))
+}
+
+/// Removes heteroatomic substitution rule `sub_idx` from `part_idx`.
+pub fn recipe_remove_substitution(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    sub_idx: usize,
+) -> Result<String, String> {
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Selected part index is out of range.".to_string());
+    };
+    if sub_idx >= part.substitutions.len() {
+        return Err("Substitution rule index is out of range.".to_string());
+    }
+    part.substitutions.remove(sub_idx);
+    Ok(format!(
+        "Removed heteroatomic doping rule from '{}'",
+        part.name
+    ))
+}
+
+/// Covalently welds `source_part_idx` into `target_part_idx` as one monolithic crystal via
+/// `SmoothUnion` (when `fillet_radius_a > 0.05`) or `Union`, pruning the absorbed source part.
+pub fn recipe_weld_crystal_parts(
+    recipe: &mut AssemblyRecipe,
+    target_part_idx: usize,
+    source_part_idx: usize,
+    fillet_radius_a: f64,
+) -> Result<String, String> {
+    if target_part_idx == source_part_idx {
+        return Err("Choose two different crystal parts to weld.".to_string());
+    }
+    if target_part_idx >= recipe.parts.len() || source_part_idx >= recipe.parts.len() {
+        return Err("Selected part index is out of range.".to_string());
+    }
+    let env = recipe.resolved_env().unwrap_or_default();
+    let src_vol_world = match &recipe.parts[source_part_idx].geometry {
+        RecipeGeometry::Crystal {
+            volume,
+            translation,
+            rotation_deg,
+            ..
+        } => {
+            if matches!(volume.as_ref(), RecipeVolume::Transform { .. }) {
+                (**volume).clone()
+            } else if translation.is_some() || rotation_deg.is_some() {
+                RecipeVolume::Transform {
+                    inner: volume.clone(),
+                    translation: translation.clone(),
+                    rotation_deg: rotation_deg.clone(),
+                }
+            } else {
+                (**volume).clone()
+            }
+        }
+        _ => {
+            return Err(
+                "Covalent welding requires two crystal parts (diamond, silicon, or SiC)."
+                    .to_string(),
+            );
+        }
+    };
+    let tgt_center = part_world_center(&recipe.parts[target_part_idx], &env);
+    let src_name = recipe.parts[source_part_idx].name.clone();
+    let tgt_name = recipe.parts[target_part_idx].name.clone();
+
+    let RecipeGeometry::Crystal { ref mut volume, .. } = recipe.parts[target_part_idx].geometry
+    else {
+        return Err(
+            "Covalent welding requires two crystal parts (diamond, silicon, or SiC).".to_string(),
+        );
+    };
+
+    let (target_slot, welded_src) = match volume.as_mut() {
+        RecipeVolume::Transform { inner, .. } => {
+            let rel_src = if tgt_center.length_squared() > 1.0e-8 {
+                RecipeVolume::Transform {
+                    inner: Box::new(src_vol_world),
+                    translation: Some(lit_vec3((-tgt_center).to_array())),
+                    rotation_deg: None,
+                }
+            } else {
+                src_vol_world
+            };
+            (inner.as_mut(), rel_src)
+        }
+        other => (other, src_vol_world),
+    };
+    let base = target_slot.clone();
+    let k = fillet_radius_a.clamp(0.0, 8.0);
+    *target_slot = if k > 0.05 {
+        RecipeVolume::SmoothUnion {
+            k: ScalarExpr::Literal(k),
+            items: vec![base, welded_src],
+        }
+    } else {
+        RecipeVolume::Union {
+            items: vec![base, welded_src],
+        }
+    };
+
+    let _ = recipe_delete_part(recipe, source_part_idx)?;
+    Ok(format!(
+        "Covalently welded '{src_name}' into '{tgt_name}' (fillet {k:.1} Å)"
+    ))
+}
+
+fn passivant_bond_protrusion_a(kind: RecipePassivantKind) -> f64 {
+    match kind {
+        RecipePassivantKind::Bare => 0.0,
+        RecipePassivantKind::Hydrogen => 1.15,
+        RecipePassivantKind::Fluorine => 1.35,
+        RecipePassivantKind::Chlorine => 1.77,
+    }
+}
+
+fn crystal_passivant_shell_a(part: &RecipePart) -> f64 {
+    if !matches!(part.geometry, RecipeGeometry::Crystal { .. }) {
+        return 0.0;
+    }
+    let Some(ref pass) = part.passivation else {
+        return 0.0;
+    };
+    let mut max_p = passivant_bond_protrusion_a(pass.default);
+    for reg in &pass.regions {
+        max_p = max_p.max(passivant_bond_protrusion_a(reg.passivant));
+    }
+    max_p
+}
+
+/// Automatically creates shared parametric `[params]` (`bore_radius`, `vdw_clearance`,
+/// `housing_wall`, `assembly_length`) linking `housing_idx` and `rotor_idx` so scaling
+/// `bore_radius` keeps exact van der Waals clearance across any nanomechanical scale.
+pub fn recipe_link_concentric_clearance(
+    recipe: &mut AssemblyRecipe,
+    housing_idx: usize,
+    rotor_idx: usize,
+    target_gap_a: f64,
+) -> Result<String, String> {
+    if housing_idx == rotor_idx {
+        return Err("Choose two different parts to link parametrically.".to_string());
+    }
+    if housing_idx >= recipe.parts.len() || rotor_idx >= recipe.parts.len() {
+        return Err("Selected part index is out of range.".to_string());
+    }
+    let gap = target_gap_a.clamp(2.4, 8.0);
+    let snap_h = recipe_inspect_part(recipe, housing_idx)
+        .ok_or_else(|| "Could not inspect housing part.".to_string())?;
+    let snap_r = recipe_inspect_part(recipe, rotor_idx)
+        .ok_or_else(|| "Could not inspect rotor part.".to_string())?;
+    let housing_shell_a = crystal_passivant_shell_a(&recipe.parts[housing_idx]);
+    let rotor_shell_a = crystal_passivant_shell_a(&recipe.parts[rotor_idx]);
+
+    let (bore_r, wall_t, len_a) = match snap_h.geometry {
+        EditablePartGeometry::CrystalTube {
+            inner_radius_a,
+            outer_radius_a,
+            length_a,
+        } => (
+            inner_radius_a.clamp(7.0, 60.0),
+            (outer_radius_a - inner_radius_a).clamp(4.0, 30.0),
+            length_a.clamp(12.0, 120.0),
+        ),
+        EditablePartGeometry::CrystalCylinder { radius_a, length_a } => (
+            (radius_a + gap).clamp(7.0, 60.0),
+            8.0,
+            length_a.clamp(12.0, 120.0),
+        ),
+        _ => (10.2, 7.8, 24.0),
+    };
+
+    if recipe.parts.len() == 2 {
+        recipe.params.remove("outer_radius");
+        recipe.params.remove("housing_length");
+        recipe.params.remove("shaft_cnt_n");
+    }
+
+    recipe.params.insert(
+        "bore_radius".to_string(),
+        RecipeParam {
+            value: bore_r,
+            min: Some(7.0),
+            max: Some(45.0),
+            step: Some(0.5),
+            unit: Some("Å".to_string()),
+            label: Some("Linked bore radius".to_string()),
+        },
+    );
+    recipe.params.insert(
+        "vdw_clearance".to_string(),
+        RecipeParam {
+            value: gap,
+            min: Some(2.6),
+            max: Some(6.0),
+            step: Some(0.1),
+            unit: Some("Å".to_string()),
+            label: Some("Target vdW clearance".to_string()),
+        },
+    );
+    recipe.params.insert(
+        "housing_wall".to_string(),
+        RecipeParam {
+            value: wall_t,
+            min: Some(4.5),
+            max: Some(25.0),
+            step: Some(0.5),
+            unit: Some("Å".to_string()),
+            label: Some("Housing wall thickness".to_string()),
+        },
+    );
+    recipe.params.insert(
+        "assembly_length".to_string(),
+        RecipeParam {
+            value: len_a,
+            min: Some(12.0),
+            max: Some(90.0),
+            step: Some(1.0),
+            unit: Some("Å".to_string()),
+            label: Some("Assembly axial length".to_string()),
+        },
+    );
+
+    let env = recipe.resolved_env().unwrap_or_default();
+    let h_name = recipe.parts[housing_idx].name.clone();
+    let r_name = recipe.parts[rotor_idx].name.clone();
+
+    if let RecipeGeometry::Crystal { ref mut volume, .. } = recipe.parts[housing_idx].geometry {
+        let linked_tube = RecipeVolume::Tube {
+            center: lit_vec3([0.0, 0.0, 0.0]),
+            axis: lit_vec3([0.0, 0.0, 1.0]),
+            inner_radius: ScalarExpr::expr("bore_radius"),
+            outer_radius: ScalarExpr::expr("bore_radius + housing_wall"),
+            half_length: ScalarExpr::expr("assembly_length * 0.5"),
+        };
+        let target = match volume.as_mut() {
+            RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+            other => other,
+        };
+        replace_base_volume_mut(target, &env, linked_tube);
+    }
+
+    match &mut recipe.parts[rotor_idx].geometry {
+        RecipeGeometry::Cnt {
+            n,
+            m,
+            around_radius,
+            target_clearance,
+            length,
+            ..
+        } => {
+            *n = None;
+            *m = None;
+            *around_radius = if housing_shell_a > 0.01 {
+                Some(ScalarExpr::expr(format!(
+                    "bore_radius - {housing_shell_a:.2}"
+                )))
+            } else {
+                Some(ScalarExpr::expr("bore_radius"))
+            };
+            *target_clearance = Some(ScalarExpr::expr("vdw_clearance"));
+            *length = ScalarExpr::expr("assembly_length + 8.0");
+        }
+        RecipeGeometry::Crystal { volume, .. } => {
+            let total_shell = housing_shell_a + rotor_shell_a;
+            let radius_expr = if total_shell > 0.01 {
+                ScalarExpr::expr(format!("bore_radius - vdw_clearance - {total_shell:.2}"))
+            } else {
+                ScalarExpr::expr("bore_radius - vdw_clearance")
+            };
+            let linked_shaft = RecipeVolume::Cylinder {
+                center: lit_vec3([0.0, 0.0, 0.0]),
+                axis: lit_vec3([0.0, 0.0, 1.0]),
+                radius: radius_expr,
+                half_length: ScalarExpr::expr("assembly_length * 0.5 + 4.0"),
+            };
+            let target = match volume.as_mut() {
+                RecipeVolume::Transform { inner, .. } => inner.as_mut(),
+                other => other,
+            };
+            replace_base_volume_mut(target, &env, linked_shaft);
+        }
+        RecipeGeometry::Import { .. } => {
+            return Err(format!(
+                "Cannot parametrically resize imported structure '{r_name}'."
+            ));
+        }
+    }
+
+    let _ = snap_r;
+    Ok(format!(
+        "Linked '{h_name}' & '{r_name}' via shared [params] (gap locked at {gap:.2} Å)"
+    ))
+}
+
+fn scale_scalar_literal(expr: &mut ScalarExpr, s: f64, min_v: f64, max_v: f64) {
+    if let ScalarExpr::Literal(v) = expr {
+        *v = (*v * s).clamp(min_v, max_v);
+    }
+}
+
+fn scale_vec3_literal(vec: &mut Vec3Expr, s: f64) {
+    for c in vec.iter_mut() {
+        if let ScalarExpr::Literal(v) = c {
+            *v *= s;
+        }
+    }
+}
+
+fn scale_volume_literals(vol: &mut RecipeVolume, s: f64) {
+    match vol {
+        RecipeVolume::Aabb { min, max } => {
+            scale_vec3_literal(min, s);
+            scale_vec3_literal(max, s);
+        }
+        RecipeVolume::Sphere { center, radius } => {
+            scale_vec3_literal(center, s);
+            scale_scalar_literal(radius, s, 3.0, 120.0);
+        }
+        RecipeVolume::Cylinder {
+            center,
+            radius,
+            half_length,
+            ..
+        } => {
+            scale_vec3_literal(center, s);
+            scale_scalar_literal(radius, s, 2.0, 120.0);
+            scale_scalar_literal(half_length, s, 2.0, 200.0);
+        }
+        RecipeVolume::Tube {
+            center,
+            inner_radius,
+            outer_radius,
+            half_length,
+            ..
+        } => {
+            scale_vec3_literal(center, s);
+            scale_scalar_literal(inner_radius, s, 2.5, 100.0);
+            scale_scalar_literal(outer_radius, s, 5.5, 130.0);
+            scale_scalar_literal(half_length, s, 2.5, 200.0);
+        }
+        RecipeVolume::Cone {
+            center,
+            base_radius,
+            top_radius,
+            half_length,
+            ..
+        } => {
+            scale_vec3_literal(center, s);
+            scale_scalar_literal(base_radius, s, 2.0, 120.0);
+            scale_scalar_literal(top_radius, s, 1.5, 120.0);
+            scale_scalar_literal(half_length, s, 2.5, 200.0);
+        }
+        RecipeVolume::HalfSpace { offset, .. } => {
+            scale_scalar_literal(offset, s, -250.0, 250.0);
+        }
+        RecipeVolume::MillerHalfSpace { offset_d, .. } => {
+            scale_scalar_literal(offset_d, s, -80.0, 80.0);
+        }
+        RecipeVolume::Union { items }
+        | RecipeVolume::Intersect { items }
+        | RecipeVolume::SmoothUnion { items, .. } => {
+            for item in items {
+                scale_volume_literals(item, s);
+            }
+        }
+        RecipeVolume::Subtract { base, cut } => {
+            scale_volume_literals(base, s);
+            scale_volume_literals(cut, s);
+        }
+        RecipeVolume::Transform {
+            inner, translation, ..
+        } => {
+            scale_volume_literals(inner, s);
+            if let Some(t) = translation {
+                scale_vec3_literal(t, s);
+            }
+        }
+    }
+}
+
+/// Scales the entire assembly by `scale_factor` (`0.5×..2.5×`) while preserving invariant atomic
+/// van der Waals clearance parameters (`vdw_clearance` / `target_clearance` stay untouched!).
+pub fn recipe_scale_assembly(
+    recipe: &mut AssemblyRecipe,
+    scale_factor: f64,
+) -> Result<String, String> {
+    let s = scale_factor.clamp(0.5, 2.5);
+    if (s - 1.0).abs() < 1.0e-4 {
+        return Ok("Scale factor is 1.0× (no change).".to_string());
+    }
+    for (k, param) in &mut recipe.params {
+        let lower = k.to_ascii_lowercase();
+        if lower.contains("clearance") || lower.contains("gap") {
+            continue;
+        }
+        if lower.contains("cnt") {
+            param.value = (param.value * s).round().clamp(4.0, 36.0);
+        } else {
+            let mut next = param.value * s;
+            if let Some(mn) = param.min {
+                next = next.max(mn);
+            }
+            if let Some(mx) = param.max
+                && next > mx
+            {
+                param.max = Some((next * 1.25).ceil());
+            }
+            param.value = next;
+        }
+    }
+    for part in &mut recipe.parts {
+        match &mut part.geometry {
+            RecipeGeometry::Crystal {
+                translation,
+                volume,
+                ..
+            } => {
+                if let Some(t) = translation {
+                    scale_vec3_literal(t, s);
+                }
+                scale_volume_literals(volume, s);
+            }
+            RecipeGeometry::Cnt {
+                n,
+                m,
+                around_radius,
+                length,
+                translation,
+                ..
+            } => {
+                if let Some(ar) = around_radius {
+                    scale_scalar_literal(ar, s, 6.0, 80.0);
+                } else {
+                    if let Some(ScalarExpr::Literal(nv)) = n {
+                        *nv = (*nv * s).round().clamp(4.0, 36.0);
+                    }
+                    if let Some(ScalarExpr::Literal(mv)) = m {
+                        *mv = (*mv * s).round().clamp(0.0, 36.0);
+                    }
+                }
+                scale_scalar_literal(length, s, 8.0, 240.0);
+                if let Some(t) = translation {
+                    scale_vec3_literal(t, s);
+                }
+            }
+            RecipeGeometry::Import { translation, .. } => {
+                if let Some(t) = translation {
+                    scale_vec3_literal(t, s);
+                }
+            }
+        }
+        if let Some(ref mut pass) = part.passivation {
+            for reg in &mut pass.regions {
+                scale_volume_literals(&mut reg.volume, s);
+            }
+        }
+        for sub in &mut part.substitutions {
+            scale_volume_literals(&mut sub.volume, s);
+        }
+        for vol in &mut part.freeze_regions {
+            scale_volume_literals(vol, s);
+        }
+        for vol in &mut part.active_site_regions {
+            scale_volume_literals(vol, s);
+        }
+    }
+    for mate in &mut recipe.mates {
+        match mate {
+            RecipeMate::Revolute { axis_origin, .. } | RecipeMate::Helical { axis_origin, .. } => {
+                scale_vec3_literal(axis_origin, s);
+            }
+            RecipeMate::Prismatic {
+                min_angstrom,
+                max_angstrom,
+                ..
+            } => {
+                scale_scalar_literal(min_angstrom, s, -120.0, 120.0);
+                scale_scalar_literal(max_angstrom, s, -120.0, 120.0);
+            }
+            RecipeMate::Fixed { .. } => {}
+        }
+    }
+    Ok(format!(
+        "Scaled '{}' by {s:.2}× (atomic vdW clearances preserved)",
+        recipe.name
+    ))
 }
 
 /// Appends an imported external structure file as a declarative `kind = "import"` part.
@@ -2761,6 +3572,88 @@ mod tests {
         assert_eq!(
             out.drc.error_count, 0,
             "edited gear train must be DRC-clean"
+        );
+    }
+
+    #[test]
+    fn wave3_region_passivation_doping_covalent_weld_and_linked_clearance_scaling() {
+        // 1. Rotary bearing: fluorinate inner bore raceway, dope O 2-bond bridges & Si tension band,
+        //    link housing + CNT parametrically at 3.4 Å, then scale assembly 1.25× with 0 DRC errors!
+        let mut rec = build_new_machine_recipe(NewMachineTemplate::RotaryBearing, None);
+        recipe_add_passivation_region(
+            &mut rec,
+            0,
+            VisualSurfaceZone::InnerBoreRaceway { radius_a: 12.5 },
+            RecipePassivantKind::Fluorine,
+        )
+        .expect("add F bore region");
+        recipe_add_substitution(
+            &mut rec,
+            0,
+            VisualSurfaceZone::InnerBoreRaceway { radius_a: 12.5 },
+            VisualDopingPreset::OxygenBridge,
+        )
+        .expect("add O bridge doping");
+        recipe_add_substitution(
+            &mut rec,
+            0,
+            VisualSurfaceZone::OuterRimBand {
+                inner_radius_a: 15.0,
+            },
+            VisualDopingPreset::SiliconTensionBand,
+        )
+        .expect("add Si band");
+
+        let snap = recipe_inspect_part(&rec, 0).expect("inspect housing");
+        assert_eq!(snap.passivation_regions.len(), 1);
+        assert_eq!(snap.substitutions.len(), 2);
+
+        recipe_link_concentric_clearance(&mut rec, 0, 1, 3.4).expect("link concentric clearance");
+        assert!(rec.params.contains_key("bore_radius"));
+        assert!(rec.params.contains_key("vdw_clearance"));
+
+        recipe_scale_assembly(&mut rec, 1.25).expect("scale 1.25x");
+        assert!(
+            (rec.params["vdw_clearance"].value - 3.4).abs() < 1.0e-6,
+            "vdw_clearance must remain invariant under assembly scaling"
+        );
+
+        let out =
+            build_recipe(&rec, &BuildBudget::default()).expect("build doped & scaled bearing");
+        assert_eq!(
+            out.drc.error_count,
+            0,
+            "doped + fluorinated + scaled bearing must have 0 DRC errors: {:?}",
+            out.drc.findings.iter().take(5).collect::<Vec<_>>()
+        );
+        assert!(
+            out.assembly.atoms.iter().any(|a| a.element == Element::F),
+            "must contain Fluorine raceway passivants"
+        );
+        assert!(
+            out.assembly.atoms.iter().any(|a| a.element == Element::Si),
+            "must contain Silicon tension band dopants"
+        );
+
+        // 2. Covalent part welding via SmoothUnion: weld a diamond cylinder collar onto a base block.
+        let mut weld_rec = build_new_machine_recipe(NewMachineTemplate::BlankDiamondBlock, None);
+        recipe_add_part(
+            &mut weld_rec,
+            VisualPartTemplate::DiamondCylinder,
+            [0.0, 0.0, 5.0],
+        );
+        assert_eq!(weld_rec.parts.len(), 2);
+        recipe_weld_crystal_parts(&mut weld_rec, 0, 1, 2.0).expect("weld parts");
+        assert_eq!(weld_rec.parts.len(), 1);
+        let weld_snap = recipe_inspect_part(&weld_rec, 0).expect("inspect welded part");
+        assert_eq!(weld_snap.csg_features.len(), 1);
+        let weld_out =
+            build_recipe(&weld_rec, &BuildBudget::default()).expect("build welded crystal");
+        assert_eq!(
+            weld_out.drc.error_count,
+            0,
+            "covalently welded crystal must have 0 DRC errors: {:?}",
+            weld_out.drc.findings.iter().take(5).collect::<Vec<_>>()
         );
     }
 }

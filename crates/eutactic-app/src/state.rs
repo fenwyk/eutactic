@@ -13,14 +13,17 @@ use eutactic_cad::{
     FactoryTargetKind, NewMachineTemplate, PartInspectorSnapshot, PresetKind, PresetParams,
     ProjectBundle, ProjectEdits, ProjectViewState, ReactiveArmScale, ReactiveScenario,
     RecipeFormat, RecipeMotif, RecipePassivantKind, StewartWorkstationParams, VisualBooleanOp,
-    VisualMateKind, VisualMateOptions, VisualPartTemplate, build_new_machine_recipe, build_preset,
-    compile_recipe_machine, compute_coaxial_auto_align_with_options,
-    default_machine_spec_for_preset, preset_to_editable_recipe, recipe_add_imported_part,
-    recipe_add_mate_with_options, recipe_add_part_with_reference, recipe_apply_boolean,
-    recipe_delete_part, recipe_duplicate_part, recipe_inspect_part, recipe_remove_csg_feature,
-    recipe_remove_mate, recipe_rotate_part, recipe_set_part_miller_align,
-    recipe_set_part_polar_array, recipe_set_part_transform, recipe_translate_part,
-    recipe_update_part_geometry, recipe_update_part_material,
+    VisualDopingPreset, VisualMateKind, VisualMateOptions, VisualPartTemplate, VisualSurfaceZone,
+    build_new_machine_recipe, build_preset, compile_recipe_machine,
+    compute_coaxial_auto_align_with_options, default_machine_spec_for_preset,
+    preset_to_editable_recipe, recipe_add_imported_part, recipe_add_mate_with_options,
+    recipe_add_part_with_reference, recipe_add_passivation_region, recipe_add_substitution,
+    recipe_apply_boolean, recipe_delete_part, recipe_duplicate_part, recipe_inspect_part,
+    recipe_link_concentric_clearance, recipe_remove_csg_feature, recipe_remove_mate,
+    recipe_remove_passivation_region, recipe_remove_substitution, recipe_rotate_part,
+    recipe_scale_assembly, recipe_set_part_miller_align, recipe_set_part_polar_array,
+    recipe_set_part_transform, recipe_translate_part, recipe_update_part_geometry,
+    recipe_update_part_material, recipe_weld_crystal_parts,
 };
 use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
@@ -1885,6 +1888,111 @@ impl WorkbenchState {
         self.view.active_mate_idx = 0;
         self.machine_sim = None;
         self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Adds a region-scoped surface passivation override to `part_idx` in the active recipe.
+    pub fn visual_add_passivation_region(
+        &mut self,
+        part_idx: usize,
+        zone: VisualSurfaceZone,
+        passivant: RecipePassivantKind,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_add_passivation_region(rec, part_idx, zone, passivant)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Removes surface passivation region `region_idx` from `part_idx`.
+    pub fn visual_remove_passivation_region(
+        &mut self,
+        part_idx: usize,
+        region_idx: usize,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_remove_passivation_region(rec, part_idx, region_idx)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Adds a valence-safe heteroatomic substitutional doping rule to `part_idx`.
+    pub fn visual_add_substitution(
+        &mut self,
+        part_idx: usize,
+        zone: VisualSurfaceZone,
+        preset: VisualDopingPreset,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_add_substitution(rec, part_idx, zone, preset)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Removes heteroatomic doping rule `sub_idx` from `part_idx`.
+    pub fn visual_remove_substitution(
+        &mut self,
+        part_idx: usize,
+        sub_idx: usize,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_remove_substitution(rec, part_idx, sub_idx)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Covalently welds `source_part_idx` into `target_part_idx` via `SmoothUnion` / `Union`.
+    pub fn visual_weld_crystal_parts(
+        &mut self,
+        target_part_idx: usize,
+        source_part_idx: usize,
+        fillet_radius_a: f64,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc =
+            recipe_weld_crystal_parts(rec, target_part_idx, source_part_idx, fillet_radius_a)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        let new_sel = if source_part_idx < target_part_idx {
+            target_part_idx.saturating_sub(1)
+        } else {
+            target_part_idx
+        };
+        self.selected_part = u16::try_from(new_sel).ok();
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Links `housing_idx` and `rotor_idx` via shared parametric `[params]` locking `target_gap_a`.
+    pub fn visual_link_concentric_clearance(
+        &mut self,
+        housing_idx: usize,
+        rotor_idx: usize,
+        target_gap_a: f64,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_link_concentric_clearance(rec, housing_idx, rotor_idx, target_gap_a)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Scales the active recipe geometry by `scale_factor` while preserving atomic vdW clearances.
+    pub fn visual_scale_assembly(&mut self, scale_factor: f64) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_scale_assembly(rec, scale_factor)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.request_rebuild_preserving_undo(true);
         Ok((desc, toml))
     }
 
@@ -5013,6 +5121,22 @@ pub struct WorkbenchUi {
     pub part_polar_count: NumberInputState,
     /// Last synced `(part_idx, recipe_rev)` pair to avoid clobbering active typing.
     pub synced_part_key: Rc<RefCell<Option<(usize, u64)>>>,
+    /// Wave 3 surface chemistry zone selector (`Inner Bore`, `Outer Rim`, `Top Cap`, `Bottom Cap`).
+    pub chem_zone_select: SelectState,
+    /// Wave 3 surface chemistry zone threshold (`Å`).
+    pub chem_zone_value: NumberInputState,
+    /// Wave 3 region passivation species selector (`F`, `Cl`, `H`, `Bare`).
+    pub chem_passivant_select: SelectState,
+    /// Wave 3 heteroatomic doping preset selector.
+    pub chem_doping_select: SelectState,
+    /// Wave 3 covalent weld partner part selector.
+    pub chem_weld_part_select: SelectState,
+    /// Wave 3 covalent weld `SmoothUnion` fillet radius (`Å`).
+    pub chem_weld_fillet: NumberInputState,
+    /// Wave 3 parametric clearance link partner part selector.
+    pub chem_link_part_select: SelectState,
+    /// Wave 3 parametric clearance link target gap (`Å`).
+    pub chem_link_gap: NumberInputState,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
     pub caliper_mode: Signal<bool>,
     /// Toast notification host.
@@ -5151,6 +5275,14 @@ impl WorkbenchUi {
             part_miller_select: SelectState::new(Some(0)),
             part_polar_count: NumberInputState::new(1.0),
             synced_part_key: Rc::new(RefCell::new(None)),
+            chem_zone_select: SelectState::new(Some(0)),
+            chem_zone_value: NumberInputState::new(12.5),
+            chem_passivant_select: SelectState::new(Some(0)),
+            chem_doping_select: SelectState::new(Some(0)),
+            chem_weld_part_select: SelectState::new(Some(0)),
+            chem_weld_fillet: NumberInputState::new(2.0),
+            chem_link_part_select: SelectState::new(Some(0)),
+            chem_link_gap: NumberInputState::new(3.4),
             caliper_mode: Signal::new(false),
             toasts: ToastHost::new(),
         }
