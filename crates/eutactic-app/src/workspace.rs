@@ -27,7 +27,7 @@ use crate::inspector::build_inspector_pane;
 use crate::prefs_dialog::build_preferences_modal;
 use crate::renderer::{RenderStyle, ViewportLens};
 use crate::shortcuts_dialog::build_shortcuts_modal;
-use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi, format_count};
+use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 
 const PRESET_LABELS: &[&str] = &[
     PresetKind::HeteroatomicBearing.display_name(),
@@ -318,9 +318,12 @@ fn truncate_toolbar_label(text: &str, max_chars: usize) -> String {
 fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let is_dark = ui.dark_mode.get_untracked();
     let is_drawer = ui.drawer_open.get_untracked();
-    let (errors, warnings, busy_label, is_relaxed, external_label) = {
+    let active_mode = ui.workbench_mode.get();
+    let (errors, warnings, busy_label, is_relaxed, external_label, factory_mounted) = {
         let st = state.borrow();
-        let ext_lbl = if st.last_import_summary.is_some() {
+        let ext_lbl = if st.factory_scene_mounted {
+            Some("Additive Nanofactory".to_string())
+        } else if st.last_import_summary.is_some() {
             Some(
                 st.last_import_filename
                     .clone()
@@ -344,15 +347,57 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             st.worker.busy_label(),
             st.is_relaxed,
             ext_lbl,
+            st.factory_scene_mounted,
         )
     };
     let is_busy = busy_label.is_some();
 
     with_control_size(ControlSize::Small, || {
+        let tc = ThemeContext::current_theme().colors().clone();
+        let mode_buttons: Vec<View> = WorkbenchMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let is_active = active_mode == mode;
+                Tooltip::new(mode.tooltip())
+                    .trigger(
+                        button(mode.label())
+                            .variant(if is_active {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .icon(mode.icon())
+                            .active(is_active)
+                            .on_click(clone!([state, ui], move || {
+                                ui.set_workbench_mode(mode, &state);
+                            }))
+                            .build()
+                            .key(mode.widget_key())
+                            .no_shrink(),
+                    )
+                    .build()
+            })
+            .collect();
+        let mode_switcher = hstack(mode_buttons)
+            .gap(Space::Px(2.0))
+            .align(AlignItems::Center)
+            .padding(Space::Px(2.0))
+            .build()
+            .key("workbench-mode-switcher")
+            .no_shrink()
+            .with_style(move |s| {
+                s.background(tc.surface_elevated)
+                    .corner_radius(lumina::Radius::Sm)
+                    .border(1.0, tc.border)
+            });
+
         let placeholder_txt = external_label
             .as_deref()
-            .map(|lbl| truncate_toolbar_label(lbl, 28))
+            .map(|lbl| truncate_toolbar_label(lbl, 24))
             .unwrap_or_else(|| "Select preset…".to_string());
+        if factory_mounted && ui.preset_select.selected_signal().get_untracked().is_some() {
+            ui.preset_select.selected_signal().set(None);
+        }
         let preset_picker = select_with_state(PRESET_LABELS, &ui.preset_select)
             .in_toolbar()
             .placeholder(placeholder_txt)
@@ -365,9 +410,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
 
         let open_recipe_btn = Tooltip::new("Open declarative assembly recipe (.toml / .json)")
             .trigger(
-                button("Recipe…")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::FILE_CODE)
+                icon_button(icons::FILE_CODE, "Open declarative assembly recipe")
                     .active(state.borrow().active_recipe.is_some())
                     .on_click(clone!([state, ui], move || {
                         ui.open_recipe_via_dialog(&state);
@@ -380,9 +423,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             "Import atomic structure (.xyz, .pdb, .cif, .gro, .mol, .sdf, .mol2, .mmp, LAMMPS)",
         )
         .trigger(
-            button("Import…")
-                .variant(ButtonVariant::Ghost)
-                .icon(icons::UPLOAD)
+            icon_button(icons::UPLOAD, "Import atomic structure")
                 .active(state.borrow().last_import_summary.is_some())
                 .on_click(clone!([state, ui], move || {
                     ui.import_structure_via_dialog(&state);
@@ -423,7 +464,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 } else if is_relaxed {
                     "Relaxed"
                 } else {
-                    "Relax (FIRE)"
+                    "Relax"
                 })
                 .variant(ButtonVariant::Ghost)
                 .icon(icons::RELAX)
@@ -439,7 +480,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
 
         let md_btn = Tooltip::new("Run 300 K BAOAB Langevin thermal dynamics (M)")
             .trigger(
-                button("300 K MD")
+                button("MD")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::THERMOMETER)
                     .disabled(is_busy)
@@ -457,7 +498,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         } else if errors > 0 {
             format!("{errors} DRC Errors")
         } else if warnings > 0 {
-            format!("0 Errors · {warnings} Warn")
+            format!("0 Err · {warnings} Warn")
         } else {
             "DRC Clean".to_string()
         };
@@ -468,14 +509,26 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         } else {
             icons::CHECK_CIRCLE
         };
-        let drc_btn = Tooltip::new("Toggle Atomic DRC panel (D)")
+        let drc_btn = Tooltip::new("Toggle Atomic DRC diagnostics panel (D)")
             .trigger(
                 button(&drc_label)
                     .variant(ButtonVariant::Ghost)
                     .icon(drc_icon)
-                    .active(is_drawer)
+                    .active(
+                        is_drawer
+                            && active_mode == WorkbenchMode::Design
+                            && ui.drawer_tab.get_untracked() == 0,
+                    )
                     .on_click(clone!([ui], move || {
-                        ui.drawer_open.set(!ui.drawer_open.get_untracked());
+                        if ui.workbench_mode.get_untracked() != WorkbenchMode::Design
+                            || ui.drawer_tab.get_untracked() != 0
+                        {
+                            ui.workbench_mode.set(WorkbenchMode::Design);
+                            ui.drawer_tab.set(0);
+                            ui.drawer_open.set(true);
+                        } else {
+                            ui.drawer_open.set(!ui.drawer_open.get_untracked());
+                        }
                     }))
                     .build(),
             )
@@ -523,6 +576,8 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
 
         toolbar(vec![
             ToolbarItem::custom(brand_mark),
+            ToolbarItem::Separator,
+            ToolbarItem::custom(mode_switcher),
             ToolbarItem::Separator,
             ToolbarItem::custom(preset_picker),
             ToolbarItem::custom(open_recipe_btn),
@@ -706,7 +761,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             let _hud = ui.hud_rev.get();
             let _scene = ui.scene_rev.get();
 
-            let (atoms, gap, unit, fps, errors, recipe_status, force_model_status) = {
+            let (atoms, part_count, gap, unit, fps, errors, recipe_status, force_model_status) = {
                 let st = state.borrow();
                 let r_stat = if st.active_recipe.is_some() {
                     if st.recipe_live_watch && st.active_recipe_path.is_some() {
@@ -721,6 +776,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     .then(|| st.effective_force_model_label());
                 (
                     st.assembly.atoms.len(),
+                    st.assembly.parts.len(),
                     st.drc.min_inter_part_clearance_angstrom,
                     st.length_unit,
                     st.fps,
@@ -733,6 +789,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             let atoms_txt = format!("{} atoms", format_count(atoms));
             let gap_txt = match gap {
                 Some(g) => format!("Min clearance {}", unit.format_angstrom(g)),
+                None if part_count > 1 => format!("{part_count} parts"),
                 None => "Single-part assembly".to_string(),
             };
             let drc_txt = if errors == 0 {
@@ -1264,7 +1321,7 @@ mod headless_tests {
                 .and_then(|id| tree.get_bounds(id))
                 .expect("toolbar Import button must have layout");
             assert!(
-                imp_btn.width >= 32.0 && imp_btn.height >= 24.0,
+                imp_btn.width >= 24.0 && imp_btn.height >= 24.0,
                 "Import toolbar button collapsed at {w}x{h}: {imp_btn:?}"
             );
             let cal_card = tree
@@ -1455,6 +1512,7 @@ mod headless_tests {
         }
 
         let ui = WorkbenchUi::new();
+        ui.workbench_mode.set(WorkbenchMode::Place);
         ui.drawer_open.set(true);
         ui.drawer_tab.set(6);
 
@@ -1466,13 +1524,22 @@ mod headless_tests {
             let mut tree = ViewTree::new(root).expect("mechanosynth view tree");
             tree.compute_layout(w, h).expect("mechanosynth layout");
 
+            let mode_btn = tree
+                .find_view_by_key("toolbar-mode-place")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar-mode-place must have layout");
+            assert!(
+                mode_btn.width >= 32.0 && mode_btn.height >= 20.0,
+                "Place mode button collapsed at {w}x{h}: {mode_btn:?}"
+            );
+
             let tab_btn = tree
                 .find_view_by_key("drawer-tab-build-place")
                 .and_then(|id| tree.get_bounds(id))
                 .expect("drawer-tab-build-place must have layout");
             assert!(
-                tab_btn.width >= 32.0 && tab_btn.height >= 24.0,
-                "Build / Place tab collapsed at {w}x{h}: {tab_btn:?}"
+                tab_btn.width >= 15.0 && tab_btn.height >= 14.0,
+                "Build / Place dock header collapsed at {w}x{h}: {tab_btn:?}"
             );
 
             let controls = tree
@@ -1513,6 +1580,7 @@ mod headless_tests {
         }
 
         let ui = WorkbenchUi::new();
+        ui.workbench_mode.set(WorkbenchMode::Simulate);
         ui.drawer_open.set(true);
         ui.drawer_tab.set(7);
 
@@ -1524,13 +1592,22 @@ mod headless_tests {
             let mut tree = ViewTree::new(root).expect("machine sim view tree");
             tree.compute_layout(w, h).expect("machine sim layout");
 
+            let mode_btn = tree
+                .find_view_by_key("toolbar-mode-simulate")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar-mode-simulate must have layout");
+            assert!(
+                mode_btn.width >= 32.0 && mode_btn.height >= 20.0,
+                "Simulate mode button collapsed at {w}x{h}: {mode_btn:?}"
+            );
+
             let tab_btn = tree
                 .find_view_by_key("drawer-tab-machine-sim")
                 .and_then(|id| tree.get_bounds(id))
                 .expect("drawer-tab-machine-sim must have layout");
             assert!(
-                tab_btn.width >= 32.0 && tab_btn.height >= 24.0,
-                "Machine Sim tab collapsed at {w}x{h}: {tab_btn:?}"
+                tab_btn.width >= 15.0 && tab_btn.height >= 14.0,
+                "Machine Sim dock header collapsed at {w}x{h}: {tab_btn:?}"
             );
 
             let controls = tree
@@ -1558,6 +1635,7 @@ mod headless_tests {
         LatticeTheme::install_context();
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let ui = WorkbenchUi::new();
+        ui.workbench_mode.set(WorkbenchMode::Factory);
         ui.drawer_open.set(true);
         ui.drawer_tab.set(8);
 
@@ -1569,13 +1647,22 @@ mod headless_tests {
             let mut tree = ViewTree::new(root).expect("factory view tree");
             tree.compute_layout(w, h).expect("factory layout");
 
+            let switcher = tree
+                .find_view_by_key("workbench-mode-switcher")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("workbench-mode-switcher must have layout");
+            assert!(
+                switcher.width >= 120.0 && switcher.height >= 24.0,
+                "Workbench mode switcher collapsed at {w}x{h}: {switcher:?}"
+            );
+
             let tab_btn = tree
                 .find_view_by_key("drawer-tab-factory")
                 .and_then(|id| tree.get_bounds(id))
                 .expect("drawer-tab-factory must have layout");
             assert!(
-                tab_btn.width >= 32.0 && tab_btn.height >= 24.0,
-                "Factory tab collapsed at {w}x{h}: {tab_btn:?}"
+                tab_btn.width >= 15.0 && tab_btn.height >= 14.0,
+                "Factory dock header collapsed at {w}x{h}: {tab_btn:?}"
             );
 
             let controls = tree

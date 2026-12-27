@@ -24,7 +24,9 @@ use lumina_ui::widgets::{
 use crate::icons;
 use crate::platform_io;
 use crate::recipe_inspector::build_recipe_inspector_sections;
-use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi, format_count, idx_to_passivant};
+use crate::state::{
+    ForceModelKind, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count, idx_to_passivant,
+};
 
 const PASSIVANT_OPTIONS: &[&str] = &[
     "Hydrogen (H)",
@@ -93,6 +95,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             is_relaxed,
             force_model_info,
             stiffness_info,
+            factory_ctx,
             is_busy,
         ) = {
             let st = state.borrow();
@@ -225,6 +228,29 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     st.force_model_notice.clone(),
                 ),
                 st.stiffness_report.clone(),
+                if st.factory_scene_mounted {
+                    Some((
+                        st.factory_plan
+                            .as_ref()
+                            .map_or_else(|| "Diamondoid Part".to_string(), |p| p.part_name.clone()),
+                        st.factory_workpiece.as_ref().map_or(0, |w| w.atoms.len()),
+                        st.factory_plan.as_ref().map_or(0, |p| p.target_atom_count),
+                        st.factory_step_idx,
+                        st.factory_plan.as_ref().map_or(0, |p| p.steps.len()),
+                        st.factory_report
+                            .as_ref()
+                            .map_or(0, |r| r.unique_motifs_verified),
+                        st.factory_report
+                            .as_ref()
+                            .map_or(0.0, |r| r.cache_hit_rate * 100.0),
+                        st.factory_report
+                            .as_ref()
+                            .map_or(100.0, |r| r.expected_yield_fraction * 100.0),
+                        st.factory_report.as_ref().map_or(0, |r| r.defect_count),
+                    ))
+                } else {
+                    None
+                },
                 st.worker.is_busy(),
             )
         };
@@ -797,8 +823,58 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             sections.push(divider().build());
         }
 
-        // Section 1: Declarative Recipe Parameters OR Imported Structure Card OR Built-In Preset Parameters
-        if let Some(ref recipe) = active_recipe {
+        // Section 1: Additive Nanofactory Context OR Declarative Recipe OR Imported Structure OR Built-In Preset
+        if let Some((
+            ref target_name,
+            cur_atoms,
+            tgt_atoms,
+            step_i,
+            total_steps,
+            unique_motifs,
+            hit_pct,
+            yield_pct,
+            defects,
+        )) = factory_ctx
+        {
+            sections.push(section_heading("ADDITIVE NANOFACTORY"));
+            sections.push(kv_row("Target part", target_name.clone()));
+            sections.push(kv_row("Workstation", "16-part Stewart + Chuck".to_string()));
+            sections.push(kv_row(
+                "Workpiece",
+                format!(
+                    "{} / {} atoms",
+                    format_count(cur_atoms),
+                    format_count(tgt_atoms)
+                ),
+            ));
+            sections.push(kv_row(
+                "CAM progress",
+                format!(
+                    "{} / {} steps",
+                    format_count(step_i),
+                    format_count(total_steps)
+                ),
+            ));
+            sections.push(kv_row(
+                "Motif cache",
+                format!("{unique_motifs} live · {hit_pct:.1}% hit"),
+            ));
+            sections.push(kv_row(
+                "Reliability",
+                format!("{yield_pct:.4}% yield · {defects} defects"),
+            ));
+            sections.push(
+                button("Return to Design Preset")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::RESET)
+                    .on_click(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                    }))
+                    .build()
+                    .key("inspector-exit-factory-btn")
+                    .fill_width(),
+            );
+        } else if let Some(ref recipe) = active_recipe {
             sections.extend(build_recipe_inspector_sections(recipe, state, ui));
         } else if let (Some(imp), import_filename) = import_summary {
             sections.push(section_heading("IMPORTED STRUCTURE"));

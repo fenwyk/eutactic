@@ -14,7 +14,7 @@ use lumina_ui::widgets::{
 
 use crate::preferences::MateGizmoMode;
 use crate::renderer::{RenderStyle, ViewportLens};
-use crate::state::{LengthUnit, WorkbenchState, WorkbenchUi};
+use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi};
 
 /// Builds the reactive platform menu bar items from current workbench state & UI signals.
 pub fn build_app_menu_bar(
@@ -348,24 +348,18 @@ pub fn build_app_menu_bar(
                 .into(),
             menu_separator(),
             menu_item("Build / Place (Mechanosynthesis)")
-                .action(clone!([ui], move || {
-                    ui.drawer_tab.set(6);
-                    ui.drawer_open.set(true);
-                    ui.bump_scene();
+                .action(clone!([state, ui], move || {
+                    ui.set_workbench_mode(WorkbenchMode::Place, &state);
                 }))
                 .into(),
             menu_item("Machine Co-Simulator (60 fps)")
-                .action(clone!([ui], move || {
-                    ui.drawer_tab.set(7);
-                    ui.drawer_open.set(true);
-                    ui.bump_scene();
+                .action(clone!([state, ui], move || {
+                    ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
                 }))
                 .into(),
             menu_item("Additive Nanofactory (CAM)")
-                .action(clone!([ui], move || {
-                    ui.drawer_tab.set(8);
-                    ui.drawer_open.set(true);
-                    ui.bump_scene();
+                .action(clone!([state, ui], move || {
+                    ui.set_workbench_mode(WorkbenchMode::Factory, &state);
                 }))
                 .into(),
         ],

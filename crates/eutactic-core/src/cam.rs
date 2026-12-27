@@ -1113,17 +1113,28 @@ pub fn apply_cam_step(assembly: &mut Assembly, step: &CamStep) -> Result<(), Cam
             }
             for atom in &mut new_atoms {
                 let mut remapped: Vec<InlineBond> = Vec::with_capacity(atom.bonds.len());
+                let mut lost_bond = false;
                 for b in &atom.bonds {
                     if let Some(Some(new_t)) = old_to_new.get(b.target()).copied()
                         && let Ok(t32) = u32::try_from(new_t)
                         && let Some(ib) = InlineBond::new(t32, b.order())
                     {
                         remapped.push(ib);
+                    } else {
+                        lost_bond = true;
                     }
                 }
                 atom.bonds.clear();
                 for ib in remapped {
                     atom.bonds.push(ib);
+                }
+                // Abstracting a passivant opens an intentional surface radical (`ACTIVE_SITE`)
+                // until the next epitaxial deposition or passivation step restores full valence.
+                if lost_bond
+                    && atom.element != Element::H
+                    && atom.bond_count() < atom.target_valence()
+                {
+                    atom.flags = atom.flags.with(AtomFlags::ACTIVE_SITE);
                 }
             }
             assembly.atoms = new_atoms;
@@ -1140,12 +1151,17 @@ pub fn apply_cam_step(assembly: &mut Assembly, step: &CamStep) -> Result<(), Cam
             added.part_id,
             added.stable_id,
         );
-        atom.flags = AtomFlags::NONE;
+        atom.flags = if added.element == Element::H {
+            AtomFlags::PASSIVANT
+        } else {
+            AtomFlags::NONE
+        };
         assembly.atoms.push(atom);
         assembly.next_stable_id = assembly
             .next_stable_id
             .max(added.stable_id.saturating_add(1));
 
+        let mut touched_indices = vec![new_idx];
         for &(partner_sid, order) in &added.bond_partner_stable_ids {
             if let Some(p_idx) = assembly
                 .atoms
@@ -1153,6 +1169,7 @@ pub fn apply_cam_step(assembly: &mut Assembly, step: &CamStep) -> Result<(), Cam
                 .position(|a| a.stable_id == partner_sid)
             {
                 add_undirected_bond(&mut assembly.atoms, new_idx, p_idx, order);
+                touched_indices.push(p_idx);
             } else {
                 return Err(CamError::ReplayFailed {
                     step: step.step_index,
@@ -1161,6 +1178,16 @@ pub fn apply_cam_step(assembly: &mut Assembly, step: &CamStep) -> Result<(), Cam
                         added.stable_id
                     ),
                 });
+            }
+        }
+        // Keep `ACTIVE_SITE` synchronized with intentional open mid-growth radicals vs satisfied atoms.
+        for idx in touched_indices {
+            if let Some(a) = assembly.atoms.get_mut(idx) {
+                if a.element != Element::H && a.bond_count() < a.target_valence() {
+                    a.flags = a.flags.with(AtomFlags::ACTIVE_SITE);
+                } else {
+                    a.flags = a.flags.without(AtomFlags::ACTIVE_SITE);
+                }
             }
         }
     }

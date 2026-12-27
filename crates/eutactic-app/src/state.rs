@@ -42,6 +42,71 @@ use crate::renderer::{
 };
 use crate::worker::{BuildWorker, WorkerPayload};
 
+/// Top-level studio workflow mode surfaced in the toolbar mode switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WorkbenchMode {
+    /// Parametric CAD authoring, Atomic DRC, DFM, PMF, Trajectory, Reactive Sub-Box, and Recipe Editor.
+    #[default]
+    Design,
+    /// Interactive live reactive mechanosynthetic placement (`Build / Place`, M10).
+    Place,
+    /// Live 60 fps coupled BAOAB multibody machine co-simulator (`Machine Sim`, M11).
+    Simulate,
+    /// Layer-by-layer Atomic CAM & live-verified motif-cached additive nanofactory (`Factory`, M12).
+    Factory,
+}
+
+impl WorkbenchMode {
+    /// All workbench modes in toolbar order.
+    pub const ALL: [Self; 4] = [Self::Design, Self::Place, Self::Simulate, Self::Factory];
+
+    /// Short plain-language label for the top toolbar switcher.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Design => "Design",
+            Self::Place => "Place",
+            Self::Simulate => "Simulate",
+            Self::Factory => "Factory",
+        }
+    }
+
+    /// Plain-language tooltip explaining what this workflow mode does.
+    #[must_use]
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Self::Design => "Parametric CAD, Atomic DRC, DFM, PMF, Trajectory, and Recipe Editor",
+            Self::Place => {
+                "Interactive live reactive mechanosynthesis (abstract H, deposit C₂, donate H)"
+            }
+            Self::Simulate => "Live 60 fps coupled BAOAB multibody machine co-simulator",
+            Self::Factory => "Atomic CAM & live-verified motif-cached additive nanofactory",
+        }
+    }
+
+    /// Stable widget key for layout tests and Lumina DevTools automation.
+    #[must_use]
+    pub const fn widget_key(self) -> &'static str {
+        match self {
+            Self::Design => "toolbar-mode-design",
+            Self::Place => "toolbar-mode-place",
+            Self::Simulate => "toolbar-mode-simulate",
+            Self::Factory => "toolbar-mode-factory",
+        }
+    }
+
+    /// Vector SVG icon paired with this workflow mode in the toolbar switcher.
+    #[must_use]
+    pub const fn icon(self) -> lumina_ui::widgets::IconSource {
+        match self {
+            Self::Design => crate::icons::EMBLEM,
+            Self::Place => crate::icons::ATOM_PLACE,
+            Self::Simulate => crate::icons::MACHINE,
+            Self::Factory => crate::icons::FACTORY,
+        }
+    }
+}
+
 /// Display unit for lengths in inspector and status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -242,6 +307,8 @@ pub struct WorkbenchState {
     pub factory_step_idx: usize,
     /// Whether live M12 layer-by-layer factory playback is currently running.
     pub factory_playing: bool,
+    /// Whether the 3D viewport currently displays the mounted 17-part Additive Nanofactory scene.
+    pub factory_scene_mounted: bool,
     /// Last M12 factory playback tick timestamp.
     pub last_factory_tick: Instant,
     /// Selected M5b reactive scenario (`None` = carve from active assembly).
@@ -457,6 +524,7 @@ impl WorkbenchState {
             factory_workpiece_z_offset: 8.5,
             factory_step_idx: 0,
             factory_playing: false,
+            factory_scene_mounted: false,
             last_factory_tick: now,
             reactive_scenario: Some(ReactiveScenario::C2Deposition),
             reactive_arm_scale: ReactiveArmScale::Interactive12nm,
@@ -972,6 +1040,8 @@ impl WorkbenchState {
         self.passivation = PassivationStats::default();
         self.last_import_summary = Some(summary.clone());
         self.last_import_filename = Some(filename.to_string());
+        self.factory_playing = false;
+        self.factory_scene_mounted = false;
         self.selected_part = self.assembly.parts.first().map(|p| p.id);
         self.refresh_pose_and_drc();
         self.sync_caliper_to_view();
@@ -1543,6 +1613,7 @@ impl WorkbenchState {
                     self.machine_part_transforms.clear();
                     self.machine_transforms_dirty = false;
                     self.factory_playing = false;
+                    self.factory_scene_mounted = false;
                     self.view.selected_atom = None;
                     self.caliper_atoms.clear();
                     self.view.caliper_atoms = [None; 4];
@@ -2307,6 +2378,7 @@ impl WorkbenchState {
         self.drc = run_drc(wp, &DrcConfig::default());
         self.machine_part_transforms = transforms;
         self.machine_transforms_dirty = true;
+        self.factory_scene_mounted = true;
         self.gpu_dirty = true;
         if refit {
             self.pending_refit = true;
@@ -2334,6 +2406,8 @@ fn rigid_to_mat4(translation: DVec3, rotation: DQuat) -> [[f32; 4]; 4] {
 pub struct WorkbenchUi {
     /// Active dark/light appearance mode.
     pub dark_mode: Signal<bool>,
+    /// Active top-level studio workflow mode (`Design`, `Place`, `Simulate`, or `Factory`).
+    pub workbench_mode: Signal<WorkbenchMode>,
     /// Bottom Atomic DRC / Kinematic PMF drawer open state.
     pub drawer_open: Signal<bool>,
     /// Persistent height (in logical pixels) of the resizable bottom analysis drawer.
@@ -2519,6 +2593,7 @@ impl WorkbenchUi {
         install_toml_highlighter(&recipe_editor);
         Self {
             dark_mode: Signal::new(prefs.dark_mode),
+            workbench_mode: Signal::new(WorkbenchMode::Design),
             drawer_open: Signal::new(false),
             drawer_height: Signal::new(236.0_f32),
             drawer_tab: Signal::new(0),
@@ -2965,8 +3040,89 @@ impl WorkbenchUi {
         if self.drawer_height.get_untracked() < 260.0 {
             self.drawer_height.set(280.0);
         }
+        self.workbench_mode.set(WorkbenchMode::Design);
         self.drawer_tab.set(5);
         self.drawer_open.set(true);
+    }
+
+    /// Switches the top-level studio workflow mode (`Design`, `Place`, `Simulate`, `Factory`),
+    /// opening the matching workflow dock and loading a compatible starting assembly when helpful.
+    pub fn set_workbench_mode(&self, mode: WorkbenchMode, state: &Rc<RefCell<WorkbenchState>>) {
+        let prev = self.workbench_mode.get_untracked();
+        self.workbench_mode.set(mode);
+        match mode {
+            WorkbenchMode::Design => {
+                if self.drawer_tab.get_untracked() >= 6 {
+                    self.drawer_tab.set(0);
+                }
+                if prev != WorkbenchMode::Design {
+                    let was_factory = state.borrow().factory_scene_mounted;
+                    if was_factory {
+                        let kind = state.borrow().params.kind();
+                        self.select_preset(kind, state);
+                    }
+                    self.drawer_open.set(false);
+                }
+            }
+            WorkbenchMode::Place => {
+                self.drawer_tab.set(6);
+                self.drawer_open.set(true);
+                let should_load_seed = {
+                    let st = state.borrow();
+                    st.factory_scene_mounted
+                        || (st.active_recipe.is_none()
+                            && st.last_import_summary.is_none()
+                            && !matches!(st.params, PresetParams::Diamond100Seed(_)))
+                };
+                if should_load_seed {
+                    if let Some(idx) = PresetKind::ALL
+                        .iter()
+                        .position(|&k| k == PresetKind::Diamond100Seed)
+                    {
+                        self.preset_select.selected_signal().set(Some(idx));
+                    }
+                    self.select_preset_without_mode_override(PresetKind::Diamond100Seed, state);
+                }
+            }
+            WorkbenchMode::Simulate => {
+                self.drawer_tab.set(7);
+                self.drawer_open.set(true);
+                let should_load_machine = {
+                    let mut st = state.borrow_mut();
+                    st.factory_playing = false;
+                    let needs_machine = st.factory_scene_mounted
+                        || (st.active_recipe.is_none()
+                            && st.last_import_summary.is_none()
+                            && st.assembly.mates.is_empty());
+                    if !needs_machine && st.machine_sim.is_none() {
+                        st.init_machine_sim();
+                    }
+                    needs_machine
+                };
+                if should_load_machine {
+                    if let Some(idx) = PresetKind::ALL
+                        .iter()
+                        .position(|&k| k == PresetKind::PlanetaryReducer)
+                    {
+                        self.preset_select.selected_signal().set(Some(idx));
+                    }
+                    self.select_preset_without_mode_override(PresetKind::PlanetaryReducer, state);
+                }
+            }
+            WorkbenchMode::Factory => {
+                self.drawer_tab.set(8);
+                self.drawer_open.set(true);
+                let mut st = state.borrow_mut();
+                st.machine_playing = false;
+                if st.factory_workstation_base.is_some() && !st.factory_scene_mounted {
+                    st.mount_factory_scene(true);
+                }
+                if st.factory_scene_mounted {
+                    self.preset_select.selected_signal().set(None);
+                }
+            }
+        }
+        self.bump_scene();
     }
 
     /// Replaces the Live Recipe Editor buffer contents and clears stale diagnostics.
@@ -3103,8 +3259,38 @@ impl WorkbenchUi {
         self.export_open.set(false);
     }
 
-    /// Switches to a new preset and kicks off a cancel-safe background build.
+    /// Switches to a new preset, syncing the workbench mode for dedicated workflow presets.
     pub fn select_preset(&self, kind: PresetKind, state: &Rc<RefCell<WorkbenchState>>) {
+        self.select_preset_without_mode_override(kind, state);
+        match kind {
+            PresetKind::Diamond100Seed => {
+                self.workbench_mode.set(WorkbenchMode::Place);
+                self.drawer_tab.set(6);
+                self.drawer_open.set(true);
+            }
+            PresetKind::PlanetaryReducer | PresetKind::StewartWorkstation => {
+                self.workbench_mode.set(WorkbenchMode::Simulate);
+                self.drawer_tab.set(7);
+                self.drawer_open.set(true);
+            }
+            _ => {
+                if self.workbench_mode.get_untracked() != WorkbenchMode::Design {
+                    self.workbench_mode.set(WorkbenchMode::Design);
+                    if self.drawer_tab.get_untracked() >= 6 {
+                        self.drawer_tab.set(0);
+                    }
+                }
+            }
+        }
+        self.bump_scene();
+    }
+
+    /// Switches to a new preset and kicks off a cancel-safe background build without changing `workbench_mode`.
+    pub fn select_preset_without_mode_override(
+        &self,
+        kind: PresetKind,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
         let new_params = PresetParams::default_for(kind);
         self.sync_inspector_from_params(new_params);
         {
@@ -3113,6 +3299,10 @@ impl WorkbenchUi {
             st.active_recipe_path = None;
             st.recipe_error = None;
             st.last_recipe_fingerprint = None;
+            st.last_import_summary = None;
+            st.last_import_filename = None;
+            st.factory_playing = false;
+            st.factory_scene_mounted = false;
             st.params = new_params;
             st.request_rebuild(true);
         }
