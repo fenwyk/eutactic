@@ -1205,31 +1205,8 @@ impl AtomicRenderer {
         let cutaway_active =
             settings.slice_x < 0.999 || settings.slice_y < 0.999 || settings.slice_z < 0.999;
 
-        let (clip_min, clip_max) = match self.scene_bounds {
-            Some(bb) => {
-                let min = Vec3::new(
-                    bb.min.x as f32 - 2.0,
-                    bb.min.y as f32 - 2.0,
-                    bb.min.z as f32 - 2.0,
-                );
-                let max_full = Vec3::new(
-                    bb.max.x as f32 + 2.0,
-                    bb.max.y as f32 + 2.0,
-                    bb.max.z as f32 + 2.0,
-                );
-                let span = max_full - min;
-                let max = Vec3::new(
-                    min.x + span.x * settings.slice_x.clamp(0.05, 1.0),
-                    min.y + span.y * settings.slice_y.clamp(0.05, 1.0),
-                    min.z + span.z * settings.slice_z.clamp(0.05, 1.0),
-                );
-                (
-                    [min.x, min.y, min.z, if cutaway_active { 1.0 } else { 0.0 }],
-                    [max.x, max.y, max.z, near_plane],
-                )
-            }
-            None => ([-1e6, -1e6, -1e6, 0.0], [1e6, 1e6, 1e6, near_plane]),
-        };
+        let (clip_min, clip_max) =
+            compute_cutaway_clip_bounds(self.scene_bounds, settings, near_plane);
 
         let light_dir_view = view
             .transform_vector3(Vec3::new(0.55, 0.45, 0.70))
@@ -1320,24 +1297,8 @@ impl AtomicRenderer {
         let cutaway_active =
             settings.slice_x < 0.999 || settings.slice_y < 0.999 || settings.slice_z < 0.999;
         let clip_max = if cutaway_active {
-            self.scene_bounds.map(|bb| {
-                let min = Vec3::new(
-                    bb.min.x as f32 - 2.0,
-                    bb.min.y as f32 - 2.0,
-                    bb.min.z as f32 - 2.0,
-                );
-                let max_full = Vec3::new(
-                    bb.max.x as f32 + 2.0,
-                    bb.max.y as f32 + 2.0,
-                    bb.max.z as f32 + 2.0,
-                );
-                let span = max_full - min;
-                Vec3::new(
-                    min.x + span.x * settings.slice_x.clamp(0.05, 1.0),
-                    min.y + span.y * settings.slice_y.clamp(0.05, 1.0),
-                    min.z + span.z * settings.slice_z.clamp(0.05, 1.0),
-                )
-            })
+            let (_, cmax) = compute_cutaway_clip_bounds(self.scene_bounds, settings, 0.1);
+            Some(Vec3::new(cmax[0], cmax[1], cmax[2]))
         } else {
             None
         };
@@ -1601,6 +1562,64 @@ fn create_bind_group(
     })
 }
 
+/// Computes cutaway uniform clip bounds so unsliced axes (`>= 0.999`) stay completely
+/// unbounded (`±1e6 Å`) and live-animated parts (e.g. Stewart hexapod `+Z` upstrokes)
+/// never clip against their rest-pose AABB.
+fn compute_cutaway_clip_bounds(
+    scene_bounds: Option<Aabb>,
+    settings: ViewportSettings,
+    near_plane: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let sx = settings.slice_x < 0.999;
+    let sy = settings.slice_y < 0.999;
+    let sz = settings.slice_z < 0.999;
+    let cutaway_active = sx || sy || sz;
+    if !cutaway_active {
+        return (
+            [-1.0e6, -1.0e6, -1.0e6, 0.0],
+            [1.0e6, 1.0e6, 1.0e6, near_plane],
+        );
+    }
+    match scene_bounds {
+        Some(bb) => {
+            let min = Vec3::new(
+                bb.min.x as f32 - 2.0,
+                bb.min.y as f32 - 2.0,
+                bb.min.z as f32 - 2.0,
+            );
+            let max_full = Vec3::new(
+                bb.max.x as f32 + 2.0,
+                bb.max.y as f32 + 2.0,
+                bb.max.z as f32 + 2.0,
+            );
+            let span = max_full - min;
+            let cmax_x = if sx {
+                min.x + span.x * settings.slice_x.clamp(0.05, 1.0)
+            } else {
+                1.0e6
+            };
+            let cmax_y = if sy {
+                min.y + span.y * settings.slice_y.clamp(0.05, 1.0)
+            } else {
+                1.0e6
+            };
+            let cmax_z = if sz {
+                min.z + span.z * settings.slice_z.clamp(0.05, 1.0)
+            } else {
+                1.0e6
+            };
+            (
+                [-1.0e6, -1.0e6, -1.0e6, 1.0],
+                [cmax_x, cmax_y, cmax_z, near_plane],
+            )
+        }
+        None => (
+            [-1.0e6, -1.0e6, -1.0e6, 0.0],
+            [1.0e6, 1.0e6, 1.0e6, near_plane],
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1647,5 +1666,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cutaway_clip_bounds_never_clip_animated_parts_on_unsliced_axes() {
+        let bb = Aabb {
+            min: glam::DVec3::new(-40.0, -40.0, -5.0),
+            max: glam::DVec3::new(40.0, 40.0, 62.0),
+        };
+        let rest = ViewportSettings::default();
+        let (cmin, cmax) = compute_cutaway_clip_bounds(Some(bb), rest, 0.5);
+        assert_eq!(
+            cmin[3], 0.0,
+            "cutaway_active must be 0 when all slices are 100%"
+        );
+        assert!(
+            cmax[2] > 1.0e5 && cmin[2] < -1.0e5,
+            "Z must stay unbounded when unsliced so +Z upstrokes never clip"
+        );
+
+        let x_sliced = ViewportSettings {
+            slice_x: 0.52,
+            ..ViewportSettings::default()
+        };
+        let (smin, smax) = compute_cutaway_clip_bounds(Some(bb), x_sliced, 0.5);
+        assert_eq!(smin[3], 1.0, "cutaway_active must be 1 when X is sliced");
+        assert!(
+            smax[0] > -10.0 && smax[0] < 10.0,
+            "sliced X axis should clip near midpoint, got {}",
+            smax[0]
+        );
+        assert!(
+            smax[1] > 1.0e5 && smax[2] > 1.0e5,
+            "unsliced Y and Z axes must stay unbounded even when X is sliced"
+        );
     }
 }

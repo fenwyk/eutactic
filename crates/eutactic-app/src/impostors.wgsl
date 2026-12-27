@@ -74,7 +74,7 @@ fn vs_atom(
     let cutaway_active = u.clip_min.w > 0.5;
 
     var out: AtomVsOut;
-    let clipped = !exempt && (
+    let clipped = cutaway_active && !exempt && (
         world_pos.x < u.clip_min.x || world_pos.x > u.clip_max.x
         || world_pos.y < u.clip_min.y || world_pos.y > u.clip_max.y
         || world_pos.z < u.clip_min.z || world_pos.z > u.clip_max.z
@@ -242,9 +242,10 @@ fn vs_bond(
     let mid = (pa + pb) * 0.5;
     let radius = b.a_pos.w;
     let exempt = (u.params.z > 0.5) && (b.color.w > 0.5);
+    let cutaway_active = u.clip_min.w > 0.5;
 
     var out: BondVsOut;
-    let clipped = !exempt && (
+    let clipped = cutaway_active && !exempt && (
         mid.x < u.clip_min.x || mid.x > u.clip_max.x
         || mid.y < u.clip_min.y || mid.y > u.clip_max.y
         || mid.z < u.clip_min.z || mid.z > u.clip_max.z
