@@ -1307,7 +1307,7 @@ impl WorkbenchState {
         let x_offset = self
             .assembly
             .posed_bounds()
-            .map_or(0.0, |bb| bb.max.x + est_r + 3.8);
+            .map_or(0.0, |bb| bb.max.x + est_r + 5.2);
         let rec = self.ensure_editable_recipe_mut();
         let new_id = recipe_add_part(rec, template, [x_offset, 0.0, 0.0]);
         let new_part_idx = rec.parts.len().saturating_sub(1);
@@ -1442,22 +1442,41 @@ impl WorkbenchState {
         mate_kind: VisualMateKind,
     ) -> Result<(String, String), String> {
         self.push_undo_snapshot();
-        let align =
-            compute_coaxial_auto_align(&self.assembly, moving_part_id, ref_part_id, mate_kind);
+        // Spin/slide around the moving part's own current centroid (for Ground or independent
+        // Revolute/Prismatic/Helical), or use the reference part's coaxial axis / gear center.
+        let moving_centroid = {
+            let posed = self.assembly.posed_positions();
+            let mut min_p = DVec3::splat(f64::INFINITY);
+            let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+            let mut cnt = 0usize;
+            for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+                if a.part_id == moving_part_id {
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                0.5 * (min_p + max_p)
+            } else {
+                DVec3::ZERO
+            }
+        };
+        let axis_origin_a = if ref_part_id.is_some() && mate_kind != VisualMateKind::GearMesh {
+            let align =
+                compute_coaxial_auto_align(&self.assembly, moving_part_id, ref_part_id, mate_kind);
+            align.axis_origin_a
+        } else {
+            moving_centroid
+        };
         let moving_idx = usize::from(moving_part_id);
         let ref_idx = ref_part_id.map(usize::from);
         let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_add_mate(
-            rec,
-            moving_idx,
-            ref_idx,
-            mate_kind,
-            align.axis_origin_a,
-            align.axis_dir,
-        )?;
+        let desc = recipe_add_mate(rec, moving_idx, ref_idx, mate_kind, axis_origin_a, DVec3::Z)?;
         let new_mate_idx = rec.mates.len().saturating_sub(1);
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
         self.active_mate_idx = new_mate_idx;
+        self.view.active_mate_idx = new_mate_idx;
         self.view.show_mate_gizmo = true;
         self.machine_sim = None;
         self.request_rebuild_preserving_undo(false);
@@ -2370,7 +2389,20 @@ impl WorkbenchState {
                     self.view.selected_atom = None;
                     self.caliper_atoms.clear();
                     self.view.caliper_atoms = [None; 4];
-                    self.selected_part = self.assembly.parts.first().map(|p| p.id);
+                    // Preserve the user's selected part across visual CAD rebuilds whenever it still exists.
+                    let sel_valid = self
+                        .selected_part
+                        .is_some_and(|pid| self.assembly.parts.iter().any(|p| p.id == pid));
+                    if !sel_valid {
+                        self.selected_part = self.assembly.parts.first().map(|p| p.id);
+                    }
+                    // Keep active_mate_idx within bounds and synced to the 3D mate axis gizmo.
+                    if self.assembly.mates.is_empty() {
+                        self.active_mate_idx = 0;
+                    } else if self.active_mate_idx >= self.assembly.mates.len() {
+                        self.active_mate_idx = self.assembly.mates.len() - 1;
+                    }
+                    self.view.active_mate_idx = self.active_mate_idx;
                     self.gpu_dirty = true;
                     if self.pending_auto_play_machine {
                         self.pending_auto_play_machine = false;
@@ -2548,7 +2580,20 @@ impl WorkbenchState {
                     self.view.selected_atom = None;
                     self.caliper_atoms.clear();
                     self.view.caliper_atoms = [None; 4];
-                    self.selected_part = self.assembly.parts.first().map(|p| p.id);
+                    // Preserve the user's selected part across visual CAD rebuilds whenever it still exists.
+                    let sel_valid = self
+                        .selected_part
+                        .is_some_and(|pid| self.assembly.parts.iter().any(|p| p.id == pid));
+                    if !sel_valid {
+                        self.selected_part = self.assembly.parts.first().map(|p| p.id);
+                    }
+                    // Keep active_mate_idx within bounds and synced to the 3D mate axis gizmo.
+                    if self.assembly.mates.is_empty() {
+                        self.active_mate_idx = 0;
+                    } else if self.active_mate_idx >= self.assembly.mates.len() {
+                        self.active_mate_idx = self.assembly.mates.len() - 1;
+                    }
+                    self.view.active_mate_idx = self.active_mate_idx;
                     self.last_build_ms = res.elapsed_ms;
                     self.pending_toast = Some((
                         false,
