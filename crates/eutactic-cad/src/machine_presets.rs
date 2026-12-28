@@ -541,56 +541,6 @@ pub fn build_stewart_workstation(
         "Stewart Workstation + Feedstock Carousel".to_string()
     };
 
-    // Split the grouped outer CNT sleeves (part 2 -> parts 2..=7) and inner CNT pistons
-    // (part 3 -> parts 8..=13) by nearest hexapod strut segment so each of the 6 actuators
-    // receives its own independent GPU Mat4 transform during live 6-DOF co-simulation!
-    let geom = sp.geometry();
-    let home_ik =
-        eutactic_phys::solve_stewart_mechanics(&geom, eutactic_phys::StewartPose::default(), 300.0);
-    let nearest_strut = |pos: DVec3| -> u16 {
-        let mut best_idx = 0u16;
-        let mut best_d2 = f64::INFINITY;
-        for (s, st) in home_ik.struts.iter().enumerate() {
-            let ab = st.platform_anchor - st.base_anchor;
-            let len2 = ab.length_squared().max(1.0e-6);
-            let t = ((pos - st.base_anchor).dot(ab) / len2).clamp(0.0, 1.0);
-            let proj = st.base_anchor + ab * t;
-            let d2 = (pos - proj).length_squared();
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_idx = s as u16;
-            }
-        }
-        best_idx
-    };
-    for a in &mut out.assembly.atoms {
-        if a.part_id == 2 {
-            a.part_id = 2 + nearest_strut(a.position());
-        } else if a.part_id == 3 {
-            a.part_id = 8 + nearest_strut(a.position());
-        }
-    }
-    // Replace grouped part 2 & 3 metadata with 12 per-strut PartMeta entries (2..=7, 8..=13).
-    out.assembly.parts.truncate(2);
-    for s in 0..6u16 {
-        out.assembly.parts.push(PartMeta {
-            id: 2 + s,
-            name: format!("Actuator Sleeve {} (CNT 10,10)", s + 1),
-            material_summary: format!("Armchair CNT ({})", p.passivant.display_name()),
-            visible: true,
-            frozen: false,
-        });
-    }
-    for s in 0..6u16 {
-        out.assembly.parts.push(PartMeta {
-            id: 8 + s,
-            name: format!("Telescoping Piston {} (CNT 5,5)", s + 1),
-            material_summary: "0.34 nm superlubric clearance".to_string(),
-            visible: true,
-            frozen: false,
-        });
-    }
-
     let r_base = sp.base_radius_angstrom.clamp(44.0, 120.0);
     let wall = (r_base * 0.095 + 0.5).clamp(4.8, 13.0);
     let ring_hh = (r_base * 0.08 + 0.4).clamp(4.0, 11.5);
@@ -725,6 +675,66 @@ pub fn build_stewart_workstation(
 
     out.drc = run_drc(&out.assembly, &DrcConfig::default());
     Ok(out)
+}
+
+/// Builds the calibrated 6-DOF hexapod [`MachineSpec`] for [`StewartPlatformParams`].
+///
+/// Drives the end-effector platform (`part 1`) and all 12 individual CNT strut sleeves & pistons
+/// (`parts 2..=7` and `8..=13`) synchronously via closed-loop Stewart 6-DOF inverse kinematics
+/// across `AtomicContact`, `Free 6-DOF`, and `IdealizedKinematic` modes.
+#[must_use]
+pub fn stewart_arm_machine_spec(p: StewartPlatformParams) -> MachineSpec {
+    let geom = p.geometry();
+    let is_full = p.base_radius_angstrom >= 80.0;
+    let scale_i = if is_full { 6.0 } else { 1.0 };
+    let slew_r = if is_full { 14.0 } else { 7.5 };
+    let z_slew = if is_full { 8.0 } else { 4.2 };
+
+    let joints = vec![MachineJointSpec::StewartStrut {
+        name: "Hexapod 6-DOF Slew Drive".to_string(),
+        part_id: 1,
+        base_anchor_a: [0.0, 0.0, 0.0],
+        platform_anchor_a: [0.0, 0.0, geom.nominal_height_angstrom],
+        axial_stiffness_npm: 0.0,
+        drag_coeff_ns_m: 1.2e-13 * scale_i,
+        stroke_target_m: 0.0,
+        stroke_init_m: 0.0,
+        min_stroke_m: -50.0e-9,
+        max_stroke_m: 50.0e-9,
+    }];
+
+    let drives = vec![MachineDriveSpec::VelocityServo {
+        name: "Hexapod Slew Servo".to_string(),
+        target_joint: 0,
+        target_vel_si: 35.0, // 0.35 Å/ps -> smooth 6-DOF pick-and-place slew cycle
+        kp_si: 2.0e-11 * scale_i,
+        max_effort_si: 2.0e-9 * scale_i,
+    }];
+
+    MachineSpec {
+        name: if is_full {
+            "20 nm 6-DOF Stewart Mechanical Arm".to_string()
+        } else {
+            "6-DOF Stewart Mechanical Arm (Hexapod)".to_string()
+        },
+        physics_mode: eutactic_phys::MachinePhysicsMode::AtomicContact,
+        temperature_k: 300.0,
+        dt_fs: 20.0,
+        seed: 0xE07A_C71C_0011_000C,
+        joints,
+        drives,
+        stewart_binding: Some(StewartWorkstationBinding {
+            geometry: geom,
+            platform_part_id: 1,
+            outer_strut_part_ids: [2, 3, 4, 5, 6, 7],
+            inner_strut_part_ids: [8, 9, 10, 11, 12, 13],
+            phase_driver_joint: Some(0),
+            slew_radius_a: slew_r,
+            z_stroke_a: z_slew,
+        }),
+        modal_parts: Vec::new(),
+        fluid_zones: Vec::new(),
+    }
 }
 
 /// Builds the calibrated [`MachineSpec`] for [`StewartWorkstationParams`].

@@ -510,6 +510,11 @@ pub enum MachineJointSpec {
         /// Initial world-frame angular velocity (`rad/s`).
         #[serde(default)]
         omega_init_rad_s: [f64; 3],
+        /// When `true`, external drives on this 6-DOF body apply pure axial **linear force** (`N`)
+        /// along `reference_axis` (matching a promoted `PrismaticSlide`); when `false`, drives
+        /// apply pure axial **rotational torque** (`N·m`) about `reference_axis`.
+        #[serde(default)]
+        drive_is_linear: bool,
     },
 }
 
@@ -569,9 +574,10 @@ impl MachineJointSpec {
     #[must_use]
     pub const fn is_rotational(&self) -> bool {
         match self {
-            Self::RevoluteBearing { .. }
-            | Self::HelicalScrew { .. }
-            | Self::FreeRigidBody { .. } => true,
+            Self::RevoluteBearing { .. } | Self::HelicalScrew { .. } => true,
+            Self::FreeRigidBody {
+                drive_is_linear, ..
+            } => !*drive_is_linear,
             Self::CompliantFlexure { is_rotational, .. } => *is_rotational,
             Self::PrismaticSlide { .. }
             | Self::StewartStrut { .. }
@@ -1058,6 +1064,7 @@ impl MachineSpec {
                         pos_init_a: [0.0, 0.0, 0.0],
                         vel_init_m_s: [0.0, 0.0, 0.0],
                         omega_init_rad_s: (axis * *v_init_rad_s).to_array(),
+                        drive_is_linear: false,
                     });
                 }
                 MachineJointSpec::HelicalScrew {
@@ -1086,6 +1093,7 @@ impl MachineSpec {
                         pos_init_a: [0.0, 0.0, 0.0],
                         vel_init_m_s: [0.0, 0.0, 0.0],
                         omega_init_rad_s: (axis * *v_init_rad_s).to_array(),
+                        drive_is_linear: false,
                     });
                 }
                 MachineJointSpec::PrismaticSlide {
@@ -1113,6 +1121,7 @@ impl MachineSpec {
                         pos_init_a: [0.0, 0.0, 0.0],
                         vel_init_m_s: (axis * *v_init_m_s).to_array(),
                         omega_init_rad_s: [0.0, 0.0, 0.0],
+                        drive_is_linear: true,
                     });
                 }
                 MachineJointSpec::FreeRigidBody { .. }
@@ -2508,6 +2517,8 @@ struct FreeBodyState {
     #[allow(dead_code)]
     ref_origin_a: DVec3,
     ref_axis: DVec3,
+    /// When `true`, drives apply pure axial linear force (`N`); when `false`, axial torque (`N·m`).
+    drive_is_linear: bool,
     /// Translational and rotational Langevin friction coefficients.
     drag_lin_ns_m: f64,
     drag_rot_nms_rad: f64,
@@ -2552,6 +2563,7 @@ impl FreeBodyState {
             pos_init_a,
             vel_init_m_s,
             omega_init_rad_s,
+            drive_is_linear,
             ..
         } = joint
         else {
@@ -2579,6 +2591,7 @@ impl FreeBodyState {
             rest_com_a,
             ref_origin_a: DVec3::from_array(*reference_origin_a),
             ref_axis: axis,
+            drive_is_linear: *drive_is_linear,
             drag_lin_ns_m: drag_linear_ns_m.max(0.0),
             drag_rot_nms_rad: drag_rotational_nms_rad.max(0.0),
             pos_init_a: pos0_a,
@@ -3205,9 +3218,28 @@ impl MultibodySimulation {
             chain.reverse();
             part_chain[p_idx] = chain;
         }
-        let movable_parts: Vec<bool> = (0..num_parts)
+        let mut movable_parts: Vec<bool> = (0..num_parts)
             .map(|pid| !part_chain[pid].is_empty() || part_to_free[pid].is_some())
             .collect();
+        // Parts explicitly posed by closed-loop 6-DOF Stewart IK (`stewart_binding`) move together
+        // synchronously and are audited at full atomic resolution by `Swept DRC` rather than
+        // colliding against un-posed strut copies inside `AtomicContactEngine`.
+        if let Some(ref b) = spec.stewart_binding {
+            let p_idx = usize::from(b.platform_part_id);
+            if p_idx < movable_parts.len() {
+                movable_parts[p_idx] = false;
+            }
+            for &pid in b
+                .outer_strut_part_ids
+                .iter()
+                .chain(b.inner_strut_part_ids.iter())
+            {
+                let idx = usize::from(pid);
+                if idx < movable_parts.len() {
+                    movable_parts[idx] = false;
+                }
+            }
+        }
         let enable_contact_damping = spec.temperature_k > 0.0
             || dofs.iter().any(|d| d.drag_si > 0.0)
             || free_bodies
@@ -3912,7 +3944,14 @@ impl MultibodySimulation {
             return self.q.get(d).copied();
         }
         if let Some(fb_idx) = self.joint_to_free.get(joint_index).and_then(|opt| *opt) {
-            return self.free_bodies.get(fb_idx).map(|fb| fb.unwrapped_twist_rad);
+            return self.free_bodies.get(fb_idx).map(|fb| {
+                if fb.drive_is_linear {
+                    let dx_m = fb.x_m - fb.rest_com_a * ANGSTROM_TO_M;
+                    dx_m.dot(fb.ref_axis)
+                } else {
+                    fb.unwrapped_twist_rad
+                }
+            });
         }
         None
     }
@@ -3983,10 +4022,13 @@ impl MultibodySimulation {
                 .map(|(pi, dof)| *pi / dof.inertia_si);
         }
         if let Some(fb_idx) = self.joint_to_free.get(joint_index).and_then(|opt| *opt) {
-            return self
-                .free_bodies
-                .get(fb_idx)
-                .map(|fb| fb.omega_world().dot(fb.ref_axis));
+            return self.free_bodies.get(fb_idx).map(|fb| {
+                if fb.drive_is_linear {
+                    (fb.p_lin * fb.inv_mass_kg).dot(fb.ref_axis)
+                } else {
+                    fb.omega_world().dot(fb.ref_axis)
+                }
+            });
         }
         None
     }
@@ -4520,34 +4562,67 @@ impl MultibodySimulation {
                     };
                     self.f_drive[d_t] += effort;
                 } else if let Some(fb_idx) = self.joint_to_free[tj] {
-                    // Pure-axis drive on an unconstrained 6-DOF body: applies torque strictly
+                    // Pure-axis drive on an unconstrained 6-DOF body: applies linear force (`N`)
+                    // for promoted prismatic bodies or torque (`N·m`) for rotational bodies strictly
                     // along `ref_axis` without constraining any of the other 5 DOFs.
                     let fb = &mut self.free_bodies[fb_idx];
-                    let effort_nm = match drive {
-                        MachineDriveSpec::ConstantTorque { effort_si, .. } => *effort_si * scale,
-                        MachineDriveSpec::VelocityServo {
-                            target_vel_si,
-                            kp_si,
-                            max_effort_si,
-                            ..
-                        } => {
-                            let omega_axis = fb.omega_world().dot(fb.ref_axis);
-                            let target_v = *target_vel_si * scale;
-                            let raw = (*kp_si) * (target_v - omega_axis);
-                            let cap = max_effort_si.abs();
-                            raw.clamp(-cap, cap)
-                        }
-                        MachineDriveSpec::HarmonicOscillator {
-                            amplitude_si,
-                            frequency_hz,
-                            phase_rad,
-                            ..
-                        } => {
-                            (*amplitude_si * scale)
-                                * (TAU * (*frequency_hz) * self.time_s + *phase_rad).sin()
-                        }
-                    };
-                    fb.tau_drive_nm += fb.ref_axis * effort_nm;
+                    if fb.drive_is_linear {
+                        let effort_n = match drive {
+                            MachineDriveSpec::ConstantTorque { effort_si, .. } => {
+                                *effort_si * scale
+                            }
+                            MachineDriveSpec::VelocityServo {
+                                target_vel_si,
+                                kp_si,
+                                max_effort_si,
+                                ..
+                            } => {
+                                let v_axis = (fb.p_lin * fb.inv_mass_kg).dot(fb.ref_axis);
+                                let target_v = *target_vel_si * scale;
+                                let raw = (*kp_si) * (target_v - v_axis);
+                                let cap = max_effort_si.abs();
+                                raw.clamp(-cap, cap)
+                            }
+                            MachineDriveSpec::HarmonicOscillator {
+                                amplitude_si,
+                                frequency_hz,
+                                phase_rad,
+                                ..
+                            } => {
+                                (*amplitude_si * scale)
+                                    * (TAU * (*frequency_hz) * self.time_s + *phase_rad).sin()
+                            }
+                        };
+                        fb.f_drive_n += fb.ref_axis * effort_n;
+                    } else {
+                        let effort_nm = match drive {
+                            MachineDriveSpec::ConstantTorque { effort_si, .. } => {
+                                *effort_si * scale
+                            }
+                            MachineDriveSpec::VelocityServo {
+                                target_vel_si,
+                                kp_si,
+                                max_effort_si,
+                                ..
+                            } => {
+                                let omega_axis = fb.omega_world().dot(fb.ref_axis);
+                                let target_v = *target_vel_si * scale;
+                                let raw = (*kp_si) * (target_v - omega_axis);
+                                let cap = max_effort_si.abs();
+                                raw.clamp(-cap, cap)
+                            }
+                            MachineDriveSpec::HarmonicOscillator {
+                                amplitude_si,
+                                frequency_hz,
+                                phase_rad,
+                                ..
+                            } => {
+                                (*amplitude_si * scale)
+                                    * (TAU * (*frequency_hz) * self.time_s + *phase_rad).sin()
+                            }
+                        };
+                        fb.tau_drive_nm += fb.ref_axis * effort_nm;
+                    }
                 }
             }
         }
@@ -4941,7 +5016,16 @@ impl MultibodySimulation {
         if let Some(ref b) = self.spec.stewart_binding {
             let phase = b
                 .phase_driver_joint
-                .and_then(|j| self.joint_position(j))
+                .and_then(|j| {
+                    let q = self.joint_position(j)?;
+                    let is_rot = self
+                        .spec
+                        .joints
+                        .get(j)
+                        .is_none_or(MachineJointSpec::is_rotational);
+                    // Linear phase drivers (e.g. StewartArm actuator) map 1 nm -> 1 rad slew cycle.
+                    Some(if is_rot { q } else { q * 1.0e9 })
+                })
                 .unwrap_or(self.time_s * 1.0e11);
             self.stewart_pose = StewartPose {
                 tx_angstrom: b.slew_radius_a * phase.cos(),
@@ -5177,29 +5261,45 @@ impl MultibodySimulation {
         }
         for fb in &self.free_bodies {
             let j_spec = &self.spec.joints[fb.joint_index];
-            let omega_axis = fb.omega_world().dot(fb.ref_axis);
-            let speed_ghz = omega_axis.abs() / (TAU * 1.0e9);
-            let tau_total_axis = (fb.tau_short_nm + fb.tau_long_nm + fb.tau_drive_nm + fb.tau_damp_nm)
-                .dot(fb.ref_axis);
             let (runout_pm, axial_pm, tilt_deg) = fb.runout_axial_tilt();
-            let i_axis = self
-                .part_inertias
-                .get(usize::from(fb.part_id))
-                .map_or(fb.i_prin.z, |rec| {
-                    rec.moment_about_axis(fb.rest_com_a.to_array(), fb.ref_axis.to_array())
-                });
+            let (is_rot, pos_si, vel_si, speed_ghz, eff_si, iner_si) = if fb.drive_is_linear {
+                let v_axis = (fb.p_lin * fb.inv_mass_kg).dot(fb.ref_axis);
+                let f_total_axis =
+                    (fb.f_short_n + fb.f_long_n + fb.f_drive_n + fb.f_damp_n).dot(fb.ref_axis);
+                let dx_m = (fb.x_m - fb.rest_com_a * ANGSTROM_TO_M).dot(fb.ref_axis);
+                (false, dx_m, v_axis, 0.0, f_total_axis, fb.mass_kg)
+            } else {
+                let omega_axis = fb.omega_world().dot(fb.ref_axis);
+                let tau_total_axis =
+                    (fb.tau_short_nm + fb.tau_long_nm + fb.tau_drive_nm + fb.tau_damp_nm)
+                        .dot(fb.ref_axis);
+                let i_axis = self
+                    .part_inertias
+                    .get(usize::from(fb.part_id))
+                    .map_or(fb.i_prin.z, |rec| {
+                        rec.moment_about_axis(fb.rest_com_a.to_array(), fb.ref_axis.to_array())
+                    });
+                (
+                    true,
+                    fb.unwrapped_twist_rad,
+                    omega_axis,
+                    omega_axis.abs() / (TAU * 1.0e9),
+                    tau_total_axis,
+                    i_axis,
+                )
+            };
             jitter_sq_sum += runout_pm * runout_pm;
             jitter_count += 1;
             joints_tel.push(JointTelemetry {
                 joint_index: fb.joint_index,
                 name: j_spec.name().to_string(),
                 part_id: fb.part_id,
-                is_rotational: true,
-                position_si: fb.unwrapped_twist_rad,
-                velocity_si: omega_axis,
+                is_rotational: is_rot,
+                position_si: pos_si,
+                velocity_si: vel_si,
                 speed_ghz,
-                effort_si: tau_total_axis,
-                inertia_si: i_axis,
+                effort_si: eff_si,
+                inertia_si: iner_si,
                 equilibrium_jitter_pm: runout_pm,
                 is_free_6dof: true,
                 radial_runout_pm: Some(runout_pm),
@@ -6475,6 +6575,7 @@ mod tests {
                 pos_init_a: [0.0, 0.0, 0.0],
                 vel_init_m_s: [120.0, -85.0, 40.0],
                 omega_init_rad_s: [4.0e10, 9.5e10, 6.2e10],
+                drive_is_linear: false,
             }],
             drives: Vec::new(),
             stewart_binding: None,
@@ -6546,6 +6647,7 @@ mod tests {
                 pos_init_a: [0.0, 0.0, 0.0],
                 vel_init_m_s: [0.0, 0.0, 0.0],
                 omega_init_rad_s: [0.0, 0.0, 0.0],
+                drive_is_linear: false,
             }],
             drives: Vec::new(),
             stewart_binding: None,

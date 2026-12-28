@@ -472,8 +472,9 @@ pub fn build_stewart_platform(
         a.pos = [w.x, w.y, w.z];
     }
 
-    // Parts 2 & 3: Six concentric (10,10)/(5,5) CNT telescoping actuator struts terminated in
-    // exact spherical diamondoid balls seated inside the base and platform sockets.
+    // Parts 2..=7 & 8..=13: Six individual concentric (10,10)/(5,5) CNT telescoping actuator struts
+    // terminated in exact spherical diamondoid balls seated inside the base and platform sockets so
+    // each strut receives its own independent GPU Mat4 transform during live 6-DOF co-simulation.
     let mut sleeve_atoms: Vec<Atom> = Vec::new();
     let mut piston_atoms: Vec<Atom> = Vec::new();
 
@@ -484,10 +485,12 @@ pub fn build_stewart_platform(
     let sleeve_len = (clear_span * 0.64).max(16.0);
     let piston_len = (clear_span * 0.64).max(16.0);
 
-    for strut in &mechanics.struts {
+    for (s_idx, strut) in mechanics.struts.iter().enumerate() {
         let axis = strut.axis;
         let rot_up = DQuat::from_rotation_arc(DVec3::Z, axis);
         let rot_down = DQuat::from_rotation_arc(DVec3::Z, -axis);
+        let sleeve_pid = 2 + (s_idx as u16);
+        let piston_pid = 8 + (s_idx as u16);
 
         // Outer (10,10) CNT sleeve + base spherical ball centered on `strut.base_anchor`.
         let (mut s_atoms, st_s) = build_capped_cnt_strut_member(
@@ -499,7 +502,7 @@ pub fn build_stewart_platform(
             j.z_cnt_base,
             true,
             &[0.58, 0.84],
-            2,
+            sleeve_pid,
             false,
             &pass_opts,
             &mut asm.next_stable_id,
@@ -523,7 +526,7 @@ pub fn build_stewart_platform(
             j.z_cnt_plat,
             false,
             &[0.24, 0.50],
-            3,
+            piston_pid,
             false,
             &pass_opts,
             &mut asm.next_stable_id,
@@ -557,23 +560,27 @@ pub fn build_stewart_platform(
         visible: true,
         frozen: false,
     });
-    asm.parts.push(PartMeta {
-        id: 2,
-        name: "Actuator Sleeves (6× CNT 10,10)".to_string(),
-        material_summary: format!(
-            "Ball-ended CNT · N vernier ({})",
-            p.passivant.display_name()
-        ),
-        visible: true,
-        frozen: false,
-    });
-    asm.parts.push(PartMeta {
-        id: 3,
-        name: "Telescoping Pistons (6× CNT 5,5)".to_string(),
-        material_summary: "Ball-ended CNT · 0.34 nm gap".to_string(),
-        visible: true,
-        frozen: false,
-    });
+    for s in 0..6u16 {
+        asm.parts.push(PartMeta {
+            id: 2 + s,
+            name: format!("Actuator Sleeve {} (CNT 10,10)", s + 1),
+            material_summary: format!(
+                "Ball-ended CNT · N vernier ({})",
+                p.passivant.display_name()
+            ),
+            visible: true,
+            frozen: false,
+        });
+    }
+    for s in 0..6u16 {
+        asm.parts.push(PartMeta {
+            id: 8 + s,
+            name: format!("Telescoping Piston {} (CNT 5,5)", s + 1),
+            material_summary: "Ball-ended CNT · 0.34 nm gap".to_string(),
+            visible: true,
+            frozen: false,
+        });
+    }
 
     // Expose Z vertical lift as the primary 1-DOF mate scrubber (full 6-DOF pose lives in Inspector).
     asm.mates.push(KinematicMate::Prismatic {
@@ -662,50 +669,48 @@ pub fn generate_stewart_pick_and_place_trajectory(
     let neutral_mech = solve_stewart_mechanics(&geom, StewartPose::default(), 300.0);
     let built = build_stewart_platform(neutral, &BuildBudget::default())?;
 
-    let base_end = built.assembly.part_atom_count(0);
-    let plat_count = built.assembly.part_atom_count(1);
-    let sleeve_count = built.assembly.part_atom_count(2);
-    let piston_count = built.assembly.part_atom_count(3);
-    let per_sleeve = sleeve_count / 6;
-    let per_piston = piston_count / 6;
-
     let neutral_center = DVec3::new(0.0, 0.0, geom.nominal_height_angstrom);
 
-    // Extract neutral local coordinates for platform atoms and each of the 6 ball-ended sleeves & pistons
-    // relative to their exact spherical IK pivot centers (`base_anchor` and `platform_anchor`).
-    let base_pos: Vec<DVec3> = built.assembly.atoms[..base_end]
+    // Extract neutral local coordinates for base, platform, and each of the 6 ball-ended sleeves &
+    // pistons relative to their exact spherical IK pivot centers (`base_anchor` & `platform_anchor`).
+    let base_pos: Vec<DVec3> = built
+        .assembly
+        .atoms
         .iter()
+        .filter(|a| a.part_id == 0)
         .map(Atom::position)
         .collect();
-    let plat_local: Vec<DVec3> = built.assembly.atoms[base_end..base_end + plat_count]
+    let plat_local: Vec<DVec3> = built
+        .assembly
+        .atoms
         .iter()
+        .filter(|a| a.part_id == 1)
         .map(|a| a.position() - neutral_center)
         .collect();
 
-    let sleeve_start = base_end + plat_count;
-    let piston_start = sleeve_start + sleeve_count;
-
     let mut sleeve_locals: Vec<Vec<DVec3>> = Vec::with_capacity(6);
     let mut piston_locals: Vec<Vec<DVec3>> = Vec::with_capacity(6);
-    for k in 0..6 {
-        let st = &neutral_mech.struts[k];
+    for (k, st) in neutral_mech.struts.iter().enumerate() {
         let rot_up_inv = DQuat::from_rotation_arc(DVec3::Z, st.axis).inverse();
         let rot_down_inv = DQuat::from_rotation_arc(DVec3::Z, -st.axis).inverse();
+        let s_pid = 2 + (k as u16);
+        let p_pid = 8 + (k as u16);
 
-        let s_slice = &built.assembly.atoms
-            [sleeve_start + k * per_sleeve..sleeve_start + (k + 1) * per_sleeve];
         sleeve_locals.push(
-            s_slice
+            built
+                .assembly
+                .atoms
                 .iter()
+                .filter(|a| a.part_id == s_pid)
                 .map(|a| rot_up_inv * (a.position() - st.base_anchor))
                 .collect(),
         );
-
-        let p_slice = &built.assembly.atoms
-            [piston_start + k * per_piston..piston_start + (k + 1) * per_piston];
         piston_locals.push(
-            p_slice
+            built
+                .assembly
+                .atoms
                 .iter()
+                .filter(|a| a.part_id == p_pid)
                 .map(|a| rot_down_inv * (a.position() - st.platform_anchor))
                 .collect(),
         );
@@ -827,8 +832,8 @@ mod tests {
             best.sqrt()
         };
         let base_joint_gap = min_pair_gap(&out.assembly, 0, 2);
-        let plat_joint_gap = min_pair_gap(&out.assembly, 1, 3);
-        let cnt_gap = min_pair_gap(&out.assembly, 2, 3);
+        let plat_joint_gap = min_pair_gap(&out.assembly, 1, 8);
+        let cnt_gap = min_pair_gap(&out.assembly, 2, 8);
         eprintln!(
             "Stewart neutral clearances: base_socket={base_joint_gap:.3} Å, plat_socket={plat_joint_gap:.3} Å, cnt={cnt_gap:.3} Å, atoms={}",
             out.assembly.atoms.len()
@@ -873,7 +878,7 @@ mod tests {
                 ep_out.drc.findings.iter().take(5).collect::<Vec<_>>()
             );
             let bg = min_pair_gap(&ep_out.assembly, 0, 2);
-            let pg = min_pair_gap(&ep_out.assembly, 1, 3);
+            let pg = min_pair_gap(&ep_out.assembly, 1, 8);
             assert!(
                 (2.8..=4.2).contains(&bg),
                 "extreme pose #{idx} base ball-to-socket clearance {bg:.3} Å outside [2.8, 4.2] Å"

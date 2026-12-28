@@ -394,6 +394,7 @@ pub fn default_machine_spec_for_preset(
             let _ = spec.calibrate_gear_meshes(assembly);
             spec
         }
+        PresetParams::StewartArm(p) => crate::machine_presets::stewart_arm_machine_spec(p),
         PresetParams::StewartWorkstation(p) => stewart_workstation_machine_spec(p),
         PresetParams::Pdk0Interlock(_) => {
             let mut spec = eutactic_phys::MachineSpec::from_assembly_mates(assembly);
@@ -421,30 +422,40 @@ pub fn default_machine_spec_for_preset(
             spec
         }
         PresetParams::ReactiveSubbox(_) => {
-            let mut spec = eutactic_phys::MachineSpec::from_assembly_mates(assembly);
-            // Keep non-reactive multibody probing in the safe pre-capture standoff band above the
-            // 4.5 Å radical cold-weld horizon (Place / Reactive MD drives the full reactive stroke).
-            if let Some(eutactic_phys::MachineJointSpec::PrismaticSlide { min_m, max_m, .. }) =
-                spec.joints.first_mut()
-            {
-                *min_m = Some(-1.6 * eutactic_phys::ANGSTROM_TO_M);
-                *max_m = Some(0.05 * eutactic_phys::ANGSTROM_TO_M);
+            // Models the carved tooltip suspended by the M4 Stewart arm's calibrated axial
+            // stiffness (`~45 N/m`), oscillating cleanly in the safe pre-capture standoff band
+            // above the 4.5 Å radical cold-weld horizon (Place / Reactive MD drives capture).
+            eutactic_phys::MachineSpec {
+                name: assembly.name.clone(),
+                physics_mode: eutactic_phys::MachinePhysicsMode::AtomicContact,
+                temperature_k: 300.0,
+                dt_fs: 5.0,
+                seed: 0xE07A_C71C_0011_0005,
+                joints: vec![eutactic_phys::MachineJointSpec::CompliantFlexure {
+                    name: "Tooltip Arm Suspension (Z)".to_string(),
+                    part_id: 1,
+                    parent_joint: None,
+                    axis_origin_a: [0.0, 0.0, 0.0],
+                    axis_dir: [0.0, 0.0, 1.0],
+                    is_rotational: false,
+                    stiffness_si: 45.0,
+                    cubic_stiffness_si: 5.0e20,
+                    drag_coeff_si: 1.5e-13,
+                    q_init: 0.0,
+                    v_init: 0.0,
+                    calibration_source: eutactic_phys::ComplianceCalibrationSource::HandTyped,
+                }],
+                drives: vec![eutactic_phys::MachineDriveSpec::HarmonicOscillator {
+                    name: "Approach Probe Oscillation".to_string(),
+                    target_joint: 0,
+                    amplitude_si: 2.5e-9,
+                    frequency_hz: 1.5e10,
+                    phase_rad: 0.0,
+                }],
+                stewart_binding: None,
+                modal_parts: Vec::new(),
+                fluid_zones: Vec::new(),
             }
-            if let Some(eutactic_phys::MachineDriveSpec::HarmonicOscillator {
-                amplitude_si, ..
-            }) = spec.drives.first_mut()
-            {
-                *amplitude_si = 0.15e-9;
-            }
-            spec.joints.push(eutactic_phys::MachineJointSpec::HardStop {
-                name: "Pre-capture approach stop".to_string(),
-                target_joint: 0,
-                min_q: -1.6 * eutactic_phys::ANGSTROM_TO_M,
-                max_q: 0.05 * eutactic_phys::ANGSTROM_TO_M,
-                wall_stiffness_si: 420.0,
-                cubic_wall_si: 2.0e22,
-            });
-            spec
         }
         PresetParams::FlexureHinge(_) => {
             let mut spec = eutactic_phys::MachineSpec {

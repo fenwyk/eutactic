@@ -986,6 +986,9 @@ pub enum RecipeMachineJoint {
         /// Initial world angular velocity (`rad/s`).
         #[serde(default)]
         omega_init_rad_s: Option<Vec3Expr>,
+        /// When `true`, drives apply pure axial linear force (`N`) instead of torque (`N·m`).
+        #[serde(default)]
+        drive_is_linear: bool,
     },
 }
 
@@ -2618,6 +2621,7 @@ pub fn compile_recipe_machine(
                 pos_init_a,
                 vel_init_m_s,
                 omega_init_rad_s,
+                drive_is_linear,
                 ..
             } => eutactic_phys::MachineJointSpec::FreeRigidBody {
                 name: name.clone(),
@@ -2650,6 +2654,7 @@ pub fn compile_recipe_machine(
                     Some(v) => eval_vec3(v, &params)?.to_array(),
                     None => [0.0, 0.0, 0.0],
                 },
+                drive_is_linear: *drive_is_linear,
             },
         };
         compiled_joints.push(cj);
@@ -3099,6 +3104,7 @@ pub fn recipe_machine_from_spec(
                 pos_init_a,
                 vel_init_m_s,
                 omega_init_rad_s,
+                drive_is_linear,
             } => joints.push(RecipeMachineJoint::FreeRigidBody {
                 id,
                 name: name.clone(),
@@ -3110,6 +3116,7 @@ pub fn recipe_machine_from_spec(
                 pos_init_a: Some(lit_vec3(*pos_init_a)),
                 vel_init_m_s: Some(lit_vec3(*vel_init_m_s)),
                 omega_init_rad_s: Some(lit_vec3(*omega_init_rad_s)),
+                drive_is_linear: *drive_is_linear,
             }),
             eutactic_phys::MachineJointSpec::StewartStrut { .. } => {
                 // Stewart hexapod strut linkages are bound by the parametric workstation preset.

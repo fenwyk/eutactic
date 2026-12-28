@@ -738,4 +738,211 @@ mod tests {
             failures.join("\n")
         );
     }
+
+    #[test]
+    fn audit_all_presets_and_recipes_across_physics_modes() {
+        let budget = BuildBudget::default();
+        eprintln!(
+            "\n{:24} | {:>5} | {:>4} | {:^38} | {:^46}",
+            "PRESET / RECIPE", "ATOMS", "PRTS", "ATOMIC CONTACT (1-DOF)", "FREE 6-DOF"
+        );
+        eprintln!("{}", "-".repeat(128));
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut eval_case = |label: &str, asm: &Assembly, spec: eutactic_phys::MachineSpec| {
+            let n_atoms = asm.atoms.len();
+            let n_parts = asm.parts.len();
+            let has_joints = spec.joints.iter().any(|j| j.is_primary_dof());
+            if !has_joints {
+                eprintln!(
+                    "{label:24} | {n_atoms:5} | {n_parts:4} | {:38} | {:46}",
+                    "(static workpiece — 0 DOFs)", "(static workpiece — 0 DOFs)"
+                );
+                return;
+            }
+
+            // 1. Atomic Contact (1-DOF) — 1,000 steps
+            let s1_str = match MultibodySimulation::new(asm, spec.clone()) {
+                Ok(mut sim) => {
+                    let mut step_err = None;
+                    for _ in 0..20 {
+                        if let Err(e) = sim.step_n(50) {
+                            step_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                    if let Some(e) = step_err {
+                        failures.push(format!("{label} [1-DOF]: step failed: {e}"));
+                        format!("ERR: {e}")
+                    } else {
+                        let tel = sim.telemetry();
+                        let tfs = sim.compute_part_transforms_f32();
+                        let max_disp = tfs
+                            .iter()
+                            .map(|m| {
+                                let tx = f64::from(m[3][0]);
+                                let ty = f64::from(m[3][1]);
+                                let tz = f64::from(m[3][2]);
+                                let r_diff = ((f64::from(m[0][0]) - 1.0).abs()
+                                    + (f64::from(m[1][1]) - 1.0).abs()
+                                    + (f64::from(m[2][2]) - 1.0).abs())
+                                    * 10.0;
+                                (tx * tx + ty * ty + tz * tz).sqrt().max(r_diff)
+                            })
+                            .fold(0.0_f64, f64::max);
+                        let moved_parts = tfs
+                            .iter()
+                            .filter(|m| {
+                                let d = (f64::from(m[3][0]).powi(2)
+                                    + f64::from(m[3][1]).powi(2)
+                                    + f64::from(m[3][2]).powi(2))
+                                .sqrt();
+                                let rd = (f64::from(m[0][0]) - 1.0).abs()
+                                    + (f64::from(m[1][1]) - 1.0).abs()
+                                    + (f64::from(m[2][2]) - 1.0).abs();
+                                d > 0.02 || rd > 1e-3
+                            })
+                            .count();
+                        if tel.first_law_residual >= 2.0e-3 {
+                            failures.push(format!(
+                                "{label} [1-DOF]: First-Law residual {:.2e} >= 2e-3",
+                                tel.first_law_residual
+                            ));
+                        }
+                        if moved_parts == 0 {
+                            failures.push(format!("{label} [1-DOF]: zero moving parts"));
+                        }
+                        if label == "stewart-arm" && moved_parts < 13 {
+                            failures.push(format!(
+                                "stewart-arm [1-DOF]: expected all 13 moving hexapod parts, got {moved_parts}/{n_parts}"
+                            ));
+                        }
+                        if label == "stewart-workstation" && moved_parts < 14 {
+                            failures.push(format!(
+                                "stewart-workstation [1-DOF]: expected all 14 moving parts, got {moved_parts}/{n_parts}"
+                            ));
+                        }
+                        let q0 = tel.joints.first().map_or(0.0, |j| {
+                            if j.is_rotational {
+                                j.position_si.to_degrees()
+                            } else {
+                                j.position_si * 1e10
+                            }
+                        });
+                        let unit = tel.joints.first().map_or("", |j| {
+                            if j.is_rotational { "°" } else { "Å" }
+                        });
+                        format!(
+                            "q0={q0:+.1}{unit} mv={moved_parts}/{n_parts} max={max_disp:.1}Å 1L={:.1e}",
+                            tel.first_law_residual
+                        )
+                    }
+                }
+                Err(e) => {
+                    failures.push(format!("{label} [1-DOF]: init failed: {e}"));
+                    format!("INIT ERR: {e}")
+                }
+            };
+
+            // 2. Free 6-DOF — 1,000 steps
+            let spec6 = spec.promote_to_free_6dof();
+            let s6_str = match MultibodySimulation::new(asm, spec6) {
+                Ok(mut sim) => {
+                    let mut step_err = None;
+                    for _ in 0..20 {
+                        if let Err(e) = sim.step_n(50) {
+                            step_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                    if let Some(e) = step_err {
+                        failures.push(format!("{label} [6-DOF]: step failed: {e}"));
+                        format!("ERR: {e}")
+                    } else {
+                        let tel = sim.telemetry();
+                        let fb_joints: Vec<_> =
+                            tel.joints.iter().filter(|j| j.is_free_6dof).collect();
+                        let max_r = fb_joints
+                            .iter()
+                            .filter_map(|j| j.radial_runout_pm)
+                            .fold(0.0_f64, f64::max);
+                        let max_ax = fb_joints
+                            .iter()
+                            .filter_map(|j| j.axial_play_pm.map(f64::abs))
+                            .fold(0.0_f64, f64::max);
+                        let max_tilt = fb_joints
+                            .iter()
+                            .filter_map(|j| j.shaft_tilt_deg)
+                            .fold(0.0_f64, f64::max);
+                        let max_spin = fb_joints
+                            .iter()
+                            .filter(|j| j.is_rotational)
+                            .map(|j| j.position_si.to_degrees().abs())
+                            .fold(0.0_f64, f64::max);
+                        if tel.first_law_residual >= 2.0e-3 {
+                            failures.push(format!(
+                                "{label} [6-DOF]: First-Law residual {:.2e} >= 2e-3",
+                                tel.first_law_residual
+                            ));
+                        }
+                        if max_r > 2_500.0 || max_ax > 2_500.0 {
+                            failures.push(format!(
+                                "{label} [6-DOF]: part fly-away detected (r={max_r:.0} pm, ax={max_ax:.0} pm)"
+                            ));
+                        }
+                        format!(
+                            "fb={} r={:.0}pm ax={:.0}pm t={:.1}° sp={:.0}° 1L={:.1e}",
+                            fb_joints.len(),
+                            max_r,
+                            max_ax,
+                            max_tilt,
+                            max_spin,
+                            tel.first_law_residual
+                        )
+                    }
+                }
+                Err(e) => {
+                    failures.push(format!("{label} [6-DOF]: init failed: {e}"));
+                    format!("INIT ERR: {e}")
+                }
+            };
+
+            eprintln!("{label:24} | {n_atoms:5} | {n_parts:4} | {s1_str:38} | {s6_str:46}");
+        };
+
+        for kind in PresetKind::ALL {
+            if kind == PresetKind::MillionAtomBenchmark {
+                continue;
+            }
+            let params = PresetParams::default_for(kind);
+            let built = build_preset(&params, &budget).expect("build preset");
+            let spec = default_machine_spec_for_preset(&params, &built.assembly);
+            eval_case(kind.cli_slug(), &built.assembly, spec);
+        }
+
+        let recipes: [(&str, &str); 6] = [
+            ("rec:sleeve_bearing", include_str!("../../../examples/recipes/sleeve_bearing.eutactic.toml")),
+            ("rec:sic_flexure", include_str!("../../../examples/recipes/sic_flexure.eutactic.toml")),
+            ("rec:diamond_111", include_str!("../../../examples/recipes/diamond_111_workpiece.eutactic.toml")),
+            ("rec:planetary_gearbox", include_str!("../../../examples/recipes/planetary_gearbox.eutactic.toml")),
+            ("rec:orthogonal_gears", include_str!("../../../examples/recipes/orthogonal_gears.eutactic.toml")),
+            ("rec:molecular_pump", include_str!("../../../examples/recipes/molecular_pump.eutactic.toml")),
+        ];
+        for (name, toml) in recipes {
+            let rec = crate::AssemblyRecipe::parse_str(toml, Some(crate::RecipeFormat::Toml))
+                .expect("parse");
+            let built = crate::build_recipe(&rec, &budget).expect("build");
+            let spec = crate::compile_recipe_machine_for_assembly(&rec, &built.assembly)
+                .expect("compile")
+                .unwrap_or_else(|| eutactic_phys::MachineSpec::from_assembly_mates(&built.assembly));
+            eval_case(name, &built.assembly, spec);
+        }
+
+        assert!(
+            failures.is_empty(),
+            "Physics simulation audit found {} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
 }
