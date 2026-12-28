@@ -3246,4 +3246,76 @@ mod headless_tests {
             );
         }
     }
+
+    #[test]
+    fn direct_authoring_on_procedural_presets_preserves_canvas_assembly() {
+        // Default preset is Heteroatomic Bearing (procedural showcase preset).
+        let mut st = WorkbenchState::new_default();
+        assert_eq!(st.params.kind(), PresetKind::HeteroatomicBearing);
+        let initial_atoms = st.assembly.atoms.len();
+        let initial_part0_name = st.assembly.parts[0].name.clone();
+        let has_sulfur_before = st
+            .assembly
+            .atoms
+            .iter()
+            .any(|a| a.element == eutactic_core::Element::S);
+        assert!(has_sulfur_before, "Heteroatomic Bearing should contain sulfur");
+
+        // 1. Applying a 4.5 Å bore to the already-hollow housing (Part 0, inner R ~14.2 Å)
+        //    must return a helpful error and NEVER replace the canvas with a Sleeve Bearing.
+        let err = st
+            .visual_apply_boolean(
+                0,
+                eutactic_cad::VisualBooleanOp::ConcentricBore { radius_a: 4.5 },
+            )
+            .expect_err("4.5 Å bore inside 14.2 Å hollow housing should report no cut");
+        assert!(
+            err.contains("inner clearance"),
+            "expected helpful clearance message, got: {err}"
+        );
+        assert!(
+            st.active_recipe.is_none(),
+            "failed direct boolean must not auto-fork into a Sleeve Bearing"
+        );
+        assert_eq!(st.assembly.atoms.len(), initial_atoms);
+        assert_eq!(st.assembly.parts[0].name, initial_part0_name);
+
+        // 2. Applying a 4.5 Å bore to the solid rotor shaft (Part 1) must carve the bore
+        //    directly into the heteroatomic rotor while preserving the heteroatomic housing.
+        let (desc, toml) = st
+            .visual_apply_boolean(
+                1,
+                eutactic_cad::VisualBooleanOp::ConcentricBore { radius_a: 4.5 },
+            )
+            .expect("4.5 Å bore through solid heteroatomic rotor should succeed");
+        assert!(toml.is_empty(), "direct assembly cut should not emit starter TOML");
+        assert!(desc.contains("4.5"), "desc should mention bore radius: {desc}");
+        assert!(st.active_recipe.is_none());
+        assert_eq!(st.assembly.parts[0].name, initial_part0_name);
+        assert!(
+            st.assembly.atoms.len() < initial_atoms,
+            "concentric bore must remove core atoms from the rotor"
+        );
+        assert!(
+            st.assembly
+                .atoms
+                .iter()
+                .any(|a| a.element == eutactic_core::Element::S),
+            "heteroatomic sulfur atoms must remain intact after direct boolean"
+        );
+
+        // Undo must restore the exact pre-bore heteroatomic assembly.
+        assert!(st.undo_direct_edit());
+        assert_eq!(st.assembly.atoms.len(), initial_atoms);
+
+        // 3. Adding a Diamond Cylinder on a procedural preset must append a part directly
+        //    rather than replacing the assembly with a Sleeve Bearing.
+        let orig_parts = st.assembly.parts.len();
+        let (_add_desc, add_toml) = st
+            .visual_add_part(eutactic_cad::VisualPartTemplate::DiamondCylinder)
+            .expect("add cylinder to procedural preset");
+        assert!(add_toml.is_empty());
+        assert_eq!(st.assembly.parts.len(), orig_parts + 1);
+        assert_eq!(st.assembly.parts[0].name, initial_part0_name);
+    }
 }

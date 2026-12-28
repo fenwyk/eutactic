@@ -574,6 +574,22 @@ impl RecipeMateExt for RecipeMate {
     }
 }
 
+/// Returns `true` when [`preset_to_editable_recipe`] produces a 1:1 faithful recipe for `kind`
+/// (as opposed to falling back to a generic starter workspace).
+///
+/// Visual CAD authoring operations (booleans, adding/duplicating/deleting parts, passivant/anchor
+/// edits) use this to decide whether to auto-fork into a recipe or mutate the live `Assembly`
+/// directly so procedural showcase presets are never silently replaced with a sleeve bearing.
+#[must_use]
+pub const fn preset_has_exact_recipe(kind: crate::presets::PresetKind) -> bool {
+    matches!(
+        kind,
+        crate::presets::PresetKind::SleeveBearing
+            | crate::presets::PresetKind::TelescopingStrut
+            | crate::presets::PresetKind::Diamond100Seed
+    )
+}
+
 /// Converts any built-in [`PresetParams`] into an editable, git-diffable [`AssemblyRecipe`]
 /// (`0`-error DRC starter representation with real `[params]`, `[[parts]]`, and `[[mates]]`).
 #[must_use]

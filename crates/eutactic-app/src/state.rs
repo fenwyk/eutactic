@@ -16,7 +16,8 @@ use eutactic_cad::{
     VisualDopingPreset, VisualMateKind, VisualMateOptions, VisualPartTemplate, VisualSurfaceZone,
     build_new_machine_recipe, build_preset, compile_recipe_machine,
     compute_coaxial_auto_align_with_options, default_machine_spec_for_preset,
-    preset_to_editable_recipe, recipe_add_imported_part, recipe_add_mate_with_options,
+    preset_has_exact_recipe, preset_to_editable_recipe, recipe_add_imported_part,
+    recipe_add_mate_with_options,
     recipe_add_part_with_reference, recipe_add_passivation_region, recipe_add_substitution,
     recipe_apply_boolean, recipe_delete_part, recipe_duplicate_part, recipe_inspect_part,
     recipe_link_concentric_clearance, recipe_remove_csg_feature, recipe_remove_mate,
@@ -1876,8 +1877,20 @@ impl WorkbenchState {
         Ok((name, toml))
     }
 
-    /// Adds a visual CAD primitive part to the active recipe (auto-forking a preset if needed),
-    /// placing it at a non-clashing `+X` clearance offset (or coaxially for `AutoFitCntSleeve`).
+    /// Returns `true` when visual CAD authoring actions should mutate `self.assembly` directly
+    /// rather than auto-forking into a generic starter recipe (true for imported `.pdb`/`.mmp`
+    /// structures and procedural showcase presets whose geometry is not represented 1:1 by
+    /// `preset_to_editable_recipe`).
+    fn should_edit_assembly_directly(&self) -> bool {
+        self.active_recipe.is_none()
+            && (self.last_import_summary.is_some()
+                || self.last_import_filename.is_some()
+                || !preset_has_exact_recipe(self.params.kind()))
+    }
+
+    /// Adds a visual CAD primitive part to the active recipe (or directly onto the live assembly
+    /// for procedural showcase presets and imported structures), placing it at a non-clashing `+X`
+    /// clearance offset (or coaxially for `AutoFitCntSleeve`).
     pub fn visual_add_part(
         &mut self,
         template: VisualPartTemplate,
@@ -1941,6 +1954,70 @@ impl WorkbenchState {
                 .map_or(0.0, |bb| bb.max.x + est_r + 5.2);
             ([x_offset, 0.0, 0.0], None)
         };
+        if self.should_edit_assembly_directly() {
+            let mut single = eutactic_cad::build_new_machine_recipe(
+                eutactic_cad::NewMachineTemplate::BlankDiamondBlock,
+                Some("Direct Part"),
+            );
+            let new_id = recipe_add_part_with_reference(&mut single, template, offset, around_r);
+            let built = match eutactic_cad::build_recipe(&single, &BuildBudget::default()) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.undo_stack.pop();
+                    return Err(format!("Failed to build {}: {err}", template.display_name()));
+                }
+            };
+            let new_part_idx = self.assembly.parts.len();
+            let new_pid = u16::try_from(new_part_idx).map_err(|_| {
+                self.undo_stack.pop();
+                "Maximum part count exceeded.".to_string()
+            })?;
+            let mut new_meta = built
+                .assembly
+                .parts
+                .into_iter()
+                .next()
+                .unwrap_or(eutactic_core::PartMeta {
+                    id: new_pid,
+                    name: template.display_name().to_string(),
+                    material_summary: "Diamondoid".to_string(),
+                    visible: true,
+                    frozen: false,
+                });
+            new_meta.id = new_pid;
+            let atom_offset = self.assembly.atoms.len();
+            for mut a in built.assembly.atoms {
+                a.part_id = new_pid;
+                a.stable_id = self.assembly.next_stable_id;
+                self.assembly.next_stable_id = self.assembly.next_stable_id.wrapping_add(1);
+                let remapped: Vec<eutactic_core::InlineBond> = a
+                    .bonds
+                    .iter()
+                    .filter_map(|b| {
+                        u32::try_from(b.target() + atom_offset)
+                            .ok()
+                            .and_then(|t| eutactic_core::InlineBond::new(t, b.order()))
+                    })
+                    .collect();
+                a.bonds.clear();
+                for b in remapped {
+                    a.bonds.push(b);
+                }
+                self.assembly.atoms.push(a);
+            }
+            self.assembly.parts.push(new_meta);
+            self.selected_part = Some(new_pid);
+            self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
+            self.gpu_dirty = true;
+            self.machine_sim = None;
+            self.machine_fluid_sites.clear();
+            self.machine_playing = false;
+            return Ok((
+                format!("Added {} ({new_id}) to assembly.", template.display_name()),
+                String::new(),
+            ));
+        }
         let rec = self.ensure_editable_recipe_mut();
         let new_id = recipe_add_part_with_reference(rec, template, offset, around_r);
         let new_part_idx = rec.parts.len().saturating_sub(1);
@@ -1967,6 +2044,65 @@ impl WorkbenchState {
             }
         }
         let span_x = if max_x > min_x { max_x - min_x } else { 20.0 };
+        if self.should_edit_assembly_directly() {
+            let Some(orig_meta) = self.assembly.parts.get(part_idx).cloned() else {
+                self.undo_stack.pop();
+                return Err(format!("Part index {part_idx} not found."));
+            };
+            let new_part_idx = self.assembly.parts.len();
+            let new_pid = u16::try_from(new_part_idx).map_err(|_| {
+                self.undo_stack.pop();
+                "Maximum part count exceeded.".to_string()
+            })?;
+            let shift_x = span_x + 4.5;
+            let mut old_to_new: Vec<Option<usize>> = vec![None; self.assembly.atoms.len()];
+            let mut clones: Vec<eutactic_core::Atom> = Vec::new();
+            let base_offset = self.assembly.atoms.len();
+            for (old_idx, a) in self.assembly.atoms.iter().enumerate() {
+                if a.part_id == pid {
+                    old_to_new[old_idx] = Some(base_offset + clones.len());
+                    let mut c = a.clone();
+                    c.part_id = new_pid;
+                    c.pos[0] += shift_x;
+                    c.stable_id = self.assembly.next_stable_id;
+                    self.assembly.next_stable_id = self.assembly.next_stable_id.wrapping_add(1);
+                    clones.push(c);
+                }
+            }
+            for c in &mut clones {
+                let remapped: Vec<eutactic_core::InlineBond> = c
+                    .bonds
+                    .iter()
+                    .filter_map(|b| {
+                        let ni = old_to_new.get(b.target()).and_then(|o| *o)?;
+                        u32::try_from(ni)
+                            .ok()
+                            .and_then(|t| eutactic_core::InlineBond::new(t, b.order()))
+                    })
+                    .collect();
+                c.bonds.clear();
+                for b in remapped {
+                    c.bonds.push(b);
+                }
+            }
+            let copy_name = format!("{} (Copy)", orig_meta.name);
+            self.assembly.atoms.extend(clones);
+            self.assembly.parts.push(eutactic_core::PartMeta {
+                id: new_pid,
+                name: copy_name.clone(),
+                material_summary: orig_meta.material_summary,
+                visible: true,
+                frozen: orig_meta.frozen,
+            });
+            self.selected_part = Some(new_pid);
+            self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
+            self.gpu_dirty = true;
+            self.machine_sim = None;
+            self.machine_fluid_sites.clear();
+            self.machine_playing = false;
+            return Ok((format!("Duplicated {} as {copy_name}.", orig_meta.name), String::new()));
+        }
         let rec = self.ensure_editable_recipe_mut();
         let (new_idx, desc) = recipe_duplicate_part(rec, part_idx, [span_x + 4.5, 0.0, 0.0])?;
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
@@ -2204,12 +2340,230 @@ impl WorkbenchState {
     }
 
     /// Applies a CSG boolean operation to `part_idx` in the active recipe and triggers rebuild.
+    /// Applies a subtractive CSG boolean cut directly onto the live atoms of `part_idx` inside
+    /// `self.assembly` (preserving procedural showcase presets and imported `.pdb`/`.mmp` structures
+    /// without replacing the canvas with a generic starter recipe).
+    fn apply_direct_assembly_boolean(
+        &mut self,
+        part_idx: usize,
+        op: VisualBooleanOp,
+    ) -> Result<String, String> {
+        let Some(part_meta) = self.assembly.parts.get(part_idx).cloned() else {
+            return Err(format!("Part index {part_idx} not found in active assembly."));
+        };
+        let pid = part_meta.id;
+        let part_name = part_meta.name.clone();
+
+        let mut cx = 0.0_f64;
+        let mut cy = 0.0_f64;
+        let mut cz = 0.0_f64;
+        let mut count = 0usize;
+        let mut min_r = f64::INFINITY;
+        for a in &self.assembly.atoms {
+            if a.part_id == pid {
+                cx += a.pos[0];
+                cy += a.pos[1];
+                cz += a.pos[2];
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Err(format!("Part '{part_name}' has no atoms."));
+        }
+        let center = glam::DVec3::new(cx / (count as f64), cy / (count as f64), cz / (count as f64));
+        for a in &self.assembly.atoms {
+            if a.part_id == pid {
+                min_r = min_r.min((a.pos[0] - center.x).hypot(a.pos[1] - center.y));
+            }
+        }
+
+        let (desc, mut should_cut): (String, Box<dyn FnMut(glam::DVec3) -> bool>) = match op {
+            VisualBooleanOp::ConcentricBore { radius_a } => {
+                let r2 = radius_a * radius_a;
+                (
+                    format!("Cut {radius_a:.1} Å concentric bore through {part_name}."),
+                    Box::new(move |p: glam::DVec3| {
+                        let dx = p.x - center.x;
+                        let dy = p.y - center.y;
+                        dx * dx + dy * dy <= r2
+                    }),
+                )
+            }
+            VisualBooleanOp::MillerPlaneCut { miller, offset_d } => {
+                let n = glam::DVec3::new(
+                    f64::from(miller[0]),
+                    f64::from(miller[1]),
+                    f64::from(miller[2]),
+                )
+                .normalize_or(glam::DVec3::Z);
+                let d_hkl = 3.567
+                    / ((miller[0] * miller[0] + miller[1] * miller[1] + miller[2] * miller[2])
+                        .max(1) as f64)
+                        .sqrt();
+                let thresh = offset_d * d_hkl;
+                (
+                    format!(
+                        "Applied ({}{}{}) facet cut at {offset_d:.1} d to {part_name}.",
+                        miller[0], miller[1], miller[2]
+                    ),
+                    Box::new(move |p: glam::DVec3| (p - center).dot(n) > thresh),
+                )
+            }
+            VisualBooleanOp::PolarHoleArray {
+                count: n_holes,
+                orbit_r,
+                hole_r,
+            } => {
+                let hr2 = hole_r * hole_r;
+                let holes: Vec<(f64, f64)> = (0..n_holes)
+                    .map(|k| {
+                        let ang = std::f64::consts::TAU * f64::from(k) / f64::from(n_holes.max(1));
+                        (center.x + orbit_r * ang.cos(), center.y + orbit_r * ang.sin())
+                    })
+                    .collect();
+                (
+                    format!("Drilled {n_holes}× polar bolt holes (R={hole_r:.1} Å) in {part_name}."),
+                    Box::new(move |p: glam::DVec3| {
+                        holes
+                            .iter()
+                            .any(|&(hx, hy)| (p.x - hx).powi(2) + (p.y - hy).powi(2) <= hr2)
+                    }),
+                )
+            }
+            VisualBooleanOp::UnionFlange { .. } => {
+                return Err(
+                    "Additive collar flanges require an editable recipe (click Fork or use File → New Machine…)."
+                        .to_string(),
+                );
+            }
+        };
+
+        let mut kept_part: Vec<eutactic_core::Atom> = Vec::with_capacity(count);
+        let mut other_atoms: Vec<eutactic_core::Atom> =
+            Vec::with_capacity(self.assembly.atoms.len().saturating_sub(count));
+        let mut cut_count = 0usize;
+        for a in &self.assembly.atoms {
+            if a.part_id == pid {
+                if should_cut(a.position()) {
+                    cut_count += 1;
+                } else {
+                    let mut c = a.clone();
+                    c.bonds.clear();
+                    kept_part.push(c);
+                }
+            } else {
+                other_atoms.push(a.clone());
+            }
+        }
+        if cut_count == 0 {
+            if let VisualBooleanOp::ConcentricBore { radius_a } = op {
+                return Err(format!(
+                    "No atoms inside {radius_a:.1} Å bore of {part_name} (inner clearance is already {min_r:.1} Å) — increase R above {min_r:.1} Å or select a solid part."
+                ));
+            }
+            return Err(format!("Boolean cut did not intersect any atoms of {part_name}."));
+        }
+        if kept_part.is_empty() {
+            return Err(format!(
+                "Boolean cut would remove every atom of {part_name} — reduce the cut radius."
+            ));
+        }
+
+        // Remove orphaned passivants and under-coordinated stubs on the cut face, then re-passivate.
+        eutactic_core::infer_part_bonds(&mut kept_part, pid);
+        kept_part.retain(|a| {
+            !(a.flags.contains(eutactic_core::AtomFlags::PASSIVANT) && a.bonds.is_empty())
+        });
+        for a in &mut kept_part {
+            a.bonds.clear();
+        }
+        eutactic_core::infer_part_bonds(&mut kept_part, pid);
+        let pass_opts = eutactic_core::PassivationOptions {
+            default_passivant: eutactic_core::Passivant::Hydrogen,
+            reconstruct_100_dimers: false,
+            concave_policy: eutactic_core::ConcavePolicy::FillWith(eutactic_core::Element::C),
+            ..eutactic_core::PassivationOptions::default()
+        };
+        let budget = BuildBudget::default();
+        let _ = eutactic_core::passivate_part(
+            &mut kept_part,
+            pid,
+            &pass_opts,
+            &mut self.assembly.next_stable_id,
+            &budget,
+        );
+
+        // Rebuild global atom list preserving intra-part bond indices cleanly.
+        let mut merged: Vec<eutactic_core::Atom> =
+            Vec::with_capacity(other_atoms.len() + kept_part.len());
+        let mut old_to_new: Vec<Option<usize>> = vec![None; self.assembly.atoms.len()];
+        for (old_idx, a) in self.assembly.atoms.iter().enumerate() {
+            if a.part_id != pid {
+                old_to_new[old_idx] = Some(merged.len());
+                merged.push(a.clone());
+            }
+        }
+        for a in &mut merged {
+            let remapped: Vec<eutactic_core::InlineBond> = a
+                .bonds
+                .iter()
+                .filter_map(|b| {
+                    let ni = old_to_new.get(b.target()).and_then(|o| *o)?;
+                    u32::try_from(ni)
+                        .ok()
+                        .and_then(|t| eutactic_core::InlineBond::new(t, b.order()))
+                })
+                .collect();
+            a.bonds.clear();
+            for b in remapped {
+                a.bonds.push(b);
+            }
+        }
+        let part_offset = merged.len();
+        for mut a in kept_part {
+            let remapped: Vec<eutactic_core::InlineBond> = a
+                .bonds
+                .iter()
+                .filter_map(|b| {
+                    u32::try_from(b.target() + part_offset)
+                        .ok()
+                        .and_then(|t| eutactic_core::InlineBond::new(t, b.order()))
+                })
+                .collect();
+            a.bonds.clear();
+            for b in remapped {
+                a.bonds.push(b);
+            }
+            merged.push(a);
+        }
+
+        self.assembly.atoms = merged;
+        self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
+        self.gpu_dirty = true;
+        self.machine_sim = None;
+        self.machine_fluid_sites.clear();
+        self.machine_playing = false;
+        Ok(desc)
+    }
+
+    /// Applies a CSG boolean operation to `part_idx` (directly on the live assembly for
+    /// procedural showcase presets / imported files, or in the active recipe otherwise).
     pub fn visual_apply_boolean(
         &mut self,
         part_idx: usize,
         op: VisualBooleanOp,
     ) -> Result<(String, String), String> {
         self.push_undo_snapshot();
+        if self.should_edit_assembly_directly() {
+            match self.apply_direct_assembly_boolean(part_idx, op) {
+                Ok(desc) => return Ok((desc, String::new())),
+                Err(err) => {
+                    self.undo_stack.pop();
+                    return Err(err);
+                }
+            }
+        }
         let rec = self.ensure_editable_recipe_mut();
         let desc = recipe_apply_boolean(rec, part_idx, op)?;
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
@@ -2217,7 +2571,8 @@ impl WorkbenchState {
         Ok((desc, toml))
     }
 
-    /// Updates crystal motif, passivant, or frozen anchor state on `part_idx` in the active recipe.
+    /// Updates crystal motif, passivant, or frozen anchor state on `part_idx` in the active recipe
+    /// (or directly on the live assembly for procedural showcase presets & imported files).
     pub fn visual_update_part_material(
         &mut self,
         part_idx: usize,
@@ -2226,6 +2581,73 @@ impl WorkbenchState {
         frozen: Option<bool>,
     ) -> Result<(String, String), String> {
         self.push_undo_snapshot();
+        if self.should_edit_assembly_directly() {
+            let Some(part_meta) = self.assembly.parts.get_mut(part_idx) else {
+                self.undo_stack.pop();
+                return Err(format!("Part index {part_idx} not found."));
+            };
+            let pid = part_meta.id;
+            let part_name = part_meta.name.clone();
+            if let Some(frz) = frozen {
+                part_meta.frozen = frz;
+                for a in &mut self.assembly.atoms {
+                    if a.part_id == pid {
+                        if frz {
+                            a.flags = a.flags.with(eutactic_core::AtomFlags::FROZEN);
+                        } else {
+                            a.flags = a.flags.without(eutactic_core::AtomFlags::FROZEN);
+                        }
+                    }
+                }
+                self.geometry_rev = self.geometry_rev.wrapping_add(1);
+                self.gpu_dirty = true;
+                self.machine_sim = None;
+                self.machine_fluid_sites.clear();
+                self.machine_playing = false;
+                return Ok((
+                    format!(
+                        "{} {part_name}.",
+                        if frz { "Anchored (frozen)" } else { "Unfroze" }
+                    ),
+                    String::new(),
+                ));
+            }
+            if let Some(pass) = passivant {
+                let target_el = match pass {
+                    RecipePassivantKind::Hydrogen => Some(eutactic_core::Element::H),
+                    RecipePassivantKind::Fluorine => Some(eutactic_core::Element::F),
+                    RecipePassivantKind::Chlorine => Some(eutactic_core::Element::Cl),
+                    RecipePassivantKind::Bare => None,
+                };
+                if let Some(el) = target_el {
+                    for a in &mut self.assembly.atoms {
+                        if a.part_id == pid && a.flags.contains(eutactic_core::AtomFlags::PASSIVANT)
+                        {
+                            a.element = el;
+                        }
+                    }
+                    self.drc = eutactic_core::run_drc(
+                        &self.assembly,
+                        &eutactic_core::DrcConfig::default(),
+                    );
+                    self.geometry_rev = self.geometry_rev.wrapping_add(1);
+                    self.gpu_dirty = true;
+                    self.machine_sim = None;
+                    self.machine_fluid_sites.clear();
+                    self.machine_playing = false;
+                    return Ok((
+                        format!("Updated surface passivants on {part_name} to {el:?}."),
+                        String::new(),
+                    ));
+                }
+            }
+            self.undo_stack.pop();
+            let _ = motif;
+            return Err(
+                "Changing bulk crystal lattice on a procedural showcase preset requires an editable recipe (click Fork or File → New Machine…)."
+                    .to_string(),
+            );
+        }
         let rec = self.ensure_editable_recipe_mut();
         let desc = recipe_update_part_material(rec, part_idx, motif, passivant, frozen)?;
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
@@ -2233,9 +2655,61 @@ impl WorkbenchState {
         Ok((desc, toml))
     }
 
-    /// Deletes `part_idx` from the active recipe and rebuilds.
+    /// Deletes `part_idx` from the active recipe (or directly from the live assembly).
     pub fn visual_delete_part(&mut self, part_idx: usize) -> Result<(String, String), String> {
         self.push_undo_snapshot();
+        if self.should_edit_assembly_directly() {
+            if self.assembly.parts.len() <= 1 {
+                self.undo_stack.pop();
+                return Err("Cannot delete the last remaining part in the assembly.".to_string());
+            }
+            let Some(part_meta) = self.assembly.parts.get(part_idx).cloned() else {
+                self.undo_stack.pop();
+                return Err(format!("Part index {part_idx} not found."));
+            };
+            let removed_pid = part_meta.id;
+            let mut old_to_new: Vec<Option<usize>> = vec![None; self.assembly.atoms.len()];
+            let mut kept: Vec<eutactic_core::Atom> = Vec::with_capacity(self.assembly.atoms.len());
+            for (i, a) in self.assembly.atoms.iter().enumerate() {
+                if a.part_id != removed_pid {
+                    old_to_new[i] = Some(kept.len());
+                    let mut c = a.clone();
+                    if c.part_id > removed_pid {
+                        c.part_id -= 1;
+                    }
+                    kept.push(c);
+                }
+            }
+            for a in &mut kept {
+                let remapped: Vec<eutactic_core::InlineBond> = a
+                    .bonds
+                    .iter()
+                    .filter_map(|b| {
+                        let ni = old_to_new.get(b.target()).and_then(|o| *o)?;
+                        u32::try_from(ni)
+                            .ok()
+                            .and_then(|t| eutactic_core::InlineBond::new(t, b.order()))
+                    })
+                    .collect();
+                a.bonds.clear();
+                for b in remapped {
+                    a.bonds.push(b);
+                }
+            }
+            self.assembly.atoms = kept;
+            self.assembly.parts.remove(part_idx);
+            for (new_idx, p) in self.assembly.parts.iter_mut().enumerate() {
+                p.id = u16::try_from(new_idx).unwrap_or(0);
+            }
+            self.selected_part = Some(0);
+            self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
+            self.gpu_dirty = true;
+            self.machine_sim = None;
+            self.machine_fluid_sites.clear();
+            self.machine_playing = false;
+            return Ok((format!("Deleted {}.", part_meta.name), String::new()));
+        }
         let rec = self.ensure_editable_recipe_mut();
         let desc = recipe_delete_part(rec, part_idx)?;
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
@@ -7094,7 +7568,11 @@ impl WorkbenchUi {
     }
 
     /// Replaces the Live Recipe Editor buffer contents and clears stale diagnostics.
+    /// No-op when `text` is empty (e.g. direct-assembly edits on procedural presets).
     pub fn sync_recipe_editor_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         self.recipe_editor.set_text(text);
         self.recipe_editor.set_diagnostics(Vec::new());
     }

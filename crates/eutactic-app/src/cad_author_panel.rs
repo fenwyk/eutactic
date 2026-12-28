@@ -240,10 +240,12 @@ pub fn build_visual_cad_and_mate_sections(
                     let res = state.borrow_mut().visual_add_part(tmpl);
                     match res {
                         Ok((desc, toml)) => {
-                            ui.preset_select.selected_signal().set(None);
-                            ui.sync_recipe_editor_text(&toml);
-                            if let Some(ref rec) = state.borrow().active_recipe {
-                                ui.sync_recipe_param_inputs(rec);
+                            if !toml.is_empty() {
+                                ui.preset_select.selected_signal().set(None);
+                                ui.sync_recipe_editor_text(&toml);
+                                if let Some(ref rec) = state.borrow().active_recipe {
+                                    ui.sync_recipe_param_inputs(rec);
+                                }
                             }
                             ui.sync_selected_part_inputs(&state.borrow());
                             let _ = ui.toasts.success(desc);
@@ -366,8 +368,10 @@ pub fn build_visual_cad_and_mate_sections(
                         let res = state.borrow_mut().visual_apply_boolean(part_idx, op);
                         match res {
                             Ok((desc, toml)) => {
-                                ui.preset_select.selected_signal().set(None);
-                                ui.sync_recipe_editor_text(&toml);
+                                if !toml.is_empty() {
+                                    ui.preset_select.selected_signal().set(None);
+                                    ui.sync_recipe_editor_text(&toml);
+                                }
                                 ui.sync_selected_part_inputs(&state.borrow());
                                 let _ = ui.toasts.success(desc);
                             }
@@ -436,8 +440,10 @@ pub fn build_visual_cad_and_mate_sections(
                     );
                     match res {
                         Ok((desc, toml)) => {
-                            ui.preset_select.selected_signal().set(None);
-                            ui.sync_recipe_editor_text(&toml);
+                            if !toml.is_empty() {
+                                ui.preset_select.selected_signal().set(None);
+                                ui.sync_recipe_editor_text(&toml);
+                            }
                             let _ = ui.toasts.success(desc);
                         }
                         Err(err) => {
@@ -479,8 +485,10 @@ pub fn build_visual_cad_and_mate_sections(
                 );
                 match res {
                     Ok((desc, toml)) => {
-                        ui.preset_select.selected_signal().set(None);
-                        ui.sync_recipe_editor_text(&toml);
+                        if !toml.is_empty() {
+                            ui.preset_select.selected_signal().set(None);
+                            ui.sync_recipe_editor_text(&toml);
+                        }
                         let _ = ui.toasts.success(desc);
                     }
                     Err(err) => {
@@ -501,8 +509,10 @@ pub fn build_visual_cad_and_mate_sections(
                 let res = state.borrow_mut().visual_delete_part(part_idx);
                 match res {
                     Ok((desc, toml)) => {
-                        ui.preset_select.selected_signal().set(None);
-                        ui.sync_recipe_editor_text(&toml);
+                        if !toml.is_empty() {
+                            ui.preset_select.selected_signal().set(None);
+                            ui.sync_recipe_editor_text(&toml);
+                        }
                         ui.sync_selected_part_inputs(&state.borrow());
                         let _ = ui.toasts.success(desc);
                     }

@@ -15,8 +15,8 @@ use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    BadgeVariant, ButtonVariant, ControlSize, badge, button, interactive_surface, scroll_view,
-    select_with_state, with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, badge, button, icon, interactive_surface,
+    scroll_view, select_with_state, with_control_size,
 };
 
 use crate::icons;
@@ -658,14 +658,23 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         j.velocity_si
                     )
                 };
-                let mut row_items: Vec<View> = vec![
-                    label(if is_sel {
-                        format!("▸ {}", j.name)
-                    } else {
-                        j.name.clone()
-                    })
-                    .caption()
-                    .build(),
+                let mut row_items: Vec<View> = Vec::with_capacity(5);
+                if is_sel {
+                    row_items.push(
+                        icon(icons::CHEVRON_RIGHT)
+                            .size(12.0)
+                            .color(tc.primary)
+                            .build()
+                            .no_shrink(),
+                    );
+                } else {
+                    row_items.push(
+                        View::new()
+                            .with_style(|s| s.width(12.0).height(12.0).flex_shrink(0.0)),
+                    );
+                }
+                row_items.push(label(j.name.clone()).caption().build());
+                row_items.push(
                     badge(if is_driven { "Driven" } else { "Free" })
                         .variant(if is_driven {
                             BadgeVariant::Info
@@ -674,7 +683,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         })
                         .build()
                         .no_shrink(),
-                ];
+                );
                 if let Some(ref src) = j.compliance_source {
                     row_items.push(
                         badge(src.badge_label())

@@ -673,10 +673,12 @@ fn report_visual_result(
 ) {
     match res {
         Ok((desc, toml)) => {
-            ui.preset_select.selected_signal().set(None);
-            ui.sync_recipe_editor_text(&toml);
-            if let Some(ref rec) = state.borrow().active_recipe {
-                ui.sync_recipe_param_inputs(rec);
+            if !toml.is_empty() {
+                ui.preset_select.selected_signal().set(None);
+                ui.sync_recipe_editor_text(&toml);
+                if let Some(ref rec) = state.borrow().active_recipe {
+                    ui.sync_recipe_param_inputs(rec);
+                }
             }
             ui.sync_selected_part_inputs(&state.borrow());
             let _ = ui.toasts.success(desc);
