@@ -49,9 +49,37 @@ By default, `MlipHttpClient` only permits loopback hosts (`127.0.0.1`, `localhos
 
 ---
 
-## Reference Python Server (ASE + MACE-OFF23)
+## Built-In Apache-2.0 GPU Server (`training/serve_mlip.py`)
 
-Any ASE-compatible calculator (MACE, ORB, UMA, SevenNet) can be exposed to `eutactic` in ~35 lines of standard-library Python:
+`eutactic` ships a ready-to-run localhost HTTP/1.1 server backed by **`orb-v3-conservative-inf-omat`** (`Apache-2.0`, OMat24 `CC-BY-4.0`) + analytical **PBE-D3(BJ)** dispersion (`AlchemiDFTD3`), including a startup warmup evaluation so Torch/Warp JIT compilation finishes before the first client request arrives:
+
+```bash
+# Start the local GPU MLIP server (binds 127.0.0.1:8765 by default)
+training/.venv/bin/python training/serve_mlip.py --port 8765
+
+# M5b: Calibrated multiscale reactive sub-box (H-abstraction or C2 deposition)
+cargo run --release -p eutactic-cad --bin eutactic -- \
+  reactive-subbox --scenario h-abstraction --backend mlip \
+  --mlip-url http://127.0.0.1:8765/evaluate
+
+# M10: Full 5-stroke diamond (100) dimer growth using true Germanium DCB6Ge + GeH3 tooltips
+cargo run --release -p eutactic-cad --bin eutactic -- \
+  mechanosynth --preset diamond-100-seed --sequence grow-dimer \
+  --backend mlip --ge-tips --mlip-url http://127.0.0.1:8765/evaluate
+
+# M12: Additive Nanofactory live motif verification with real Germanium tooltips
+cargo run --release -p eutactic-cad --bin eutactic -- \
+  factory --target stepped-anvil --backend mlip --ge-tips \
+  --mlip-url http://127.0.0.1:8765/evaluate --cache-out ./motif_cache_orb3.json
+```
+
+`run_mlip_reactive_subbox` integrates the coupled reactive sub-box with a Stage 0 overdamped pre-quench followed by deterministic BAOAB Langevin MD under calibrated anisotropic per-atom Stewart-Platform harmonic boundary springs—matching `run_lammps_reactive_subbox`'s coupled Hamiltonian while unlocking heteroatomic Germanium (`DCB6Ge` / `GeH₃`) tooltip chemistry that `CH.airebo` cannot simulate.
+
+---
+
+## Custom Python Server Template (Any ASE Calculator)
+
+Any ASE-compatible calculator (ORB, MACE, UMA, SevenNet) can be exposed to `eutactic` in ~35 lines of standard-library Python:
 
 ```python
 import json
@@ -64,11 +92,14 @@ MODEL_NAME = "mace-off23-medium"
 CALC = mace_off(model="medium", device="cuda")
 
 class MlipHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def _send(self, code, payload):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -97,12 +128,4 @@ class MlipHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     HTTPServer(("127.0.0.1", 8765), MlipHandler).serve_forever()
-```
-
-Then run `eutactic` headlessly or from the **Reactive Sub-Box** drawer tab:
-
-```bash
-cargo run --release -p eutactic-cad --bin eutactic -- \
-  reactive-subbox --scenario c2-deposition --backend mlip \
-  --mlip-url http://127.0.0.1:8765/evaluate
 ```

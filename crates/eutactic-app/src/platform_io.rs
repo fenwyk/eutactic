@@ -440,11 +440,11 @@ pub fn open_delta_weights_file() -> Result<Option<(String, Vec<u8>)>, String> {
     Ok(Some((name, bytes)))
 }
 
-/// Browser weight-pack picker placeholder (bundled AIREBO C/H and DFT 8-element packs are embedded).
+/// Browser weight-pack picker placeholder (bundled AIREBO C/H and DFT 9-element packs are embedded).
 #[cfg(target_arch = "wasm32")]
 pub fn open_delta_weights_file() -> Result<Option<(String, Vec<u8>)>, String> {
     Err(
-        "The bundled AIREBO C/H and DFT 8-element Δ-NN weight packs are embedded directly in browser builds; use desktop to load custom .edelta or JSON packs."
+        "The bundled AIREBO C/H and DFT 9-element Δ-NN weight packs are embedded directly in browser builds; use desktop to load custom .edelta or JSON packs."
             .to_string(),
     )
 }

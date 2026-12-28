@@ -126,7 +126,7 @@ fn print_usage() {
         "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--radius <Å>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--potential-dir <dir>] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
     );
     println!(
-        "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend lammps|mlip] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
+        "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend lammps|mlip] [--ge-tips] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
     );
     println!(
         "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file>] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--check-envelope] [--envelope-samples <n>] [--json]"
@@ -135,7 +135,7 @@ fn print_usage() {
         "  cam                [--target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--compliance 12nm|20nm|degraded] [--check-dfm] [--out <plan.eutactic-build.json>] [--json]"
     );
     println!(
-        "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend lammps|mlip] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
+        "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend lammps|mlip] [--ge-tips] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
     );
     println!(
         "  report             (--preset <slug> | --recipe <file> | --project <path> | --input <file>) --out <dir> [--set key=val ...] [--skip-dfm] [--swept-samples <n>] [--json]"
@@ -891,8 +891,8 @@ fn load_cli_delta_potential(spec: &str) -> Result<TwoScaleDeltaPotential, String
         TwoScaleDeltaPotential::bundled_airebo_ch_v1()
             .map_err(|err| format!("Failed to load bundled AIREBO delta potential: {err}"))
     } else if spec.eq_ignore_ascii_case("bundled-dft") || spec.eq_ignore_ascii_case("dft") {
-        TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
-            .map_err(|err| format!("Failed to load bundled DFT 8-element delta potential: {err}"))
+        TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+            .map_err(|err| format!("Failed to load bundled DFT 9-element delta potential: {err}"))
     } else {
         TwoScaleDeltaPotential::from_file(spec)
             .map_err(|err| format!("Failed to load delta potential '{spec}': {err}"))
@@ -1841,12 +1841,18 @@ fn run_mechanosynth_cli(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| std::env::temp_dir().join("eutactic_mechanosynth_cli"));
     let out_xyz = flag_value(args, "--out").map(PathBuf::from);
     let as_json = has_flag(args, "--json");
+    let use_heteroatomic_ge_tips = has_flag(args, "--ge-tips");
+    if use_heteroatomic_ge_tips && backend != ReactiveBackendKind::MlipHttp {
+        eprintln!("--ge-tips requires --backend mlip (LAMMPS CH.airebo only supports C and H).");
+        return ExitCode::from(2);
+    }
 
     let cfg = MechanosynthConfig {
         stiffness_scale,
         backend,
         mlip_endpoint_url: mlip_url,
         potential_dir,
+        use_heteroatomic_ge_tips,
         ..MechanosynthConfig::default()
     };
 
@@ -2790,6 +2796,12 @@ fn run_factory_cli(args: &[String]) -> ExitCode {
         MotifCache::new()
     };
 
+    let use_heteroatomic_ge_tips = has_flag(args, "--ge-tips");
+    if use_heteroatomic_ge_tips && backend != ReactiveBackendKind::MlipHttp {
+        eprintln!("--ge-tips requires --backend mlip (LAMMPS CH.airebo only supports C and H).");
+        return ExitCode::from(2);
+    }
+
     let exec_cfg = FactoryExecutionConfig {
         backend,
         mlip_url: flag_value(args, "--mlip-url")
@@ -2801,6 +2813,7 @@ fn run_factory_cli(args: &[String]) -> ExitCode {
             .unwrap_or_else(|| std::env::temp_dir().join("eutactic_m12_cli_factory")),
         temperature_k,
         stiffness_scale,
+        use_heteroatomic_ge_tips,
         enable_kmc_defects: has_flag(args, "--kmc-defects"),
         ..FactoryExecutionConfig::default()
     };

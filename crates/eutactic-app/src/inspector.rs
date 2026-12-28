@@ -46,12 +46,12 @@ const GROUP_OPTIONS: &[&str] = &[
 const FORCE_MODEL_BASE_OPTIONS: &[&str] = &[
     "UFF Baseline",
     "Two-Scale Δ-NN (AIREBO C/H)",
-    "Two-Scale Δ-NN (DFT 8-Elem)",
+    "Two-Scale Δ-NN (DFT 9-Elem)",
 ];
 const FORCE_MODEL_CUSTOM_OPTIONS: &[&str] = &[
     "UFF Baseline",
     "Two-Scale Δ-NN (AIREBO C/H)",
-    "Two-Scale Δ-NN (DFT 8-Elem)",
+    "Two-Scale Δ-NN (DFT 9-Elem)",
     "Custom Δ-NN Weights",
 ];
 const TRANSMUTE_ELEMENT_OPTIONS: &[&str] = &[

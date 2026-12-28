@@ -852,7 +852,12 @@ impl BuildWorker {
         mlip_url: String,
         mut cache: MotifCache,
     ) -> u64 {
-        let (job_id, cancel) = self.alloc_job("Verifying Factory (Live LAMMPS)…");
+        let label = if backend == ReactiveBackendKind::MlipHttp {
+            "Verifying Factory (Live MLIP)…"
+        } else {
+            "Verifying Factory (Live LAMMPS)…"
+        };
+        let (job_id, cancel) = self.alloc_job(label);
         let budget = BuildBudget {
             max_atoms: 120_000,
             cancel: Some(cancel.clone()),
@@ -900,6 +905,7 @@ impl BuildWorker {
                     backend,
                     mlip_url,
                     stiffness_scale,
+                    use_heteroatomic_ge_tips: backend == ReactiveBackendKind::MlipHttp,
                     work_dir: std::env::temp_dir().join("eutactic_m12_app_factory"),
                     ..FactoryExecutionConfig::default()
                 };

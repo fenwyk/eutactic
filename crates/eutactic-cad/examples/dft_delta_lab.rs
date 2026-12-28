@@ -336,6 +336,49 @@ fn decorate_chalcogen_caps(
     Ok(())
 }
 
+/// Converts selected terminal `X–H` caps (`X = C, Si, Ge`) into `X–Cl` without steric clashes.
+fn decorate_chlorine_caps(atoms: &mut [Atom], filter: impl Fn(DVec3, DVec3, Element) -> bool) {
+    let mut candidates = Vec::new();
+    for (idx, a) in atoms.iter().enumerate() {
+        if a.element != Element::H || a.bond_count() != 1 {
+            continue;
+        }
+        let Some(b) = a.bonds.first() else {
+            continue;
+        };
+        let host_idx = b.target();
+        let Some(host) = atoms.get(host_idx) else {
+            continue;
+        };
+        if !matches!(host.element, Element::C | Element::Si | Element::Ge) {
+            continue;
+        }
+        let hp = host.position();
+        let dir = (a.position() - hp).normalize_or(DVec3::Z);
+        if !filter(hp, dir, host.element) {
+            continue;
+        }
+        let bond_len =
+            host.element.covalent_radius_angstrom() + Element::Cl.covalent_radius_angstrom();
+        candidates.push((idx, host_idx, hp + dir * bond_len));
+    }
+
+    for (idx, host_idx, cl_pos) in candidates {
+        let crowded = atoms.iter().enumerate().any(|(other_i, other)| {
+            if other_i == idx || other_i == host_idx || atoms[host_idx].is_bonded_to(other_i) {
+                return false;
+            }
+            let min_d =
+                0.62 * (Element::Cl.vdw_radius_angstrom() + other.element.vdw_radius_angstrom());
+            other.position().distance_squared(cl_pos) < min_d * min_d
+        });
+        if !crowded && let Some(a) = atoms.get_mut(idx) {
+            a.element = Element::Cl;
+            a.pos = [cl_pos.x, cl_pos.y, cl_pos.z];
+        }
+    }
+}
+
 /// Converts selected terminal `C–H` caps into `C–F` without clashes.
 fn decorate_fluorine_caps(atoms: &mut [Atom], filter: impl Fn(DVec3, DVec3) -> bool) {
     let mut candidates = Vec::new();
@@ -696,7 +739,7 @@ fn run_export_templates(out_dir: &Path) -> Result<(), String> {
     let budget = BuildBudget::default();
     let mut next_id = 1u32;
 
-    println!("Exporting 25 heteroatomic DFT-solver templates (C, H, Si, Ge, N, O, F, S)...");
+    println!("Exporting 30 heteroatomic DFT-solver templates (C, H, Si, Ge, N, O, F, S, Cl)...");
 
     // 1. Diamond cube (C, H)
     {
@@ -1593,7 +1636,239 @@ fn run_export_templates(out_dir: &Path) -> Result<(), String> {
         )?;
     }
 
-    println!("Exported 25 templates into {}", out_dir.display());
+    // 20. Chlorinated diamond slab (C, H, Cl — dense C-Cl surface passivation & Cl-Cl/Cl-H contacts)
+    {
+        let vol = VolumeExpr::aabb(DVec3::new(-3.6, -3.6, -1.8), DVec3::new(3.6, 3.6, 1.8));
+        let mut atoms = build_crystal_part(
+            Motif::cubic_diamond(3.567),
+            &vol,
+            0,
+            false,
+            Passivant::Hydrogen,
+            Some(Element::C),
+            &mut next_id,
+            &budget,
+        )?;
+        decorate_chlorine_caps(&mut atoms, |hp, dir, _| {
+            dir.z > 0.35 || (dir.z < -0.35 && hp.x >= 0.0) || (dir.x > 0.45 && hp.z >= -0.5)
+        });
+        relax_part_in_place(&mut atoms);
+        save_template(
+            out_dir,
+            "cl_diamond_slab",
+            "train",
+            "bulk",
+            assembly_from_single_part("cl_diamond_slab", atoms),
+            None,
+            None,
+            0.0,
+            0.0,
+        )?;
+    }
+
+    // 21. Heteroatomic Si/Ge/N/O/S/F + Cl diamond block (cross-species Cl covalent & steric pairs)
+    {
+        let vol = VolumeExpr::aabb(DVec3::splat(-3.6), DVec3::splat(3.6));
+        let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+        let mut atoms = materialize_crystal(&frame, &vol, 0, next_id, &budget)
+            .map_err(|e| format!("materialize cl_hetero_block: {e}"))?;
+        next_id = next_id.wrapping_add(u32::try_from(atoms.len()).unwrap_or(0));
+        prune_stubs(&mut atoms, 0, 2);
+        infer_part_bonds(&mut atoms, 0);
+        for (i, a) in atoms.iter_mut().enumerate() {
+            if a.element == Element::C && a.bond_count() == 4 && a.pos[0] < -0.6 && i % 2 == 0 {
+                a.element = Element::Si;
+            } else if a.element == Element::C
+                && a.bond_count() == 3
+                && a.pos[0] > 0.6
+                && a.pos[2] > 0.0
+                && i % 2 == 0
+            {
+                a.element = Element::Ge;
+            } else if a.element == Element::C && a.bond_count() == 3 && a.pos[1] > 0.6 && i % 3 == 0
+            {
+                a.element = Element::N;
+                a.hybridization = Hybridization::Sp3;
+            } else if a.element == Element::C && a.bond_count() == 2 && a.pos[2] < -0.2 {
+                a.element = if a.pos[0] >= 0.0 {
+                    Element::O
+                } else {
+                    Element::S
+                };
+                a.hybridization = Hybridization::Sp3;
+            }
+        }
+        let pass_opts = PassivationOptions {
+            reconstruct_100_dimers: false,
+            default_passivant: Passivant::Hydrogen,
+            concave_policy: ConcavePolicy::FillWith(Element::C),
+            ..PassivationOptions::default()
+        };
+        passivate_part(&mut atoms, 0, &pass_opts, &mut next_id, &budget)
+            .map_err(|e| format!("passivate cl_hetero_block: {e}"))?;
+        decorate_chlorine_caps(&mut atoms, |hp, dir, host_el| {
+            matches!(host_el, Element::Si | Element::Ge) || dir.z > 0.35 || hp.x > 0.8
+        });
+        decorate_fluorine_caps(&mut atoms, |hp, dir| dir.z < -0.35 && hp.y < 0.0);
+        relax_part_in_place(&mut atoms);
+        save_template(
+            out_dir,
+            "cl_hetero_block",
+            "train",
+            "bulk",
+            assembly_from_single_part("cl_hetero_block", atoms),
+            None,
+            None,
+            0.0,
+            0.0,
+        )?;
+    }
+
+    // 22. Sliding Cl-passivated slab vs mixed F/O/S/N/H slab (Cl inter-part vdW + dipole pairs)
+    {
+        let vol = VolumeExpr::aabb(DVec3::new(-3.6, -3.6, -1.8), DVec3::new(3.6, 3.6, 1.8));
+        let mut slab_cl = build_crystal_part(
+            Motif::cubic_diamond(3.567),
+            &vol,
+            0,
+            false,
+            Passivant::Hydrogen,
+            Some(Element::C),
+            &mut next_id,
+            &budget,
+        )?;
+        decorate_chlorine_caps(&mut slab_cl, |_hp, dir, _| dir.z > 0.35);
+        relax_part_in_place(&mut slab_cl);
+
+        let mut slab_mix = build_sulfur_race_slab(1, &mut next_id, &budget)?;
+        decorate_fluorine_caps(&mut slab_mix, |hp, dir| dir.z < -0.35 && hp.x > 0.2);
+        relax_part_in_place(&mut slab_mix);
+
+        let z_max = slab_cl
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let z_min = slab_mix
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::INFINITY, f64::min);
+        let asm = assembly_from_two_parts(
+            "sliding_cl_hetero",
+            slab_cl,
+            slab_mix,
+            DVec3::new(0.0, 0.0, (z_max - z_min) + 3.05),
+        );
+        save_template(
+            out_dir,
+            "sliding_cl_hetero",
+            "train",
+            "slide",
+            asm,
+            Some([0.0, 0.0, 1.0]),
+            Some([1.0, 0.0, 0.0]),
+            3.567,
+            3.05,
+        )?;
+    }
+
+    // 23. Sliding Cl-passivated vs Cl-passivated diamond slabs (pins Cl-Cl wall & dispersion tail)
+    {
+        let vol = VolumeExpr::aabb(DVec3::new(-3.6, -3.6, -1.8), DVec3::new(3.6, 3.6, 1.8));
+        let mut slab_a = build_crystal_part(
+            Motif::cubic_diamond(3.567),
+            &vol,
+            0,
+            false,
+            Passivant::Hydrogen,
+            Some(Element::C),
+            &mut next_id,
+            &budget,
+        )?;
+        decorate_chlorine_caps(&mut slab_a, |_hp, dir, _| dir.z > 0.35);
+        relax_part_in_place(&mut slab_a);
+
+        let mut slab_b = build_crystal_part(
+            Motif::cubic_diamond(3.567),
+            &vol,
+            1,
+            false,
+            Passivant::Hydrogen,
+            Some(Element::C),
+            &mut next_id,
+            &budget,
+        )?;
+        decorate_chlorine_caps(&mut slab_b, |_hp, dir, _| dir.z < -0.35);
+        relax_part_in_place(&mut slab_b);
+
+        let z_max = slab_a
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let z_min = slab_b
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::INFINITY, f64::min);
+        let asm = assembly_from_two_parts(
+            "sliding_cl_cl",
+            slab_a,
+            slab_b,
+            DVec3::new(0.0, 0.0, (z_max - z_min) + 3.25),
+        );
+        save_template(
+            out_dir,
+            "sliding_cl_cl",
+            "train",
+            "slide",
+            asm,
+            Some([0.0, 0.0, 1.0]),
+            Some([1.0, 0.0, 0.0]),
+            3.567,
+            3.25,
+        )?;
+    }
+
+    // 24. HELD-OUT TEST 3: Chlorinated diamond cylinder + (5,5) CNT (strictly unseen Cl geometry)
+    {
+        let cyl = VolumeExpr::cylinder(DVec3::ZERO, DVec3::Z, 4.0, 2.7);
+        let mut diam = build_crystal_part(
+            Motif::cubic_diamond(3.567),
+            &cyl,
+            0,
+            false,
+            Passivant::Hydrogen,
+            Some(Element::C),
+            &mut next_id,
+            &budget,
+        )?;
+        decorate_chlorine_caps(&mut diam, |_hp, dir, _| dir.x > 0.30 || dir.z > 0.55);
+        let mut cnt = build_cnt_part(5, 5, 7.5, 1, &mut next_id, &budget)?;
+        relax_part_in_place(&mut diam);
+        relax_part_in_place(&mut cnt);
+        let x_max = diam
+            .iter()
+            .map(|a| a.pos[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let x_min = cnt.iter().map(|a| a.pos[0]).fold(f64::INFINITY, f64::min);
+        let asm = assembly_from_two_parts(
+            "heldout_cl_cnt",
+            diam,
+            cnt,
+            DVec3::new((x_max - x_min) + 3.00, 0.0, 0.0),
+        );
+        save_template(
+            out_dir,
+            "heldout_cl_cnt",
+            "test",
+            "slide",
+            asm,
+            Some([1.0, 0.0, 0.0]),
+            Some([0.0, 0.0, 1.0]),
+            3.6,
+            3.00,
+        )?;
+    }
+
+    println!("Exported 30 templates into {}", out_dir.display());
     Ok(())
 }
 

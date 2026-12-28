@@ -315,13 +315,13 @@ impl Default for ReactiveDriveProtocol {
     fn default() -> Self {
         Self {
             approach_axis: -DVec3::Z,
-            approach_distance_angstrom: 1.90,
-            retract_distance_angstrom: 2.80,
+            approach_distance_angstrom: 2.65,
+            retract_distance_angstrom: 3.10,
             approach_steps: 1_000,
             dwell_steps: 500,
             retract_steps: 1_200,
-            mlip_frames_per_stage: 6,
-            mlip_relax_substeps: 10,
+            mlip_frames_per_stage: 8,
+            mlip_relax_substeps: 20,
             temperature_k: 80.0,
             timestep_ps: 0.0005,
             dump_every: 100,
@@ -951,7 +951,7 @@ pub fn run_lammps_reactive_subbox(
 
 /// Runs the calibrated multiscale reactive sub-box coupled to any [`MlipEvaluator`] (e.g.
 /// [`crate::MlipHttpClient`] talking to a localhost MACE/ORB/UMA server) using exact `6×6`
-/// boundary spring wrenches and damped FIRE relaxation at every approach/dwell/retract waypoint.
+/// boundary spring wrenches and BAOAB Langevin MD across approach, dwell, and retract stages.
 pub fn run_mlip_reactive_subbox<E: MlipEvaluator>(
     subbox: &CarvedSubbox,
     calibration: &BoundarySpringCalibration,
@@ -962,9 +962,19 @@ pub fn run_mlip_reactive_subbox<E: MlipEvaluator>(
         return Err(ReactiveError::EmptySubbox);
     }
 
+    // Exact unit conversions matching `eutactic-phys::dynamics` (eV, Å, amu, fs, K).
+    const EV_A_AMU_TO_A_FS2: f64 = 0.009_648_533_212;
+    const KB_EV_PER_K: f64 = 8.617_333_262e-5;
+    // Matches `run_lammps_reactive_subbox`'s `tdamp = 0.10 ps` (`gamma = 1 / 100 fs = 0.01 / fs`).
+    const GAMMA_PER_FS: f64 = 0.01;
+    const MAX_STEP_DISP_A: f64 = 0.20;
+
     let elements: Vec<Element> = subbox.assembly.atoms.iter().map(|a| a.element).collect();
+    let masses: Vec<f64> = elements.iter().map(|e| e.mass_amu().max(1.0)).collect();
     let ref_positions = subbox.assembly.posed_positions();
     let mut cur_positions = ref_positions.clone();
+    let n_atoms = cur_positions.len();
+    let mut velocities = vec![DVec3::ZERO; n_atoms];
     let coupled_indices = subbox.indices_with_role(SubboxRole::SpringCoupled);
     let fixed_mask: Vec<bool> = subbox
         .assembly
@@ -979,114 +989,197 @@ pub fn run_mlip_reactive_subbox<E: MlipEvaluator>(
 
     let axis = protocol.approach_axis.normalize_or(-DVec3::Z);
     let n_stage = protocol.mlip_frames_per_stage.clamp(1, 40);
-    let relax_substeps = protocol.mlip_relax_substeps.clamp(1, 50);
+    let substeps = protocol.mlip_relax_substeps.clamp(1, 80);
+    let n_app = n_stage * substeps;
+    let n_dwell = (n_stage / 2).max(1) * substeps;
+    let n_ret = ((n_stage * 3) / 2).max(n_stage) * substeps;
+    let total_steps = n_app + n_dwell + n_ret;
 
-    // Build ordered drive offsets: 0 -> approach -> dwell -> retract.
-    let mut offsets: Vec<DVec3> = Vec::with_capacity(n_stage * 2 + 3);
-    offsets.push(DVec3::ZERO);
-    for s in 1..=n_stage {
-        let u = (s as f64) / (n_stage as f64);
-        offsets.push(axis * (protocol.approach_distance_angstrom * u));
-    }
-    let at_approach = axis * protocol.approach_distance_angstrom;
-    offsets.push(at_approach);
-    for s in 1..=n_stage {
-        let u = (s as f64) / (n_stage as f64);
-        offsets.push(at_approach - axis * (protocol.retract_distance_angstrom * u));
-    }
+    let dt_fs = (protocol.timestep_ps * 1000.0).clamp(0.1, 1.0);
+    let temp_k = protocol.temperature_k.clamp(10.0, 600.0);
+    let c1 = (-GAMMA_PER_FS * dt_fs).exp();
+    let c2 = (1.0 - c1 * c1).max(0.0).sqrt();
 
-    let mut raw_frames: Vec<(u64, Option<f64>, Vec<DVec3>)> = Vec::with_capacity(offsets.len());
-    let mut peak_tip_force_nn = 0.0_f64;
+    // Deterministic SplitMix64 + Box-Muller PRNG for reproducible finite-temperature trajectories.
+    let mut rng_state = 0xE07A_C71C_005B_BA0Au64;
+    let mut next_normal = || -> f64 {
+        let mut next_u = || -> f64 {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let bits = (z ^ (z >> 31)) >> 11;
+            ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let u1 = next_u().max(1e-15);
+        let u2 = next_u();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    };
+
+    let eval_total = |positions: &[DVec3],
+                      offset: DVec3,
+                      reported_model: &mut String|
+     -> Result<(f64, Vec<DVec3>, f64), ReactiveError> {
+        let req = MlipEvaluateRequest::from_subbox(&elements, positions, 10.0);
+        let resp = evaluator.evaluate(&req)?;
+        if let Some(m) = resp.model_name {
+            *reported_model = m;
+        }
+        // Match `run_lammps_reactive_subbox`'s exact per-atom anisotropic harmonic boundary springs
+        // (`per_atom_k_xyz_ev_a2`) so LAMMPS and MLIP integrate the identical coupled Hamiltonian
+        // without concentrating macro-arm rotational stiffness onto a few-Ångström sub-box cluster.
+        let kx = calibration.per_atom_k_xyz_ev_a2[0];
+        let ky = calibration.per_atom_k_xyz_ev_a2[1];
+        let kz = calibration.per_atom_k_xyz_ev_a2[2];
+        let mut spring_e = 0.0_f64;
+        let mut f_tot_ev_a = DVec3::ZERO;
+        let mut total_f: Vec<DVec3> = resp
+            .forces_ev_per_angstrom
+            .iter()
+            .map(|f| DVec3::new(f[0], f[1], f[2]))
+            .collect();
+        for &idx in &coupled_indices {
+            if let (Some(&r0), Some(&r), Some(slot)) = (
+                ref_positions.get(idx),
+                positions.get(idx),
+                total_f.get_mut(idx),
+            ) {
+                let d = r - (r0 + offset);
+                let sf = DVec3::new(-kx * d.x, -ky * d.y, -kz * d.z);
+                spring_e += 0.5 * (kx * d.x * d.x + ky * d.y * d.y + kz * d.z * d.z);
+                f_tot_ev_a += sf;
+                *slot += sf;
+            }
+        }
+        for i in 0..n_atoms {
+            if fixed_mask.get(i).copied().unwrap_or(false)
+                && let Some(slot) = total_f.get_mut(i)
+            {
+                *slot = DVec3::ZERO;
+            }
+        }
+        Ok((
+            resp.energy_ev + spring_e,
+            total_f,
+            f_tot_ev_a.length() * EV_PER_A_TO_NN,
+        ))
+    };
+
     let mut reported_model = evaluator.model_label();
-    let mut step_counter = 0u64;
+    let (mut cur_energy, mut cur_forces, _) =
+        eval_total(&cur_positions, DVec3::ZERO, &mut reported_model)?;
 
-    for offset in offsets {
-        let mut vel = vec![DVec3::ZERO; cur_positions.len()];
-        let mut last_total_e = 0.0_f64;
-        let dt = 0.18_f64;
-
-        for _sub in 0..relax_substeps {
-            let req = MlipEvaluateRequest::from_subbox(&elements, &cur_positions, 10.0);
-            let resp = evaluator.evaluate(&req)?;
-            if let Some(m) = resp.model_name {
-                reported_model = m;
+    // Stage 0: Quick overdamped quench at `offset = 0` (matching LAMMPS's `minimize` Stage 0)
+    // so initial UFF->MLIP bond-length differences relax cleanly without injecting shock heat.
+    let quench_steps = substeps.min(20);
+    for _ in 0..quench_steps {
+        for i in 0..n_atoms {
+            if fixed_mask.get(i).copied().unwrap_or(false) {
+                continue;
             }
-            let (spring_forces, spring_e, f_tot_ev_a) = calibration.evaluate_6x6_spring_forces(
-                &coupled_indices,
-                &ref_positions,
-                &cur_positions,
-                offset,
-            );
-            peak_tip_force_nn = peak_tip_force_nn.max(f_tot_ev_a.length() * EV_PER_A_TO_NN);
-            last_total_e = resp.energy_ev + spring_e;
-
-            let mut total_f: Vec<DVec3> = resp
-                .forces_ev_per_angstrom
-                .iter()
-                .map(|f| DVec3::new(f[0], f[1], f[2]))
-                .collect();
-            for (idx, sf) in spring_forces {
-                if let Some(slot) = total_f.get_mut(idx) {
-                    *slot += sf;
-                }
+            let inv_m = EV_A_AMU_TO_A_FS2 / masses[i];
+            let v = velocities[i] * 0.25 + cur_forces[i] * (dt_fs * inv_m);
+            let mut dr = v * dt_fs;
+            let len = dr.length();
+            if len > 0.06 {
+                dr *= 0.06 / len;
             }
+            cur_positions[i] += dr;
+            velocities[i] = v;
+        }
+        let (e_q, f_q, _) = eval_total(&cur_positions, DVec3::ZERO, &mut reported_model)?;
+        cur_energy = e_q;
+        cur_forces = f_q;
+    }
+    velocities.fill(DVec3::ZERO);
 
-            // Damped FIRE-style step with hard max displacement clamp (`0.12 Å`) for reactive stability.
-            let mut p_dot = 0.0_f64;
-            let mut v_norm2 = 0.0_f64;
-            let mut f_norm2 = 0.0_f64;
-            for (i, elem) in elements.iter().enumerate().take(cur_positions.len()) {
-                if fixed_mask.get(i).copied().unwrap_or(false) {
-                    if let Some(vi) = vel.get_mut(i) {
-                        *vi = DVec3::ZERO;
-                    }
-                    continue;
-                }
-                let fi = total_f.get(i).copied().unwrap_or(DVec3::ZERO);
-                let inv_m = 1.0 / elem.mass_amu().max(1.0);
-                let vi = vel.get(i).copied().unwrap_or(DVec3::ZERO) + fi * (inv_m * dt);
-                p_dot += vi.dot(fi);
-                v_norm2 += vi.length_squared();
-                f_norm2 += fi.length_squared();
-                if let Some(slot) = vel.get_mut(i) {
-                    *slot = vi;
-                }
-            }
+    let mut peak_tip_force_nn = 0.0_f64;
+    let mut raw_frames: Vec<(u64, Option<f64>, Vec<DVec3>)> =
+        Vec::with_capacity(n_stage * 2 + (n_stage / 2).max(1) + 2);
+    raw_frames.push((0, Some(cur_energy), cur_positions.clone()));
 
-            if p_dot <= 0.0 {
-                vel.fill(DVec3::ZERO);
-            } else if f_norm2 > 1e-16 {
-                let alpha = 0.18;
-                let mix = alpha * (v_norm2 / f_norm2).sqrt();
-                for i in 0..cur_positions.len() {
-                    if fixed_mask.get(i).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let fi = total_f.get(i).copied().unwrap_or(DVec3::ZERO);
-                    if let Some(vi) = vel.get_mut(i) {
-                        *vi = *vi * (1.0 - alpha) + fi * mix;
-                    }
-                }
-            }
+    let at_approach = axis * protocol.approach_distance_angstrom;
+    for step in 1..=total_steps {
+        let offset = if step <= n_app {
+            let u = (step as f64) / (n_app as f64);
+            axis * (protocol.approach_distance_angstrom * u)
+        } else if step <= n_app + n_dwell {
+            at_approach
+        } else {
+            let u = ((step - n_app - n_dwell) as f64) / (n_ret as f64);
+            at_approach - axis * (protocol.retract_distance_angstrom * u)
+        };
 
-            for i in 0..cur_positions.len() {
-                if fixed_mask.get(i).copied().unwrap_or(false) {
-                    continue;
-                }
-                let mut dr = vel.get(i).copied().unwrap_or(DVec3::ZERO) * dt;
-                let len = dr.length();
-                if len > 0.12 {
-                    dr *= 0.12 / len;
-                }
-                if let Some(pi) = cur_positions.get_mut(i) {
-                    *pi += dr;
-                }
+        // B (half-kick) + A (half-drift) + O (Ornstein-Uhlenbeck thermostat) + A (half-drift).
+        for i in 0..n_atoms {
+            if fixed_mask.get(i).copied().unwrap_or(false) {
+                continue;
             }
-            step_counter += 1;
+            let inv_m = EV_A_AMU_TO_A_FS2 / masses[i];
+            let mut v = velocities[i] + cur_forces[i] * (0.5 * dt_fs * inv_m);
+            let mut dr1 = v * (0.5 * dt_fs);
+            let l1 = dr1.length();
+            if l1 > MAX_STEP_DISP_A {
+                dr1 *= MAX_STEP_DISP_A / l1;
+            }
+            cur_positions[i] += dr1;
+
+            let sigma = (KB_EV_PER_K * temp_k * inv_m).sqrt();
+            let noise = DVec3::new(next_normal(), next_normal(), next_normal());
+            v = v * c1 + noise * (c2 * sigma);
+
+            let mut dr2 = v * (0.5 * dt_fs);
+            let l2 = dr2.length();
+            if l2 > MAX_STEP_DISP_A {
+                dr2 *= MAX_STEP_DISP_A / l2;
+            }
+            cur_positions[i] += dr2;
+            velocities[i] = v;
         }
 
-        raw_frames.push((step_counter, Some(last_total_e), cur_positions.clone()));
+        let (e_next, f_next, tip_f_nn) = eval_total(&cur_positions, offset, &mut reported_model)?;
+        cur_energy = e_next;
+        cur_forces = f_next;
+        peak_tip_force_nn = peak_tip_force_nn.max(tip_f_nn);
+
+        // Second B (half-kick).
+        for i in 0..n_atoms {
+            if fixed_mask.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let inv_m = EV_A_AMU_TO_A_FS2 / masses[i];
+            velocities[i] += cur_forces[i] * (0.5 * dt_fs * inv_m);
+        }
+
+        if step % substeps == 0 && step < total_steps {
+            raw_frames.push((step as u64, Some(cur_energy), cur_positions.clone()));
+        }
     }
+
+    // Final short overdamped settle at the fully retracted pose so hot newly formed C-H / C-C
+    // bonds cool off their outer vibrational turning point before final bond-graph classification.
+    let final_offset = at_approach - axis * protocol.retract_distance_angstrom;
+    let settle_steps = substeps.min(10);
+    for _ in 0..settle_steps {
+        for i in 0..n_atoms {
+            if fixed_mask.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let inv_m = EV_A_AMU_TO_A_FS2 / masses[i];
+            let v = velocities[i] * 0.25 + cur_forces[i] * (dt_fs * inv_m);
+            let mut dr = v * dt_fs;
+            let len = dr.length();
+            if len > 0.06 {
+                dr *= 0.06 / len;
+            }
+            cur_positions[i] += dr;
+            velocities[i] = v;
+        }
+        let (e_s, f_s, _) = eval_total(&cur_positions, final_offset, &mut reported_model)?;
+        cur_energy = e_s;
+        cur_forces = f_s;
+    }
+    raw_frames.push((total_steps as u64, Some(cur_energy), cur_positions.clone()));
 
     let traj = Trajectory::from_frames(format!("MLIP Coupled ({reported_model})"), raw_frames)?;
     Ok(finalize_reactive_report(

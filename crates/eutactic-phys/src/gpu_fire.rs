@@ -3024,15 +3024,15 @@ mod tests {
 
     #[test]
     #[cfg(all(not(target_arch = "wasm32"), feature = "bundled-dft-hetero"))]
-    fn gpu_heteroatomic_8_species_delta_matches_cpu_f64_oracle() {
-        let delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
-            .expect("bundled 8-species DFT two-scale delta model must load");
-        assert_eq!(delta.intra.species.len(), 8);
+    fn gpu_heteroatomic_9_species_delta_matches_cpu_f64_oracle() {
+        let delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+            .expect("bundled 9-species DFT two-scale delta model must load");
+        assert_eq!(delta.intra.species.len(), 9);
         assert!(delta.intra.descriptor_dim() > 192);
         assert!(delta.intra.descriptor_dim() <= MAX_WGSL_DESC);
 
-        // Two-part 16-atom cluster exercising every one of the 8 elements (C, H, Si, Ge, N, O, F, S)
-        // across both intra-part and inter-part cutoffs.
+        // Two-part 18-atom cluster exercising every one of the 9 elements
+        // (C, H, Si, Ge, N, O, F, S, Cl) across both intra-part and inter-part cutoffs.
         let elements = vec![
             Element::C,
             Element::H,
@@ -3042,6 +3042,7 @@ mod tests {
             Element::O,
             Element::F,
             Element::S,
+            Element::Cl,
             Element::C,
             Element::H,
             Element::Si,
@@ -3050,8 +3051,9 @@ mod tests {
             Element::O,
             Element::F,
             Element::S,
+            Element::Cl,
         ];
-        let part_ids = vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+        let part_ids = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1];
         let positions = vec![
             DVec3::new(0.0, 0.0, 0.0),
             DVec3::new(1.09, 0.0, 0.0),
@@ -3061,6 +3063,7 @@ mod tests {
             DVec3::new(0.3, -1.42, 0.1),
             DVec3::new(-0.8, -0.9, 1.2),
             DVec3::new(1.4, 1.2, -0.6),
+            DVec3::new(-1.6, 1.2, -0.5),
             DVec3::new(0.2, 0.1, 4.4),
             DVec3::new(1.25, 0.2, 4.3),
             DVec3::new(0.1, 1.95, 4.6),
@@ -3069,12 +3072,13 @@ mod tests {
             DVec3::new(0.4, -1.35, 4.4),
             DVec3::new(-0.7, -0.8, 5.5),
             DVec3::new(1.5, 1.1, 3.9),
+            DVec3::new(-1.5, 1.3, 4.2),
         ];
         let no_frozen = vec![false; positions.len()];
 
         let cpu = delta
             .evaluate(&positions, &elements, &part_ids)
-            .expect("CPU 8-species delta eval");
+            .expect("CPU 9-species delta eval");
 
         let _gpu_guard = GPU_TEST_LOCK
             .lock()
@@ -3084,7 +3088,7 @@ mod tests {
             block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         else {
             eprintln!(
-                "gpu_heteroatomic_8_species_delta_matches_cpu_f64_oracle: no GPU adapter; skipped"
+                "gpu_heteroatomic_9_species_delta_matches_cpu_f64_oracle: no GPU adapter; skipped"
             );
             return;
         };
@@ -3098,7 +3102,7 @@ mod tests {
         let solver = GpuFireSolver::new(Arc::new(device), Arc::new(queue));
         let (gpu_f, gpu_e) = solver
             .evaluate_delta_only_sync(&positions, &elements, &part_ids, &no_frozen, &delta)
-            .expect("GPU 8-species delta eval");
+            .expect("GPU 9-species delta eval");
         let mut max_f_err = 0.0_f64;
         for i in 0..positions.len() {
             let gf = DVec3::new(
@@ -3111,16 +3115,16 @@ mod tests {
         let gpu_e_tot: f64 = gpu_e.iter().map(|&v| f64::from(v)).sum();
         let e_err = (gpu_e_tot - cpu.total_energy_ev).abs();
         eprintln!(
-            "gpu_heteroatomic_8_species ({adapter_name}, D={}): max |ΔF| = {max_f_err:.3e} eV/Å, |ΔE_tot| = {e_err:.3e} eV",
+            "gpu_heteroatomic_9_species ({adapter_name}, D={}): max |ΔF| = {max_f_err:.3e} eV/Å, |ΔE_tot| = {e_err:.3e} eV",
             delta.intra.descriptor_dim()
         );
         assert!(
             max_f_err < 1e-4,
-            "GPU vs CPU f64 8-species force mismatch: max |ΔF| = {max_f_err:.6e} eV/Å"
+            "GPU vs CPU f64 9-species force mismatch: max |ΔF| = {max_f_err:.6e} eV/Å"
         );
         assert!(
             e_err < 1e-3,
-            "GPU vs CPU f64 8-species energy mismatch: |ΔE| = {e_err:.6e} eV"
+            "GPU vs CPU f64 9-species energy mismatch: |ΔE| = {e_err:.6e} eV"
         );
     }
 

@@ -684,7 +684,7 @@ fn build_oriented_tooltip(
             }
             (
                 2.35,
-                1.35,
+                1.60,
                 3.40,
                 "Diamondoid-anchored ethynyl radical tooltip (–C≡C•)".to_string(),
             )

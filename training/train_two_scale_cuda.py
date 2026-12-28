@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Train an 8-element (`C, H, Si, Ge, N, O, F, S`) Two-Scale Conservative Δ-Potential
+Train a 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) Two-Scale Conservative Δ-Potential
 (`TwoScaleDeltaPotential`, schema_version = 1) on NVIDIA CUDA (RTX 5090).
 
 Architecture (WGSL-compatible with `eutactic-phys/src/delta_compute.wgsl`):
@@ -38,7 +38,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-SPECIES = ["C", "H", "Si", "Ge", "N", "O", "F", "S"]
+SPECIES = ["C", "H", "Si", "Ge", "N", "O", "F", "S", "Cl"]
 SPECIES_MAP = {s: i for i, s in enumerate(SPECIES)}
 S = len(SPECIES)
 PAIRS = [(sa, sb) for sa in range(S) for sb in range(sa, S)]
@@ -924,7 +924,7 @@ def write_edelta_file(payload: dict, out_path: Path, mixed_f16: bool = True) -> 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train 8-element Two-Scale DFT Δ-Potential on CUDA")
+    parser = argparse.ArgumentParser(description="Train 9-element Two-Scale DFT Δ-Potential on CUDA")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--pack-json", type=Path, default=None, help="Convert an existing JSON pack to .edelta binary")
     parser.add_argument("--data", type=Path, default=None)
@@ -1118,11 +1118,11 @@ def main() -> None:
 
     meta = {
         "schema_version": 1,
-        "name": f"eutactic-twoscale-orb3-d3-hetero8-d{d_intra}-h{args.intra_hidden}-v1",
+        "name": f"eutactic-twoscale-orb3-d3-hetero{S}-d{d_intra}-h{args.intra_hidden}-v1",
         "license": "MIT OR Apache-2.0",
         "teacher": f"{teacher_name} minus eutactic UFF (Apache-2.0 teacher / CC-BY-4.0 OMat24 provenance)",
         "notes": (
-            f"8-element heteroatomic (C,H,Si,Ge,N,O,F,S) two-scale conservative Δ-potential "
+            f"{S}-element heteroatomic ({','.join(SPECIES)}) two-scale conservative Δ-potential "
             f"({total_p:,} params = {total_p * 4 / 1024:.1f} KB f32): "
             f"intra ACE-MLP (r_cut={INTRA_SPEC['r_cut']} Å, D={d_intra}, H={args.intra_hidden}) + "
             f"inter_pair (r_cut={R_CUT_INTER_PAIR} Å, {inter_pair_weights.size} params) + "

@@ -229,6 +229,8 @@ pub struct FactoryExecutionConfig {
     pub temperature_k: f64,
     /// Arm stiffness multiplier (`1.0` = 12 nm hexapod, `0.35` = 20 nm, `0.002` = degraded failure test).
     pub stiffness_scale: f64,
+    /// Use germanium-anchored `DCB6Ge` / `GeH3` tooltips when `backend == ReactiveBackendKind::MlipHttp`.
+    pub use_heteroatomic_ge_tips: bool,
     /// Enable optional stochastic KMC error injection sampled from each motif's verified `p_err`.
     pub enable_kmc_defects: bool,
     /// Deterministic PRNG seed for optional KMC sampling.
@@ -244,6 +246,7 @@ impl Default for FactoryExecutionConfig {
             work_dir: std::env::temp_dir().join("eutactic_m12_factory"),
             temperature_k: 300.0,
             stiffness_scale: 1.0,
+            use_heteroatomic_ge_tips: false,
             enable_kmc_defects: false,
             kmc_seed: 0xE07A_C71C_0012_0001,
         }
@@ -641,6 +644,7 @@ fn run_live_motif_verification(
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
         stiffness_scale: cfg.stiffness_scale,
+        use_heteroatomic_ge_tips: cfg.use_heteroatomic_ge_tips,
         ..MechanosynthConfig::default()
     };
 

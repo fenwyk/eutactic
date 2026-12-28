@@ -187,8 +187,8 @@ pub enum ForceModelKind {
     UffBaseline,
     /// UFF baseline plus the bundled two-scale AIREBO `C/H` Δ-NN residual (`0.01 meV` PMF RMSE).
     BundledAireboDelta,
-    /// UFF baseline plus the bundled 8-element (`C, H, Si, Ge, N, O, F, S`) DFT-class Δ-NN residual
-    /// (`orb-v3-conservative-inf-omat` + PBE-D3(BJ), compact `213.5 KB` `.edelta` pack).
+    /// UFF baseline plus the bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) DFT-class Δ-NN residual
+    /// (`orb-v3-conservative-inf-omat` + PBE-D3(BJ), compact `280.7 KB` `.edelta` pack).
     BundledDftHeteroDelta,
     /// UFF baseline plus a user-loaded two-scale Δ-NN `.edelta` or `.json` weight pack.
     CustomDelta,
@@ -223,7 +223,7 @@ impl ForceModelKind {
         match self {
             Self::UffBaseline => "UFF Baseline",
             Self::BundledAireboDelta => "Two-Scale Δ-NN (AIREBO C/H)",
-            Self::BundledDftHeteroDelta => "Two-Scale Δ-NN (DFT 8-Elem)",
+            Self::BundledDftHeteroDelta => "Two-Scale Δ-NN (DFT 9-Elem)",
             Self::CustomDelta => "Custom Δ-NN Weights",
         }
     }
@@ -424,7 +424,7 @@ pub struct WorkbenchState {
     pub force_model: ForceModelKind,
     /// Bundled `C/H` two-scale AIREBO Δ-potential (embedded at compile time for native & `wasm32`).
     pub bundled_delta: Option<Arc<TwoScaleDeltaPotential>>,
-    /// Bundled 8-element DFT-class (`ORB-v3 + PBE-D3(BJ)`) two-scale Δ-potential.
+    /// Bundled 9-element DFT-class (`ORB-v3 + PBE-D3(BJ)`) two-scale Δ-potential.
     pub bundled_dft_delta: Option<Arc<TwoScaleDeltaPotential>>,
     /// User-loaded custom two-scale Δ-potential `.edelta` or `.json` pack, if any.
     pub custom_delta: Option<Arc<TwoScaleDeltaPotential>>,
@@ -600,7 +600,7 @@ impl WorkbenchState {
         let bundled_delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
             .ok()
             .map(Arc::new);
-        let bundled_dft_delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
+        let bundled_dft_delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
             .ok()
             .map(Arc::new);
         let now = Instant::now();
@@ -1088,7 +1088,7 @@ impl WorkbenchState {
         match self.force_model {
             ForceModelKind::UffBaseline => "UFF Baseline".to_string(),
             ForceModelKind::BundledAireboDelta => "Two-Scale Δ-NN (AIREBO)".to_string(),
-            ForceModelKind::BundledDftHeteroDelta => "Two-Scale Δ-NN (DFT 8-Elem)".to_string(),
+            ForceModelKind::BundledDftHeteroDelta => "Two-Scale Δ-NN (DFT 9-Elem)".to_string(),
             ForceModelKind::CustomDelta => self
                 .custom_delta_label
                 .clone()
@@ -3173,6 +3173,7 @@ impl WorkbenchState {
             stiffness_scale: self.mechanosynth_stiffness_scale(),
             backend: self.mechanosynth_backend,
             mlip_endpoint_url: self.mlip_endpoint_url.clone(),
+            use_heteroatomic_ge_tips: self.mechanosynth_backend == ReactiveBackendKind::MlipHttp,
             ..MechanosynthConfig::default()
         }
     }
@@ -5613,7 +5614,7 @@ pub struct WorkbenchUiInner {
     pub si_shell_toggle: Signal<bool>,
     /// Passivation species selector (`0` = Hydrogen, `1` = Fluorine, `2` = Bare active site).
     pub passivant_select: SelectState,
-    /// Inspector force model selector (`0` = UFF Baseline, `1` = Two-Scale Δ-NN (AIREBO), `2` = Two-Scale Δ-NN (DFT 8-Elem), `3` = Custom Δ-NN).
+    /// Inspector force model selector (`0` = UFF Baseline, `1` = Two-Scale Δ-NN (AIREBO), `2` = Two-Scale Δ-NN (DFT 9-Elem), `3` = Custom Δ-NN).
     pub force_model_select: SelectState,
     /// Direct atomic edit element transmutation selector (indexed by `Element::ALL`).
     pub transmute_select: SelectState,
