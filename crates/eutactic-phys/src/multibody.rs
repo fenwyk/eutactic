@@ -927,16 +927,44 @@ impl MachineSpec {
             }
         }
 
-        // Attach a gentle default velocity servo to the first movable DOF if any exists.
+        // Attach a default velocity servo to the first movable DOF if any exists.
+        // Scale `kp_si` so the servo can deliver its full rated `max_effort_si` (`2.0 nN·nm`)
+        // down to `0.5×` drive without stalling on DFT heteroatomic corrugation barriers, while
+        // bounding `kp_si` against the part's rotational inertia for explicit BAOAB stability.
         let mut drives = Vec::new();
         if let Some((idx, j)) = joints.iter().enumerate().find(|(_, j)| j.is_primary_dof()) {
             if j.is_rotational() {
+                let target_vel_si: f64 = 3.0e10; // ~4.8 GHz
+                let max_effort_si: f64 = 2.0e-18; // 2 nN·nm
+                let inertias = compute_part_inertias(assembly);
+                let i_axis = j
+                    .part_id()
+                    .and_then(|pid| inertias.get(usize::from(pid)))
+                    .map_or(1.0e-41, |pi| {
+                        let (origin_a, axis_dir) = match j {
+                            MachineJointSpec::RevoluteBearing {
+                                axis_origin_a,
+                                axis_dir,
+                                ..
+                            }
+                            | MachineJointSpec::HelicalScrew {
+                                axis_origin_a,
+                                axis_dir,
+                                ..
+                            } => (*axis_origin_a, *axis_dir),
+                            _ => ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                        };
+                        pi.moment_about_axis(origin_a, axis_dir)
+                    });
+                let kp_desired = 2.0 * max_effort_si / target_vel_si; // ~1.33e-28 N·m·s/rad
+                let kp_stable_max = 0.25 * i_axis / (7.5 * FS_TO_S);
+                let kp_si = kp_desired.min(kp_stable_max).max(1.0e-31);
                 drives.push(MachineDriveSpec::VelocityServo {
                     name: format!("{} Drive", j.name()),
                     target_joint: idx,
-                    target_vel_si: 3.0e10, // ~4.8 GHz
-                    kp_si: 2.0e-29,
-                    max_effort_si: 2.0e-18, // 2 nN·nm
+                    target_vel_si,
+                    kp_si,
+                    max_effort_si,
                 });
             } else {
                 drives.push(MachineDriveSpec::HarmonicOscillator {
@@ -4091,6 +4119,152 @@ impl MultibodySimulation {
         self.potential_j = self.u_short_j + self.u_long_j;
     }
 
+    /// Applies short-range atomic collision damping ONCE per r-RESPA macro-step at the true
+    /// post-`B_long` physical velocities with global zero-overshoot clamping and exact `ΔK`
+    /// heat accounting (`ΔQ_mesh == K_before - K_after` to machine precision).
+    fn apply_macro_collision_damping(&mut self, dt_outer_s: f64) {
+        // Refresh true post-B_long spatial velocities into `self.part_states` (transforms & COMs
+        // are already up to date from the final inner substep's `evaluate_forces_inner(false)`).
+        for pid in 0..self.num_parts {
+            if let Some(fb_idx) = self.part_to_free[pid] {
+                let fb = &self.free_bodies[fb_idx];
+                self.part_states[pid].linear_vel_ms = fb.p_lin * fb.inv_mass_kg;
+                self.part_states[pid].angular_vel_rad_s = fb.omega_world();
+                continue;
+            }
+            let chain = &self.part_chain[pid];
+            if chain.is_empty() {
+                self.part_states[pid].linear_vel_ms = DVec3::ZERO;
+                self.part_states[pid].angular_vel_rad_s = DVec3::ZERO;
+            } else {
+                let world_com_a = self.part_states[pid].world_com_a;
+                let mut lin_v = DVec3::ZERO;
+                let mut ang_v = DVec3::ZERO;
+                for &d in chain {
+                    let j_idx = self.dofs[d].joint_index;
+                    let v_d = self.p[d] / self.dofs[d].inertia_si;
+                    let (u_lin, u_ang) = joint_unit_velocity(
+                        &self.spec.joints[j_idx],
+                        self.joint_parent_tf[j_idx],
+                        world_com_a,
+                    );
+                    lin_v += u_lin * v_d;
+                    ang_v += u_ang * v_d;
+                }
+                self.part_states[pid].linear_vel_ms = lin_v;
+                self.part_states[pid].angular_vel_rad_s = ang_v;
+            }
+        }
+
+        let wrenches = self
+            .atomic_contact
+            .evaluate_short_damping_wrenches(&self.part_states);
+
+        // Reuse `self.f_mesh_damp` and `fb.{f_damp_n, tau_damp_nm}` as zero-allocation impulse
+        // scratch (`dp = dt_outer * F_damp`), clearing them back to zero before returning.
+        self.f_mesh_damp.fill(0.0);
+        for fb in &mut self.free_bodies {
+            fb.f_damp_n = DVec3::ZERO;
+            fb.tau_damp_nm = DVec3::ZERO;
+        }
+        for pid in 0..self.num_parts {
+            let w = wrenches[pid];
+            if w.force_damp_n == DVec3::ZERO && w.torque_damp_nm == DVec3::ZERO {
+                continue;
+            }
+            if let Some(fb_idx) = self.part_to_free[pid] {
+                let fb = &mut self.free_bodies[fb_idx];
+                fb.f_damp_n += dt_outer_s * w.force_damp_n;
+                fb.tau_damp_nm += dt_outer_s * (fb.q_rot.conjugate() * w.torque_damp_nm);
+                continue;
+            }
+            let chain = &self.part_chain[pid];
+            if chain.is_empty() {
+                continue;
+            }
+            let world_com_a = self.part_states[pid].world_com_a;
+            for &d in chain {
+                let j_idx = self.dofs[d].joint_index;
+                let (u_lin, u_ang) = joint_unit_velocity(
+                    &self.spec.joints[j_idx],
+                    self.joint_parent_tf[j_idx],
+                    world_com_a,
+                );
+                self.f_mesh_damp[d] +=
+                    dt_outer_s * (u_lin.dot(w.force_damp_n) + u_ang.dot(w.torque_damp_nm));
+            }
+        }
+
+        // Compute global quadratic energy change `ΔK(α) = α·b + 0.5·α²·a` across all bodies so
+        // every colliding body shares a single momentum-conserving, zero-overshoot step `α`.
+        let mut b = 0.0_f64;
+        let mut a = 0.0_f64;
+        for (i, dof) in self.dofs.iter().enumerate() {
+            let dp = self.f_mesh_damp[i];
+            if dp != 0.0 {
+                let inv_m = 1.0 / dof.inertia_si;
+                b += self.p[i] * dp * inv_m;
+                a += dp * dp * inv_m;
+            }
+        }
+        for fb in &self.free_bodies {
+            let dp = fb.f_damp_n;
+            let dl = fb.tau_damp_nm;
+            if dp != DVec3::ZERO {
+                b += fb.p_lin.dot(dp) * fb.inv_mass_kg;
+                a += dp.length_squared() * fb.inv_mass_kg;
+            }
+            if dl != DVec3::ZERO {
+                b += (fb.l_body * fb.inv_i_prin).dot(dl);
+                a += (dl * fb.inv_i_prin).dot(dl);
+            }
+        }
+
+        if b < -1.0e-35 && a > 1.0e-35 {
+            let alpha_min = -b / a;
+            // Smooth exponential-like step: `≈ 1` when gently damped (`alpha_min >> 1`),
+            // `≈ alpha_min` when heavily damped (`alpha_min << 1`), strictly `< alpha_min`
+            // so `ΔK(α) < 0` (exact Second Law) and velocities never reverse past zero.
+            let alpha = if alpha_min > 50.0 {
+                1.0
+            } else {
+                alpha_min * (1.0 - (-1.0 / alpha_min).exp())
+            };
+            let mut ke_before = 0.0_f64;
+            let mut ke_after = 0.0_f64;
+            for (i, dof) in self.dofs.iter().enumerate() {
+                let dp = self.f_mesh_damp[i];
+                if dp != 0.0 {
+                    let inv_m = 1.0 / dof.inertia_si;
+                    ke_before += 0.5 * self.p[i] * self.p[i] * inv_m;
+                    self.p[i] += alpha * dp;
+                    ke_after += 0.5 * self.p[i] * self.p[i] * inv_m;
+                }
+            }
+            for fb in &mut self.free_bodies {
+                let dp = fb.f_damp_n;
+                let dl = fb.tau_damp_nm;
+                if dp != DVec3::ZERO {
+                    ke_before += 0.5 * fb.p_lin.length_squared() * fb.inv_mass_kg;
+                    fb.p_lin += alpha * dp;
+                    ke_after += 0.5 * fb.p_lin.length_squared() * fb.inv_mass_kg;
+                }
+                if dl != DVec3::ZERO {
+                    ke_before += 0.5 * (fb.l_body * fb.inv_i_prin).dot(fb.l_body);
+                    fb.l_body += alpha * dl;
+                    ke_after += 0.5 * (fb.l_body * fb.inv_i_prin).dot(fb.l_body);
+                }
+            }
+            self.mesh_damping_heat_j += ke_before - ke_after;
+        }
+
+        self.f_mesh_damp.fill(0.0);
+        for fb in &mut self.free_bodies {
+            fb.f_damp_n = DVec3::ZERO;
+            fb.tau_damp_nm = DVec3::ZERO;
+        }
+    }
+
     /// Evaluates conservative, drive, and mesh-damping forces; refreshes long-range shell when `eval_long`.
     fn evaluate_forces_inner(&mut self, eval_long: bool) {
         self.f_cons.fill(0.0);
@@ -4306,8 +4480,6 @@ impl MultibodySimulation {
                 if let Some(fb_idx) = self.part_to_free[pid] {
                     self.free_bodies[fb_idx].f_short_n += w.force_cons_n;
                     self.free_bodies[fb_idx].tau_short_nm += w.torque_cons_nm;
-                    self.free_bodies[fb_idx].f_damp_n += w.force_damp_n;
-                    self.free_bodies[fb_idx].tau_damp_nm += w.torque_damp_nm;
                     continue;
                 }
                 let chain = &self.part_chain[pid];
@@ -4324,8 +4496,6 @@ impl MultibodySimulation {
                     );
                     self.f_cons[d] +=
                         u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
-                    self.f_mesh_damp[d] +=
-                        u_lin.dot(w.force_damp_n) + u_ang.dot(w.torque_damp_nm);
                 }
             }
             for mp in &mut self.modal_parts {
@@ -4999,6 +5169,10 @@ impl MultibodySimulation {
                             )));
                         }
                     }
+                }
+                if self.atomic_contact.last_telemetry().active_repulsive_pairs > 0 {
+                    let dt_outer_s = (macro_steps as f64) * dt_s;
+                    self.apply_macro_collision_damping(dt_outer_s);
                 }
             }
 

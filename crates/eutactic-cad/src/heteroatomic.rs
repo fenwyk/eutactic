@@ -601,4 +601,59 @@ mod tests {
             rel_err * 100.0
         );
     }
+
+    #[test]
+    fn heteroatomic_bearing_spins_continuously_without_stalling_in_atomic_contact() {
+        use eutactic_phys::{MachineSpec, MultibodySimulation};
+
+        let out = build_heteroatomic_bearing(
+            HeteroatomicBearingParams::default(),
+            &BuildBudget::default(),
+        )
+        .expect("heteroatomic bearing build");
+        let asm = &out.assembly;
+
+        // 1. Default 1× drive in 1-DOF Atomic Contact must clear the 86°/176° ORB3-D3 barriers
+        //    and sustain continuous multi-revolution rotation without stalling.
+        let spec = MachineSpec::from_assembly_mates(asm);
+        let mut sim = MultibodySimulation::new(asm, spec.clone()).expect("1-DOF sim");
+        sim.step_n(2_500).expect("early 1-DOF steps");
+        let q_early_deg = sim.telemetry().joints[0].position_si.to_degrees();
+        sim.step_n(7_500).expect("late 1-DOF steps");
+        let tel1 = sim.telemetry();
+        let q_end_deg = tel1.joints[0].position_si.to_degrees();
+        let delta_late_deg = q_end_deg - q_early_deg;
+        assert!(
+            q_end_deg >= 360.0 && delta_late_deg >= 250.0,
+            "Heteroatomic Bearing stalled in 1-DOF Atomic Contact (q_early={q_early_deg:.1}°, q_end={q_end_deg:.1}°, delta_late={delta_late_deg:.1}°)"
+        );
+        assert!(
+            tel1.first_law_residual < 1.0e-3,
+            "1-DOF First-Law residual too high: {:.3e}",
+            tel1.first_law_residual
+        );
+
+        // 2. Even at 0.5× drive, the bearing must clear the 86° barrier instead of getting trapped.
+        let mut sim_half = MultibodySimulation::new(asm, spec.clone()).expect("0.5x sim");
+        sim_half.drive_scale = 0.5;
+        sim_half.step_n(2_500).expect("early 0.5x steps");
+        let q_half_early = sim_half.telemetry().joints[0].position_si.to_degrees();
+        sim_half.step_n(2_500).expect("late 0.5x steps");
+        let q_half_end = sim_half.telemetry().joints[0].position_si.to_degrees();
+        assert!(
+            q_half_end > 100.0 && (q_half_end - q_half_early) >= 35.0,
+            "Heteroatomic Bearing stalled at 0.5× drive (early={q_half_early:.1}°, end={q_half_end:.1}°)"
+        );
+
+        // 3. Free 6-DOF Atomic Contact must strictly conserve First-Law energy (< 1e-3) even
+        //    under sustained multi-hundred-pair wall contact over 4,000 steps.
+        let mut sim6 = MultibodySimulation::new(asm, spec.promote_to_free_6dof()).expect("6-DOF");
+        sim6.step_n(4_000).expect("6-DOF steps");
+        let tel6 = sim6.telemetry();
+        assert!(
+            tel6.first_law_residual < 1.0e-3,
+            "Free 6-DOF First-Law residual drifted: {:.3e}",
+            tel6.first_law_residual
+        );
+    }
 }

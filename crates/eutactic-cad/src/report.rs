@@ -761,23 +761,53 @@ mod tests {
                 return;
             }
 
-            // 1. Atomic Contact (1-DOF) — 1,000 steps
+            // 1. Atomic Contact (1-DOF) — two-window horizon (`early` + `late`) so late
+            //    corrugation stalls (e.g. a bearing clearing 40° then pinning at 86°) are caught.
+            let is_large = n_atoms > 15_000;
+            let early_steps_1d = if is_large { 1_200usize } else { 2_200usize };
+            let late_steps_1d = if is_large { 800usize } else { 1_300usize };
+            let continuous_rotary_drive_joint = spec.drives.iter().find_map(|d| match d {
+                eutactic_phys::MachineDriveSpec::VelocityServo {
+                    target_joint,
+                    target_vel_si,
+                    ..
+                } if target_vel_si.abs() > 1.0e6
+                    && spec
+                        .joints
+                        .get(*target_joint)
+                        .is_some_and(eutactic_phys::MachineJointSpec::is_rotational) =>
+                {
+                    Some(*target_joint)
+                }
+                eutactic_phys::MachineDriveSpec::ConstantTorque {
+                    target_joint,
+                    effort_si,
+                    ..
+                } if effort_si.abs() > 1.0e-22
+                    && spec
+                        .joints
+                        .get(*target_joint)
+                        .is_some_and(eutactic_phys::MachineJointSpec::is_rotational) =>
+                {
+                    Some(*target_joint)
+                }
+                _ => None,
+            });
+            // `pdk1-rotary` intentionally engages a physical steric lock lobe at ~20°.
+            let expects_continuous_spin =
+                continuous_rotary_drive_joint.is_some() && label != "pdk1-rotary";
+
             let s1_str = match MultibodySimulation::new(asm, spec.clone()) {
                 Ok(mut sim) => {
                     let mut step_err = None;
-                    for _ in 0..20 {
-                        if let Err(e) = sim.step_n(50) {
-                            step_err = Some(e.to_string());
-                            break;
-                        }
-                    }
-                    if let Some(e) = step_err {
-                        failures.push(format!("{label} [1-DOF]: step failed: {e}"));
-                        format!("ERR: {e}")
-                    } else {
-                        let tel = sim.telemetry();
+                    let mut q_early_deg = 0.0_f64;
+                    let mut peak_moved_parts = 0usize;
+                    let mut peak_disp = 0.0_f64;
+                    let sample_motion = |sim: &MultibodySimulation,
+                                         peak_moved: &mut usize,
+                                         peak_d: &mut f64| {
                         let tfs = sim.compute_part_transforms_f32();
-                        let max_disp = tfs
+                        let max_d = tfs
                             .iter()
                             .map(|m| {
                                 let tx = f64::from(m[3][0]);
@@ -790,7 +820,7 @@ mod tests {
                                 (tx * tx + ty * ty + tz * tz).sqrt().max(r_diff)
                             })
                             .fold(0.0_f64, f64::max);
-                        let moved_parts = tfs
+                        let moved = tfs
                             .iter()
                             .filter(|m| {
                                 let d = (f64::from(m[3][0]).powi(2)
@@ -803,6 +833,35 @@ mod tests {
                                 d > 0.02 || rd > 1e-3
                             })
                             .count();
+                        *peak_moved = (*peak_moved).max(moved);
+                        *peak_d = (*peak_d).max(max_d);
+                    };
+                    let mut step_chunks = |sim: &mut MultibodySimulation, total: usize| -> bool {
+                        let mut rem = total;
+                        while rem > 0 {
+                            let take = rem.min(100);
+                            if let Err(e) = sim.step_n(take) {
+                                step_err = Some(e.to_string());
+                                return false;
+                            }
+                            sample_motion(sim, &mut peak_moved_parts, &mut peak_disp);
+                            rem -= take;
+                        }
+                        true
+                    };
+                    if step_chunks(&mut sim, early_steps_1d) {
+                        if let Some(dj) = continuous_rotary_drive_joint {
+                            q_early_deg = sim.joint_position(dj).unwrap_or(0.0).to_degrees();
+                        }
+                        let _ = step_chunks(&mut sim, late_steps_1d);
+                    }
+                    if let Some(e) = step_err {
+                        failures.push(format!("{label} [1-DOF]: step failed: {e}"));
+                        format!("ERR: {e}")
+                    } else {
+                        let tel = sim.telemetry();
+                        let moved_parts = peak_moved_parts;
+                        let max_disp = peak_disp;
                         if tel.first_law_residual >= 2.0e-3 {
                             failures.push(format!(
                                 "{label} [1-DOF]: First-Law residual {:.2e} >= 2e-3",
@@ -811,6 +870,17 @@ mod tests {
                         }
                         if moved_parts == 0 {
                             failures.push(format!("{label} [1-DOF]: zero moving parts"));
+                        }
+                        if expects_continuous_spin
+                            && let Some(dj) = continuous_rotary_drive_joint
+                        {
+                            let q_end_deg = sim.joint_position(dj).unwrap_or(0.0).to_degrees();
+                            let late_delta = (q_end_deg - q_early_deg).abs();
+                            if late_delta < 15.0 {
+                                failures.push(format!(
+                                    "{label} [1-DOF]: continuous rotary drive stalled (q_early={q_early_deg:+.1}°, q_end={q_end_deg:+.1}°, late_delta={late_delta:.1}° < 15°)"
+                                ));
+                            }
                         }
                         if label == "stewart-arm" && moved_parts < 13 {
                             failures.push(format!(
@@ -844,16 +914,21 @@ mod tests {
                 }
             };
 
-            // 2. Free 6-DOF — 1,000 steps
+            // 2. Free 6-DOF — 2,500 steps (1,500 for >15k-atom machines) to catch late First-Law
+            //    drift under sustained wall contact as well as fly-aways.
+            let steps_6d = if is_large { 1_500usize } else { 2_500usize };
             let spec6 = spec.promote_to_free_6dof();
             let s6_str = match MultibodySimulation::new(asm, spec6) {
                 Ok(mut sim) => {
                     let mut step_err = None;
-                    for _ in 0..20 {
-                        if let Err(e) = sim.step_n(50) {
+                    let mut rem = steps_6d;
+                    while rem > 0 {
+                        let take = rem.min(100);
+                        if let Err(e) = sim.step_n(take) {
                             step_err = Some(e.to_string());
                             break;
                         }
+                        rem -= take;
                     }
                     if let Some(e) = step_err {
                         failures.push(format!("{label} [6-DOF]: step failed: {e}"));

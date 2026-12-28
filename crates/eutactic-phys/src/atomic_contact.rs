@@ -1847,8 +1847,6 @@ impl AtomicContactEngine {
 
         let short_cut = RESPA_SHORT_CUT_A.min(self.cutoff_a);
         let cut2 = short_cut * short_cut;
-        let damp_scale = self.damping_scale;
-        let damp_enabled = damp_scale > 0.0;
         let torque_scale = EV_PER_A_TO_N * ANGSTROM_TO_M;
 
         let mut total_u_ev = 0.0_f64;
@@ -1869,9 +1867,6 @@ impl AtomicContactEngine {
             let mut f_cons_ev = DVec3::ZERO;
             let mut tau_a_ev = DVec3::ZERO;
             let mut tau_b_ev = DVec3::ZERO;
-            let mut f_damp_n = DVec3::ZERO;
-            let mut tau_a_damp = DVec3::ZERO;
-            let mut tau_b_damp = DVec3::ZERO;
             let shapes_a = &self.part_modal_shapes[pa];
             let shapes_b = &self.part_modal_shapes[pb];
             let has_modal_a = !shapes_a.is_empty();
@@ -1928,29 +1923,9 @@ impl AtomicContactEngine {
                 }
 
                 if f_over_r > 0.0 {
-                    let (r_rep_a, sqrt_k_char) = self.pair_table.damping_entry(p_slot);
+                    let (r_rep_a, _) = self.pair_table.damping_entry(p_slot);
                     if r2 < r_rep_a * r_rep_a {
                         active_repulsive += 1;
-                        if damp_enabled {
-                            let r = r2.sqrt();
-                            let frac = ((r_rep_a - r) / r_rep_a).clamp(0.0, 1.0);
-                            let w = frac * frac;
-                            if w > 0.0 {
-                                let n_hat = diff / r;
-                                let c_pref = block.damp_mass_factor * sqrt_k_char;
-                                let ri_m = ri_a * ANGSTROM_TO_M;
-                                let rj_m = rj_a * ANGSTROM_TO_M;
-                                let vi =
-                                    state_a.linear_vel_ms + state_a.angular_vel_rad_s.cross(ri_m);
-                                let vj =
-                                    state_b.linear_vel_ms + state_b.angular_vel_rad_s.cross(rj_m);
-                                let v_n = (vi - vj).dot(n_hat);
-                                let f_d = n_hat * (-(c_pref * w * damp_scale) * v_n);
-                                f_damp_n += f_d;
-                                tau_a_damp += ri_m.cross(f_d);
-                                tau_b_damp -= rj_m.cross(f_d);
-                            }
-                        }
                     }
                 }
             }
@@ -1970,13 +1945,6 @@ impl AtomicContactEngine {
                     *dst += val * EV_PER_A_TO_N;
                 }
             }
-
-            if damp_enabled {
-                self.wrenches_short[pa].force_damp_n += f_damp_n;
-                self.wrenches_short[pa].torque_damp_nm += tau_a_damp;
-                self.wrenches_short[pb].force_damp_n -= f_damp_n;
-                self.wrenches_short[pb].torque_damp_nm += tau_b_damp;
-            }
         }
 
         self.last_short_u_ev = total_u_ev;
@@ -1985,6 +1953,81 @@ impl AtomicContactEngine {
         self.refresh_telemetry(active_repulsive);
 
         (total_u_ev * EV_TO_J, &self.wrenches_short)
+    }
+
+    /// Evaluates smooth velocity-dependent short-range collision damping wrenches (`force_damp_n`,
+    /// `torque_damp_nm`) using the already-transformed `world_pos` and true post-r-RESPA spatial
+    /// velocities in `part_states`.
+    ///
+    /// Keeping collision damping strictly outside the r-RESPA micro-loop ensures that stationary
+    /// wall contacts (where `F_short + F_long == 0` and true velocity is zero) never dissipate
+    /// virtual `B_long` half-kick splitting velocities.
+    pub fn evaluate_short_damping_wrenches(
+        &mut self,
+        part_states: &[PartSpatialState],
+    ) -> &[PartWrench] {
+        for w in &mut self.wrenches_short {
+            w.force_damp_n = DVec3::ZERO;
+            w.torque_damp_nm = DVec3::ZERO;
+        }
+        let damp_scale = self.damping_scale;
+        if damp_scale <= 0.0
+            || self.last_telemetry.active_repulsive_pairs == 0
+            || self.active_pairs.is_empty()
+            || part_states.len() < self.parts.len()
+        {
+            return &self.wrenches_short;
+        }
+
+        for block in &self.short_blocks {
+            let pa = block.pa;
+            let pb = block.pb;
+            let pos_a = &self.world_pos[pa];
+            let pos_b = &self.world_pos[pb];
+            let state_a = part_states[pa];
+            let state_b = part_states[pb];
+            let com_a = state_a.world_com_a;
+            let com_b = state_b.world_com_a;
+
+            let mut f_damp_n = DVec3::ZERO;
+            let mut tau_a_damp = DVec3::ZERO;
+            let mut tau_b_damp = DVec3::ZERO;
+
+            for np in &block.pairs {
+                let p_slot = usize::from(np.pair_slot);
+                let (r_rep_a, sqrt_k_char) = self.pair_table.damping_entry(p_slot);
+                let pi = pos_a[np.ia as usize];
+                let pj = pos_b[np.ib as usize];
+                let diff = pi - pj;
+                let r2 = diff.length_squared();
+                if r2 >= r_rep_a * r_rep_a || r2 < 1.0e-12 {
+                    continue;
+                }
+                let r = r2.sqrt();
+                let frac = ((r_rep_a - r) / r_rep_a).clamp(0.0, 1.0);
+                let w = frac * frac;
+                if w > 0.0 {
+                    let n_hat = diff / r;
+                    let c_pref = block.damp_mass_factor * sqrt_k_char;
+                    let ri_m = (pi - com_a) * ANGSTROM_TO_M;
+                    let rj_m = (pj - com_b) * ANGSTROM_TO_M;
+                    let vi = state_a.linear_vel_ms + state_a.angular_vel_rad_s.cross(ri_m);
+                    let vj = state_b.linear_vel_ms + state_b.angular_vel_rad_s.cross(rj_m);
+                    let v_n = (vi - vj).dot(n_hat);
+                    let f_d = n_hat * (-(c_pref * w * damp_scale) * v_n);
+                    f_damp_n += f_d;
+                    tau_a_damp += ri_m.cross(f_d);
+                    tau_b_damp -= rj_m.cross(f_d);
+                }
+            }
+
+            self.wrenches_short[pa].force_damp_n += f_damp_n;
+            self.wrenches_short[pa].torque_damp_nm += tau_a_damp;
+            self.wrenches_short[pb].force_damp_n -= f_damp_n;
+            self.wrenches_short[pb].torque_damp_nm += tau_b_damp;
+        }
+
+        &self.wrenches_short
     }
 
     /// Evaluates the smooth r-RESPA **long-range dispersion/polar shell** (`r in [3.6, r_cut]`),
@@ -2318,6 +2361,7 @@ impl AtomicContactEngine {
         part_states: &[PartSpatialState],
     ) -> (f64, &[PartWrench]) {
         let (u_s, _) = self.evaluate_short_wrenches(part_states);
+        let _ = self.evaluate_short_damping_wrenches(part_states);
         let (u_l, _) = self.evaluate_long_wrenches(part_states);
         for ((out, ws), wl) in self
             .wrenches
