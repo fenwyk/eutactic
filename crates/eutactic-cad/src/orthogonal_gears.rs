@@ -963,6 +963,7 @@ pub fn orthogonal_gears_machine_spec(p: OrthogonalGearsParams) -> MachineSpec {
         joints,
         drives,
         stewart_binding: None,
+        modal_parts: Vec::new(),
     }
 }
 
@@ -1817,6 +1818,118 @@ mod tests {
         assert!(
             z0_retained_pm.abs() < 900.0 && z0_uncapped_pm > 1_800.0,
             "intact front hex endcap must retain Top Gear (<900 pm) while removing it lets Top Gear walk off (>1800 pm): intact={z0_retained_pm:+.1} pm, uncapped={z0_uncapped_pm:+.1} pm"
+        );
+    }
+
+    #[test]
+    fn orthogonal_gears_modal_elastic_teeth_deflect_realistically_with_conserved_energy() {
+        let p = OrthogonalGearsParams::default();
+        let out = build_orthogonal_gears(p, &BuildBudget::default()).expect("build");
+        let delta = eutactic_phys::select_bundled_delta_for_assembly(&out.assembly);
+
+        // Extract Craig-Bampton FIRE-relaxed covalent elastic modes for both spoked ring gears.
+        let mut spec = orthogonal_gears_machine_spec(p);
+        let modal_cfg = eutactic_phys::ModalElasticConfig {
+            max_modes: 4,
+            relax_steps: 45,
+            ..eutactic_phys::ModalElasticConfig::default()
+        };
+        let bases = eutactic_phys::enable_modal_elasticity(
+            &out.assembly,
+            &mut spec,
+            &[0, 1],
+            &modal_cfg,
+            delta.as_ref(),
+        )
+        .expect("modal basis");
+        assert_eq!(bases.len(), 2);
+        for b in &bases {
+            assert!(
+                !b.modes.is_empty(),
+                "part {} must extract covalent bending modes",
+                b.part_id
+            );
+            let m0 = &b.modes[0];
+            eprintln!(
+                "Modal Part {}: {} modes | lowest: {} (K={:.1} N/m, M={:.2e} kg, src={})",
+                b.part_id,
+                b.modes.len(),
+                m0.label,
+                m0.modal_stiffness_npm,
+                m0.modal_mass_kg,
+                b.calibration_source.badge_label()
+            );
+            assert!(m0.modal_stiffness_npm > 1.0 && m0.freq_ghz > 20.0);
+        }
+
+        // Gate 1: Pure NVE tooth-contact collision with modal elasticity conserves First Law < 1e-4.
+        let mut nve_spec = spec.clone();
+        nve_spec.temperature_k = 0.0;
+        nve_spec.dt_fs = 10.0;
+        nve_spec.drives.clear();
+        for j in &mut nve_spec.joints {
+            if let MachineJointSpec::RevoluteBearing {
+                drag_coeff_nms_rad,
+                v_init_rad_s,
+                part_id,
+                ..
+            } = j
+            {
+                *drag_coeff_nms_rad = 0.0;
+                if *part_id == 0 {
+                    *v_init_rad_s = 5.5e10;
+                }
+            }
+        }
+        let mut sim_nve = MultibodySimulation::new(&out.assembly, nve_spec).expect("nve sim");
+        let mut nve_peak_pm = 0.0_f64;
+        for _ in 0..800 {
+            sim_nve.step_n(1).expect("nve step");
+            nve_peak_pm = nve_peak_pm.max(sim_nve.telemetry().peak_modal_deflection_pm);
+        }
+        let tel_nve = sim_nve.telemetry();
+        eprintln!(
+            "Modal NVE (8 ps): peak_defl={nve_peak_pm:.1} pm · 1stLaw={:.3e}",
+            tel_nve.first_law_residual
+        );
+        assert!(
+            tel_nve.first_law_residual < 1.0e-4,
+            "Modal-elastic NVE First-Law residual must be < 1e-4, got {:.3e}",
+            tel_nve.first_law_residual
+        );
+        assert!(
+            nve_peak_pm > 5.0,
+            "Tooth impact must elastically deflect modal gears (> 5 pm), got {nve_peak_pm:.2} pm"
+        );
+
+        // Gate 2: Driven 300 K meshing run reproduces realistic covalent tooth flexure & < 150 us/step.
+        let mut sim_drv = MultibodySimulation::new(&out.assembly, spec).expect("driven sim");
+        let t0 = std::time::Instant::now();
+        let mut drv_peak_pm = 0.0_f64;
+        for _ in 0..200 {
+            sim_drv.step_n(10).expect("drv step");
+            drv_peak_pm = drv_peak_pm.max(sim_drv.telemetry().peak_modal_deflection_pm);
+        }
+        let us_per_step = t0.elapsed().as_secs_f64() * 1.0e6 / 2_000.0;
+        let tel_drv = sim_drv.telemetry();
+        let d0 = tel_drv.joints[0].position_si.to_degrees();
+        let d1 = tel_drv.joints[1].position_si.to_degrees();
+        eprintln!(
+            "Modal Driven 300 K (30 ps, {us_per_step:.1} us/step): Top={d0:.1}° · Front={d1:.1}° · peak_defl={drv_peak_pm:.1} pm ({:.2} Å) · 1stLaw={:.3e} · tier={}",
+            drv_peak_pm * 0.01,
+            tel_drv.first_law_residual,
+            tel_drv.fidelity_tier_label()
+        );
+        assert!(tel_drv.has_modal_elasticity);
+        assert!(d0 > 45.0 && d1 > 30.0, "gears must mesh & spin cleanly");
+        assert!(
+            (10.0..=300.0).contains(&drv_peak_pm),
+            "realistic modal tooth deflection expected in 10..300 pm (0.1..3.0 Å), got {drv_peak_pm:.1} pm"
+        );
+        assert!(
+            tel_drv.first_law_residual < 5.0e-4,
+            "driven modal First Law residual too high: {:.3e}",
+            tel_drv.first_law_residual
         );
     }
 }

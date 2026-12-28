@@ -478,6 +478,7 @@ pub fn planetary_reducer_machine_spec(p: PlanetaryReducerParams) -> MachineSpec 
         joints,
         drives,
         stewart_binding: None,
+        modal_parts: Vec::new(),
     }
 }
 
@@ -780,6 +781,7 @@ pub fn stewart_workstation_machine_spec(p: StewartWorkstationParams) -> MachineS
             slew_radius_a: slew_r,
             z_stroke_a: z_slew,
         }),
+        modal_parts: Vec::new(),
     }
 }
 

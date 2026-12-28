@@ -742,6 +742,10 @@ pub struct RecipeMachine {
     /// Declarative external mechanical drives targeting joints by string `id` or `name`.
     #[serde(default)]
     pub drives: Vec<RecipeMachineDrive>,
+    /// Optional list of part `id` slugs to augment with Craig–Bampton FIRE-relaxed covalent modal
+    /// elasticity (`ModalPartBasis`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modal_elastic_parts: Vec<String>,
 }
 
 const fn default_machine_temp_k() -> f64 {
@@ -876,8 +880,10 @@ pub enum RecipeMachineJoint {
         /// `true` for angular flexure (`rad`), `false` for linear flexure (`m`).
         #[serde(default)]
         is_rotational: bool,
-        /// Harmonic stiffness (`N·m/rad` or `N/m`).
-        stiffness_si: ScalarExpr,
+        /// Harmonic stiffness (`N·m/rad` or `N/m`). Omit (`None`) to auto-calibrate from real
+        /// atomic coordinates via constrained FIRE probe (`Calibrated (Δ-NN)`).
+        #[serde(default)]
+        stiffness_si: Option<ScalarExpr>,
         /// Quartic stiffening coefficient (`N·m/rad³` or `N/m³`, default `0.0`).
         #[serde(default)]
         cubic_stiffness_si: Option<ScalarExpr>,
@@ -2519,17 +2525,21 @@ pub fn compile_recipe_machine(
                     .normalize_or(DVec3::Z)
                     .to_array(),
                 is_rotational: *is_rotational,
-                stiffness_si: stiffness_si.eval(&params)?,
+                stiffness_si: match stiffness_si {
+                    Some(e) => e.eval(&params)?,
+                    None => 0.0,
+                },
                 cubic_stiffness_si: match cubic_stiffness_si {
                     Some(e) => e.eval(&params)?,
                     None => 0.0,
                 },
                 drag_coeff_si: match drag_coeff_si {
                     Some(e) => e.eval(&params)?,
-                    None => 1.0e-13,
+                    None => 0.0,
                 },
                 q_init: 0.0,
                 v_init: 0.0,
+                calibration_source: eutactic_phys::ComplianceCalibrationSource::HandTyped,
             },
             RecipeMachineJoint::HardStop {
                 name,
@@ -2642,6 +2652,7 @@ pub fn compile_recipe_machine(
         joints: compiled_joints,
         drives: compiled_drives,
         stewart_binding: None,
+        modal_parts: Vec::new(),
     }))
 }
 
@@ -2682,6 +2693,66 @@ pub fn compile_recipe_machine_for_assembly(
             {
                 *dst = src.clone();
             }
+        }
+    }
+    let auto_flex_indices: Vec<usize> = m
+        .joints
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, j)| {
+            matches!(
+                j,
+                RecipeMachineJoint::CompliantFlexure {
+                    stiffness_si: None,
+                    ..
+                }
+            )
+            .then_some(idx)
+        })
+        .collect();
+    if !auto_flex_indices.is_empty() {
+        let delta = eutactic_phys::select_bundled_delta_for_assembly(assembly);
+        let cfg = eutactic_phys::FlexureProbeConfig {
+            relax_steps: 70,
+            ..eutactic_phys::FlexureProbeConfig::default()
+        };
+        let mut calibrated_copy = spec.clone();
+        if eutactic_phys::calibrate_machine_compliance(
+            assembly,
+            &mut calibrated_copy,
+            &cfg,
+            delta.as_ref(),
+        )
+        .is_ok()
+        {
+            for &idx in &auto_flex_indices {
+                if let (Some(src), Some(dst)) =
+                    (calibrated_copy.joints.get(idx), spec.joints.get_mut(idx))
+                {
+                    *dst = src.clone();
+                }
+            }
+        }
+    }
+    if !m.modal_elastic_parts.is_empty() {
+        let mut modal_pids = Vec::new();
+        for slug in &m.modal_elastic_parts {
+            if let Some(pos) = recipe.parts.iter().position(|p| p.id == *slug)
+                && let Ok(pid) = u16::try_from(pos)
+            {
+                modal_pids.push(pid);
+            }
+        }
+        if !modal_pids.is_empty() {
+            let delta = eutactic_phys::select_bundled_delta_for_assembly(assembly);
+            let cfg = eutactic_phys::ModalElasticConfig::default();
+            let _ = eutactic_phys::enable_modal_elasticity(
+                assembly,
+                &mut spec,
+                &modal_pids,
+                &cfg,
+                delta.as_ref(),
+            );
         }
     }
     Ok(Some(spec))
@@ -2855,7 +2926,7 @@ pub fn recipe_machine_from_spec(
                 axis_origin: lit_vec3(*axis_origin_a),
                 axis_dir: lit_vec3(*axis_dir),
                 is_rotational: *is_rotational,
-                stiffness_si: ScalarExpr::Literal(*stiffness_si),
+                stiffness_si: Some(ScalarExpr::Literal(*stiffness_si)),
                 cubic_stiffness_si: Some(ScalarExpr::Literal(*cubic_stiffness_si)),
                 drag_coeff_si: Some(ScalarExpr::Literal(*drag_coeff_si)),
             }),
@@ -2945,11 +3016,18 @@ pub fn recipe_machine_from_spec(
         }
     }
 
+    let modal_elastic_parts = spec
+        .modal_parts
+        .iter()
+        .map(|mp| part_slug(mp.part_id))
+        .collect();
+
     RecipeMachine {
         temperature_k: spec.temperature_k,
         dt_fs: spec.dt_fs,
         joints,
         drives,
+        modal_elastic_parts,
     }
 }
 

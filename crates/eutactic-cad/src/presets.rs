@@ -446,6 +446,50 @@ pub fn default_machine_spec_for_preset(
             });
             spec
         }
+        PresetParams::FlexureHinge(_) => {
+            let mut spec = eutactic_phys::MachineSpec {
+                name: assembly.name.clone(),
+                physics_mode: eutactic_phys::MachinePhysicsMode::AtomicContact,
+                temperature_k: 300.0,
+                dt_fs: 15.0,
+                seed: 0xE07A_C71C_0011_0001,
+                joints: vec![eutactic_phys::MachineJointSpec::CompliantFlexure {
+                    name: "Diamond Leaf Flexure (Y)".to_string(),
+                    part_id: 0,
+                    parent_joint: None,
+                    axis_origin_a: [0.0, 0.0, 0.0],
+                    axis_dir: [0.0, 1.0, 0.0],
+                    is_rotational: false,
+                    stiffness_si: 0.0,
+                    cubic_stiffness_si: 0.0,
+                    drag_coeff_si: 0.0,
+                    q_init: 0.0,
+                    v_init: 0.0,
+                    calibration_source: eutactic_phys::ComplianceCalibrationSource::HandTyped,
+                }],
+                drives: vec![eutactic_phys::MachineDriveSpec::HarmonicOscillator {
+                    name: "Tip Actuation".to_string(),
+                    target_joint: 0,
+                    amplitude_si: 2.0e-9,
+                    frequency_hz: 1.5e10,
+                    phase_rad: 0.0,
+                }],
+                stewart_binding: None,
+                modal_parts: Vec::new(),
+            };
+            let delta = eutactic_phys::select_bundled_delta_for_assembly(assembly);
+            let cfg = eutactic_phys::FlexureProbeConfig {
+                relax_steps: 60,
+                ..eutactic_phys::FlexureProbeConfig::default()
+            };
+            let _ = eutactic_phys::calibrate_machine_compliance(
+                assembly,
+                &mut spec,
+                &cfg,
+                delta.as_ref(),
+            );
+            spec
+        }
         _ => eutactic_phys::MachineSpec::from_assembly_mates(assembly),
     }
 }

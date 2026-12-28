@@ -23,17 +23,19 @@ use eutactic_core::{CamConfig, ComplianceClass};
 #[cfg(not(target_arch = "wasm32"))]
 use eutactic_phys::FactoryExecutionConfig;
 use eutactic_phys::{
-    BoundarySpringCalibration, FactoryExecutionReport, FireConfig, ForceFieldTopology,
-    GpuFireSolver, LammpsPotential, LangevinConfig, LangevinResult, MechanosynthConfig,
-    MechanosynthStrokeReport, MlipClientConfig, MlipHttpClient, MotifCache, PartStiffnessReport,
-    PmfCurve, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult,
+    BoundarySpringCalibration, FactoryExecutionReport, FireConfig, FlexureCalibrationSummary,
+    FlexureProbeConfig, ForceFieldTopology, GpuFireSolver, LammpsPotential, LangevinConfig,
+    LangevinResult, MachineSpec, MechanosynthConfig, MechanosynthStrokeReport, MlipClientConfig,
+    MlipHttpClient, ModalElasticConfig, ModalPartBasis, MotifCache, PartStiffnessReport, PmfCurve,
+    ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult,
     StericCalibrationConfig, StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential,
-    calibrate_steric_cell, calibrate_steric_cell_with_delta, compute_mate_pmf,
-    compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
-    evaluate_forces, evaluate_forces_with_two_scale_delta, execute_mechanosynthetic_stroke,
+    calibrate_machine_compliance, calibrate_steric_cell, calibrate_steric_cell_with_delta,
+    compute_mate_pmf, compute_mate_pmf_with_delta, compute_part_stiffness_6x6,
+    compute_part_stiffness_6x6_with_delta, enable_modal_elasticity, evaluate_forces,
+    evaluate_forces_with_two_scale_delta, execute_mechanosynthetic_stroke,
     export_reactive_subbox_lammps_deck, relax_fire_cpu, relax_fire_cpu_recorded,
     relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
-    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox,
+    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, select_bundled_delta_for_assembly,
 };
 use web_time::Instant;
 
@@ -215,6 +217,26 @@ pub enum WorkerPayload {
     },
     /// Completed off-thread Parametric Design-Space Sweep & Auto-Optimizer report.
     DesignSweepCompleted(DesignSweepReport),
+    /// Completed off-thread `CompliantFlexure` atomistic compliance calibration.
+    ComplianceCalibrated {
+        /// Updated machine specification with calibrated `stiffness_si` & `cubic_stiffness_si`.
+        spec: Box<MachineSpec>,
+        /// Per-flexure calibration summaries.
+        summaries: Vec<FlexureCalibrationSummary>,
+        /// Geometry revision used to key the cache.
+        geometry_rev: u64,
+        /// Force-model cache key.
+        force_model_key: String,
+    },
+    /// Completed off-thread Craig–Bampton covalent modal-elasticity extraction.
+    ModalModesBuilt {
+        /// Extracted covalent elastic bases per deformable part.
+        bases: Vec<ModalPartBasis>,
+        /// Geometry revision used to key the cache.
+        geometry_rev: u64,
+        /// Force-model cache key.
+        force_model_key: String,
+    },
 }
 
 /// Completed background job envelope.
@@ -1009,6 +1031,73 @@ impl BuildWorker {
                 barrier_mev: (c.barrier_ev * 1_000.0).max(0.0),
                 model_label,
                 force_model_notice: notice,
+            })
+        });
+        job_id
+    }
+
+    /// Submits a background 4-point symmetric FIRE compliance calibration for all
+    /// `CompliantFlexure` joints in `spec`.
+    pub fn submit_calibrate_machine_compliance(
+        &mut self,
+        assembly: Assembly,
+        mut spec: MachineSpec,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+        geometry_rev: u64,
+        force_model_key: String,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Calibrating Flexure Compliance…");
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let auto_delta = if delta.is_none() {
+                select_bundled_delta_for_assembly(&assembly)
+            } else {
+                None
+            };
+            let delta_ref = delta.as_deref().or(auto_delta.as_ref());
+            let cfg = FlexureProbeConfig::default();
+            let summaries = calibrate_machine_compliance(&assembly, &mut spec, &cfg, delta_ref)
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+            Ok(WorkerPayload::ComplianceCalibrated {
+                spec: Box::new(spec),
+                summaries,
+                geometry_rev,
+                force_model_key,
+            })
+        });
+        job_id
+    }
+
+    /// Submits a background Craig–Bampton covalent modal-elasticity extraction for all movable
+    /// non-frozen parts in `spec`.
+    pub fn submit_build_modal_modes(
+        &mut self,
+        assembly: Assembly,
+        mut spec: MachineSpec,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+        geometry_rev: u64,
+        force_model_key: String,
+    ) -> u64 {
+        let (job_id, cancel) = self.alloc_job("Extracting Covalent Modal Modes…");
+        self.dispatch(job_id, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MaterializeError::Cancelled);
+            }
+            let auto_delta = if delta.is_none() {
+                select_bundled_delta_for_assembly(&assembly)
+            } else {
+                None
+            };
+            let delta_ref = delta.as_deref().or(auto_delta.as_ref());
+            let cfg = ModalElasticConfig::default();
+            let bases = enable_modal_elasticity(&assembly, &mut spec, &[], &cfg, delta_ref)
+                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+            Ok(WorkerPayload::ModalModesBuilt {
+                bases,
+                geometry_rev,
+                force_model_key,
             })
         });
         job_id

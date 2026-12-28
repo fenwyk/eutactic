@@ -80,11 +80,12 @@ pub use atomic_contact::{
     compute_gasteiger_charges,
 };
 pub use multibody::{
-    ANGSTROM_TO_M, EV_TO_J, FS_TO_S, GEAR_MESH_CONTACT_DIST_A, GearMeshContactAudit,
-    GearMeshContactProfile, GearMeshContactStatus, JointDriveKind, JointTelemetry, MEV_TO_J,
-    MachineDriveSpec, MachineJointSpec, MachinePhysicsMode, MachineSpec, MultibodyError,
-    MultibodySimulation, MultibodyTelemetry, NN_NM_TO_NM, PartInertia, StewartWorkstationBinding,
-    audit_gear_mesh_contacts, compute_part_inertias, rigid_to_mat4_f32,
+    ANGSTROM_TO_M, EV_TO_J, FS_TO_S, FlexureCalibrationSummary, GEAR_MESH_CONTACT_DIST_A,
+    GearMeshContactAudit, GearMeshContactProfile, GearMeshContactStatus, JointDriveKind,
+    JointTelemetry, MEV_TO_J, MachineDriveSpec, MachineJointSpec, MachinePhysicsMode, MachineSpec,
+    MultibodyError, MultibodySimulation, MultibodyTelemetry, NN_NM_TO_NM, PartInertia,
+    StewartWorkstationBinding, audit_gear_mesh_contacts, calibrate_machine_compliance,
+    compute_part_inertias, enable_modal_elasticity, rigid_to_mat4_f32,
 };
 pub use reactive::{
     BoundarySpringCalibration, EV_PER_A_TO_NN, NM_PER_RAD_TO_EV_PER_RAD2, NPM_TO_EV_PER_A2,
@@ -114,8 +115,12 @@ pub use stewart_ik::{
     solve_stewart_mechanics,
 };
 pub use stiffness::{
-    PartStiffnessReport, StiffnessProbeConfig, StiffnessProbeError, compute_part_stiffness_6x6,
-    compute_part_stiffness_6x6_with_delta,
+    ComplianceCalibrationSource, ElasticMode, FlexureAxisCalibration, FlexureProbeConfig,
+    MAX_MODAL_MODES, ModalElasticConfig, ModalPartBasis, PartStiffnessReport, StiffnessProbeConfig,
+    StiffnessProbeError, compute_part_elastic_modes, compute_part_elastic_modes_with_delta,
+    compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
+    probe_flexure_axis_compliance, probe_flexure_axis_compliance_with_delta,
+    select_bundled_delta_for_assembly,
 };
 pub use topology_export::{
     EV_TO_KJ_MOL, TopologyExportReport, export_gromacs_strings, export_mmp_string,

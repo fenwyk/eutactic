@@ -31,6 +31,12 @@ use crate::atomic_contact::{
 use crate::delta_mlp::TwoScaleDeltaPotential;
 use crate::steric_bridge::AMU_TO_KG;
 use crate::stewart_ik::{BOLTZMANN_J_PER_K, StewartGeometry, StewartPose, solve_stewart_mechanics};
+use crate::stiffness::{
+    ComplianceCalibrationSource, FlexureProbeConfig, MAX_MODAL_MODES, ModalElasticConfig,
+    ModalPartBasis, StiffnessProbeError, compute_part_elastic_modes,
+    compute_part_elastic_modes_with_delta, probe_flexure_axis_compliance,
+    probe_flexure_axis_compliance_with_delta,
+};
 
 /// Ångström to meter conversion (`1 Å = 10⁻¹⁰ m`).
 pub const ANGSTROM_TO_M: f64 = 1.0e-10;
@@ -453,6 +459,9 @@ pub enum MachineJointSpec {
         /// Initial velocity (`rad/s` or `m/s`).
         #[serde(default)]
         v_init: f64,
+        /// Provenance of `stiffness_si` & `cubic_stiffness_si` (`HandTyped`, `CalibratedUff`, or `CalibratedDeltaNn`).
+        #[serde(default)]
+        calibration_source: ComplianceCalibrationSource,
     },
     /// Conservative steric hard-stop constraint wall applied to an existing primary joint.
     HardStop {
@@ -779,6 +788,9 @@ pub struct MachineSpec {
     /// Optional Stewart 6-DOF workstation binding.
     #[serde(default)]
     pub stewart_binding: Option<StewartWorkstationBinding>,
+    /// Optional reduced-order covalent elastic modal bases attached to deformable sub-parts.
+    #[serde(default)]
+    pub modal_parts: Vec<ModalPartBasis>,
 }
 
 const fn default_temp_k() -> f64 {
@@ -936,6 +948,7 @@ impl MachineSpec {
             joints,
             drives,
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
         let _ = spec.calibrate_gear_meshes(assembly);
         spec
@@ -1137,8 +1150,202 @@ impl MachineSpec {
             joints: new_joints,
             drives: new_drives,
             stewart_binding: self.stewart_binding.clone(),
+            modal_parts: self.modal_parts.clone(),
         }
     }
+
+    /// Returns `true` when at least one part carries covalent modal elasticity (`modal_parts`).
+    #[must_use]
+    pub fn has_modal_elasticity(&self) -> bool {
+        self.modal_parts.iter().any(|m| !m.modes.is_empty())
+    }
+
+    /// Counts `CompliantFlexure` joints whose stiffness has been atomistically calibrated.
+    #[must_use]
+    pub fn calibrated_flexure_count(&self) -> usize {
+        self.joints
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j,
+                    MachineJointSpec::CompliantFlexure {
+                        calibration_source,
+                        ..
+                    } if calibration_source.is_calibrated()
+                )
+            })
+            .count()
+    }
+
+    /// Counts `CompliantFlexure` joints still using unverified hand-typed stiffness constants.
+    #[must_use]
+    pub fn unverified_flexure_count(&self) -> usize {
+        self.joints
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j,
+                    MachineJointSpec::CompliantFlexure {
+                        calibration_source,
+                        ..
+                    } if !calibration_source.is_calibrated()
+                )
+            })
+            .count()
+    }
+}
+
+/// Summary of one auto-calibrated [`MachineJointSpec::CompliantFlexure`] joint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlexureCalibrationSummary {
+    /// Index into `MachineSpec::joints`.
+    pub joint_index: usize,
+    /// Plain-language joint name.
+    pub joint_name: String,
+    /// Calibrated harmonic stiffness (`N·m/rad` or `N/m`).
+    pub stiffness_si: f64,
+    /// Calibrated quartic anharmonic stiffening (`N·m/rad³` or `N/m³`).
+    pub cubic_stiffness_si: f64,
+    /// Active phonon drag (`N·m·s/rad` or `N·s/m`).
+    pub drag_coeff_si: f64,
+    /// Natural resonant frequency (`GHz`).
+    pub resonant_freq_ghz: f64,
+    /// Calibration provenance (`CalibratedUff` or `CalibratedDeltaNn`).
+    pub calibration_source: ComplianceCalibrationSource,
+}
+
+/// Auto-calibrates every [`MachineJointSpec::CompliantFlexure`] inside `spec` directly from real
+/// atomic coordinates via 4-point symmetric constrained FIRE relaxation (`UFF` or `Two-Scale Δ-NN`),
+/// replacing hand-typed or omitted `stiffness_si` & `cubic_stiffness_si` values and tagging each
+/// joint with its exact [`ComplianceCalibrationSource`].
+pub fn calibrate_machine_compliance(
+    assembly: &Assembly,
+    spec: &mut MachineSpec,
+    cfg: &FlexureProbeConfig,
+    delta: Option<&TwoScaleDeltaPotential>,
+) -> Result<Vec<FlexureCalibrationSummary>, StiffnessProbeError> {
+    let mut summaries = Vec::new();
+    let temp_k = spec.temperature_k;
+    for (j_idx, joint) in spec.joints.iter_mut().enumerate() {
+        let MachineJointSpec::CompliantFlexure {
+            name,
+            part_id,
+            axis_origin_a,
+            axis_dir,
+            is_rotational,
+            stiffness_si,
+            cubic_stiffness_si,
+            drag_coeff_si,
+            calibration_source,
+            ..
+        } = joint
+        else {
+            continue;
+        };
+
+        let cal = if let Some(d) = delta {
+            probe_flexure_axis_compliance_with_delta(
+                assembly,
+                *part_id,
+                *axis_origin_a,
+                *axis_dir,
+                *is_rotational,
+                cfg,
+                d,
+            )?
+        } else {
+            probe_flexure_axis_compliance(
+                assembly,
+                *part_id,
+                *axis_origin_a,
+                *axis_dir,
+                *is_rotational,
+                cfg,
+            )?
+        };
+
+        *stiffness_si = cal.stiffness_si;
+        *cubic_stiffness_si = cal.cubic_stiffness_si;
+        if *drag_coeff_si <= 0.0 && temp_k > 0.0 {
+            *drag_coeff_si = cal.recommended_drag_si;
+        }
+        *calibration_source = cal.calibration_source.clone();
+
+        summaries.push(FlexureCalibrationSummary {
+            joint_index: j_idx,
+            joint_name: name.clone(),
+            stiffness_si: *stiffness_si,
+            cubic_stiffness_si: *cubic_stiffness_si,
+            drag_coeff_si: *drag_coeff_si,
+            resonant_freq_ghz: cal.resonant_freq_ghz,
+            calibration_source: cal.calibration_source,
+        });
+    }
+    Ok(summaries)
+}
+
+/// Extracts Craig–Bampton FIRE-relaxed covalent elastic modes for the selected `part_ids` (or all
+/// movable non-frozen parts in `spec` if `part_ids` is empty) and attaches them to `spec.modal_parts`.
+pub fn enable_modal_elasticity(
+    assembly: &Assembly,
+    spec: &mut MachineSpec,
+    part_ids: &[u16],
+    cfg: &ModalElasticConfig,
+    delta: Option<&TwoScaleDeltaPotential>,
+) -> Result<Vec<ModalPartBasis>, StiffnessProbeError> {
+    let targets: Vec<u16> = if part_ids.is_empty() {
+        let mut ids = Vec::new();
+        for joint in &spec.joints {
+            if let Some(pid) = joint.part_id()
+                && !ids.contains(&pid)
+                && !assembly
+                    .parts
+                    .iter()
+                    .any(|p| p.id == pid && p.frozen)
+            {
+                ids.push(pid);
+            }
+        }
+        ids
+    } else {
+        part_ids.to_vec()
+    };
+
+    let mut bases = Vec::with_capacity(targets.len());
+    for pid in targets {
+        // Infer natural spin/motion axis from any matching joint so cylindrical modes align cleanly.
+        let inferred_axis = spec.joints.iter().find_map(|j| match j {
+            MachineJointSpec::RevoluteBearing {
+                part_id, axis_dir, ..
+            }
+            | MachineJointSpec::HelicalScrew {
+                part_id, axis_dir, ..
+            }
+            | MachineJointSpec::CompliantFlexure {
+                part_id, axis_dir, ..
+            } if *part_id == pid => Some(*axis_dir),
+            MachineJointSpec::FreeRigidBody {
+                part_id,
+                reference_axis,
+                ..
+            } if *part_id == pid => Some(*reference_axis),
+            _ => None,
+        });
+        let part_cfg = ModalElasticConfig {
+            reference_axis: cfg.reference_axis.or(inferred_axis),
+            ..*cfg
+        };
+        let basis = if let Some(d) = delta {
+            compute_part_elastic_modes_with_delta(assembly, pid, &part_cfg, d)?
+        } else {
+            compute_part_elastic_modes(assembly, pid, &part_cfg)?
+        };
+        if !basis.modes.is_empty() {
+            bases.push(basis);
+        }
+    }
+    spec.modal_parts = bases.clone();
+    Ok(bases)
 }
 
 /// Physical contact verification status for a single [`MachineJointSpec::GearMesh`].
@@ -2036,6 +2243,9 @@ pub struct JointTelemetry {
     /// Instantaneous shaft tilt angle (`deg`) between live and rest reference axes (`FreeRigidBody`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shaft_tilt_deg: Option<f64>,
+    /// Compliance calibration provenance for [`MachineJointSpec::CompliantFlexure`] joints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compliance_source: Option<ComplianceCalibrationSource>,
 }
 
 /// Live global thermodynamic, First-Law, and mechanical telemetry for a [`MultibodySimulation`].
@@ -2074,6 +2284,21 @@ pub struct MultibodyTelemetry {
     /// `true` when at least one part runs unconstrained via 6-DOF symplectic quaternion BAOAB.
     #[serde(default)]
     pub has_free_6dof: bool,
+    /// `true` when at least one part carries covalent modal elasticity (`modal_parts`).
+    #[serde(default)]
+    pub has_modal_elasticity: bool,
+    /// Peak instantaneous covalent modal deflection across all elastic sub-parts (`pm`).
+    #[serde(default)]
+    pub peak_modal_deflection_pm: f64,
+    /// Total instantaneous covalent elastic modal strain energy (`eV`).
+    #[serde(default)]
+    pub modal_strain_ev: f64,
+    /// Number of `CompliantFlexure` joints calibrated from real atomic coordinates.
+    #[serde(default)]
+    pub calibrated_flexure_count: usize,
+    /// Number of `CompliantFlexure` joints still using unverified hand-typed stiffness constants.
+    #[serde(default)]
+    pub unverified_flexure_count: usize,
     /// Resolved inter-part pair potential active inside `AtomicContactEngine`
     /// (`AireboChDelta`, `Orb3D3HeteroDelta`, `CustomDelta`, or `UffWolf`).
     pub contact_potential_kind: AtomicContactPotentialKind,
@@ -2093,31 +2318,67 @@ impl MultibodyTelemetry {
     pub const fn fidelity_tier_label(&self) -> &'static str {
         match self.physics_mode {
             MachinePhysicsMode::IdealizedKinematic => "Idealized Kinematic",
-            MachinePhysicsMode::AtomicContact => match (self.has_free_6dof, self.contact_potential_kind) {
-                (true, AtomicContactPotentialKind::AireboChDelta) => {
+            MachinePhysicsMode::AtomicContact => match (
+                self.has_free_6dof,
+                self.has_modal_elasticity,
+                self.contact_potential_kind,
+            ) {
+                (true, true, AtomicContactPotentialKind::AireboChDelta) => {
+                    "Atomic Contact (6-DOF + Modal · AIREBO Δ-NN)"
+                }
+                (true, true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                    "Atomic Contact (6-DOF + Modal · ORB3-D3 Δ-NN)"
+                }
+                (true, true, AtomicContactPotentialKind::CustomDelta) => {
+                    "Atomic Contact (6-DOF + Modal · Custom Δ-NN)"
+                }
+                (
+                    true,
+                    true,
+                    AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta,
+                ) => "Atomic Contact (6-DOF + Modal · UFF+Wolf)",
+                (false, true, AtomicContactPotentialKind::AireboChDelta) => {
+                    "Atomic Contact (1-DOF + Modal · AIREBO Δ-NN)"
+                }
+                (false, true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                    "Atomic Contact (1-DOF + Modal · ORB3-D3 Δ-NN)"
+                }
+                (false, true, AtomicContactPotentialKind::CustomDelta) => {
+                    "Atomic Contact (1-DOF + Modal · Custom Δ-NN)"
+                }
+                (
+                    false,
+                    true,
+                    AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta,
+                ) => "Atomic Contact (1-DOF + Modal · UFF+Wolf)",
+                (true, false, AtomicContactPotentialKind::AireboChDelta) => {
                     "Atomic Contact (Free 6-DOF · AIREBO Δ-NN)"
                 }
-                (true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                (true, false, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
                     "Atomic Contact (Free 6-DOF · ORB3-D3 Δ-NN)"
                 }
-                (true, AtomicContactPotentialKind::CustomDelta) => {
+                (true, false, AtomicContactPotentialKind::CustomDelta) => {
                     "Atomic Contact (Free 6-DOF · Custom Δ-NN)"
                 }
-                (true, AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta) => {
-                    "Atomic Contact (Free 6-DOF · UFF+Wolf)"
-                }
-                (false, AtomicContactPotentialKind::AireboChDelta) => {
+                (
+                    true,
+                    false,
+                    AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta,
+                ) => "Atomic Contact (Free 6-DOF · UFF+Wolf)",
+                (false, false, AtomicContactPotentialKind::AireboChDelta) => {
                     "Atomic Contact (1-DOF · AIREBO Δ-NN)"
                 }
-                (false, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                (false, false, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
                     "Atomic Contact (1-DOF · ORB3-D3 Δ-NN)"
                 }
-                (false, AtomicContactPotentialKind::CustomDelta) => {
+                (false, false, AtomicContactPotentialKind::CustomDelta) => {
                     "Atomic Contact (1-DOF · Custom Δ-NN)"
                 }
-                (false, AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta) => {
-                    "Atomic Contact (1-DOF · UFF+Wolf)"
-                }
+                (
+                    false,
+                    false,
+                    AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta,
+                ) => "Atomic Contact (1-DOF · UFF+Wolf)",
             },
         }
     }
@@ -2407,6 +2668,103 @@ impl FreeBodyState {
     }
 }
 
+/// Symplectic reduced-order covalent modal oscillator state for one elastic sub-part.
+#[derive(Debug, Clone)]
+struct ModalRuntime {
+    part_id: u16,
+    n_modes: usize,
+    mass_kg: [f64; MAX_MODAL_MODES],
+    inv_mass_kg: [f64; MAX_MODAL_MODES],
+    stiffness_npm: [f64; MAX_MODAL_MODES],
+    omega_rad_s: [f64; MAX_MODAL_MODES],
+    damping_ns_m: [f64; MAX_MODAL_MODES],
+    u_m: [f64; MAX_MODAL_MODES],
+    p_u: [f64; MAX_MODAL_MODES],
+    q_short_n: [f64; MAX_MODAL_MODES],
+    q_long_n: [f64; MAX_MODAL_MODES],
+}
+
+impl ModalRuntime {
+    fn from_basis(basis: &ModalPartBasis) -> Self {
+        let n_modes = basis.modes.len().min(MAX_MODAL_MODES);
+        let mut mass_kg = [1.0e-24; MAX_MODAL_MODES];
+        let mut inv_mass_kg = [1.0e24; MAX_MODAL_MODES];
+        let mut stiffness_npm = [1.0; MAX_MODAL_MODES];
+        let mut omega_rad_s = [0.0; MAX_MODAL_MODES];
+        let mut damping_ns_m = [0.0; MAX_MODAL_MODES];
+        for (m, mode) in basis.modes.iter().take(n_modes).enumerate() {
+            let mass = mode.modal_mass_kg.max(1.0e-27);
+            let k = mode.modal_stiffness_npm.max(1.0e-6);
+            mass_kg[m] = mass;
+            inv_mass_kg[m] = 1.0 / mass;
+            stiffness_npm[m] = k;
+            omega_rad_s[m] = (k / mass).sqrt();
+            damping_ns_m[m] = mode.modal_damping_ns_m.max(0.0);
+        }
+        Self {
+            part_id: basis.part_id,
+            n_modes,
+            mass_kg,
+            inv_mass_kg,
+            stiffness_npm,
+            omega_rad_s,
+            damping_ns_m,
+            u_m: [0.0; MAX_MODAL_MODES],
+            p_u: [0.0; MAX_MODAL_MODES],
+            q_short_n: [0.0; MAX_MODAL_MODES],
+            q_long_n: [0.0; MAX_MODAL_MODES],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.u_m = [0.0; MAX_MODAL_MODES];
+        self.p_u = [0.0; MAX_MODAL_MODES];
+        self.q_short_n = [0.0; MAX_MODAL_MODES];
+        self.q_long_n = [0.0; MAX_MODAL_MODES];
+    }
+
+    #[inline]
+    fn kinetic_energy_j(&self) -> f64 {
+        let mut ke = 0.0;
+        for m in 0..self.n_modes {
+            ke += 0.5 * self.p_u[m] * self.p_u[m] * self.inv_mass_kg[m];
+        }
+        ke
+    }
+
+    #[inline]
+    fn potential_energy_j(&self) -> f64 {
+        let mut u = 0.0;
+        for m in 0..self.n_modes {
+            u += 0.5 * self.stiffness_npm[m] * self.u_m[m] * self.u_m[m];
+        }
+        u
+    }
+
+    /// Exact symplectic trigonometric propagation of the covalent harmonic oscillator
+    /// `H = p²/(2M) + ½ K u²` over duration `dt` (unconditionally stable at any THz frequency).
+    #[inline]
+    fn drift_harmonic_a(&mut self, dt: f64) {
+        for m in 0..self.n_modes {
+            let w = self.omega_rad_s[m];
+            let theta = w * dt;
+            let c = theta.cos();
+            let s = theta.sin();
+            let u0 = self.u_m[m];
+            let p0 = self.p_u[m];
+            let mw = self.mass_kg[m] * w;
+            self.u_m[m] = c * u0 + (s / mw) * p0;
+            self.p_u[m] = -mw * s * u0 + c * p0;
+        }
+    }
+
+    #[inline]
+    fn peak_deflection_pm(&self) -> f64 {
+        let sum_m: f64 = self.u_m.iter().take(self.n_modes).map(|v| v.abs()).sum();
+        sum_m * 1.0e12
+    }
+}
+
 /// Stateful coupled BAOAB multibody simulator with exact First-Law energy tracking and
 /// zero-CPU-rewrite per-part GPU `Mat4` output.
 #[derive(Debug, Clone)]
@@ -2427,6 +2785,10 @@ pub struct MultibodySimulation {
     joint_to_free: Vec<Option<usize>>,
     /// Map from `part_id` -> index in `free_bodies`.
     part_to_free: Vec<Option<usize>>,
+    /// Reduced-order covalent elastic modal oscillators attached to deformable sub-parts.
+    modal_parts: Vec<ModalRuntime>,
+    /// Map from `part_id` -> index in `modal_parts`.
+    part_to_modal: Vec<Option<usize>>,
     /// Current generalized coordinates (`rad` or `m`).
     q: Vec<f64>,
     /// Current generalized momenta (`kg·m²·rad/s` or `kg·m/s`).
@@ -2796,7 +3158,7 @@ impl MultibodySimulation {
             || free_bodies
                 .iter()
                 .any(|fb| fb.drag_lin_ns_m > 0.0 || fb.drag_rot_nms_rad > 0.0);
-        let atomic_contact = AtomicContactEngine::from_assembly_with_potential(
+        let mut atomic_contact = AtomicContactEngine::from_assembly_with_potential(
             assembly,
             num_parts,
             &part_coms_a,
@@ -2805,6 +3167,16 @@ impl MultibodySimulation {
             AtomicContactPotentialKind::AutoDelta,
             custom_delta.map(|d| &d.inter_pair),
         );
+        let mut modal_parts = Vec::with_capacity(spec.modal_parts.len());
+        let mut part_to_modal = vec![None; num_parts];
+        for basis in &spec.modal_parts {
+            let pid = usize::from(basis.part_id);
+            if pid < num_parts && !basis.modes.is_empty() && part_to_modal[pid].is_none() {
+                part_to_modal[pid] = Some(modal_parts.len());
+                modal_parts.push(ModalRuntime::from_basis(basis));
+                atomic_contact.attach_modal_basis(basis);
+            }
+        }
         let n_joints = spec.joints.len();
 
         let mut sim = Self {
@@ -2816,6 +3188,8 @@ impl MultibodySimulation {
             free_bodies,
             joint_to_free,
             part_to_free,
+            modal_parts,
+            part_to_modal,
             q,
             p,
             f_cons: vec![0.0; n_dof],
@@ -2882,6 +3256,11 @@ impl MultibodySimulation {
         }
         for fb in &mut self.free_bodies {
             fb.reset();
+        }
+        for mp in &mut self.modal_parts {
+            mp.reset();
+            self.atomic_contact
+                .set_part_modal_amplitudes_m(usize::from(mp.part_id), &mp.u_m[..mp.n_modes]);
         }
         self.forces_dirty = false;
         self.drive_work_j = 0.0;
@@ -3389,7 +3768,68 @@ impl MultibodySimulation {
         for fb in &self.free_bodies {
             ke += fb.kinetic_energy_j();
         }
+        for mp in &self.modal_parts {
+            ke += mp.kinetic_energy_j();
+        }
         ke
+    }
+
+    /// Returns the instantaneous modal amplitude `u_m` (`m`) for `part_id` and `mode_index`.
+    #[must_use]
+    pub fn modal_amplitude_m(&self, part_id: u16, mode_index: usize) -> Option<f64> {
+        let idx = self.part_to_modal.get(usize::from(part_id)).and_then(|o| *o)?;
+        let mp = self.modal_parts.get(idx)?;
+        if mode_index < mp.n_modes {
+            Some(mp.u_m[mode_index])
+        } else {
+            None
+        }
+    }
+
+    /// Returns the instantaneous upper-bound peak covalent elastic deflection (`pm`) for `part_id`.
+    #[must_use]
+    pub fn modal_part_peak_deflection_pm(&self, part_id: u16) -> f64 {
+        let Some(Some(idx)) = self.part_to_modal.get(usize::from(part_id)) else {
+            return 0.0;
+        };
+        self.modal_parts
+            .get(*idx)
+            .map_or(0.0, ModalRuntime::peak_deflection_pm)
+    }
+
+    /// Evaluates exact deformed world-space atomic coordinates (`Å`) combining each part's rigid
+    /// transform `T_p(q)` with any attached covalent modal displacements `Σ u_m φ_{m,i}`.
+    pub fn deformed_world_positions(&self, assembly: &Assembly, out: &mut Vec<DVec3>) {
+        let tfs = self.compute_part_rigid_transforms();
+        out.clear();
+        out.reserve(assembly.atoms.len());
+        let mut local_counters = vec![0usize; self.num_parts];
+        for atom in &assembly.atoms {
+            let pid = usize::from(atom.part_id);
+            let mut local = DVec3::from_array(atom.pos);
+            if pid < self.num_parts {
+                let l_idx = local_counters[pid];
+                local_counters[pid] += 1;
+                if let Some(m_idx) = self.part_to_modal[pid] {
+                    let mp = &self.modal_parts[m_idx];
+                    if let Some(basis) = self.spec.modal_parts.iter().find(|b| b.part_id == atom.part_id)
+                    {
+                        for (m, &u_val) in mp.u_m.iter().enumerate().take(mp.n_modes) {
+                            let u_a = u_val / ANGSTROM_TO_M;
+                            if u_a != 0.0
+                                && let Some(phi) = basis.modes.get(m).and_then(|bm| bm.shape.get(l_idx))
+                            {
+                                local += DVec3::from_array(*phi) * u_a;
+                            }
+                        }
+                    }
+                }
+                let tf = tfs.get(pid).copied().unwrap_or(RigidTransform::IDENTITY);
+                out.push(tf.transform_point(local));
+            } else {
+                out.push(local);
+            }
+        }
     }
 
     /// Returns the current generalized coordinate `q` (`rad` or `m`) of `joint_index`
@@ -3493,10 +3933,17 @@ impl MultibodySimulation {
             fb.f_long_n = DVec3::ZERO;
             fb.tau_long_nm = DVec3::ZERO;
         }
+        for mp in &mut self.modal_parts {
+            mp.q_long_n = [0.0; MAX_MODAL_MODES];
+        }
         if self.spec.physics_mode != MachinePhysicsMode::AtomicContact {
             self.u_long_j = 0.0;
             self.potential_j = self.u_short_j;
             return;
+        }
+        for mp in &self.modal_parts {
+            self.atomic_contact
+                .set_part_modal_amplitudes_m(usize::from(mp.part_id), &mp.u_m[..mp.n_modes]);
         }
         let (u_long_j, wrenches_l) = self.atomic_contact.evaluate_long_wrenches(&self.part_states);
         self.u_long_j = u_long_j;
@@ -3522,6 +3969,11 @@ impl MultibodySimulation {
                 self.f_long[d] += u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
             }
         }
+        for mp in &mut self.modal_parts {
+            mp.q_long_n = self
+                .atomic_contact
+                .modal_long_forces_n(usize::from(mp.part_id));
+        }
         self.potential_j = self.u_short_j + self.u_long_j;
     }
 
@@ -3538,7 +3990,13 @@ impl MultibodySimulation {
             fb.f_damp_n = DVec3::ZERO;
             fb.tau_damp_nm = DVec3::ZERO;
         }
+        for mp in &mut self.modal_parts {
+            mp.q_short_n = [0.0; MAX_MODAL_MODES];
+        }
         let mut u_total = 0.0;
+        for mp in &self.modal_parts {
+            u_total += mp.potential_energy_j();
+        }
 
         // 1. Primary joint internal conservative potentials (PMF corrugation, flexures, struts, stops).
         // In `AtomicContact` mode, synthetic inter-part PMF corrugation and synthetic prismatic
@@ -3721,7 +4179,11 @@ impl MultibodySimulation {
                 }
             }
 
-            // 2c. Evaluate fast r-RESPA short-range Pauli shell & apply directly to 6-DOF bodies / project via J^T.
+            // 2c. Evaluate fast r-RESPA short-range Pauli shell & apply directly to 6-DOF bodies / modal oscillators / project via J^T.
+            for mp in &self.modal_parts {
+                self.atomic_contact
+                    .set_part_modal_amplitudes_m(usize::from(mp.part_id), &mp.u_m[..mp.n_modes]);
+            }
             let (u_short_j, wrenches_s) =
                 self.atomic_contact.evaluate_short_wrenches(&self.part_states);
             u_total += u_short_j;
@@ -3752,11 +4214,19 @@ impl MultibodySimulation {
                         u_lin.dot(w.force_damp_n) + u_ang.dot(w.torque_damp_nm);
                 }
             }
+            for mp in &mut self.modal_parts {
+                mp.q_short_n = self
+                    .atomic_contact
+                    .modal_short_forces_n(usize::from(mp.part_id));
+            }
             if eval_long {
                 self.f_long.fill(0.0);
                 for fb in &mut self.free_bodies {
                     fb.f_long_n = DVec3::ZERO;
                     fb.tau_long_nm = DVec3::ZERO;
+                }
+                for mp in &mut self.modal_parts {
+                    mp.q_long_n = [0.0; MAX_MODAL_MODES];
                 }
                 let (u_long_j, wrenches_l) =
                     self.atomic_contact.evaluate_long_wrenches(&self.part_states);
@@ -3783,6 +4253,11 @@ impl MultibodySimulation {
                         self.f_long[d] +=
                             u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
                     }
+                }
+                for mp in &mut self.modal_parts {
+                    mp.q_long_n = self
+                        .atomic_contact
+                        .modal_long_forces_n(usize::from(mp.part_id));
                 }
             }
         } else {
@@ -3983,6 +4458,9 @@ impl MultibodySimulation {
                 fb.f_long_n = DVec3::ZERO;
                 fb.tau_long_nm = DVec3::ZERO;
             }
+            for mp in &mut self.modal_parts {
+                mp.q_long_n = [0.0; MAX_MODAL_MODES];
+            }
         }
         self.potential_j = self.u_short_j + self.u_long_j;
     }
@@ -4008,11 +4486,23 @@ impl MultibodySimulation {
         }
         let is_atomic = self.spec.physics_mode == MachinePhysicsMode::AtomicContact;
         let has_free = !self.free_bodies.is_empty();
-        // Free 6-DOF bodies experience stiff radial/axial bearing impacts alongside rotation, so
-        // cap inner micro-substeps at <= 5.0 fs and outer r-RESPA steps at <= 30.0 fs.
-        let max_sub_fs = if has_free { 5.0 } else { 7.5 };
+        let has_modal = !self.modal_parts.is_empty();
+        let enable_modal_damping = self.spec.temperature_k > 0.0
+            || self.dofs.iter().any(|d| d.drag_si > 0.0)
+            || self
+                .free_bodies
+                .iter()
+                .any(|fb| fb.drag_lin_ns_m > 0.0 || fb.drag_rot_nms_rad > 0.0);
+        // Free 6-DOF + light-mass covalent modal oscillators have higher Pauli impact frequencies
+        // (~sqrt(M_part / M_modal)), so tighten inner micro-substeps & outer r-RESPA macro-steps.
+        let max_sub_fs = match (has_free, has_modal) {
+            (true, true) => 3.0,
+            (true, false) => 5.0,
+            (false, true) => 5.0,
+            (false, false) => 7.5,
+        };
         let substeps = if is_atomic && self.spec.dt_fs > max_sub_fs {
-            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 8.0) as usize
+            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 10.0) as usize
         } else {
             1
         };
@@ -4022,7 +4512,9 @@ impl MultibodySimulation {
         let n_dof = self.dofs.len();
 
         let max_macro_steps = if is_atomic {
-            if has_free {
+            if has_free && has_modal {
+                1
+            } else if has_free {
                 (30.0 / self.spec.dt_fs).floor().clamp(1.0, 2.0) as usize
             } else if self.spec.dt_fs >= 10.0 {
                 (45.0 / self.spec.dt_fs).floor().clamp(1.0, 3.0) as usize
@@ -4048,6 +4540,11 @@ impl MultibodySimulation {
                     fb.p_lin += half_dt_outer * fb.f_long_n;
                     let tau_long_b = fb.q_rot.conjugate() * fb.tau_long_nm;
                     fb.l_body += half_dt_outer * tau_long_b;
+                }
+                for mp in &mut self.modal_parts {
+                    for m in 0..mp.n_modes {
+                        mp.p_u[m] += half_dt_outer * mp.q_long_n[m];
+                    }
                 }
             }
 
@@ -4083,13 +4580,21 @@ impl MultibodySimulation {
                     self.drive_work_j += tau_drv_b.dot(dth_b1);
                     self.mesh_damping_heat_j -= tau_dmp_b.dot(dth_b1);
                 }
+                for mp in &mut self.modal_parts {
+                    for m in 0..mp.n_modes {
+                        mp.p_u[m] += half_dt * mp.q_short_n[m];
+                    }
+                }
 
-                // A (dt_sub / 2): coordinate half-drift (+ 5-step symmetric DLM free-rotation drift)
+                // A (dt_sub / 2): coordinate half-drift (+ 5-step DLM free rotation + exact symplectic harmonic modal drift)
                 for i in 0..n_dof {
                     self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
                 }
                 for fb in &mut self.free_bodies {
                     fb.drift_a(half_dt);
+                }
+                for mp in &mut self.modal_parts {
+                    mp.drift_harmonic_a(half_dt);
                 }
 
                 // O (dt_sub): exact Ornstein-Uhlenbeck Langevin thermostat with exact ΔQ_bath accounting
@@ -4156,13 +4661,38 @@ impl MultibodySimulation {
                         self.bath_heat_j += ke_before - ke_after;
                     }
                 }
+                if enable_modal_damping {
+                    for mp in &mut self.modal_parts {
+                        for m in 0..mp.n_modes {
+                            let gamma = mp.damping_ns_m[m];
+                            if gamma > 0.0 {
+                                let mass = mp.mass_kg[m];
+                                let c1 = (-gamma * dt_sub_s / mass).exp();
+                                let ke_before = 0.5 * mp.p_u[m] * mp.p_u[m] * mp.inv_mass_kg[m];
+                                let noise = if kbt > 0.0 {
+                                    (1.0 - c1 * c1).max(0.0).sqrt()
+                                        * (mass * kbt).sqrt()
+                                        * self.rng.next_normal()
+                                } else {
+                                    0.0
+                                };
+                                mp.p_u[m] = c1 * mp.p_u[m] + noise;
+                                let ke_after = 0.5 * mp.p_u[m] * mp.p_u[m] * mp.inv_mass_kg[m];
+                                self.bath_heat_j += ke_before - ke_after;
+                            }
+                        }
+                    }
+                }
 
-                // A (dt_sub / 2): second coordinate half-drift (+ 5-step symmetric DLM free-rotation drift)
+                // A (dt_sub / 2): second coordinate half-drift (+ 5-step DLM free rotation + exact symplectic harmonic modal drift)
                 for i in 0..n_dof {
                     self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
                 }
                 for fb in &mut self.free_bodies {
                     fb.drift_a(half_dt);
+                }
+                for mp in &mut self.modal_parts {
+                    mp.drift_harmonic_a(half_dt);
                 }
 
                 self.time_s += dt_sub_s;
@@ -4217,6 +4747,17 @@ impl MultibodySimulation {
                         )));
                     }
                 }
+                for mp in &mut self.modal_parts {
+                    for m in 0..mp.n_modes {
+                        mp.p_u[m] += half_dt * mp.q_short_n[m];
+                        if !mp.u_m[m].is_finite() || !mp.p_u[m].is_finite() {
+                            return Err(MultibodyError::Numerical(format!(
+                                "Non-finite modal state on part {} mode {m} at step {}",
+                                mp.part_id, self.step_count
+                            )));
+                        }
+                    }
+                }
             }
 
             // Refresh r-RESPA long-range shell ONCE per macro-block & apply outer B_long(dt_outer / 2).
@@ -4240,6 +4781,17 @@ impl MultibodySimulation {
                             "Non-finite 6-DOF momentum on body part {} at step {}",
                             fb.part_id, self.step_count
                         )));
+                    }
+                }
+                for mp in &mut self.modal_parts {
+                    for m in 0..mp.n_modes {
+                        mp.p_u[m] += half_dt_outer * mp.q_long_n[m];
+                        if !mp.p_u[m].is_finite() {
+                            return Err(MultibodyError::Numerical(format!(
+                                "Non-finite modal momentum on part {} mode {m} at step {}",
+                                mp.part_id, self.step_count
+                            )));
+                        }
                     }
                 }
             }
@@ -4444,7 +4996,8 @@ impl MultibodySimulation {
         let first_law_residual = (lhs - rhs).abs() / self.energy_scale_j.max(1.0e-24);
 
         let n_dof = self.dofs.len();
-        let total_dofs = n_dof + 6 * self.free_bodies.len();
+        let n_modal_dofs: usize = self.modal_parts.iter().map(|mp| mp.n_modes).sum();
+        let total_dofs = n_dof + 6 * self.free_bodies.len() + n_modal_dofs;
         let inst_temp_k = if total_dofs > 0 {
             (2.0 * ke_j) / ((total_dofs as f64) * BOLTZMANN_J_PER_K)
         } else {
@@ -4467,6 +5020,12 @@ impl MultibodySimulation {
             let eq_jitter_pm = (kbt / dof.transverse_stiffness_npm.max(1.0)).sqrt() * 1.0e12;
             jitter_sq_sum += eq_jitter_pm * eq_jitter_pm;
             jitter_count += 1;
+            let compliance_source = match j_spec {
+                MachineJointSpec::CompliantFlexure {
+                    calibration_source, ..
+                } => Some(calibration_source.clone()),
+                _ => None,
+            };
             joints_tel.push(JointTelemetry {
                 joint_index: dof.joint_index,
                 name: j_spec.name().to_string(),
@@ -4482,6 +5041,7 @@ impl MultibodySimulation {
                 radial_runout_pm: None,
                 axial_play_pm: None,
                 shaft_tilt_deg: None,
+                compliance_source,
             });
         }
         for fb in &self.free_bodies {
@@ -4514,6 +5074,7 @@ impl MultibodySimulation {
                 radial_runout_pm: Some(runout_pm),
                 axial_play_pm: Some(axial_pm),
                 shaft_tilt_deg: Some(tilt_deg),
+                compliance_source: None,
             });
         }
         joints_tel.sort_by_key(|j| j.joint_index);
@@ -4528,6 +5089,18 @@ impl MultibodySimulation {
         } else {
             crate::atomic_contact::AtomicContactTelemetry::default()
         };
+
+        let peak_modal_deflection_pm = self
+            .modal_parts
+            .iter()
+            .map(ModalRuntime::peak_deflection_pm)
+            .fold(0.0_f64, f64::max);
+        let modal_strain_ev = self
+            .modal_parts
+            .iter()
+            .map(ModalRuntime::potential_energy_j)
+            .sum::<f64>()
+            / EV_TO_J;
 
         MultibodyTelemetry {
             step_count: self.step_count,
@@ -4545,6 +5118,11 @@ impl MultibodySimulation {
             stewart_tip_jitter_pm: self.stewart_tip_jitter_pm,
             physics_mode: self.spec.physics_mode,
             has_free_6dof: !self.free_bodies.is_empty(),
+            has_modal_elasticity: !self.modal_parts.is_empty(),
+            peak_modal_deflection_pm,
+            modal_strain_ev,
+            calibrated_flexure_count: self.spec.calibrated_flexure_count(),
+            unverified_flexure_count: self.spec.unverified_flexure_count(),
             contact_potential_kind: self.atomic_contact.resolved_potential_kind(),
             active_contact_pairs: contact_tel.active_repulsive_pairs,
             min_contact_dist_a: contact_tel.min_contact_dist_a,
@@ -4884,6 +5462,7 @@ mod tests {
             joints,
             drives,
             stewart_binding: None,
+            modal_parts: Vec::new(),
         }
     }
 
@@ -4965,9 +5544,11 @@ mod tests {
                 drag_coeff_si: 8.0e-13,
                 q_init: 0.0,
                 v_init: 0.0,
+                calibration_source: ComplianceCalibrationSource::HandTyped,
             }],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -5046,6 +5627,7 @@ mod tests {
             ],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         sim.step_n(4_000).expect("bounce");
@@ -5108,6 +5690,7 @@ mod tests {
             }],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         assert!(!sim.is_joint_driven(0));
@@ -5182,6 +5765,7 @@ mod tests {
             }],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         sim.step_n(100).expect("initial rollout");
@@ -5332,6 +5916,7 @@ mod tests {
             ],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
 
         let before = audit_gear_mesh_contacts(&asm, &spec);
@@ -5455,6 +6040,7 @@ mod tests {
             ],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -5558,6 +6144,7 @@ mod tests {
             ],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -5658,6 +6245,7 @@ mod tests {
             ],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -5745,6 +6333,7 @@ mod tests {
             }],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -5814,6 +6403,7 @@ mod tests {
             }],
             drives: Vec::new(),
             stewart_binding: None,
+            modal_parts: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         sim.step_n(500).expect("burn-in");
@@ -5832,6 +6422,165 @@ mod tests {
         assert!(
             tel.first_law_residual < 1.0e-5,
             "6-DOF Langevin bath heat accounting must conserve First Law: {:.3e}",
+            tel.first_law_residual
+        );
+    }
+
+    #[test]
+    fn modal_elastic_nve_conserves_first_law_and_deflects_under_atomic_contact() {
+        use eutactic_core::{Atom, Element, Hybridization, PartMeta};
+
+        let mut asm = Assembly::new("modal-contact-nve");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Striker".to_string(),
+            material_summary: "H".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Elastic Wall".to_string(),
+            material_summary: "C".to_string(),
+            visible: true,
+            frozen: true,
+        });
+        asm.atoms
+            .push(Atom::new([0.0, 0.0, 0.0], Element::H, Hybridization::Terminal, 0, 1));
+        asm.atoms
+            .push(Atom::new([3.2, 0.0, 0.0], Element::C, Hybridization::Sp3, 1, 2));
+        asm.atoms
+            .push(Atom::new([4.7, 0.0, 0.0], Element::C, Hybridization::Sp3, 1, 3));
+
+        // Attach a compliant +X covalent bending mode to the front atom of Part 1.
+        let m_c = Element::C.mass_amu() * AMU_TO_KG;
+        let k_mode = 18.0; // N/m
+        let basis = ModalPartBasis {
+            part_id: 1,
+            part_name: "Elastic Wall".to_string(),
+            calibration_source: ComplianceCalibrationSource::CalibratedUff,
+            modes: vec![crate::stiffness::ElasticMode {
+                label: "Mode 1 (Cantilever X)".to_string(),
+                shape: vec![[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                modal_mass_kg: m_c,
+                modal_stiffness_npm: k_mode,
+                freq_ghz: (k_mode / m_c).sqrt() / (TAU * 1.0e9),
+                modal_damping_ns_m: 0.0,
+            }],
+        };
+
+        let spec = MachineSpec {
+            name: "Modal Elastic Impact NVE".to_string(),
+            physics_mode: MachinePhysicsMode::AtomicContact,
+            temperature_k: 0.0,
+            dt_fs: 2.0,
+            seed: 42,
+            joints: vec![MachineJointSpec::PrismaticSlide {
+                name: "Striker Slide".to_string(),
+                part_id: 0,
+                parent_joint: None,
+                axis_dir: [1.0, 0.0, 0.0],
+                pmf_amplitude_mev: 0.0,
+                pmf_period_a: 2.46,
+                lateral_stiffness_npm: 200.0,
+                drag_coeff_ns_m: 0.0,
+                q_init_m: 0.0,
+                v_init_m_s: 900.0,
+                min_m: None,
+                max_m: None,
+            }],
+            drives: Vec::new(),
+            stewart_binding: None,
+            modal_parts: vec![basis],
+        };
+
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        let mut peak_defl_pm = 0.0_f64;
+        for _ in 0..400 {
+            sim.step_n(1).expect("step");
+            peak_defl_pm = peak_defl_pm.max(sim.modal_part_peak_deflection_pm(1));
+        }
+        let tel = sim.telemetry();
+        assert!(tel.has_modal_elasticity);
+        assert!(
+            tel.fidelity_tier_label().contains("Modal"),
+            "unexpected tier label: {}",
+            tel.fidelity_tier_label()
+        );
+        assert!(
+            peak_defl_pm > 2.0,
+            "Pauli collision must elastically deflect the covalent modal wall (> 2 pm), got {peak_defl_pm:.2} pm"
+        );
+        assert!(
+            tel.first_law_residual < 1.0e-4,
+            "Symplectic modal + atomic contact NVE must conserve First Law < 1e-4, got {:.3e}",
+            tel.first_law_residual
+        );
+    }
+
+    #[test]
+    fn modal_elastic_300k_equipartition_matches_half_kbt_per_mode() {
+        use eutactic_core::{Atom, Element, Hybridization, PartMeta};
+
+        let mut asm = Assembly::new("modal-thermal-300k");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Elastic Beam".to_string(),
+            material_summary: "C".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        asm.atoms
+            .push(Atom::new([0.0, 0.0, 0.0], Element::C, Hybridization::Sp3, 0, 1));
+        let m_c = Element::C.mass_amu() * AMU_TO_KG;
+        let k_mode = 25.0; // N/m -> sigma_u = sqrt(k_B * 300 / 25) = 12.87 pm
+        let basis = ModalPartBasis {
+            part_id: 0,
+            part_name: "Elastic Beam".to_string(),
+            calibration_source: ComplianceCalibrationSource::CalibratedUff,
+            modes: vec![crate::stiffness::ElasticMode {
+                label: "Mode 1".to_string(),
+                shape: vec![[0.0, 1.0, 0.0]],
+                modal_mass_kg: m_c,
+                modal_stiffness_npm: k_mode,
+                freq_ghz: (k_mode / m_c).sqrt() / (TAU * 1.0e9),
+                modal_damping_ns_m: 0.08 * (k_mode * m_c).sqrt(),
+            }],
+        };
+        let spec = MachineSpec {
+            name: "Modal Thermal".to_string(),
+            physics_mode: MachinePhysicsMode::IdealizedKinematic,
+            temperature_k: 300.0,
+            dt_fs: 5.0,
+            seed: 77,
+            joints: Vec::new(),
+            drives: Vec::new(),
+            stewart_binding: None,
+            modal_parts: vec![basis],
+        };
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        sim.step_n(1_000).expect("burn-in");
+        let mut u2_sum = 0.0;
+        let samples = 8_000usize;
+        for _ in 0..samples {
+            sim.step_n(2).expect("sample");
+            let u = sim.modal_amplitude_m(0, 0).expect("u0");
+            u2_sum += u * u;
+        }
+        let measured_pot_j = 0.5 * k_mode * (u2_sum / (samples as f64));
+        let expected_half_kbt = 0.5 * BOLTZMANN_J_PER_K * 300.0;
+        let rel_err = (measured_pot_j - expected_half_kbt).abs() / expected_half_kbt;
+        let tel = sim.telemetry();
+        assert!(
+            rel_err < 0.15,
+            "Modal 300 K potential equipartition mismatch: got {:.3e} J vs {:.3e} J (err {:.1}%)",
+            measured_pot_j,
+            expected_half_kbt,
+            rel_err * 100.0
+        );
+        assert!(
+            tel.first_law_residual < 1.0e-5,
+            "Modal Langevin bath heat must conserve First Law < 1e-5, got {:.3e}",
             tel.first_law_residual
         );
     }

@@ -2346,6 +2346,8 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     let mut temp_override: Option<f64> = None;
     let mut physics_override: Option<eutactic_phys::MachinePhysicsMode> = None;
     let mut free_6dof = false;
+    let mut calibrate_compliance = false;
+    let mut modal_elastic = false;
     let mut drive_scale: f64 = 1.0;
     let mut check_envelope = false;
     let mut envelope_samples: usize = 16;
@@ -2441,6 +2443,14 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
             }
             "--free-6dof" => {
                 free_6dof = true;
+                i += 1;
+            }
+            "--calibrate-compliance" => {
+                calibrate_compliance = true;
+                i += 1;
+            }
+            "--modal-elastic" => {
+                modal_elastic = true;
                 i += 1;
             }
             "--check-envelope" => {
@@ -2555,6 +2565,33 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     }
     if free_6dof {
         spec = spec.promote_to_free_6dof();
+    }
+    if calibrate_compliance {
+        let delta = eutactic_phys::select_bundled_delta_for_assembly(&built.assembly);
+        let cfg = eutactic_phys::FlexureProbeConfig::default();
+        if let Err(e) = eutactic_phys::calibrate_machine_compliance(
+            &built.assembly,
+            &mut spec,
+            &cfg,
+            delta.as_ref(),
+        ) {
+            eprintln!("Compliance calibration failed: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if modal_elastic {
+        let delta = eutactic_phys::select_bundled_delta_for_assembly(&built.assembly);
+        let cfg = eutactic_phys::ModalElasticConfig::default();
+        if let Err(e) = eutactic_phys::enable_modal_elasticity(
+            &built.assembly,
+            &mut spec,
+            &[],
+            &cfg,
+            delta.as_ref(),
+        ) {
+            eprintln!("Modal elasticity extraction failed: {e}");
+            return ExitCode::from(1);
+        }
     }
 
     let mut sim = match MultibodySimulation::new(&built.assembly, spec) {
@@ -2684,6 +2721,20 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
         );
         if let Some(stew_pm) = tel.stewart_tip_jitter_pm {
             println!("Stewart Tip:  3D thermal jitter = {stew_pm:.2} pm");
+        }
+        if tel.has_modal_elasticity {
+            println!(
+                "Modal Elastic: peak deflection = {:.1} pm ({:.3} Å) · strain = {:.2} meV",
+                tel.peak_modal_deflection_pm,
+                tel.peak_modal_deflection_pm * 0.01,
+                tel.modal_strain_ev * 1000.0
+            );
+        }
+        if tel.calibrated_flexure_count > 0 || tel.unverified_flexure_count > 0 {
+            println!(
+                "Compliance:   {} calibrated (Δ-NN/UFF) · {} hand-typed (unverified)",
+                tel.calibrated_flexure_count, tel.unverified_flexure_count
+            );
         }
         for j in &tel.joints {
             if j.is_free_6dof {

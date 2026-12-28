@@ -340,6 +340,13 @@ pub struct WorkbenchState {
     pub machine_playing: bool,
     /// When `true`, promotes primary 1-DOF joints into unconstrained 6-DOF `FreeRigidBody`s.
     pub machine_free_6dof: bool,
+    /// When `true`, augments movable parts with Craig–Bampton covalent modal elasticity.
+    pub machine_modal_elastic: bool,
+    /// Cached covalent modal bases keyed by `(geometry_rev, force_model_key)`.
+    pub machine_modal_cache: Option<(u64, String, Vec<eutactic_phys::ModalPartBasis>)>,
+    /// Cached auto-calibrated flexure compliance summaries keyed by `(geometry_rev, force_model_key)`.
+    pub machine_compliance_cache:
+        Option<(u64, String, Vec<eutactic_phys::FlexureCalibrationSummary>)>,
     /// When `true`, automatically initializes and starts `machine_sim` as soon as the pending build lands (used by `?tour=simulate`).
     pub pending_auto_play_machine: bool,
     /// Number of BAOAB substeps integrated per display frame during live M11 playback.
@@ -653,6 +660,9 @@ impl WorkbenchState {
             machine_sim: None,
             machine_playing: false,
             machine_free_6dof: false,
+            machine_modal_elastic: false,
+            machine_modal_cache: None,
+            machine_compliance_cache: None,
             pending_auto_play_machine: false,
             machine_substeps_per_frame: 40,
             machine_telemetry: None,
@@ -4136,6 +4146,71 @@ impl WorkbenchState {
                     ));
                     state_changed = true;
                 }
+                Ok(WorkerPayload::ComplianceCalibrated {
+                    spec,
+                    summaries,
+                    geometry_rev,
+                    force_model_key,
+                }) => {
+                    let msg = if let Some(first) = summaries.first() {
+                        format!(
+                            "Calibrated {} flexure(s): '{}' k₂ = {:.1} N/m [{}]",
+                            summaries.len(),
+                            first.joint_name,
+                            first.stiffness_si,
+                            first.calibration_source.badge_label()
+                        )
+                    } else {
+                        "No CompliantFlexure joints found to calibrate.".to_string()
+                    };
+                    self.machine_compliance_cache =
+                        Some((geometry_rev, force_model_key, summaries));
+                    if geometry_rev == self.geometry_rev {
+                        let custom_delta = (self.force_model == ForceModelKind::CustomDelta)
+                            .then_some(self.custom_delta.as_deref())
+                            .flatten();
+                        if let Ok(sim) = eutactic_phys::MultibodySimulation::new_with_delta(
+                            &self.assembly,
+                            *spec,
+                            custom_delta,
+                        ) {
+                            self.machine_mesh_audits = sim.audit_gear_meshes(&self.assembly);
+                            self.machine_part_transforms = sim.compute_part_transforms_f32();
+                            self.machine_telemetry = Some(sim.telemetry());
+                            self.machine_sim = Some(sim);
+                            self.machine_transforms_dirty = true;
+                        }
+                    }
+                    self.pending_toast = Some((false, msg));
+                    state_changed = true;
+                }
+                Ok(WorkerPayload::ModalModesBuilt {
+                    bases,
+                    geometry_rev,
+                    force_model_key,
+                }) => {
+                    let n_parts = bases.len();
+                    let min_ghz = bases
+                        .iter()
+                        .flat_map(|b| b.modes.iter().map(|m| m.freq_ghz))
+                        .fold(f64::INFINITY, f64::min);
+                    self.machine_modal_cache = Some((geometry_rev, force_model_key, bases));
+                    if geometry_rev == self.geometry_rev && self.machine_modal_elastic {
+                        self.init_machine_sim();
+                    }
+                    self.pending_toast = Some((
+                        false,
+                        if n_parts > 0 && min_ghz.is_finite() {
+                            format!(
+                                "Modal elasticity active on {n_parts} part(s) (lowest bending mode {min_ghz:.0} GHz)."
+                            )
+                        } else {
+                            "No deformable non-frozen parts available for modal elasticity."
+                                .to_string()
+                        },
+                    ));
+                    state_changed = true;
+                }
                 Ok(WorkerPayload::PoseEvaluated {
                     drc,
                     strain_ev,
@@ -4476,6 +4551,39 @@ impl WorkbenchState {
         if self.machine_free_6dof {
             spec = spec.promote_to_free_6dof();
         }
+        let fm_key = self.compliance_cache_key();
+        if let Some((rev, ref key, ref summaries)) = self.machine_compliance_cache
+            && rev == self.geometry_rev
+            && *key == fm_key
+        {
+            for s in summaries {
+                if let Some(eutactic_phys::MachineJointSpec::CompliantFlexure {
+                    stiffness_si,
+                    cubic_stiffness_si,
+                    drag_coeff_si,
+                    calibration_source,
+                    ..
+                }) = spec.joints.get_mut(s.joint_index)
+                {
+                    *stiffness_si = s.stiffness_si;
+                    *cubic_stiffness_si = s.cubic_stiffness_si;
+                    if *drag_coeff_si <= 0.0 {
+                        *drag_coeff_si = s.drag_coeff_si;
+                    }
+                    *calibration_source = s.calibration_source.clone();
+                }
+            }
+        }
+        if self.machine_modal_elastic {
+            if let Some((rev, ref key, ref cached_bases)) = self.machine_modal_cache
+                && rev == self.geometry_rev
+                && *key == fm_key
+            {
+                spec.modal_parts = cached_bases.clone();
+            }
+        } else {
+            spec.modal_parts.clear();
+        }
         let custom_delta = (self.force_model == ForceModelKind::CustomDelta)
             .then_some(self.custom_delta.as_deref())
             .flatten();
@@ -4589,6 +4697,17 @@ impl WorkbenchState {
         }
     }
 
+    /// Stable cache key combining active force model selection & custom Δ-NN label.
+    fn compliance_cache_key(&self) -> String {
+        match self.force_model {
+            ForceModelKind::CustomDelta => self
+                .custom_delta_label
+                .clone()
+                .unwrap_or_else(|| "custom_delta".to_string()),
+            other => format!("{other:?}"),
+        }
+    }
+
     /// Toggles unconstrained 6-DOF `FreeRigidBody` quaternion BAOAB mode (bearing-only atomic
     /// restraint with zero invisible 1-DOF axis rails).
     pub fn toggle_machine_free_6dof(&mut self) {
@@ -4604,6 +4723,65 @@ impl WorkbenchState {
                 "Switched back to 1-DOF axis-guided Atomic Contact.".to_string()
             },
         ));
+    }
+
+    /// Toggles Craig–Bampton covalent modal elasticity on movable parts, reusing cached modes
+    /// keyed by `(geometry_rev, force_model_id)` or computing them off-thread in the worker.
+    pub fn toggle_machine_modal_elastic(&mut self) {
+        self.machine_modal_elastic = !self.machine_modal_elastic;
+        self.machine_playing = false;
+        if !self.machine_modal_elastic {
+            self.init_machine_sim();
+            self.pending_toast = Some((
+                false,
+                "Modal elasticity disabled (rigid-body sub-parts).".to_string(),
+            ));
+            return;
+        }
+        let fm_key = self.compliance_cache_key();
+        let cache_hit = self
+            .machine_modal_cache
+            .as_ref()
+            .is_some_and(|(rev, key, _)| *rev == self.geometry_rev && *key == fm_key);
+        if cache_hit {
+            self.init_machine_sim();
+            self.pending_toast = Some((
+                false,
+                "Modal elasticity active (loaded from geometry cache).".to_string(),
+            ));
+        } else {
+            if self.machine_sim.is_none() {
+                self.init_machine_sim();
+            }
+            if let Some(ref sim) = self.machine_sim {
+                let (delta, _) = self.active_delta_for_assembly(&self.assembly);
+                self.worker.submit_build_modal_modes(
+                    self.assembly.clone(),
+                    sim.spec.clone(),
+                    delta,
+                    self.geometry_rev,
+                    fm_key,
+                );
+            }
+        }
+    }
+
+    /// Dispatches background atomistic compliance calibration for every `CompliantFlexure` joint.
+    pub fn request_calibrate_machine_compliance(&mut self) {
+        if self.machine_sim.is_none() {
+            self.init_machine_sim();
+        }
+        if let Some(ref sim) = self.machine_sim {
+            let fm_key = self.compliance_cache_key();
+            let (delta, _) = self.active_delta_for_assembly(&self.assembly);
+            self.worker.submit_calibrate_machine_compliance(
+                self.assembly.clone(),
+                sim.spec.clone(),
+                delta,
+                self.geometry_rev,
+                fm_key,
+            );
+        }
     }
 
     /// Updates the global external drive torque / speed multiplier on the M11 simulator.

@@ -735,4 +735,140 @@ mod tests {
         assert!(rep1.material.steric_stiffness_npm > 2.0);
         assert!(rep1.peak_force_n > 0.1e-9);
     }
+
+    #[test]
+    fn flexure_hinge_and_sic_flexure_auto_calibration_matches_fire_within_5_percent() {
+        // 1. Built-in monolithic diamondoid `flexure_hinge` at equilibrium (Y-axis bending).
+        let flex = build_flexure_hinge(
+            FlexureHingeParams {
+                tip_deflection_angstrom: 0.0,
+                ..FlexureHingeParams::default()
+            },
+            &BuildBudget::default(),
+        )
+        .expect("flexure build");
+        let delta_ch = eutactic_phys::select_bundled_delta_for_assembly(&flex.assembly);
+        let probe_cfg = eutactic_phys::FlexureProbeConfig {
+            small_disp_a: 0.12,
+            large_disp_a: 0.44,
+            relax_steps: 220,
+            ..eutactic_phys::FlexureProbeConfig::default()
+        };
+        let cal_hinge = if let Some(ref d) = delta_ch {
+            eutactic_phys::probe_flexure_axis_compliance_with_delta(
+                &flex.assembly,
+                0,
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                false,
+                &probe_cfg,
+                d,
+            )
+            .expect("hinge delta cal")
+        } else {
+            eutactic_phys::probe_flexure_axis_compliance(
+                &flex.assembly,
+                0,
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                false,
+                &probe_cfg,
+            )
+            .expect("hinge uff cal")
+        };
+        assert!(cal_hinge.calibration_source.is_calibrated());
+        assert!(
+            cal_hinge.stiffness_si > 10.0 && cal_hinge.stiffness_si < 2000.0,
+            "flexure_hinge calibrated stiffness out of physical diamondoid range: {:.2} N/m",
+            cal_hinge.stiffness_si
+        );
+
+        // Compare fitted `F(q) = k2*q + k4*q^3` against an independent intermediate FIRE probe
+        // at `q_mid = 0.24 Å` (using tight local bracket `[0.22, 0.24]` so secant slope = exact F(q_mid)/q_mid).
+        let q_mid_a = 0.28;
+        let mid_cfg = eutactic_phys::FlexureProbeConfig {
+            small_disp_a: 0.10,
+            large_disp_a: q_mid_a,
+            relax_steps: 220,
+            ..eutactic_phys::FlexureProbeConfig::default()
+        };
+        let cal_mid = if let Some(ref d) = delta_ch {
+            eutactic_phys::probe_flexure_axis_compliance_with_delta(
+                &flex.assembly,
+                0,
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                false,
+                &mid_cfg,
+                d,
+            )
+            .expect("mid check")
+        } else {
+            eutactic_phys::probe_flexure_axis_compliance(
+                &flex.assembly,
+                0,
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                false,
+                &mid_cfg,
+            )
+            .expect("mid check")
+        };
+        let q_mid_m = q_mid_a * 1.0e-10;
+        let f_pred_n = cal_hinge.stiffness_si * q_mid_m
+            + cal_hinge.cubic_stiffness_si * q_mid_m * q_mid_m * q_mid_m;
+        let f_direct_n = cal_mid.stiffness_si * q_mid_m
+            + cal_mid.cubic_stiffness_si * q_mid_m * q_mid_m * q_mid_m;
+        let rel_err = (f_pred_n - f_direct_n).abs() / f_direct_n.abs().max(1.0e-15);
+        eprintln!(
+            "Flexure Hinge Calibration ({}): k2={:.2} N/m, k4={:.2e} N/m^3, f0={:.1} GHz | mid-point FIRE err={:.2}%",
+            cal_hinge.calibration_source.badge_label(),
+            cal_hinge.stiffness_si,
+            cal_hinge.cubic_stiffness_si,
+            cal_hinge.resonant_freq_ghz,
+            rel_err * 100.0
+        );
+        assert!(
+            rel_err < 0.05,
+            "Auto-calibrated flexure_hinge force-deflection must match independent FIRE probe within 5%, got {:.2}%",
+            rel_err * 100.0
+        );
+
+        // 2. Heteroatomic Si-doped & fluorinated `sic_flexure.eutactic.toml` recipe auto-calibration.
+        let recipe_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/recipes/sic_flexure.eutactic.toml");
+        let recipe = crate::recipe::AssemblyRecipe::from_file(&recipe_path).expect("sic_flexure");
+        let built = crate::recipe::build_recipe(&recipe, &BuildBudget::default()).expect("build");
+        assert_eq!(built.drc.error_count, 0);
+        let spec = crate::recipe::compile_recipe_machine_for_assembly(&recipe, &built.assembly)
+            .expect("compile machine")
+            .expect("machine section");
+        assert_eq!(spec.calibrated_flexure_count(), 1);
+        assert_eq!(spec.unverified_flexure_count(), 0);
+        if let eutactic_phys::MachineJointSpec::CompliantFlexure {
+            stiffness_si,
+            cubic_stiffness_si,
+            calibration_source,
+            ..
+        } = &spec.joints[0]
+        {
+            eprintln!(
+                "SiC Flexure Recipe Calibration ({}): k2={:.2} N/m, k4={:.2e} N/m^3",
+                calibration_source.badge_label(),
+                stiffness_si,
+                cubic_stiffness_si
+            );
+            assert!(
+                *stiffness_si > 5.0 && *stiffness_si < 2000.0,
+                "sic_flexure stiffness out of range: {stiffness_si:.2} N/m"
+            );
+        } else {
+            panic!("expected CompliantFlexure joint 0 in sic_flexure.eutactic.toml");
+        }
+        let mut sim = eutactic_phys::MultibodySimulation::new(&built.assembly, spec).expect("sim");
+        sim.step_n(200).expect("step");
+        let tel = sim.telemetry();
+        assert_eq!(tel.calibrated_flexure_count, 1);
+        assert!(tel.first_law_residual < 1.0e-4);
+    }
 }

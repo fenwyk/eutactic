@@ -64,3 +64,25 @@ concave_policy = "fill_carbon"
 [[parts.passivation.regions]]
 passivant = "fluorine"
 volume = { op = "aabb", min = ["beam_length * 0.5 + 1.0", "-beam_depth", "-beam_height * 1.2"], max = ["beam_length * 0.5 + 6.5", "beam_depth", "beam_height * 1.2"] }
+
+# Auto-calibrated compliant flexure dynamics (`stiffness_si` omitted -> measured directly from
+# real atomic coordinates via 4-point symmetric FIRE probe with ORB3-D3 Δ-NN).
+[machine]
+temperature_k = 300.0
+dt_fs = 15.0
+
+[[machine.joints]]
+kind = "compliant_flexure"
+id = "leaf_spring"
+name = "Si-C Leaf Spring (Z)"
+part = "flexure"
+axis_origin = [0.0, 0.0, 0.0]
+axis_dir = [0.0, 0.0, 1.0]
+is_rotational = false
+
+[[machine.drives]]
+kind = "harmonic_oscillator"
+name = "Tip Oscillatory Load"
+target = "leaf_spring"
+amplitude_si = 1.5e-9
+frequency_hz = 1.5e10

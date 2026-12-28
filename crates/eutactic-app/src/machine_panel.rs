@@ -273,6 +273,30 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
         .build();
 
+        let is_modal = telemetry.as_ref().is_some_and(|t| t.has_modal_elasticity);
+        let modal_btn = Tooltip::new(if is_modal {
+            "Covalent modal elasticity active: slender gear teeth, spokes, and flexures bend elastically under real atomic contact loads (cached by geometry & force model). Click to switch back to rigid sub-parts."
+        } else {
+            "Enable Craig–Bampton FIRE-relaxed covalent modal elasticity on movable parts so teeth and cantilevered arms deform realistically under load."
+        })
+        .trigger(
+            button("Modal")
+                .variant(if is_modal {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .disabled(!has_dofs || is_busy)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().toggle_machine_modal_elastic();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("machine-modal-elastic-btn")
+                .no_shrink(),
+        )
+        .build();
+
         let drive_sel = select_with_state(DRIVE_OPTIONS, &ui.machine_drive_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
@@ -415,6 +439,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             check_env_btn,
             physics_btn,
             free_6dof_btn,
+            modal_btn,
             sync_recipe_btn,
             temp_sel,
             drive_sel,
@@ -633,7 +658,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         j.velocity_si
                     )
                 };
-                let row_inner = hstack([
+                let mut row_items: Vec<View> = vec![
                     label(if is_sel {
                         format!("▸ {}", j.name)
                     } else {
@@ -649,7 +674,21 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         })
                         .build()
                         .no_shrink(),
-                    spacer().build(),
+                ];
+                if let Some(ref src) = j.compliance_source {
+                    row_items.push(
+                        badge(src.badge_label())
+                            .variant(if src.is_calibrated() {
+                                BadgeVariant::Success
+                            } else {
+                                BadgeVariant::Warning
+                            })
+                            .build()
+                            .no_shrink(),
+                    );
+                }
+                row_items.push(spacer().build());
+                row_items.push(
                     label(val_str)
                         .caption()
                         .secondary()
@@ -657,11 +696,12 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         .tabular_nums()
                         .build()
                         .no_shrink(),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .fill_width();
+                );
+                let row_inner = hstack(row_items)
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width();
 
                 joint_children.push(
                     interactive_surface(row_inner)
@@ -1070,6 +1110,67 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     ];
 
     if let Some(ref tel) = telemetry {
+        if tel.has_modal_elasticity {
+            gpu_card_children.push(
+                label(format!(
+                    "Modal flexure: peak {:.1} pm ({:.2} Å) · strain {:.2} meV",
+                    tel.peak_modal_deflection_pm,
+                    tel.peak_modal_deflection_pm * 0.01,
+                    tel.modal_strain_ev * 1000.0
+                ))
+                .caption()
+                .secondary()
+                .monospace()
+                .tabular_nums()
+                .build(),
+            );
+        }
+        if tel.calibrated_flexure_count > 0 || tel.unverified_flexure_count > 0 {
+            let mut comp_row: Vec<View> = Vec::new();
+            if tel.unverified_flexure_count > 0 {
+                comp_row.push(
+                    badge(format!(
+                        "{} Hand-Typed Flexure(s)",
+                        tel.unverified_flexure_count
+                    ))
+                    .variant(BadgeVariant::Warning)
+                    .build()
+                    .no_shrink(),
+                );
+            } else {
+                comp_row.push(
+                    badge(format!(
+                        "Compliance Calibrated ({})",
+                        tel.calibrated_flexure_count
+                    ))
+                    .variant(BadgeVariant::Success)
+                    .build()
+                    .no_shrink(),
+                );
+            }
+            comp_row.push(
+                with_control_size(ControlSize::Small, || {
+                    button("Calibrate")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().request_calibrate_machine_compliance();
+                            ui.bump_scene();
+                        }))
+                        .build()
+                })
+                .key("machine-calibrate-compliance-btn")
+                .no_shrink(),
+            );
+            gpu_card_children.push(
+                hstack(comp_row)
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .key("machine-compliance-row")
+                    .fill_width(),
+            );
+        }
         match tel.physics_mode {
             eutactic_phys::MachinePhysicsMode::AtomicContact => {
                 let tier = tel.fidelity_tier_label();
