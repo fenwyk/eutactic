@@ -1155,7 +1155,7 @@ mod tests {
         let mut engaged_contact_frames = 0usize;
         let mut max_gap_a = 0.0_f64;
         let mut min_gap_a = f64::INFINITY;
-        for _ in 0..8 {
+        for _ in 0..16 {
             sim.step_n(150).expect("step sample");
             let xforms = sim.compute_part_transforms_f32();
             let m0 = glam::Mat4::from_cols_array_2d(&xforms[0]);
@@ -1368,6 +1368,333 @@ mod tests {
         assert!(
             front_drift < 2.2,
             "follower gear must stay seated on its continuous CNT + thrust-cap bearing (drift={front_drift:.2} Å)"
+        );
+    }
+
+    #[test]
+    fn orthogonal_gears_atomic_contact_matches_airebo_ground_truth() {
+        use eutactic_core::RigidTransform;
+        use eutactic_phys::{
+            AtomicContactEngine, AtomicContactPotentialKind, EV_TO_J, PartSpatialState,
+            TwoScaleDeltaPotential, discover_lammps_potential_dir, discover_local_lammps_binary,
+            evaluate_forces_with_two_scale_delta,
+        };
+        use glam::DQuat;
+
+        let params = OrthogonalGearsParams::default();
+        let out = build_orthogonal_gears(params, &BuildBudget::default()).expect("orthogonal");
+        let d = params.dims();
+        let axis_origin = DVec3::new(0.0, 0.0, d.pitch_radius);
+        let axis_dir = DVec3::Z;
+
+        // Extract just the two gears (part 0 and part 1) for pure tooth-mesh comparison against
+        // full-atomistic AIREBO Δ-NN and live `lmp_serial CH.airebo`.
+        let mut gear_asm = out.assembly.clone();
+        let mut old_to_new = vec![None; gear_asm.atoms.len()];
+        let mut new_atoms = Vec::new();
+        for (i, a) in gear_asm.atoms.iter().enumerate() {
+            if a.part_id <= 1 {
+                old_to_new[i] = Some(new_atoms.len());
+                new_atoms.push(a.clone());
+            }
+        }
+        for a in &mut new_atoms {
+            let remapped: Vec<InlineBond> = a
+                .bonds
+                .iter()
+                .filter_map(|b| {
+                    old_to_new[b.target()]
+                        .and_then(|t| u32::try_from(t).ok())
+                        .and_then(|t| InlineBond::new(t, b.order()))
+                })
+                .collect();
+            a.bonds.clear();
+            for b in remapped {
+                a.bonds.push(b);
+            }
+        }
+        gear_asm.atoms = new_atoms;
+        gear_asm.parts.truncate(2);
+        gear_asm.mates.clear();
+
+        let coms: Vec<DVec3> = (0..2)
+            .map(|pid| {
+                let mut sum = DVec3::ZERO;
+                let mut cnt = 0usize;
+                for a in &gear_asm.atoms {
+                    if usize::from(a.part_id) == pid {
+                        sum += DVec3::from_array(a.pos);
+                        cnt += 1;
+                    }
+                }
+                sum / cnt.max(1) as f64
+            })
+            .collect();
+        let movable = [true, false];
+        let mut eng_airebo = AtomicContactEngine::from_assembly_with_potential(
+            &gear_asm,
+            2,
+            &coms,
+            &movable,
+            false,
+            AtomicContactPotentialKind::AutoDelta,
+            None,
+        );
+        assert_eq!(
+            eng_airebo.resolved_potential_kind(),
+            AtomicContactPotentialKind::AireboChDelta
+        );
+        let mut eng_uff = AtomicContactEngine::from_assembly_with_potential(
+            &gear_asm,
+            2,
+            &coms,
+            &movable,
+            false,
+            AtomicContactPotentialKind::UffWolf,
+            None,
+        );
+
+        let delta =
+            TwoScaleDeltaPotential::bundled_airebo_ch_v1().expect("bundled AIREBO delta");
+        let topo = ForceFieldTopology::from_assembly(&gear_asm, &[]);
+        let elements: Vec<Element> = gear_asm.atoms.iter().map(|a| a.element).collect();
+        let part_ids: Vec<u16> = gear_asm.atoms.iter().map(|a| a.part_id).collect();
+
+        // Helper: compute transform for Part 0 rotated by `deg` around Z-axis through `axis_origin`.
+        let rot_tf = |deg: f64| -> RigidTransform {
+            let q = DQuat::from_axis_angle(axis_dir, deg.to_radians());
+            let t = axis_origin - (q * axis_origin);
+            RigidTransform {
+                rotation: q,
+                translation: t,
+            }
+        };
+
+        let pose_positions = |deg: f64| -> (RigidTransform, Vec<DVec3>, f64) {
+            let tf0 = rot_tf(deg);
+            let mut pos = Vec::with_capacity(gear_asm.atoms.len());
+            for a in &gear_asm.atoms {
+                let p = DVec3::from_array(a.pos);
+                pos.push(if a.part_id == 0 {
+                    tf0.transform_point(p)
+                } else {
+                    p
+                });
+            }
+            let mut min_hh2 = f64::INFINITY;
+            for (i, a) in gear_asm.atoms.iter().enumerate() {
+                if a.part_id != 0 || a.element != Element::H || pos[i].y > -10.0 {
+                    continue;
+                }
+                for (j, b) in gear_asm.atoms.iter().enumerate() {
+                    if b.part_id != 1 || b.element != Element::H || pos[j].z < 10.0 {
+                        continue;
+                    }
+                    let d2 = pos[i].distance_squared(pos[j]);
+                    if d2 < min_hh2 {
+                        min_hh2 = d2;
+                    }
+                }
+            }
+            (tf0, pos, min_hh2.sqrt())
+        };
+
+        let eval_ac = |eng: &mut AtomicContactEngine, tf0: RigidTransform| -> f64 {
+            let states = [
+                PartSpatialState {
+                    transform: tf0,
+                    world_com_a: tf0.transform_point(coms[0]),
+                    linear_vel_ms: DVec3::ZERO,
+                    angular_vel_rad_s: DVec3::ZERO,
+                },
+                PartSpatialState {
+                    transform: RigidTransform::IDENTITY,
+                    world_com_a: coms[1],
+                    linear_vel_ms: DVec3::ZERO,
+                    angular_vel_rad_s: DVec3::ZERO,
+                },
+            ];
+            eng.evaluate_wrenches(&states).0 / EV_TO_J
+        };
+
+        let eval_full_delta = |pos: &[DVec3]| -> f64 {
+            evaluate_forces_with_two_scale_delta(&topo, pos, &elements, &part_ids, &delta)
+                .expect("delta eval")
+                .energy
+                .total_ev
+        };
+
+        // Baseline at 0° (well-separated mesh gap).
+        let (tf0_0, pos_0, _) = pose_positions(0.0);
+        let u0_ac = eval_ac(&mut eng_airebo, tf0_0);
+        let u0_uff = eval_ac(&mut eng_uff, tf0_0);
+        let u0_full = eval_full_delta(&pos_0);
+
+        let angles: Vec<f64> = (0..=48).map(|k| 6.0 + 0.25 * k as f64).collect();
+        let mut rows = Vec::with_capacity(angles.len());
+        for &deg in &angles {
+            let (tf0, pos, min_hh) = pose_positions(deg);
+            let du_ac = eval_ac(&mut eng_airebo, tf0) - u0_ac;
+            let du_uff = eval_ac(&mut eng_uff, tf0) - u0_uff;
+            let du_full = eval_full_delta(&pos) - u0_full;
+            rows.push((deg, min_hh, du_ac, du_full, du_uff));
+        }
+
+        // Interpolate the angle & H-H contact distance where:
+        // (1) ΔU crosses +0.25 eV, AND
+        // (2) repulsive torque τ = dU/dθ crosses 6.24 eV/rad (~1.0 nN·nm operating gear torque).
+        let crossing = |extract: fn(&(f64, f64, f64, f64, f64)) -> f64, thresh: f64| -> (f64, f64) {
+            for w in rows.windows(2) {
+                let y0 = extract(&w[0]);
+                let y1 = extract(&w[1]);
+                if y0 < thresh && y1 >= thresh {
+                    let frac = (thresh - y0) / (y1 - y0).max(1.0e-12);
+                    let deg = w[0].0 + frac * (w[1].0 - w[0].0);
+                    let hh = w[0].1 + frac * (w[1].1 - w[0].1);
+                    return (deg, hh);
+                }
+            }
+            (f64::NAN, f64::NAN)
+        };
+        let torque_crossing =
+            |extract: fn(&(f64, f64, f64, f64, f64)) -> f64, tau_thresh_ev_rad: f64| -> (f64, f64) {
+                let mut prev_t = f64::NEG_INFINITY;
+                let mut prev_deg = 0.0;
+                let mut prev_hh = 0.0;
+                for w in rows.windows(2) {
+                    let dtheta_rad = (w[1].0 - w[0].0).to_radians();
+                    let tau = (extract(&w[1]) - extract(&w[0])) / dtheta_rad;
+                    let mid_deg = 0.5 * (w[0].0 + w[1].0);
+                    let mid_hh = 0.5 * (w[0].1 + w[1].1);
+                    if prev_t < tau_thresh_ev_rad && tau >= tau_thresh_ev_rad && prev_t.is_finite() {
+                        let frac = (tau_thresh_ev_rad - prev_t) / (tau - prev_t).max(1.0e-12);
+                        return (
+                            prev_deg + frac * (mid_deg - prev_deg),
+                            prev_hh + frac * (mid_hh - prev_hh),
+                        );
+                    }
+                    prev_t = tau;
+                    prev_deg = mid_deg;
+                    prev_hh = mid_hh;
+                }
+                (f64::NAN, f64::NAN)
+            };
+
+        let (deg_ac, hh_ac) = crossing(|r| r.2, 0.25);
+        let (deg_full, hh_full) = crossing(|r| r.3, 0.25);
+        let (deg_uff, hh_uff) = crossing(|r| r.4, 0.25);
+        let (tdeg_ac, thh_ac) = torque_crossing(|r| r.2, 6.24);
+        let (tdeg_full, thh_full) = torque_crossing(|r| r.3, 6.24);
+        let (tdeg_uff, thh_uff) = torque_crossing(|r| r.4, 6.24);
+
+        eprintln!(
+            "90° Orthogonal Gears Flank Contact (ΔU = +0.25 eV):\n  AtomicContact (AIREBO Δ-NN): θ={deg_ac:.3}°, H–H={hh_ac:.4} Å\n  Full Atomistic AIREBO Δ-NN : θ={deg_full:.3}°, H–H={hh_full:.4} Å\n  AtomicContact (UFF+Wolf)   : θ={deg_uff:.3}°, H–H={hh_uff:.4} Å"
+        );
+        eprintln!(
+            "90° Orthogonal Gears Operating Torque (τ = 1.0 nN·nm = 6.24 eV/rad):\n  AtomicContact (AIREBO Δ-NN): θ={tdeg_ac:.3}°, H–H={thh_ac:.4} Å\n  Full Atomistic AIREBO Δ-NN : θ={tdeg_full:.3}°, H–H={thh_full:.4} Å\n  AtomicContact (UFF+Wolf)   : θ={tdeg_uff:.3}°, H–H={thh_uff:.4} Å"
+        );
+
+        // If `lmp_serial` + `CH.airebo` are available on the host, also measure primary LAMMPS ground truth!
+        if let (Some(lmp_bin), Some(pot_dir)) = (
+            discover_local_lammps_binary(),
+            discover_lammps_potential_dir(),
+        ) {
+            let pot_file = pot_dir.join("CH.airebo");
+            if pot_file.is_file() {
+                let tmp = std::env::temp_dir().join("eutactic_phase1_airebo_gears");
+                let _ = std::fs::create_dir_all(&tmp);
+                let run_lmp_pe = |pos: &[DVec3], tag: &str| -> Option<f64> {
+                    let data_path = tmp.join(format!("gears_{tag}.data"));
+                    let in_path = tmp.join(format!("gears_{tag}.in"));
+                    let mut data = format!(
+                        "Eutactic gears\n\n{} atoms\n2 atom types\n\n-80.0 80.0 xlo xhi\n-80.0 80.0 ylo yhi\n-80.0 80.0 zlo zhi\n\nMasses\n\n1 12.011\n2 1.008\n\nAtoms # atomic\n\n",
+                        gear_asm.atoms.len()
+                    );
+                    for (idx, (a, p)) in gear_asm.atoms.iter().zip(pos.iter()).enumerate() {
+                        let t = if a.element == Element::C { 1 } else { 2 };
+                        data.push_str(&format!(
+                            "{} {} {:.6} {:.6} {:.6}\n",
+                            idx + 1,
+                            t,
+                            p.x,
+                            p.y,
+                            p.z
+                        ));
+                    }
+                    std::fs::write(&data_path, data).ok()?;
+                    let script = format!(
+                        "units metal\natom_style atomic\nboundary f f f\nread_data {}\npair_style airebo 3.0 1 1\npair_coeff * * {} C H\nthermo_style custom step pe\nrun 0\n",
+                        data_path.display(),
+                        pot_file.display()
+                    );
+                    std::fs::write(&in_path, script).ok()?;
+                    let out = std::process::Command::new(&lmp_bin)
+                        .arg("-in")
+                        .arg(&in_path)
+                        .arg("-log")
+                        .arg("none")
+                        .output()
+                        .ok()?;
+                    if !out.status.success() {
+                        return None;
+                    }
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let mut saw_header = false;
+                    for line in stdout.lines() {
+                        if line.trim_start().starts_with("Step") && line.contains("PotEng") {
+                            saw_header = true;
+                            continue;
+                        }
+                        if saw_header {
+                            let cols: Vec<&str> = line.split_whitespace().collect();
+                            if cols.len() >= 2 {
+                                return cols[1].parse::<f64>().ok();
+                            }
+                        }
+                    }
+                    None
+                };
+
+                if let Some(pe0) = run_lmp_pe(&pos_0, "0") {
+                    let mut lmp_rows = Vec::new();
+                    for k in 0..=24 {
+                        let deg = 9.0 + 0.25 * k as f64;
+                        let (_, pos, min_hh) = pose_positions(deg);
+                        if let Some(pe) = run_lmp_pe(&pos, &format!("k{k}")) {
+                            lmp_rows.push((deg, min_hh, pe - pe0));
+                        }
+                    }
+                    let mut deg_lmp = f64::NAN;
+                    let mut hh_lmp = f64::NAN;
+                    for w in lmp_rows.windows(2) {
+                        if w[0].2 < 0.25 && w[1].2 >= 0.25 {
+                            let frac = (0.25 - w[0].2) / (w[1].2 - w[0].2).max(1.0e-12);
+                            deg_lmp = w[0].0 + frac * (w[1].0 - w[0].0);
+                            hh_lmp = w[0].1 + frac * (w[1].1 - w[0].1);
+                            break;
+                        }
+                    }
+                    eprintln!(
+                        "  Live lmp_serial CH.airebo  : θ={deg_lmp:.3}°, H–H={hh_lmp:.4} Å  (Δθ={:.3}°, ΔH–H={:.4} Å)",
+                        (deg_ac - deg_lmp).abs(),
+                        (hh_ac - hh_lmp).abs()
+                    );
+                    assert!(
+                        (hh_ac - hh_lmp).abs() < 0.08 && (deg_ac - deg_lmp).abs() < 0.8,
+                        "AtomicContact (AIREBO Δ-NN) must match live lmp_serial CH.airebo within <0.08 Å and <0.8°: got ΔH–H={:.4} Å, Δθ={:.3}°",
+                        (hh_ac - hh_lmp).abs(),
+                        (deg_ac - deg_lmp).abs()
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&tmp);
+            }
+        }
+
+        assert!(
+            (hh_ac - hh_full).abs() < 0.08 && (deg_ac - deg_full).abs() < 0.8,
+            "AtomicContact (AIREBO Δ-NN) must match full-atomistic AIREBO Δ-NN within <0.08 Å and <0.8°: got ΔH–H={:.4} Å, Δθ={:.3}°",
+            (hh_ac - hh_full).abs(),
+            (deg_ac - deg_full).abs()
         );
     }
 }

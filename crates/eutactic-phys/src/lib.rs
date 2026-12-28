@@ -75,8 +75,9 @@ pub use motif_cache::{
     execute_cam_plan_with_cache,
 };
 pub use atomic_contact::{
-    ATOMIC_CONTACT_CUTOFF_A, AtomicContactEngine, AtomicContactTelemetry, PartSpatialState,
-    PartWrench,
+    ATOMIC_CONTACT_CUTOFF_A, AtomicContactEngine, AtomicContactPotentialKind,
+    AtomicContactTelemetry, PairForceTable, PartSpatialState, PartWrench, Spline1D,
+    compute_gasteiger_charges,
 };
 pub use multibody::{
     ANGSTROM_TO_M, EV_TO_J, FS_TO_S, GEAR_MESH_CONTACT_DIST_A, GearMeshContactAudit,

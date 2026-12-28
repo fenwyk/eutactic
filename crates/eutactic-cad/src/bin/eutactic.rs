@@ -2614,13 +2614,17 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                     .min_contact_dist_a
                     .map_or_else(|| "none".to_string(), |d| format!("{d:.2} Å"));
                 println!(
-                    "Physics Mode: Atomic Contact (real pairwise LJ/Pauli · {} active pairs · min {} · peak {:.2} nN)",
-                    tel.active_contact_pairs, min_s, tel.peak_contact_force_nn
+                    "Physics Mode: {} ({} active pairs · min {} · peak {:.2} nN)",
+                    tel.fidelity_tier_label(),
+                    tel.active_contact_pairs,
+                    min_s,
+                    tel.peak_contact_force_nn
                 );
             }
             eutactic_phys::MachinePhysicsMode::IdealizedKinematic => {
                 println!(
-                    "Physics Mode: Idealized Kinematic (analytical GearMesh / HardStop / PMF couplings)"
+                    "Physics Mode: {} (analytical GearMesh / HardStop / PMF couplings)",
+                    tel.fidelity_tier_label()
                 );
             }
         }

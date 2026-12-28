@@ -1,14 +1,14 @@
 schema_version = 1
 name = "Rotary Diamondoid Gear Pair (Multibody Machine)"
-description = "M11 declarative [machine.joints] + [machine.drives] example driving a 2-part diamondoid shaft & rotor through a compliant GearMesh."
+description = "M11 declarative [machine.joints] + [machine.drives] example driving two interlocking 8-tooth diamondoid spur gears at -1:1 under real AtomicContact."
 
 [params.rotor_radius]
-value = 14.0
-min = 11.0
-max = 20.0
+value = 11.5
+min = 10.0
+max = 18.0
 step = 0.5
 unit = "Å"
-label = "Rotor radius"
+label = "Hub radius"
 
 [params.half_thickness]
 value = 4.5
@@ -19,21 +19,50 @@ unit = "Å"
 label = "Half thickness"
 
 [locals]
-center_dist = "2.0 * rotor_radius + 6.0"
+tooth_r = "2.25"
+tooth_orbit = "rotor_radius + 1.8"
+center_dist = "2.0 * rotor_radius + 9.2"
+tooth_h = "half_thickness - 0.3"
+r0 = "tooth_orbit"
+r45 = "tooth_orbit * 0.70710678"
 
 [[parts]]
 id = "driver_rotor"
-name = "Driver Diamondoid Rotor"
+name = "Driver Diamondoid Gear (8T)"
 kind = "crystal"
 motif = { type = "cubic_diamond" }
-volume = { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 6.0, outer_radius = "rotor_radius", half_length = "half_thickness" }
+prune_stubs_min_bonds = 2
+volume = { op = "union", items = [
+  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 4.5, outer_radius = "rotor_radius", half_length = "half_thickness" },
+  { op = "cylinder", center = ["r0", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["r45", "r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = [0.0, "r0", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["-r45", "r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["-r0", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["-r45", "-r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = [0.0, "-r0", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["r45", "-r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+] }
 
 [[parts]]
 id = "follower_rotor"
-name = "Follower Diamondoid Rotor"
+name = "Follower Diamondoid Gear (8T)"
 kind = "crystal"
 motif = { type = "cubic_diamond" }
-volume = { op = "tube", center = ["center_dist", 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 6.0, outer_radius = "rotor_radius", half_length = "half_thickness" }
+prune_stubs_min_bonds = 2
+translation = ["center_dist", 0.0, 0.0]
+rotation_deg = [0.0, 0.0, 22.5]
+volume = { op = "union", items = [
+  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 4.5, outer_radius = "rotor_radius", half_length = "half_thickness" },
+  { op = "cylinder", center = ["r0", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["r45", "r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = [0.0, "r0", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["-r45", "r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["-r0", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["-r45", "-r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = [0.0, "-r0", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "cylinder", center = ["r45", "-r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+] }
 
 [machine]
 temperature_k = 300.0

@@ -1021,13 +1021,19 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     if let Some(ref tel) = telemetry {
         match tel.physics_mode {
             eutactic_phys::MachinePhysicsMode::AtomicContact => {
+                let tier = tel.fidelity_tier_label();
                 let (c_text, c_var) = if tel.active_contact_pairs > 0 {
                     let gap_s = tel
                         .min_contact_dist_a
                         .map_or_else(|| "—".to_string(), |d| unit.format_angstrom(d));
+                    let pair_lbl = if tel.active_contact_pairs == 1 {
+                        "pair"
+                    } else {
+                        "pairs"
+                    };
                     (
                         format!(
-                            "Atomic Contact · {} pairs · {} · {:.2} nN",
+                            "{tier} · {} {pair_lbl} · {} · {:.2} nN",
                             tel.active_contact_pairs, gap_s, tel.peak_contact_force_nn
                         ),
                         BadgeVariant::Success,
@@ -1035,11 +1041,8 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 } else {
                     let gap_s = tel
                         .min_contact_dist_a
-                        .map_or_else(|| "No Contact".to_string(), |d| unit.format_angstrom(d));
-                    (
-                        format!("Atomic Contact · Free ({gap_s})"),
-                        BadgeVariant::Default,
-                    )
+                        .map_or_else(|| "Free".to_string(), |d| unit.format_angstrom(d));
+                    (format!("{tier} ({gap_s})"), BadgeVariant::Default)
                 };
                 gpu_card_children.push(
                     badge(c_text)
@@ -1051,7 +1054,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             }
             eutactic_phys::MachinePhysicsMode::IdealizedKinematic => {
                 gpu_card_children.push(
-                    badge("Idealized Couplings (Analytical)")
+                    badge("Idealized Kinematic (Analytical)")
                         .variant(BadgeVariant::Warning)
                         .build()
                         .key("machine-idealized-mode-badge")

@@ -1124,6 +1124,9 @@ impl WorkbenchState {
         self.custom_delta_label = Some(label);
         self.force_model = ForceModelKind::CustomDelta;
         self.recompute_active_forces();
+        if self.machine_sim.is_some() {
+            self.init_machine_sim();
+        }
         Ok(summary)
     }
 
@@ -4250,7 +4253,7 @@ impl WorkbenchState {
                 // Step in small chunks within a 6.0 ms per-frame wall-clock budget so even
                 // 100k+-atom live AtomicContact assemblies stay locked at smooth 60 fps.
                 let frame_start = Instant::now();
-                let chunk = 4usize;
+                let chunk = 3usize;
                 let mut done = 0usize;
                 let mut step_err = None;
                 while done < max_steps {
@@ -4467,7 +4470,11 @@ impl WorkbenchState {
         } else {
             eutactic_cad::default_machine_spec_for_preset(&self.params, &self.assembly)
         };
-        match eutactic_phys::MultibodySimulation::new(&self.assembly, spec) {
+        let custom_delta = (self.force_model == ForceModelKind::CustomDelta)
+            .then_some(self.custom_delta.as_deref())
+            .flatten();
+        match eutactic_phys::MultibodySimulation::new_with_delta(&self.assembly, spec, custom_delta)
+        {
             Ok(mut sim) => {
                 let any_non_zero_mate = self
                     .assembly
@@ -7092,6 +7099,9 @@ impl WorkbenchUi {
         let mut st = state.borrow_mut();
         st.force_model = next;
         st.recompute_active_forces();
+        if st.machine_sim.is_some() {
+            st.init_machine_sim();
+        }
         let notice = st.force_model_notice.clone();
         let effective = st.effective_force_model_label();
         drop(st);

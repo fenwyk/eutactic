@@ -911,6 +911,45 @@ impl InterPartPairPotential {
         lo * s - (lo * (lo.saturating_sub(1))) / 2 + (hi - lo)
     }
 
+    /// Evaluates the exact inter-part radial pair residual `(delta_u_ev, delta_f_ev_per_a)`
+    /// for elements `(ea, eb)` at separation `r` (`Å`), where `delta_f_ev_per_a = -dU/dr`
+    /// (`> 0` is repulsive). Returns `(0.0, 0.0)` if `r >= self.r_cut`, `r <= 0`, or either
+    /// species is unsupported by this table.
+    #[must_use]
+    pub fn eval_pair(&self, ea: Element, eb: Element, r: f64) -> (f64, f64) {
+        if r <= 1.0e-8 || r >= self.r_cut || self.rbf_centers.is_empty() {
+            return (0.0, 0.0);
+        }
+        let Some(sa) = self.species.iter().position(|&s| s == ea) else {
+            return (0.0, 0.0);
+        };
+        let Some(sb) = self.species.iter().position(|&s| s == eb) else {
+            return (0.0, 0.0);
+        };
+        let k = self.rbf_centers.len();
+        let inv_sig2 = 1.0 / (self.rbf_sigma * self.rbf_sigma);
+        let (fc, dfc_dr) = quintic_cutoff(r, self.r_cut);
+        let p_off = self.pair_index(sa, sb) * k;
+        let mut e_pair = 0.0_f64;
+        let mut de_dr = 0.0_f64;
+        for (b, &mu) in self.rbf_centers.iter().enumerate() {
+            let w = self.weights.get(p_off + b).copied().unwrap_or(0.0);
+            if w == 0.0 {
+                continue;
+            }
+            let (val, dval_dr) = gaussian_rbf(r, mu, inv_sig2, fc, dfc_dr);
+            e_pair += w * val;
+            de_dr += w * dval_dr;
+        }
+        (e_pair, -de_dr)
+    }
+
+    /// Returns `true` if every element in `elements` is supported by this pair table.
+    #[must_use]
+    pub fn supports_elements(&self, elements: &[Element]) -> bool {
+        elements.iter().all(|e| self.species.contains(e))
+    }
+
     /// Evaluates exact inter-part pair residual energy & conservative forces across `part_ids[i] != part_ids[j]`.
     pub fn evaluate(
         &self,

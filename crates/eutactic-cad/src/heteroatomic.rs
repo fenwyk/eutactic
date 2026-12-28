@@ -493,4 +493,112 @@ mod tests {
             "expected clean sliding clearance, got {gap:.3} Å"
         );
     }
+
+    #[test]
+    fn heteroatomic_bearing_atomic_contact_pmf_matches_orb3_delta() {
+        use eutactic_core::RigidTransform;
+        use eutactic_phys::{
+            AtomicContactEngine, AtomicContactPotentialKind, EV_TO_J, PartSpatialState,
+            TwoScaleDeltaPotential, compute_mate_pmf_with_delta,
+        };
+        use glam::DVec3;
+
+        let out = build_heteroatomic_bearing(
+            HeteroatomicBearingParams::default(),
+            &BuildBudget::default(),
+        )
+        .expect("heteroatomic bearing build");
+        let delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
+            .expect("bundled ORB3-D3 delta");
+        let samples = 36usize;
+        let pmf_ref = compute_mate_pmf_with_delta(&out.assembly, 0, samples, 0, &delta)
+            .expect("pmf_with_delta")
+            .expect("mate 0 pmf");
+
+        let num_parts = out.assembly.parts.len();
+        let coms: Vec<DVec3> = (0..num_parts)
+            .map(|pid| {
+                let mut sum = DVec3::ZERO;
+                let mut cnt = 0usize;
+                for a in &out.assembly.atoms {
+                    if usize::from(a.part_id) == pid {
+                        sum += DVec3::from_array(a.pos);
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 { sum / cnt as f64 } else { DVec3::ZERO }
+            })
+            .collect();
+        let movable = vec![true; num_parts];
+        let mut eng_auto = AtomicContactEngine::from_assembly_with_potential(
+            &out.assembly,
+            num_parts,
+            &coms,
+            &movable,
+            false,
+            AtomicContactPotentialKind::AutoDelta,
+            None,
+        );
+        let mut eng_uff = AtomicContactEngine::from_assembly_with_potential(
+            &out.assembly,
+            num_parts,
+            &coms,
+            &movable,
+            false,
+            AtomicContactPotentialKind::UffWolf,
+            None,
+        );
+        assert_eq!(
+            eng_auto.resolved_potential_kind(),
+            AtomicContactPotentialKind::Orb3D3HeteroDelta
+        );
+
+        let eval_barrier_ev = |eng: &mut AtomicContactEngine| -> (f64, Vec<f64>) {
+            let mut energies = Vec::with_capacity(samples);
+            let (_, min_c, max_c, _) = out.assembly.mates[0].scalar_range().expect("range");
+            for idx in 0..samples {
+                let frac = idx as f64 / (samples - 1) as f64;
+                let coord = min_c + (max_c - min_c) * frac;
+                let mut work = out.assembly.clone();
+                work.mates[0].set_scalar(coord);
+                let tfs = work.part_rigid_transforms();
+                let states: Vec<PartSpatialState> = (0..num_parts)
+                    .map(|pid| {
+                        let tf = tfs.get(pid).copied().unwrap_or(RigidTransform::IDENTITY);
+                        PartSpatialState {
+                            transform: tf,
+                            world_com_a: tf.transform_point(coms[pid]),
+                            linear_vel_ms: DVec3::ZERO,
+                            angular_vel_rad_s: DVec3::ZERO,
+                        }
+                    })
+                    .collect();
+                let (u_j, _) = eng.evaluate_wrenches(&states);
+                energies.push(u_j / EV_TO_J);
+            }
+            let min_e = energies.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_e = energies.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (max_e - min_e, energies)
+        };
+
+        let (barrier_auto_ev, _) = eval_barrier_ev(&mut eng_auto);
+        let (barrier_uff_ev, _) = eval_barrier_ev(&mut eng_uff);
+        let barrier_ref_ev = pmf_ref.barrier_ev;
+        let rel_err = (barrier_auto_ev - barrier_ref_ev).abs() / barrier_ref_ev.max(1.0e-9);
+        eprintln!(
+            "Heteroatomic Bearing PMF barrier: ORB3-D3 ref={:.4} eV ({:.2} meV), AtomicContact(ORB3-D3)={:.4} eV ({:.2} meV), UFF+Wolf={:.4} eV ({:.2} meV), rel_err={:.2}%",
+            barrier_ref_ev,
+            barrier_ref_ev * 1e3,
+            barrier_auto_ev,
+            barrier_auto_ev * 1e3,
+            barrier_uff_ev,
+            barrier_uff_ev * 1e3,
+            rel_err * 100.0
+        );
+        assert!(
+            rel_err <= 0.15,
+            "AtomicContact fluorinated bearing PMF barrier must match ORB3-D3 compute_mate_pmf_with_delta within 15%: ref={barrier_ref_ev:.4} eV, got={barrier_auto_ev:.4} eV (err={:.2}%)",
+            rel_err * 100.0
+        );
+    }
 }

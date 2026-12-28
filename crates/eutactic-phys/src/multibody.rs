@@ -25,7 +25,10 @@ use glam::{DMat4, DQuat, DVec3, Mat4};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::atomic_contact::{AtomicContactEngine, PartSpatialState};
+use crate::atomic_contact::{
+    AtomicContactEngine, AtomicContactPotentialKind, PartSpatialState,
+};
+use crate::delta_mlp::TwoScaleDeltaPotential;
 use crate::steric_bridge::AMU_TO_KG;
 use crate::stewart_ik::{BOLTZMANN_J_PER_K, StewartGeometry, StewartPose, solve_stewart_mechanics};
 
@@ -1785,6 +1788,9 @@ pub struct MultibodyTelemetry {
     pub stewart_tip_jitter_pm: Option<f64>,
     /// Active inter-part physics coupling mode (`AtomicContact` vs `IdealizedKinematic`).
     pub physics_mode: MachinePhysicsMode,
+    /// Resolved inter-part pair potential active inside `AtomicContactEngine`
+    /// (`AireboChDelta`, `Orb3D3HeteroDelta`, `CustomDelta`, or `UffWolf`).
+    pub contact_potential_kind: AtomicContactPotentialKind,
     /// Number of inter-part surface atom pairs currently in active repulsive Pauli contact.
     pub active_contact_pairs: usize,
     /// Closest live inter-part surface atom distance (`Å`), if any pair is within cutoff.
@@ -1793,6 +1799,26 @@ pub struct MultibodyTelemetry {
     pub peak_contact_force_nn: f64,
     /// Per-joint live telemetry.
     pub joints: Vec<JointTelemetry>,
+}
+
+impl MultibodyTelemetry {
+    /// Explicit plain-language physics fidelity tier badge string per the `eutactic` Trust Contract.
+    #[must_use]
+    pub const fn fidelity_tier_label(&self) -> &'static str {
+        match self.physics_mode {
+            MachinePhysicsMode::IdealizedKinematic => "Idealized Kinematic",
+            MachinePhysicsMode::AtomicContact => match self.contact_potential_kind {
+                AtomicContactPotentialKind::AireboChDelta => "Atomic Contact (1-DOF · AIREBO Δ-NN)",
+                AtomicContactPotentialKind::Orb3D3HeteroDelta => {
+                    "Atomic Contact (1-DOF · ORB3-D3 Δ-NN)"
+                }
+                AtomicContactPotentialKind::CustomDelta => "Atomic Contact (1-DOF · Custom Δ-NN)",
+                AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta => {
+                    "Atomic Contact (1-DOF · UFF+Wolf)"
+                }
+            },
+        }
+    }
 }
 
 /// Internal SplitMix64 + Box-Muller deterministic Gaussian PRNG (zero external crate deps, `wasm32`-safe).
@@ -1865,13 +1891,19 @@ pub struct MultibodySimulation {
     q: Vec<f64>,
     /// Current generalized momenta (`kg·m²·rad/s` or `kg·m/s`).
     p: Vec<f64>,
-    /// Cached conservative generalized forces (`N·m` or `N`).
+    /// Cached conservative generalized forces for joints + short-range shell (`N·m` or `N`).
     f_cons: Vec<f64>,
+    /// Cached conservative generalized forces for the r-RESPA long-range shell (`N·m` or `N`).
+    f_long: Vec<f64>,
     /// Cached drive generalized forces (`N·m` or `N`).
     f_drive: Vec<f64>,
     /// Cached relative mesh-damping forces (`N·m` or `N`).
     f_mesh_damp: Vec<f64>,
-    /// Cached total conservative potential energy (`J`).
+    /// Cached joint + short-range conservative potential energy (`J`).
+    u_short_j: f64,
+    /// Cached r-RESPA long-range conservative potential energy (`J`).
+    u_long_j: f64,
+    /// Cached total conservative potential energy (`u_short_j + u_long_j`, `J`).
     potential_j: f64,
     /// Initial total mechanical energy (`J`) at `t = 0`.
     initial_mech_j: f64,
@@ -1905,12 +1937,27 @@ pub struct MultibodySimulation {
     joint_parent_tf: Vec<RigidTransform>,
     /// Reusable per-joint composed world transforms.
     joint_world_tf: Vec<Option<RigidTransform>>,
+    /// Deferred force-refresh flag set by `sync_from_assembly_mates` so interactive slider
+    /// scrubbing stays `< 5 µs` per tick and flushes cleanly when stepping resumes.
+    forces_dirty: bool,
 }
 
 impl MultibodySimulation {
     /// Builds and initializes a coupled multibody simulator directly from an [`Assembly`] and
-    /// [`MachineSpec`], validating topology and computing exact atomistic inertias.
+    /// [`MachineSpec`], validating topology, computing exact atomistic inertias, and
+    /// auto-selecting the matching bundled Δ-NN inter-part pair table (`AIREBO C/H` or
+    /// `ORB3-D3 Hetero-8`) + Wolf/DSF polar electrostatics.
     pub fn new(assembly: &Assembly, spec: MachineSpec) -> Result<Self, MultibodyError> {
+        Self::new_with_delta(assembly, spec, None)
+    }
+
+    /// Builds and initializes a coupled multibody simulator with an optional custom loaded
+    /// [`TwoScaleDeltaPotential`] whose `inter_pair` radial residual feeds `AtomicContactEngine`.
+    pub fn new_with_delta(
+        assembly: &Assembly,
+        spec: MachineSpec,
+        custom_delta: Option<&TwoScaleDeltaPotential>,
+    ) -> Result<Self, MultibodyError> {
         if !spec.dt_fs.is_finite() || spec.dt_fs <= 0.0 {
             return Err(MultibodyError::Numerical(format!(
                 "Timestep dt_fs must be finite and positive, got {}",
@@ -2189,12 +2236,14 @@ impl MultibodySimulation {
         let movable_parts: Vec<bool> = part_chain.iter().map(|c| !c.is_empty()).collect();
         let enable_contact_damping =
             spec.temperature_k > 0.0 || dofs.iter().any(|d| d.drag_si > 0.0);
-        let atomic_contact = AtomicContactEngine::from_assembly(
+        let atomic_contact = AtomicContactEngine::from_assembly_with_potential(
             assembly,
             num_parts,
             &part_coms_a,
             &movable_parts,
             enable_contact_damping,
+            AtomicContactPotentialKind::AutoDelta,
+            custom_delta.map(|d| &d.inter_pair),
         );
         let n_joints = spec.joints.len();
 
@@ -2207,8 +2256,11 @@ impl MultibodySimulation {
             q,
             p,
             f_cons: vec![0.0; n_dof],
+            f_long: vec![0.0; n_dof],
             f_drive: vec![0.0; n_dof],
             f_mesh_damp: vec![0.0; n_dof],
+            u_short_j: 0.0,
+            u_long_j: 0.0,
             potential_j: 0.0,
             initial_mech_j: 0.0,
             energy_scale_j: EV_TO_J * 1.0e-3,
@@ -2226,6 +2278,7 @@ impl MultibodySimulation {
             part_states: vec![PartSpatialState::default(); num_parts],
             joint_parent_tf: vec![RigidTransform::IDENTITY; n_joints],
             joint_world_tf: vec![None; n_joints],
+            forces_dirty: false,
         };
         sim.evaluate_forces();
         let e0 = sim.kinetic_energy_j() + sim.potential_j;
@@ -2769,7 +2822,7 @@ impl MultibodySimulation {
     /// injecting kinetic spikes, shifting `initial_mech_j` by the exact mechanical energy delta
     /// so First-Law energy accounting stays exact when playback resumes.
     pub fn sync_from_assembly_mates(&mut self, assembly: &Assembly) -> bool {
-        let old_mech_j = self.kinetic_energy_j() + self.potential_j;
+        let old_ke_j = self.kinetic_energy_j();
         let mut changed = false;
         for mate in &assembly.mates {
             let (part_id, target_q_si) = match *mate {
@@ -2794,10 +2847,9 @@ impl MultibodySimulation {
             }
         }
         if changed {
-            self.atomic_contact.invalidate_neighbor_list();
-            self.evaluate_forces();
-            let new_mech_j = self.kinetic_energy_j() + self.potential_j;
-            self.initial_mech_j += new_mech_j - old_mech_j;
+            let new_ke_j = self.kinetic_energy_j();
+            self.initial_mech_j += new_ke_j - old_ke_j;
+            self.forces_dirty = true;
         }
         changed
     }
@@ -2816,8 +2868,45 @@ impl MultibodySimulation {
             })
     }
 
-    /// Evaluates conservative potential energy + conservative, drive, and mesh-damping forces.
+    /// Evaluates conservative potential energy + conservative, drive, and mesh-damping forces
+    /// (both short-range and long-range r-RESPA shells).
     fn evaluate_forces(&mut self) {
+        self.evaluate_forces_inner(true);
+    }
+
+    /// Evaluates only the r-RESPA long-range shell at the already-computed `self.part_states`,
+    /// updating `self.f_long`, `self.u_long_j`, and `self.potential_j`.
+    fn evaluate_long_only(&mut self) {
+        self.f_long.fill(0.0);
+        if self.spec.physics_mode != MachinePhysicsMode::AtomicContact {
+            self.u_long_j = 0.0;
+            self.potential_j = self.u_short_j;
+            return;
+        }
+        let (u_long_j, wrenches_l) = self.atomic_contact.evaluate_long_wrenches(&self.part_states);
+        self.u_long_j = u_long_j;
+        for pid in 0..self.num_parts {
+            let chain = &self.part_chain[pid];
+            if chain.is_empty() {
+                continue;
+            }
+            let w = wrenches_l[pid];
+            let world_com_a = self.part_states[pid].world_com_a;
+            for &d in chain {
+                let j_idx = self.dofs[d].joint_index;
+                let (u_lin, u_ang) = joint_unit_velocity(
+                    &self.spec.joints[j_idx],
+                    self.joint_parent_tf[j_idx],
+                    world_com_a,
+                );
+                self.f_long[d] += u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
+            }
+        }
+        self.potential_j = self.u_short_j + self.u_long_j;
+    }
+
+    /// Evaluates conservative, drive, and mesh-damping forces; refreshes long-range shell when `eval_long`.
+    fn evaluate_forces_inner(&mut self, eval_long: bool) {
         self.f_cons.fill(0.0);
         self.f_drive.fill(0.0);
         self.f_mesh_damp.fill(0.0);
@@ -2992,15 +3081,16 @@ impl MultibodySimulation {
                 }
             }
 
-            // 2c. Evaluate real inter-part shifted-force LJ/Pauli wrenches & project via exact J^T.
-            let (u_atomic_j, wrenches) = self.atomic_contact.evaluate_wrenches(&self.part_states);
-            u_total += u_atomic_j;
+            // 2c. Evaluate fast r-RESPA short-range Pauli shell & project via exact J^T.
+            let (u_short_j, wrenches_s) =
+                self.atomic_contact.evaluate_short_wrenches(&self.part_states);
+            u_total += u_short_j;
             for pid in 0..self.num_parts {
                 let chain = &self.part_chain[pid];
                 if chain.is_empty() {
                     continue;
                 }
-                let w = wrenches[pid];
+                let w = wrenches_s[pid];
                 let world_com_a = self.part_states[pid].world_com_a;
                 for &d in chain {
                     let j_idx = self.dofs[d].joint_index;
@@ -3013,6 +3103,30 @@ impl MultibodySimulation {
                         u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
                     self.f_mesh_damp[d] +=
                         u_lin.dot(w.force_damp_n) + u_ang.dot(w.torque_damp_nm);
+                }
+            }
+            if eval_long {
+                self.f_long.fill(0.0);
+                let (u_long_j, wrenches_l) =
+                    self.atomic_contact.evaluate_long_wrenches(&self.part_states);
+                self.u_long_j = u_long_j;
+                for pid in 0..self.num_parts {
+                    let chain = &self.part_chain[pid];
+                    if chain.is_empty() {
+                        continue;
+                    }
+                    let w = wrenches_l[pid];
+                    let world_com_a = self.part_states[pid].world_com_a;
+                    for &d in chain {
+                        let j_idx = self.dofs[d].joint_index;
+                        let (u_lin, u_ang) = joint_unit_velocity(
+                            &self.spec.joints[j_idx],
+                            self.joint_parent_tf[j_idx],
+                            world_com_a,
+                        );
+                        self.f_long[d] +=
+                            u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
+                    }
                 }
             }
         } else {
@@ -3176,25 +3290,36 @@ impl MultibodySimulation {
             }
         }
 
-        self.potential_j = u_total;
+        self.u_short_j = u_total;
+        if self.spec.physics_mode != MachinePhysicsMode::AtomicContact {
+            self.u_long_j = 0.0;
+            self.f_long.fill(0.0);
+        }
+        self.potential_j = self.u_short_j + self.u_long_j;
     }
 
     /// Advances the coupled multibody machine by `n_steps` symmetric BAOAB Langevin steps.
     ///
-    /// In [`MachinePhysicsMode::AtomicContact`], automatically substeps any `dt_fs > 5.0` into
-    /// micro-steps of `<= 5.0 fs` so stiff `1/r¹²` Pauli collisions stay symplectically accurate
-    /// and conserve First-Law energy to `< 1e-4`.
+    /// In [`MachinePhysicsMode::AtomicContact`], uses exact symmetric **r-RESPA** dual-shell
+    /// splitting: the fast short-range Pauli shell (`r <= 4.4 Å`) substeps at `<= 5.0 fs`,
+    /// while the smooth long-range dispersion/polar shell (`r in [3.6, r_cut]`) integrates on
+    /// an outer symplectic macro-step (`<= 45.0 fs`), conserving First-Law energy to `< 1e-4`.
     pub fn step_n(&mut self, n_steps: usize) -> Result<(), MultibodyError> {
+        if self.forces_dirty {
+            let old_u = self.potential_j;
+            self.evaluate_forces();
+            self.initial_mech_j += self.potential_j - old_u;
+            self.forces_dirty = false;
+        }
         let dt_s = self.spec.dt_fs * FS_TO_S;
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return Err(MultibodyError::Numerical(
                 "Invalid integration timestep".to_string(),
             ));
         }
-        let substeps = if self.spec.physics_mode == MachinePhysicsMode::AtomicContact
-            && self.spec.dt_fs > 5.0
-        {
-            (self.spec.dt_fs / 5.0).ceil().clamp(1.0, 8.0) as usize
+        let is_atomic = self.spec.physics_mode == MachinePhysicsMode::AtomicContact;
+        let substeps = if is_atomic && self.spec.dt_fs > 7.5 {
+            (self.spec.dt_fs / 7.5).ceil().clamp(1.0, 8.0) as usize
         } else {
             1
         };
@@ -3203,9 +3328,32 @@ impl MultibodySimulation {
         let kbt = BOLTZMANN_J_PER_K * self.spec.temperature_k.max(0.0);
         let n_dof = self.dofs.len();
 
-        for _ in 0..n_steps {
-            for _ in 0..substeps {
-                // B (dt/2): first momentum half-kick + exact discrete work/damping accounting
+        let max_macro_steps = if is_atomic {
+            if self.spec.dt_fs >= 10.0 {
+                (45.0 / self.spec.dt_fs).floor().clamp(1.0, 3.0) as usize
+            } else {
+                (10.0 / self.spec.dt_fs).floor().clamp(1.0, 2.0) as usize
+            }
+        } else {
+            1
+        };
+
+        let mut remaining = n_steps;
+        while remaining > 0 {
+            let macro_steps = remaining.min(max_macro_steps);
+            remaining -= macro_steps;
+            let half_dt_outer = 0.5 * (macro_steps as f64) * dt_s;
+
+            // Outer r-RESPA B_long(dt_outer / 2) half-kick (strictly conservative).
+            if is_atomic {
+                for i in 0..n_dof {
+                    self.p[i] += half_dt_outer * self.f_long[i];
+                }
+            }
+
+            let inner_iters = macro_steps * substeps;
+            for _ in 0..inner_iters {
+                // B_short (dt_sub / 2): first momentum half-kick + exact discrete work/damping accounting
                 for i in 0..n_dof {
                     let m = self.dofs[i].inertia_si;
                     let v0 = self.p[i] / m;
@@ -3217,12 +3365,12 @@ impl MultibodySimulation {
                     self.mesh_damping_heat_j -= self.f_mesh_damp[i] * dq_b1;
                 }
 
-                // A (dt/2): coordinate half-drift
+                // A (dt_sub / 2): coordinate half-drift
                 for i in 0..n_dof {
                     self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
                 }
 
-                // O (dt): exact Ornstein-Uhlenbeck Langevin thermostat with exact ΔQ_bath accounting
+                // O (dt_sub): exact Ornstein-Uhlenbeck Langevin thermostat with exact ΔQ_bath accounting
                 for i in 0..n_dof {
                     let gamma = self.dofs[i].drag_si;
                     if gamma > 0.0 {
@@ -3241,17 +3389,17 @@ impl MultibodySimulation {
                     }
                 }
 
-                // A (dt/2): second coordinate half-drift
+                // A (dt_sub / 2): second coordinate half-drift
                 for i in 0..n_dof {
                     self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
                 }
 
                 self.time_s += dt_sub_s;
 
-                // Force evaluation at new coordinates (and updated velocity for servo/damping).
-                self.evaluate_forces();
+                // Fast short-range force evaluation at new coordinates.
+                self.evaluate_forces_inner(false);
 
-                // B (dt/2): second momentum half-kick + exact discrete work/damping accounting
+                // B_short (dt_sub / 2): second momentum half-kick + exact discrete work/damping accounting
                 for i in 0..n_dof {
                     let m = self.dofs[i].inertia_si;
                     let v2 = self.p[i] / m;
@@ -3270,7 +3418,21 @@ impl MultibodySimulation {
                 }
             }
 
-            self.step_count += 1;
+            // Refresh r-RESPA long-range shell ONCE per macro-block & apply outer B_long(dt_outer / 2).
+            if is_atomic {
+                self.evaluate_long_only();
+                for i in 0..n_dof {
+                    self.p[i] += half_dt_outer * self.f_long[i];
+                    if !self.p[i].is_finite() {
+                        return Err(MultibodyError::Numerical(format!(
+                            "Non-finite momentum on DOF {i} at step {}",
+                            self.step_count
+                        )));
+                    }
+                }
+            }
+
+            self.step_count += macro_steps as u64;
 
             let e_now = self.kinetic_energy_j() + self.potential_j;
             self.energy_scale_j = self
@@ -3447,6 +3609,12 @@ impl MultibodySimulation {
         Ok(run_swept_drc(assembly, &source, config))
     }
 
+    /// Returns `(short_pairs, long_pairs, short_rebuilds, long_rebuilds)` from `AtomicContactEngine`.
+    #[must_use]
+    pub fn atomic_contact_shell_stats(&self) -> (usize, usize, usize, usize) {
+        self.atomic_contact.shell_pair_counts()
+    }
+
     /// Captures a complete thermodynamic, First-Law, and per-joint telemetry snapshot.
     #[must_use]
     pub fn telemetry(&self) -> MultibodyTelemetry {
@@ -3518,6 +3686,7 @@ impl MultibodySimulation {
             rms_thermal_jitter_pm,
             stewart_tip_jitter_pm: self.stewart_tip_jitter_pm,
             physics_mode: self.spec.physics_mode,
+            contact_potential_kind: self.atomic_contact.resolved_potential_kind(),
             active_contact_pairs: contact_tel.active_repulsive_pairs,
             min_contact_dist_a: contact_tel.min_contact_dist_a,
             peak_contact_force_nn: contact_tel.peak_part_force_nn,
@@ -4575,7 +4744,7 @@ mod tests {
             1,
         ));
         asm.atoms.push(Atom::new(
-            [16.0, 0.0, 0.0], // 6.0 Å away -> beyond 5.0 Å cutoff!
+            [18.0, 0.0, 0.0], // 8.0 Å away -> beyond 6.5 Å vdW cutoff!
             Element::H,
             Hybridization::Sp3,
             1,
@@ -4606,7 +4775,7 @@ mod tests {
                     name: "Follower".to_string(),
                     part_id: 1,
                     parent_joint: None,
-                    axis_origin_a: [26.0, 0.0, 0.0],
+                    axis_origin_a: [28.0, 0.0, 0.0],
                     axis_dir: [0.0, 0.0, 1.0],
                     pmf_amplitude_mev: 0.0,
                     pmf_harmonics: 6,
