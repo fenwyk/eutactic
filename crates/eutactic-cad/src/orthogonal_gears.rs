@@ -942,6 +942,7 @@ pub fn orthogonal_gears_machine_spec(p: OrthogonalGearsParams) -> MachineSpec {
             tooth_stiffness_nm_rad: 3.4e-17,
             backlash_rad: 0.0, // Auto-derived from real atomic flank contact via `calibrate_gear_meshes`.
             mesh_damping_nms_rad: 4.0e-31,
+            contact_profile: None,
         },
     ];
 
@@ -1122,10 +1123,14 @@ mod tests {
             "calibrated gear mesh should engage cleanly at physical atomic vdW contact: {:?}",
             audits[0]
         );
+        assert!(
+            audits[0].calibrated_profile.is_some(),
+            "orthogonal gears should produce a full 360° phase-resolved atomic contact profile"
+        );
         let half_bl = 0.5 * audits[0].calibrated_backlash_rad;
         assert!(
             half_bl.to_degrees() > 6.0 && half_bl.to_degrees() < 14.0,
-            "expected physical ~9.7° half-backlash derived from atoms, got {:.2}°",
+            "expected physical ~10.4° half-backlash derived from atoms, got {:.2}°",
             half_bl.to_degrees()
         );
         let mut sim = MultibodySimulation::new(&out.assembly, spec).expect("sim");
@@ -1140,7 +1145,54 @@ mod tests {
             swept.worst_clearance_angstrom,
             swept.findings.iter().take(4).collect::<Vec<_>>()
         );
-        sim.step_n(2_000).expect("step");
+        // Step through engaged rotation and verify that actual inter-gear H-H spacing stays in
+        // crisp physical vdW contact (`~2.35–2.45 Å` while pushing; brief `< 3.10 Å` coast during
+        // unloaded non-involute tooth handoff) with zero multi-Å phantom air gaps.
+        sim.step_n(1_200).expect("step engage");
+        let mut engaged_contact_frames = 0usize;
+        let mut max_gap_a = 0.0_f64;
+        let mut min_gap_a = f64::INFINITY;
+        for _ in 0..8 {
+            sim.step_n(150).expect("step sample");
+            let xforms = sim.compute_part_transforms_f32();
+            let m0 = glam::Mat4::from_cols_array_2d(&xforms[0]);
+            let m1 = glam::Mat4::from_cols_array_2d(&xforms[1]);
+            let mut top_pts = Vec::new();
+            let mut front_pts = Vec::new();
+            for atom in &out.assembly.atoms {
+                let p = glam::Vec3::new(atom.pos[0] as f32, atom.pos[1] as f32, atom.pos[2] as f32);
+                if atom.part_id == 0 {
+                    top_pts.push(m0.transform_point3(p).as_dvec3());
+                } else if atom.part_id == 1 {
+                    front_pts.push(m1.transform_point3(p).as_dvec3());
+                }
+            }
+            let mut min_d2 = f64::INFINITY;
+            for &a in &top_pts {
+                if a.y > -10.0 {
+                    continue;
+                }
+                for &b in &front_pts {
+                    if b.z < 10.0 {
+                        continue;
+                    }
+                    let d2 = a.distance_squared(b);
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                    }
+                }
+            }
+            let d = min_d2.sqrt();
+            if d <= 2.55 {
+                engaged_contact_frames += 1;
+            }
+            min_gap_a = min_gap_a.min(d);
+            max_gap_a = max_gap_a.max(d);
+        }
+        assert!(
+            min_gap_a >= 2.10 && max_gap_a <= 3.15 && engaged_contact_frames >= 5,
+            "phase-resolved tooth mesh must maintain real physical vdW contact across rotation (min={min_gap_a:.3} Å, max={max_gap_a:.3} Å, contact_frames={engaged_contact_frames}/8)"
+        );
         let tel = sim.telemetry();
         assert!(
             tel.first_law_residual < 1.0e-3,

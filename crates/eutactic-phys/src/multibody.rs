@@ -309,6 +309,11 @@ pub enum MachineJointSpec {
         /// Relative mesh damping in `N·m·s/rad` (energy dissipated into `Q_mesh`).
         #[serde(default)]
         mesh_damping_nms_rad: f64,
+        /// Optional periodic phase-resolved atomic contact envelope `[\delta_{\min}(\phi), \delta_{\max}(\phi)]`
+        /// sampled directly from real atomic coordinates (for non-involute 90° orthogonal, bevel,
+        /// crown, or cam gears so teeth stay locked in physical vdW contact at every phase angle).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact_profile: Option<GearMeshContactProfile>,
     },
     /// Compliant telescoping CNT Stewart-platform actuator strut.
     StewartStrut {
@@ -727,6 +732,7 @@ impl MachineSpec {
                     tooth_stiffness_nm_rad: 1.2e-17,
                     backlash_rad: 0.0,
                     mesh_damping_nms_rad: 1.0e-31,
+                    contact_profile: None,
                 });
             }
         }
@@ -795,11 +801,13 @@ impl MachineSpec {
                     phase_offset_rad,
                     tooth_stiffness_nm_rad,
                     mesh_damping_nms_rad,
+                    contact_profile,
                     ..
                 }) = self.joints.get_mut(rec.joint_index)
                 {
                     *backlash_rad = rec.calibrated_backlash_rad;
                     *phase_offset_rad = rec.calibrated_phase_offset_rad;
+                    *contact_profile = rec.calibrated_profile.clone();
                     if let Some(k) = k_phys
                         && *tooth_stiffness_nm_rad < k
                     {
@@ -842,6 +850,94 @@ pub enum GearMeshContactStatus {
     },
 }
 
+/// Periodic 1D atomic van der Waals tooth-contact envelope `[\delta_{\min}(\phi), \delta_{\max}(\phi)]`
+/// sampled directly from real atomic coordinates across driver phase `\phi \in [0, period_rad)`.
+///
+/// Evaluated with `C¹`-continuous periodic Catmull-Rom cubic Hermite interpolation so non-involute
+/// nanomechanical gears (90° orthogonal finger gears, bevel/crown gears, cams) maintain exact
+/// physical flank contact at every angle with exact analytical chain-rule energy conservation
+/// (`r_inst(φ) = r + δ'(φ)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GearMeshContactProfile {
+    /// Angular period over driver phase `φ = q_driver - q_carrier` in radians (`> 0`, e.g. `2π`).
+    pub period_rad: f64,
+    /// Uniformly spaced `(delta_neg_rad, delta_pos_rad)` pairs at `φ_i = i · period_rad / N`.
+    /// Free air holds when `delta_neg(φ) <= q_driven - ratio·(q_driver - q_carrier) <= delta_pos(φ)`.
+    pub samples: Vec<[f64; 2]>,
+}
+
+impl GearMeshContactProfile {
+    /// Evaluates `(delta_neg, d_delta_neg_dphi, delta_pos, d_delta_pos_dphi)` at driver phase
+    /// `phi_rad` using `C¹`-continuous periodic Catmull-Rom cubic Hermite interpolation.
+    #[must_use]
+    pub fn evaluate(&self, phi_rad: f64) -> (f64, f64, f64, f64) {
+        let n = self.samples.len();
+        if n == 0 || !self.period_rad.is_finite() || self.period_rad <= 1.0e-12 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        if n < 4 {
+            let [dn, dp] = self.samples[0];
+            return (dn, 0.0, dp, 0.0);
+        }
+        let h = self.period_rad / (n as f64);
+        let phi_w = phi_rad.rem_euclid(self.period_rad);
+        let x = phi_w / h;
+        let idx = x.floor();
+        let i0 = (idx as usize) % n;
+        let u = (x - idx).clamp(0.0, 1.0);
+        let im1 = (i0 + n - 1) % n;
+        let i1 = (i0 + 1) % n;
+        let i2 = (i0 + 2) % n;
+
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h10 = u3 - 2.0 * u2 + u;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h11 = u3 - u2;
+        let dh00 = 6.0 * u2 - 6.0 * u;
+        let dh10 = 3.0 * u2 - 4.0 * u + 1.0;
+        let dh01 = -6.0 * u2 + 6.0 * u;
+        let dh11 = 3.0 * u2 - 2.0 * u;
+        let inv_h = 1.0 / h;
+
+        let eval_ch = |c: usize| -> (f64, f64) {
+            let ym1 = self.samples[im1][c];
+            let y0 = self.samples[i0][c];
+            let y1 = self.samples[i1][c];
+            let y2 = self.samples[i2][c];
+            let m0 = 0.5 * (y1 - ym1);
+            let m1 = 0.5 * (y2 - y0);
+            let val = h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1;
+            let dval = (dh00 * y0 + dh10 * m0 + dh01 * y1 + dh11 * m1) * inv_h;
+            (val, dval)
+        };
+
+        let (d_min, dd_min) = eval_ch(0);
+        let (d_max, dd_max) = eval_ch(1);
+        (d_min, dd_min, d_max, dd_max)
+    }
+
+    /// Peak-to-peak kinematic variation across the contact profile in degrees.
+    #[must_use]
+    pub fn ripple_deg(&self) -> f64 {
+        if self.samples.len() < 2 {
+            return 0.0;
+        }
+        let mut neg_lo = f64::INFINITY;
+        let mut neg_hi = f64::NEG_INFINITY;
+        let mut pos_lo = f64::INFINITY;
+        let mut pos_hi = f64::NEG_INFINITY;
+        for &[dn, dp] in &self.samples {
+            neg_lo = neg_lo.min(dn);
+            neg_hi = neg_hi.max(dn);
+            pos_lo = pos_lo.min(dp);
+            pos_hi = pos_hi.max(dp);
+        }
+        ((neg_hi - neg_lo).max(pos_hi - pos_lo)).to_degrees()
+    }
+}
+
 /// Atomic flank-contact audit & auto-calibration telemetry for a single [`MachineJointSpec::GearMesh`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GearMeshContactAudit {
@@ -859,7 +955,10 @@ pub struct GearMeshContactAudit {
     pub calibrated_backlash_rad: f64,
     /// Atom-derived deadband midpoint phase offset (`rad`).
     pub calibrated_phase_offset_rad: f64,
-    /// Target physical H–H van der Waals flank contact distance (`Å`, default `2.60 Å`).
+    /// Atom-derived periodic phase-resolved contact profile, when measurable across a full period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_profile: Option<GearMeshContactProfile>,
+    /// Target physical H–H van der Waals flank contact distance (`Å`, `2.45 Å` = `2·r_vdw(H) + 0.05 Å`).
     pub contact_dist_a: f64,
     /// Actual minimum atomic distance between the meshing gears at configured engagement (`Å`).
     pub gap_at_configured_engagement_a: f64,
@@ -870,10 +969,11 @@ pub struct GearMeshContactAudit {
 }
 
 /// Target H–H van der Waals flank-contact onset distance (`Å`) used for atomic gear-mesh
-/// calibration (`2.75 Å` initiates repulsive contact so `~0.20–0.25 Å` of physical elastic
-/// deflection under driving torque settles onto `~2.50–2.60 Å` crisp visual vdW contact while
-/// staying strictly above the `2.40 Å` hard-clash DRC threshold across 360°).
-pub const GEAR_MESH_CONTACT_DIST_A: f64 = 2.75;
+/// calibration (`2.40 Å` = exact `2 × r_vdw(H)` physical van der Waals diameter of hydrogen,
+/// initiating repulsive Pauli contact so elastic compression under driving torque settles onto
+/// `~2.34–2.40 Å` crisp visual tangent contact while staying strictly above the `1.69 Å` H–H
+/// hard-clash and `2.19 Å` H–H tight-clearance DRC thresholds).
+pub const GEAR_MESH_CONTACT_DIST_A: f64 = 2.40;
 
 /// Extracts a rotational joint's `(part_id, axis_origin, axis_dir)` if it is a revolute-family DOF.
 fn revolute_joint_axis(joint: &MachineJointSpec) -> Option<(u16, DVec3, DVec3)> {
@@ -1182,6 +1282,199 @@ pub(crate) fn scan_rotational_mesh_contact(
     Some((delta_neg, delta_pos, min_at_zero, min_any))
 }
 
+/// Scans a full periodic `[\delta_{\min}(\phi), \delta_{\max}(\phi)]` atomic contact profile
+/// across `n_samples` uniform driver phases in `[0, TAU)` using warm-started bracket bisection.
+///
+/// Returns `Some((delta_neg_mean, delta_pos_mean, min_at_zero, min_any, profile_opt))`.
+fn scan_rotational_mesh_profile(
+    assembly: &Assembly,
+    driver: RevoluteAxisRef,
+    driven: RevoluteAxisRef,
+    ratio: f64,
+    contact_dist_a: f64,
+    n_samples: usize,
+) -> Option<(f64, f64, f64, f64, Option<GearMeshContactProfile>)> {
+    let (driver_part, driver_orig, driver_axis) = (driver.part_id, driver.origin, driver.axis);
+    let (driven_part, driven_orig, driven_axis) = (driven.part_id, driven.origin, driven.axis);
+    let raw_a: Vec<DVec3> = assembly
+        .atoms
+        .iter()
+        .filter(|a| a.part_id == driver_part)
+        .map(eutactic_core::Atom::position)
+        .collect();
+    let raw_b: Vec<DVec3> = assembly
+        .atoms
+        .iter()
+        .filter(|a| a.part_id == driven_part)
+        .map(eutactic_core::Atom::position)
+        .collect();
+    if raw_a.is_empty() || raw_b.is_empty() {
+        return None;
+    }
+
+    let bounds_a = SweptCylinderBounds::from_points(&raw_a, driver_orig, driver_axis);
+    let bounds_b = SweptCylinderBounds::from_points(&raw_b, driven_orig, driven_axis);
+    let pad = 6.0;
+    let cand_a: Vec<DVec3> = raw_a
+        .iter()
+        .copied()
+        .filter(|&p| bounds_b.swept_circle_may_approach(p, driver_orig, driver_axis, pad))
+        .collect();
+    let cand_b: Vec<DVec3> = raw_b
+        .iter()
+        .copied()
+        .filter(|&p| bounds_a.swept_circle_may_approach(p, driven_orig, driven_axis, pad))
+        .collect();
+    if cand_a.is_empty() || cand_b.is_empty() {
+        return Some((0.0, 0.0, f64::INFINITY, f64::INFINITY, None));
+    }
+
+    let eval_dist = |q_driver: f64, q_driven: f64| -> f64 {
+        let rot_a = rotate_and_filter(&cand_a, driver_orig, driver_axis, q_driver, &bounds_b, pad);
+        let rot_b = rotate_and_filter(&cand_b, driven_orig, driven_axis, q_driven, &bounds_a, pad);
+        min_pair_distance_hashed(&rot_a, &rot_b, 8.0)
+    };
+
+    let min_at_zero = eval_dist(0.0, 0.0);
+    let mut min_any = min_at_zero;
+
+    let max_sweep_rad = 45.0_f64.to_radians();
+    let coarse_step_rad = 1.5_f64.to_radians();
+    let n_coarse = (max_sweep_rad / coarse_step_rad).ceil() as usize;
+    let warm_half_rad = 2.2_f64.to_radians();
+
+    let bisect_contact =
+        |theta_d: f64, mut lo: f64, mut hi: f64, iters: usize, min_seen: &mut f64| -> f64 {
+            let base_driven = ratio * theta_d;
+            for _ in 0..iters {
+                let mid = 0.5 * (lo + hi);
+                let dm = eval_dist(theta_d, base_driven + mid);
+                *min_seen = min_seen.min(dm);
+                if dm > contact_dist_a {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+
+    let find_dir_contact =
+        |theta_d: f64, sign: f64, warm_hint: Option<f64>, min_seen: &mut f64| -> Option<f64> {
+            let base_driven = ratio * theta_d;
+            // Fast warm-started bracket around the previous phase's contact angle (`~11` evals vs `~20`).
+            if let Some(hint) = warm_hint
+                && hint.abs() > 1.0e-4
+            {
+                let inner = if sign > 0.0 {
+                    (hint - warm_half_rad).max(0.0)
+                } else {
+                    (hint + warm_half_rad).min(0.0)
+                };
+                let outer = hint + sign * warm_half_rad;
+                let d_in = eval_dist(theta_d, base_driven + inner);
+                let d_out = eval_dist(theta_d, base_driven + outer);
+                *min_seen = min_seen.min(d_in).min(d_out);
+                if d_in > contact_dist_a && d_out <= contact_dist_a {
+                    return Some(bisect_contact(theta_d, inner, outer, 10, min_seen));
+                }
+            }
+            let d0 = eval_dist(theta_d, base_driven);
+            *min_seen = min_seen.min(d0);
+            if d0 <= contact_dist_a {
+                return Some(0.0);
+            }
+            let mut prev_delta = 0.0;
+            for s in 1..=n_coarse {
+                let delta = sign * (s as f64) * coarse_step_rad;
+                let d = eval_dist(theta_d, base_driven + delta);
+                *min_seen = min_seen.min(d);
+                if d <= contact_dist_a {
+                    return Some(bisect_contact(theta_d, prev_delta, delta, 11, min_seen));
+                }
+                prev_delta = delta;
+            }
+            None
+        };
+
+    let n = n_samples.max(1);
+    if n < 4 {
+        let dp = find_dir_contact(0.0, 1.0, None, &mut min_any);
+        let dn = find_dir_contact(0.0, -1.0, None, &mut min_any);
+        return Some((
+            dn.unwrap_or(0.0).min(0.0),
+            dp.unwrap_or(0.0).max(0.0),
+            min_at_zero,
+            min_any,
+            None,
+        ));
+    }
+
+    // Verify `TAU`-periodicity before sampling the full closed periodic profile (`delta(0) ≈ delta(TAU)`).
+    let dn0 = find_dir_contact(0.0, -1.0, None, &mut min_any);
+    let dp0 = find_dir_contact(0.0, 1.0, None, &mut min_any);
+    let dn_end = find_dir_contact(TAU, -1.0, dn0, &mut min_any);
+    let dp_end = find_dir_contact(TAU, 1.0, dp0, &mut min_any);
+    let is_tau_periodic = match (dn0, dn_end, dp0, dp_end) {
+        (Some(a0), Some(a1), Some(b0), Some(b1)) => {
+            (a0 - a1).abs() < 0.25_f64.to_radians() && (b0 - b1).abs() < 0.25_f64.to_radians()
+        }
+        _ => false,
+    };
+
+    if !is_tau_periodic {
+        // Fallback to multi-phase scalar envelope if `ratio * 2π` is not a driven-gear symmetry.
+        let (dn, dp, m0, ma) =
+            scan_rotational_mesh_contact(assembly, driver, driven, ratio, contact_dist_a, 12)?;
+        return Some((dn, dp, m0, ma, None));
+    }
+
+    let mut samples = Vec::with_capacity(n);
+    let mut prev_neg = dn0;
+    let mut prev_pos = dp0;
+    let mut sum_neg = 0.0;
+    let mut sum_pos = 0.0;
+    let mut all_valid = true;
+
+    for i in 0..n {
+        let (dn_opt, dp_opt) = if i == 0 {
+            (dn0, dp0)
+        } else {
+            let theta_d = TAU * (i as f64) / (n as f64);
+            (
+                find_dir_contact(theta_d, -1.0, prev_neg, &mut min_any),
+                find_dir_contact(theta_d, 1.0, prev_pos, &mut min_any),
+            )
+        };
+        if let (Some(dn), Some(dp)) = (dn_opt, dp_opt) {
+            let dn_c = dn.min(0.0);
+            let dp_c = dp.max(0.0);
+            samples.push([dn_c, dp_c]);
+            prev_neg = Some(dn_c);
+            prev_pos = Some(dp_c);
+            sum_neg += dn_c;
+            sum_pos += dp_c;
+        } else {
+            all_valid = false;
+            break;
+        }
+    }
+
+    if all_valid && samples.len() == n {
+        let mean_neg = sum_neg / (n as f64);
+        let mean_pos = sum_pos / (n as f64);
+        let profile = GearMeshContactProfile {
+            period_rad: TAU,
+            samples,
+        };
+        Some((mean_neg, mean_pos, min_at_zero, min_any, Some(profile)))
+    } else {
+        let (dn, dp, m0, ma) =
+            scan_rotational_mesh_contact(assembly, driver, driven, ratio, contact_dist_a, 12)?;
+        Some((dn, dp, m0, ma, None))
+    }
+}
+
 /// Derives physical diamondoid tooth-contact torsional stiffness (`k_t = k_lin · R_mesh²` at
 /// `k_lin ≈ 120 N/m` repulsive Pauli wall) and critical impact damping (`ζ ≈ 0.65`) directly from
 /// the driven gear's atomic outer radius and rigid-body moment of inertia (capped cleanly for
@@ -1264,6 +1557,7 @@ pub fn audit_gear_mesh_contacts(
             ratio,
             phase_offset_rad,
             backlash_rad,
+            contact_profile,
             ..
         } = joint
         else {
@@ -1284,26 +1578,28 @@ pub fn audit_gear_mesh_contacts(
             continue;
         };
 
-        // For planetary meshes carried on a carrier, use single-phase zero-carrier evaluation;
-        // for stationary-axis external/orthogonal gears, sweep 12 phases across a tooth pitch so
-        // the tightest contact phase governs the deadband (zero 360° clashes under load).
-        let phase_samples = if carrier_joint.is_some() { 1 } else { 12 };
-        let Some((delta_neg, delta_pos, min_at_zero, min_any)) = scan_rotational_mesh_contact(
-            assembly,
-            RevoluteAxisRef {
-                part_id: drv_pid,
-                origin: drv_orig,
-                axis: drv_axis,
-            },
-            RevoluteAxisRef {
-                part_id: drn_pid,
-                origin: drn_orig,
-                axis: drn_axis,
-            },
-            *ratio,
-            GEAR_MESH_CONTACT_DIST_A,
-            phase_samples,
-        ) else {
+        // For stationary-axis gears (orthogonal, spur, crown, bevel) sample a full 144-point
+        // `2.5°`-resolution periodic atomic contact envelope across 360°; for planetary carrier
+        // meshes use single-phase evaluation in the zero-carrier reference pose.
+        let n_samples = if carrier_joint.is_some() { 1 } else { 144 };
+        let Some((delta_neg, delta_pos, min_at_zero, min_any, calibrated_profile)) =
+            scan_rotational_mesh_profile(
+                assembly,
+                RevoluteAxisRef {
+                    part_id: drv_pid,
+                    origin: drv_orig,
+                    axis: drv_axis,
+                },
+                RevoluteAxisRef {
+                    part_id: drn_pid,
+                    origin: drn_orig,
+                    axis: drn_axis,
+                },
+                *ratio,
+                GEAR_MESH_CONTACT_DIST_A,
+                n_samples,
+            )
+        else {
             continue;
         };
 
@@ -1311,8 +1607,16 @@ pub fn audit_gear_mesh_contacts(
         let calibrated_backlash_rad = (delta_pos - delta_neg).max(0.0);
         let configured_backlash_rad = backlash_rad.max(0.0);
 
-        // Measure actual atomic gap at the configured engagement angle (q_driver = 0, q_driven = ±half_bl).
-        let half_cfg = 0.5 * configured_backlash_rad;
+        // Measure actual atomic gap at the configured engagement angle (`q_driver = 0`).
+        let (cfg_neg, cfg_pos) = if let Some(prof) = contact_profile
+            && prof.samples.len() >= 4
+        {
+            let (d_min, _, d_max, _) = prof.evaluate(0.0);
+            (d_min, d_max)
+        } else {
+            let half_cfg = 0.5 * configured_backlash_rad;
+            (*phase_offset_rad - half_cfg, *phase_offset_rad + half_cfg)
+        };
         let eval_cfg_gap = |q_drn: f64| -> f64 {
             let pts_a: Vec<DVec3> = assembly
                 .atoms
@@ -1329,17 +1633,28 @@ pub fn audit_gear_mesh_contacts(
                 .collect();
             min_pair_distance_hashed(&pts_a, &pts_b, 8.0)
         };
-        let gap_pos = eval_cfg_gap(*phase_offset_rad + half_cfg);
-        let gap_neg = eval_cfg_gap(*phase_offset_rad - half_cfg);
+        let gap_pos = eval_cfg_gap(cfg_pos);
+        let gap_neg = eval_cfg_gap(cfg_neg);
         let gap_at_configured_engagement_a = gap_pos.max(gap_neg);
-        let premature_engagement_deg =
+        let scalar_premature_deg =
             (0.5 * (calibrated_backlash_rad - configured_backlash_rad).max(0.0)).to_degrees();
+        // If the real gear has significant non-involute kinematic ripple (`> 1.5°`) and no
+        // phase-resolved `contact_profile` is attached, flag it as a PhantomGap so Auto-Fit
+        // upgrades the mesh from a constant scalar deadband to the exact periodic profile.
+        let unprofiled_ripple_deg = if contact_profile.is_none() {
+            calibrated_profile
+                .as_ref()
+                .map_or(0.0, GearMeshContactProfile::ripple_deg)
+        } else {
+            0.0
+        };
+        let premature_engagement_deg = scalar_premature_deg.max(unprofiled_ripple_deg);
 
         let status = if min_any > 3.50 {
             GearMeshContactStatus::NoPhysicalContact {
                 min_dist_a: min_any,
             }
-        } else if min_at_zero < 2.40 {
+        } else if min_at_zero < 2.20 {
             GearMeshContactStatus::OverlapAtZero {
                 min_dist_a: min_at_zero,
             }
@@ -1360,6 +1675,7 @@ pub fn audit_gear_mesh_contacts(
             configured_backlash_rad,
             calibrated_backlash_rad,
             calibrated_phase_offset_rad,
+            calibrated_profile,
             contact_dist_a: GEAR_MESH_CONTACT_DIST_A,
             gap_at_configured_engagement_a,
             premature_engagement_deg,
@@ -2472,6 +2788,7 @@ impl MultibodySimulation {
                     tooth_stiffness_nm_rad,
                     backlash_rad,
                     mesh_damping_nms_rad,
+                    contact_profile,
                     ..
                 } => {
                     let Some(d_driven) = self.joint_to_dof[*driven_joint] else {
@@ -2499,41 +2816,59 @@ impl MultibodySimulation {
                         None => (None, 0.0, 0.0),
                     };
 
-                    // Exact epicyclic tooth deflection δ = q_driven - ratio * (q_driver - q_carrier) - phase_0
-                    let delta = q_driven - (*ratio) * (q_driver - q_carrier) - *phase_offset_rad;
-                    let delta_dot = v_driven - (*ratio) * (v_driver - v_carrier);
-                    let half_bl = 0.5 * backlash_rad.max(0.0);
-                    let eff_delta = if delta > half_bl {
-                        delta - half_bl
-                    } else if delta < -half_bl {
-                        delta + half_bl
+                    let phi = q_driver - q_carrier;
+                    let (eff_delta, r_inst, zero_backlash) = if let Some(prof) = contact_profile
+                        && prof.samples.len() >= 4
+                    {
+                        // Phase-exact atomic contact envelope `[\delta_{\min}(\phi), \delta_{\max}(\phi)]`
+                        // with exact analytical chain-rule ratio `r_inst = r + \delta'(\phi)`.
+                        let delta = q_driven - (*ratio) * phi;
+                        let (d_min, dd_min, d_max, dd_max) = prof.evaluate(phi);
+                        if delta > d_max {
+                            (delta - d_max, *ratio + dd_max, false)
+                        } else if delta < d_min {
+                            (delta - d_min, *ratio + dd_min, false)
+                        } else {
+                            (0.0, *ratio, false)
+                        }
                     } else {
-                        0.0
+                        // Exact epicyclic tooth deflection δ = q_driven - ratio * (q_driver - q_carrier) - phase_0
+                        let delta = q_driven - (*ratio) * phi - *phase_offset_rad;
+                        let half_bl = 0.5 * backlash_rad.max(0.0);
+                        let ed = if delta > half_bl {
+                            delta - half_bl
+                        } else if delta < -half_bl {
+                            delta + half_bl
+                        } else {
+                            0.0
+                        };
+                        (ed, *ratio, half_bl == 0.0)
                     };
+                    let delta_dot = v_driven - r_inst * (v_driver - v_carrier);
 
                     if eff_delta != 0.0 {
                         let k = tooth_stiffness_nm_rad.max(0.0);
                         u_total += 0.5 * k * eff_delta * eff_delta;
-                        // Generalized force along δ: F_δ = -∂U/∂δ = -k · eff_delta
+                        // Exact analytical conservative generalized forces (`F = -∂U/∂q`):
                         let f_delta = -k * eff_delta;
                         self.f_cons[d_driven] += f_delta;
                         if let Some(dd) = d_driver_opt {
-                            self.f_cons[dd] -= (*ratio) * f_delta;
+                            self.f_cons[dd] -= r_inst * f_delta;
                         }
                         if let Some(dc) = d_carrier_opt {
-                            self.f_cons[dc] += (*ratio) * f_delta;
+                            self.f_cons[dc] += r_inst * f_delta;
                         }
                     }
 
-                    // Relative viscous mesh damping (only active when teeth are engaged or zero-backlash).
-                    if *mesh_damping_nms_rad > 0.0 && (half_bl == 0.0 || eff_delta != 0.0) {
+                    // Relative viscous mesh damping along the exact contact normal (`P = -c·ġ² <= 0`).
+                    if *mesh_damping_nms_rad > 0.0 && (zero_backlash || eff_delta != 0.0) {
                         let f_damp = -(*mesh_damping_nms_rad) * delta_dot;
                         self.f_mesh_damp[d_driven] += f_damp;
                         if let Some(dd) = d_driver_opt {
-                            self.f_mesh_damp[dd] -= (*ratio) * f_damp;
+                            self.f_mesh_damp[dd] -= r_inst * f_damp;
                         }
                         if let Some(dc) = d_carrier_opt {
-                            self.f_mesh_damp[dc] += (*ratio) * f_damp;
+                            self.f_mesh_damp[dc] += r_inst * f_damp;
                         }
                     }
                 }
@@ -3147,6 +3482,7 @@ mod tests {
                 tooth_stiffness_nm_rad: 4.0e-17,
                 backlash_rad: 0.0,
                 mesh_damping_nms_rad: drag * 0.25,
+                contact_profile: None,
             });
             joints.push(MachineJointSpec::GearMesh {
                 name: format!("Ring-Planet {} Mesh", p + 1),
@@ -3158,6 +3494,7 @@ mod tests {
                 tooth_stiffness_nm_rad: 4.0e-17,
                 backlash_rad: 0.0,
                 mesh_damping_nms_rad: drag * 0.25,
+                contact_profile: None,
             });
         }
 
@@ -3617,6 +3954,7 @@ mod tests {
                     tooth_stiffness_nm_rad: 1.0e-17,
                     backlash_rad: 0.02, // Deliberately tiny magic number -> phantom gap!
                     mesh_damping_nms_rad: 0.0,
+                    contact_profile: None,
                 },
             ],
             drives: Vec::new(),
@@ -3643,6 +3981,115 @@ mod tests {
             after[0].configured_backlash_rad.to_degrees() > 14.0,
             "expected physical backlash > 14°, got {:.2}°",
             after[0].configured_backlash_rad.to_degrees()
+        );
+    }
+
+    #[test]
+    fn contact_profile_preserves_first_law_energy_with_non_involute_ripple() {
+        let mut asm = Assembly::new("Non-Involute Ripple Energy Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Driver".to_string(),
+            material_summary: "Cubic diamond".to_string(),
+            frozen: false,
+            visible: true,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Driven".to_string(),
+            material_summary: "Cubic diamond".to_string(),
+            frozen: false,
+            visible: true,
+        });
+        for k in 0..8u32 {
+            let a = TAU * (f64::from(k)) / 8.0;
+            asm.atoms.push(Atom::new(
+                [10.0 * a.cos(), 10.0 * a.sin(), 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                2 * k + 1,
+            ));
+            asm.atoms.push(Atom::new(
+                [25.0 + 10.0 * a.cos(), 10.0 * a.sin(), 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                1,
+                2 * k + 2,
+            ));
+        }
+
+        // Build a strongly rippled non-involute contact profile (`±2.5°` variation over 8 teeth).
+        let n = 144;
+        let samples: Vec<[f64; 2]> = (0..n)
+            .map(|i| {
+                let phi = TAU * (i as f64) / (n as f64);
+                let ripple = 2.5_f64.to_radians() * (8.0 * phi).sin();
+                [(-10.0_f64.to_radians() + ripple), 10.0_f64.to_radians() - ripple]
+            })
+            .collect();
+        let profile = GearMeshContactProfile {
+            period_rad: TAU,
+            samples,
+        };
+        assert!(profile.ripple_deg() > 4.5);
+
+        let spec = MachineSpec {
+            name: "Rippled NVE Gear Test".to_string(),
+            temperature_k: 0.0,
+            dt_fs: 0.5,
+            seed: 42,
+            joints: vec![
+                MachineJointSpec::RevoluteBearing {
+                    name: "Driver".to_string(),
+                    part_id: 0,
+                    parent_joint: None,
+                    axis_origin_a: [0.0, 0.0, 0.0],
+                    axis_dir: [0.0, 0.0, 1.0],
+                    pmf_amplitude_mev: 0.0,
+                    pmf_harmonics: 6,
+                    radial_stiffness_npm: 200.0,
+                    drag_coeff_nms_rad: 0.0,
+                    q_init_rad: 0.0,
+                    v_init_rad_s: 4.0e10,
+                },
+                MachineJointSpec::RevoluteBearing {
+                    name: "Driven".to_string(),
+                    part_id: 1,
+                    parent_joint: None,
+                    axis_origin_a: [25.0, 0.0, 0.0],
+                    axis_dir: [0.0, 0.0, 1.0],
+                    pmf_amplitude_mev: 0.0,
+                    pmf_harmonics: 6,
+                    radial_stiffness_npm: 200.0,
+                    drag_coeff_nms_rad: 0.0,
+                    q_init_rad: -10.5_f64.to_radians(),
+                    v_init_rad_s: 3.5e10,
+                },
+                MachineJointSpec::GearMesh {
+                    name: "Rippled Mesh".to_string(),
+                    driving_joint: Some(0),
+                    driven_joint: 1,
+                    carrier_joint: None,
+                    ratio: 1.0,
+                    phase_offset_rad: 0.0,
+                    tooth_stiffness_nm_rad: 2.0e-17,
+                    backlash_rad: 20.0_f64.to_radians(),
+                    mesh_damping_nms_rad: 0.0,
+                    contact_profile: Some(profile),
+                },
+            ],
+            drives: Vec::new(),
+            stewart_binding: None,
+        };
+
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        sim.step_n(2_000).expect("step");
+        let tel = sim.telemetry();
+        assert!(
+            tel.first_law_residual < 1.0e-4,
+            "C1 periodic contact_profile must conserve NVE energy strictly (residual={:.3e})",
+            tel.first_law_residual
         );
     }
 }

@@ -353,6 +353,7 @@ pub fn planetary_reducer_machine_spec(p: PlanetaryReducerParams) -> MachineSpec 
             tooth_stiffness_nm_rad: tooth_k,
             backlash_rad: 0.0,
             mesh_damping_nms_rad: drag * 0.25,
+            contact_profile: None,
         });
         joints.push(MachineJointSpec::GearMesh {
             name: format!("Ring–Planet {} Mesh", idx + 1),
@@ -364,6 +365,7 @@ pub fn planetary_reducer_machine_spec(p: PlanetaryReducerParams) -> MachineSpec 
             tooth_stiffness_nm_rad: tooth_k,
             backlash_rad: 0.0,
             mesh_damping_nms_rad: drag * 0.25,
+            contact_profile: None,
         });
     }
 

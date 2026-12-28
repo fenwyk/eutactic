@@ -163,12 +163,12 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
 
         let mut bar_items: Vec<View> = vec![play_btn, scrubber, load_btn, dyn_toggle];
         if let Some(gap_a) = contact_gap_a {
-            let (lbl, variant) = if gap_a < 2.40 {
+            let (lbl, variant) = if gap_a < 1.80 {
                 (
                     format!("Clash {}", unit.format_angstrom(gap_a)),
                     BadgeVariant::Error,
                 )
-            } else if gap_a <= 3.10 {
+            } else if gap_a <= 2.75 {
                 (
                     format!("Contact {}", unit.format_angstrom(gap_a)),
                     BadgeVariant::Success,

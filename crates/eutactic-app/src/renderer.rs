@@ -866,7 +866,7 @@ impl AtomicRenderer {
                 && !(settings.hide_hydrogens && atom.element == Element::H);
             let radius = if is_vis {
                 match settings.render_style {
-                    RenderStyle::SpaceFilling => (atom.element.vdw_radius_angstrom() as f32) * 0.94,
+                    RenderStyle::SpaceFilling => atom.element.vdw_radius_angstrom() as f32,
                     RenderStyle::BallAndStick => atom.element.display_radius_angstrom(),
                     RenderStyle::CovalentLattice => 0.21,
                 }
@@ -1704,7 +1704,7 @@ impl AtomicRenderer {
                 && !(settings.hide_hydrogens && atom.element == Element::H);
             let radius = if is_vis {
                 match settings.render_style {
-                    RenderStyle::SpaceFilling => (atom.element.vdw_radius_angstrom() as f32) * 0.94,
+                    RenderStyle::SpaceFilling => atom.element.vdw_radius_angstrom() as f32,
                     RenderStyle::BallAndStick => atom.element.display_radius_angstrom(),
                     RenderStyle::CovalentLattice => 0.21,
                 }
@@ -2581,7 +2581,7 @@ fn build_factory_workpiece_gpu_atoms(
         let is_vis = !(settings.hide_hydrogens && atom.element == Element::H);
         let radius = if is_vis {
             match settings.render_style {
-                RenderStyle::SpaceFilling => (atom.element.vdw_radius_angstrom() as f32) * 0.94,
+                RenderStyle::SpaceFilling => atom.element.vdw_radius_angstrom() as f32,
                 RenderStyle::BallAndStick => atom.element.display_radius_angstrom(),
                 RenderStyle::CovalentLattice => 0.21,
             }

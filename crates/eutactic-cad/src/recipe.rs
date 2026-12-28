@@ -2467,6 +2467,7 @@ pub fn compile_recipe_machine(
                     Some(e) => e.eval(&params)?,
                     None => 4.0e-31,
                 },
+                contact_profile: None,
             },
             RecipeMachineJoint::CompliantFlexure {
                 name,
