@@ -2561,6 +2561,7 @@ pub fn compile_recipe_machine(
 
     Ok(Some(eutactic_phys::MachineSpec {
         name: recipe.name.clone(),
+        physics_mode: eutactic_phys::MachinePhysicsMode::AtomicContact,
         temperature_k: m.temperature_k,
         dt_fs: m.dt_fs,
         seed: 0xE07A_C71C_0011_0001,

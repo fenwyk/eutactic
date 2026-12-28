@@ -213,6 +213,36 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
+        let physics_mode = telemetry
+            .as_ref()
+            .map_or(eutactic_phys::MachinePhysicsMode::AtomicContact, |t| {
+                t.physics_mode
+            });
+        let physics_btn = Tooltip::new(match physics_mode {
+            eutactic_phys::MachinePhysicsMode::AtomicContact => {
+                "Real-time pairwise inter-part van der Waals & Pauli contact forces (zero phantom coupling springs). Click to switch to Idealized Kinematic mode."
+            }
+            eutactic_phys::MachinePhysicsMode::IdealizedKinematic => {
+                "Analytical kinematic couplings (idealized GearMesh / HardStop / PMF). Click to switch back to real-time Atomic Contact."
+            }
+        })
+        .trigger(
+            button(physics_mode.label())
+                .variant(match physics_mode {
+                    eutactic_phys::MachinePhysicsMode::AtomicContact => ButtonVariant::Secondary,
+                    eutactic_phys::MachinePhysicsMode::IdealizedKinematic => ButtonVariant::Ghost,
+                })
+                .disabled(!has_dofs)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().toggle_machine_physics_mode();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("machine-physics-mode-btn")
+                .no_shrink(),
+        )
+        .build();
+
         let drive_sel = select_with_state(DRIVE_OPTIONS, &ui.machine_drive_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
@@ -342,6 +372,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             step_btn,
             reset_btn,
             check_env_btn,
+            physics_btn,
             sync_recipe_btn,
             temp_sel,
             drive_sel,
@@ -986,6 +1017,49 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .tabular_nums()
             .build(),
     ];
+
+    if let Some(ref tel) = telemetry {
+        match tel.physics_mode {
+            eutactic_phys::MachinePhysicsMode::AtomicContact => {
+                let (c_text, c_var) = if tel.active_contact_pairs > 0 {
+                    let gap_s = tel
+                        .min_contact_dist_a
+                        .map_or_else(|| "—".to_string(), |d| unit.format_angstrom(d));
+                    (
+                        format!(
+                            "Atomic Contact · {} pairs · {} · {:.2} nN",
+                            tel.active_contact_pairs, gap_s, tel.peak_contact_force_nn
+                        ),
+                        BadgeVariant::Success,
+                    )
+                } else {
+                    let gap_s = tel
+                        .min_contact_dist_a
+                        .map_or_else(|| "No Contact".to_string(), |d| unit.format_angstrom(d));
+                    (
+                        format!("Atomic Contact · Free ({gap_s})"),
+                        BadgeVariant::Default,
+                    )
+                };
+                gpu_card_children.push(
+                    badge(c_text)
+                        .variant(c_var)
+                        .build()
+                        .key("machine-atomic-contact-badge")
+                        .no_shrink(),
+                );
+            }
+            eutactic_phys::MachinePhysicsMode::IdealizedKinematic => {
+                gpu_card_children.push(
+                    badge("Idealized Couplings (Analytical)")
+                        .variant(BadgeVariant::Warning)
+                        .build()
+                        .key("machine-idealized-mode-badge")
+                        .no_shrink(),
+                );
+            }
+        }
+    }
 
     if let Some(first_mesh) = mesh_audits.first() {
         let mut row_items: Vec<View> = Vec::new();

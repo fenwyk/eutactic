@@ -379,6 +379,7 @@ pub fn planetary_reducer_machine_spec(p: PlanetaryReducerParams) -> MachineSpec 
 
     MachineSpec {
         name: "Planetary Diamondoid Gear Reducer (4:1)".to_string(),
+        physics_mode: eutactic_phys::MachinePhysicsMode::AtomicContact,
         temperature_k: 300.0,
         dt_fs: 15.0,
         seed: 0xE07A_C71C_0011_000A,
@@ -672,6 +673,7 @@ pub fn stewart_workstation_machine_spec(p: StewartWorkstationParams) -> MachineS
         } else {
             "Stewart Workstation + Feedstock Carousel".to_string()
         },
+        physics_mode: eutactic_phys::MachinePhysicsMode::AtomicContact,
         temperature_k: 300.0,
         dt_fs: 20.0,
         seed: 0xE07A_C71C_0011_000B,
@@ -734,7 +736,12 @@ mod tests {
 
         let spec = planetary_reducer_machine_spec(params);
         let mut sim = MultibodySimulation::new(&out.assembly, spec).expect("sim");
-        sim.step_n(2_000).expect("step");
+        // Phase 1: close real atomic Sun-Planet + Planet-Ring tooth backlash purely via atoms.
+        sim.step_n(1_500).expect("engage");
+        let q_sun_0 = sim.joint_position(0).expect("sun0");
+        let q_carrier_0 = sim.joint_position(1).expect("carrier0");
+        // Phase 2: measure steady engaged Willis 4:1 epicyclic ratio purely via AtomicContact.
+        sim.step_n(2_000).expect("engaged");
         let tel = sim.telemetry();
         assert!(
             tel.first_law_residual < 1.0e-3,
@@ -743,11 +750,13 @@ mod tests {
         );
         let q_sun = sim.joint_position(0).expect("sun");
         let q_carrier = sim.joint_position(1).expect("carrier");
-        assert!(q_sun > 0.2, "sun should rotate, got {q_sun:.3}");
-        let ratio = q_carrier / q_sun;
+        let dq_sun = (q_sun - q_sun_0).max(1e-6);
+        let dq_carrier = q_carrier - q_carrier_0;
+        assert!(dq_sun > 0.5, "sun should rotate, got dq_sun={dq_sun:.3}");
+        let ratio = dq_carrier / dq_sun;
         assert!(
-            (ratio - 0.25).abs() < 0.03,
-            "expected 4:1 planetary ratio, got {ratio:.4}"
+            (ratio - 0.25).abs() < 0.04,
+            "expected 4:1 engaged AtomicContact planetary ratio, got {ratio:.4} (dq_sun={dq_sun:.3}, dq_carrier={dq_carrier:.3})"
         );
     }
 

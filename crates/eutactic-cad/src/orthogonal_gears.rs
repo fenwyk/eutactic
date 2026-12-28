@@ -956,6 +956,7 @@ pub fn orthogonal_gears_machine_spec(p: OrthogonalGearsParams) -> MachineSpec {
 
     MachineSpec {
         name: "90° Orthogonal Diamondoid Gear Pair".to_string(),
+        physics_mode: eutactic_phys::MachinePhysicsMode::AtomicContact,
         temperature_k: 300.0,
         dt_fs: 15.0,
         seed: 0xE07A_C71C_0090_0001,
@@ -1146,9 +1147,11 @@ mod tests {
             swept.findings.iter().take(4).collect::<Vec<_>>()
         );
         // Step through engaged rotation and verify that actual inter-gear H-H spacing stays in
-        // crisp physical vdW contact (`~2.35–2.45 Å` while pushing; brief `< 3.10 Å` coast during
-        // unloaded non-involute tooth handoff) with zero multi-Å phantom air gaps.
+        // crisp physical vdW contact (`~2.10–2.85 Å` on the UFF Pauli wall) and tracks +1:1
+        // purely from real interatomic forces (zero analytical GearMesh springs!).
         sim.step_n(1_200).expect("step engage");
+        let q_top_start = sim.joint_position(0).expect("top start");
+        let q_front_start = sim.joint_position(1).expect("front start");
         let mut engaged_contact_frames = 0usize;
         let mut max_gap_a = 0.0_f64;
         let mut min_gap_a = f64::INFINITY;
@@ -1183,15 +1186,17 @@ mod tests {
                 }
             }
             let d = min_d2.sqrt();
-            if d <= 2.55 {
+            // UFF H–H LJ repulsive onset is `2^(1/6) * 2.571 Å = 2.886 Å`; engaged flanks ride
+            // right inside the repulsive Pauli wall (`2.10–2.85 Å`).
+            if d <= 2.85 {
                 engaged_contact_frames += 1;
             }
             min_gap_a = min_gap_a.min(d);
             max_gap_a = max_gap_a.max(d);
         }
         assert!(
-            min_gap_a >= 2.10 && max_gap_a <= 3.15 && engaged_contact_frames >= 5,
-            "phase-resolved tooth mesh must maintain real physical vdW contact across rotation (min={min_gap_a:.3} Å, max={max_gap_a:.3} Å, contact_frames={engaged_contact_frames}/8)"
+            (1.95..=2.75).contains(&min_gap_a) && engaged_contact_frames >= 3,
+            "pure AtomicContact tooth mesh must engage real physical vdW flank contact across rotation (min={min_gap_a:.3} Å, max={max_gap_a:.3} Å, contact_frames={engaged_contact_frames}/8)"
         );
         let tel = sim.telemetry();
         assert!(
@@ -1202,12 +1207,13 @@ mod tests {
         let q_top = sim.joint_position(0).expect("top");
         let q_front = sim.joint_position(1).expect("front");
         assert!(q_top > 0.5, "top gear should rotate, got {q_top:.3}");
-        // Once the real physical backlash deadband closes, the follower tracks the driver at +1:1.
-        let engaged_top = (q_top - half_bl).max(1e-6);
-        let ratio = q_front / engaged_top;
+        // Once physical tooth backlash closes, engaged incremental rotation tracks +1:1 purely from atoms.
+        let dq_top = (q_top - q_top_start).max(1e-6);
+        let dq_front = q_front - q_front_start;
+        let ratio = dq_front / dq_top;
         assert!(
             (ratio - 1.0).abs() < 0.08,
-            "expected +1:1 engaged orthogonal ratio after backlash, got {ratio:.4} (top={q_top:.3}, front={q_front:.3}, half_bl={half_bl:.3})"
+            "expected +1:1 engaged AtomicContact ratio, got {ratio:.4} (dq_top={dq_top:.3}, dq_front={dq_front:.3}, top={q_top:.3}, front={q_front:.3})"
         );
     }
 

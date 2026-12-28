@@ -1,6 +1,7 @@
 //! UFF/MM3 covalent typing, CPU `f64` & WGSL GPU FIRE minimizer, kinematic PMF sweeps,
 //! `steric-sim` PDK calibration bridge, trajectory/RMSD analysis, and LAMMPS / Extended XYZ bridges.
 
+pub mod atomic_contact;
 pub mod delta_mlp;
 pub mod dynamics;
 pub mod extxyz;
@@ -73,11 +74,15 @@ pub use motif_cache::{
     MotifCacheError, StepExecutionRecord, VerifiedMotifEntry, estimate_freitas_merkle_reliability,
     execute_cam_plan_with_cache,
 };
+pub use atomic_contact::{
+    ATOMIC_CONTACT_CUTOFF_A, AtomicContactEngine, AtomicContactTelemetry, PartSpatialState,
+    PartWrench,
+};
 pub use multibody::{
     ANGSTROM_TO_M, EV_TO_J, FS_TO_S, GEAR_MESH_CONTACT_DIST_A, GearMeshContactAudit,
     GearMeshContactProfile, GearMeshContactStatus, JointDriveKind, JointTelemetry, MEV_TO_J,
-    MachineDriveSpec, MachineJointSpec, MachineSpec, MultibodyError, MultibodySimulation,
-    MultibodyTelemetry, NN_NM_TO_NM, PartInertia, StewartWorkstationBinding,
+    MachineDriveSpec, MachineJointSpec, MachinePhysicsMode, MachineSpec, MultibodyError,
+    MultibodySimulation, MultibodyTelemetry, NN_NM_TO_NM, PartInertia, StewartWorkstationBinding,
     audit_gear_mesh_contacts, compute_part_inertias, rigid_to_mat4_f32,
 };
 pub use reactive::{

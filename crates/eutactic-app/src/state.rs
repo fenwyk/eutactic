@@ -4536,6 +4536,19 @@ impl WorkbenchState {
         }
     }
 
+    /// Toggles the live multibody simulator between real-time pairwise `AtomicContact` and
+    /// `IdealizedKinematic` analytical couplings.
+    pub fn toggle_machine_physics_mode(&mut self) {
+        if self.machine_sim.is_none() {
+            self.init_machine_sim();
+        }
+        if let Some(ref mut sim) = self.machine_sim {
+            let next = sim.physics_mode().toggle();
+            sim.set_physics_mode(next);
+            self.machine_telemetry = Some(sim.telemetry());
+        }
+    }
+
     /// Updates the global external drive torque / speed multiplier on the M11 simulator.
     pub fn set_machine_drive_scale(&mut self, scale: f64) {
         if self.machine_sim.is_none() {

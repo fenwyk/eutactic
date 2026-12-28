@@ -25,6 +25,7 @@ use glam::{DMat4, DQuat, DVec3, Mat4};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::atomic_contact::{AtomicContactEngine, PartSpatialState};
 use crate::steric_bridge::AMU_TO_KG;
 use crate::stewart_ik::{BOLTZMANN_J_PER_K, StewartGeometry, StewartPose, solve_stewart_mechanics};
 
@@ -589,11 +590,51 @@ pub struct StewartWorkstationBinding {
     pub z_stroke_a: f64,
 }
 
+/// Inter-part physics coupling mode for [`MultibodySimulation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachinePhysicsMode {
+    /// **Real-Time Atomic Contact (Default):** Evaluates true `C¹`-smooth shifted-force
+    /// UFF/AIREBO Lennard-Jones & Pauli forces directly between exposed surface atoms of distinct
+    /// rigid parts at their live transforms, projecting exact 3D wrenches onto every joint DOF.
+    /// Idealized `GearMesh` springs, `HardStop` walls, and synthetic `pmf_amplitude_mev` barriers
+    /// are bypassed so parts only transmit force, mesh, or stop when their atoms physically touch.
+    #[default]
+    AtomicContact,
+    /// **Idealized Kinematic Couplings:** Evaluates analytical `GearMesh` (with phase-resolved
+    /// `GearMeshContactProfile`), `HardStop`, and parameterized `pmf_amplitude_mev` barriers
+    /// without live pairwise inter-part atomic force evaluation.
+    IdealizedKinematic,
+}
+
+impl MachinePhysicsMode {
+    /// Plain-language UI label for this physics mode.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AtomicContact => "Atomic Contact",
+            Self::IdealizedKinematic => "Idealized",
+        }
+    }
+
+    /// Toggles between `AtomicContact` and `IdealizedKinematic`.
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::AtomicContact => Self::IdealizedKinematic,
+            Self::IdealizedKinematic => Self::AtomicContact,
+        }
+    }
+}
+
 /// Complete declarative multibody simulation specification for an [`Assembly`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineSpec {
     /// Plain-language machine name.
     pub name: String,
+    /// Inter-part physics coupling mode (`AtomicContact` default; `IdealizedKinematic` for analytical couplings).
+    #[serde(default)]
+    pub physics_mode: MachinePhysicsMode,
     /// Langevin thermal bath temperature in Kelvin (`0.0` = pure NVE conservative limit).
     #[serde(default = "default_temp_k")]
     pub temperature_k: f64,
@@ -761,6 +802,7 @@ impl MachineSpec {
 
         let mut spec = Self {
             name: assembly.name.clone(),
+            physics_mode: MachinePhysicsMode::AtomicContact,
             temperature_k: 300.0,
             dt_fs: 25.0,
             seed: default_seed(),
@@ -1741,6 +1783,14 @@ pub struct MultibodyTelemetry {
     pub rms_thermal_jitter_pm: f64,
     /// Instantaneous Stewart end-effector tip jitter in picometers (`pm`) when bound.
     pub stewart_tip_jitter_pm: Option<f64>,
+    /// Active inter-part physics coupling mode (`AtomicContact` vs `IdealizedKinematic`).
+    pub physics_mode: MachinePhysicsMode,
+    /// Number of inter-part surface atom pairs currently in active repulsive Pauli contact.
+    pub active_contact_pairs: usize,
+    /// Closest live inter-part surface atom distance (`Å`), if any pair is within cutoff.
+    pub min_contact_dist_a: Option<f64>,
+    /// Peak per-part resultant atomic contact force (`nN`).
+    pub peak_contact_force_nn: f64,
     /// Per-joint live telemetry.
     pub joints: Vec<JointTelemetry>,
 }
@@ -1845,6 +1895,16 @@ pub struct MultibodySimulation {
     stewart_pose: StewartPose,
     /// Cached Stewart 300 K tip jitter (`pm`).
     stewart_tip_jitter_pm: Option<f64>,
+    /// Precomputed real-time surface-atom contact engine for `MachinePhysicsMode::AtomicContact`.
+    atomic_contact: AtomicContactEngine,
+    /// Precomputed ancestor DOF chains (`[root_dof, ..., leaf_dof]`) for every part `0..num_parts`.
+    part_chain: Vec<Vec<usize>>,
+    /// Reusable per-part world spatial states (zero per-step allocations).
+    part_states: Vec<PartSpatialState>,
+    /// Reusable per-joint parent world transforms.
+    joint_parent_tf: Vec<RigidTransform>,
+    /// Reusable per-joint composed world transforms.
+    joint_world_tf: Vec<Option<RigidTransform>>,
 }
 
 impl MultibodySimulation {
@@ -2095,6 +2155,48 @@ impl MultibodySimulation {
             rep.tip_jitter_3d_nm * 1000.0
         });
         let seed = spec.seed;
+        let part_coms_a: Vec<DVec3> = part_inertias
+            .iter()
+            .map(|rec| DVec3::from_array(rec.center_of_mass_a))
+            .collect();
+
+        // Precompute ordered ancestor DOF chain `[root_dof, ..., leaf_dof]` for every assembly part.
+        let mut part_chain: Vec<Vec<usize>> = vec![Vec::new(); num_parts];
+        for (j_idx, joint) in spec.joints.iter().enumerate() {
+            let Some(pid) = joint.part_id() else {
+                continue;
+            };
+            let p_idx = usize::from(pid);
+            if p_idx >= num_parts || !joint.is_primary_dof() {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut cur = Some(j_idx);
+            let mut guard = 0usize;
+            while let Some(cj) = cur {
+                if guard > spec.joints.len() {
+                    break;
+                }
+                guard += 1;
+                if let Some(d) = joint_to_dof[cj] {
+                    chain.push(d);
+                }
+                cur = spec.joints[cj].parent_joint();
+            }
+            chain.reverse();
+            part_chain[p_idx] = chain;
+        }
+        let movable_parts: Vec<bool> = part_chain.iter().map(|c| !c.is_empty()).collect();
+        let enable_contact_damping =
+            spec.temperature_k > 0.0 || dofs.iter().any(|d| d.drag_si > 0.0);
+        let atomic_contact = AtomicContactEngine::from_assembly(
+            assembly,
+            num_parts,
+            &part_coms_a,
+            &movable_parts,
+            enable_contact_damping,
+        );
+        let n_joints = spec.joints.len();
 
         let mut sim = Self {
             spec,
@@ -2119,6 +2221,11 @@ impl MultibodySimulation {
             drive_scale: 1.0,
             stewart_pose: StewartPose::default(),
             stewart_tip_jitter_pm,
+            atomic_contact,
+            part_chain,
+            part_states: vec![PartSpatialState::default(); num_parts],
+            joint_parent_tf: vec![RigidTransform::IDENTITY; n_joints],
+            joint_world_tf: vec![None; n_joints],
         };
         sim.evaluate_forces();
         let e0 = sim.kinetic_energy_j() + sim.potential_j;
@@ -2161,6 +2268,7 @@ impl MultibodySimulation {
         self.step_count = 0;
         self.time_s = 0.0;
         self.stewart_pose = StewartPose::default();
+        self.atomic_contact.invalidate_neighbor_list();
         self.evaluate_forces();
         let e0 = self.kinetic_energy_j() + self.potential_j;
         self.initial_mech_j = e0;
@@ -2170,11 +2278,33 @@ impl MultibodySimulation {
     /// Updates the bath temperature (`K`) and refreshes analytical Stewart jitter if bound.
     pub fn set_temperature_k(&mut self, temp_k: f64) {
         self.spec.temperature_k = temp_k.max(0.0);
+        let enable_damp =
+            self.spec.temperature_k > 0.0 || self.dofs.iter().any(|d| d.drag_si > 0.0);
+        self.atomic_contact.set_contact_damping_enabled(enable_damp);
         if let Some(ref b) = self.spec.stewart_binding {
             let rep =
                 solve_stewart_mechanics(&b.geometry, self.stewart_pose, self.spec.temperature_k);
             self.stewart_tip_jitter_pm = Some(rep.tip_jitter_3d_nm * 1000.0);
         }
+    }
+
+    /// Returns the active inter-part physics coupling mode.
+    #[must_use]
+    pub const fn physics_mode(&self) -> MachinePhysicsMode {
+        self.spec.physics_mode
+    }
+
+    /// Switches between [`MachinePhysicsMode::AtomicContact`] and
+    /// [`MachinePhysicsMode::IdealizedKinematic`] in place, shifting `initial_mech_j` by the
+    /// instantaneous potential jump so First-Law energy accounting stays continuous.
+    pub fn set_physics_mode(&mut self, mode: MachinePhysicsMode) {
+        if self.spec.physics_mode == mode {
+            return;
+        }
+        let old_u = self.potential_j;
+        self.spec.physics_mode = mode;
+        self.evaluate_forces();
+        self.initial_mech_j += self.potential_j - old_u;
     }
 
     /// Audits every [`MachineJointSpec::GearMesh`] in the active machine against `assembly`.
@@ -2342,6 +2472,7 @@ impl MultibodySimulation {
             }
         }
         if changed {
+            self.atomic_contact.invalidate_neighbor_list();
             self.evaluate_forces();
         }
         changed
@@ -2449,6 +2580,7 @@ impl MultibodySimulation {
             }
         }
         if changed {
+            self.atomic_contact.invalidate_neighbor_list();
             self.evaluate_forces();
         }
         changed
@@ -2605,6 +2737,7 @@ impl MultibodySimulation {
             }
         }
         if changed {
+            self.atomic_contact.invalidate_neighbor_list();
             self.evaluate_forces();
             self.initial_mech_j += self.potential_j - old_u;
         }
@@ -2661,6 +2794,7 @@ impl MultibodySimulation {
             }
         }
         if changed {
+            self.atomic_contact.invalidate_neighbor_list();
             self.evaluate_forces();
             let new_mech_j = self.kinetic_energy_j() + self.potential_j;
             self.initial_mech_j += new_mech_j - old_mech_j;
@@ -2690,6 +2824,10 @@ impl MultibodySimulation {
         let mut u_total = 0.0;
 
         // 1. Primary joint internal conservative potentials (PMF corrugation, flexures, struts, stops).
+        // In `AtomicContact` mode, synthetic inter-part PMF corrugation and synthetic prismatic
+        // walls are bypassed because real surface-atom vdW/Pauli interactions supply them directly;
+        // internal covalent springs (`StewartStrut`, `CompliantFlexure`) still apply.
+        let atomic_mode = self.spec.physics_mode == MachinePhysicsMode::AtomicContact;
         for d_idx in 0..self.dofs.len() {
             let j_idx = self.dofs[d_idx].joint_index;
             let q = self.q[d_idx];
@@ -2704,7 +2842,7 @@ impl MultibodySimulation {
                     pmf_harmonics,
                     ..
                 } => {
-                    if *pmf_amplitude_mev > 0.0 && *pmf_harmonics > 0 {
+                    if !atomic_mode && *pmf_amplitude_mev > 0.0 && *pmf_harmonics > 0 {
                         let a_j = *pmf_amplitude_mev * MEV_TO_J;
                         let n = f64::from(*pmf_harmonics);
                         u_total += 0.5 * a_j * (1.0 - (n * q).cos());
@@ -2718,26 +2856,28 @@ impl MultibodySimulation {
                     max_m,
                     ..
                 } => {
-                    if *pmf_amplitude_mev > 0.0 && *pmf_period_a > 0.0 {
-                        let a_j = *pmf_amplitude_mev * MEV_TO_J;
-                        let k_wave = TAU / (*pmf_period_a * ANGSTROM_TO_M);
-                        u_total += 0.5 * a_j * (1.0 - (k_wave * q).cos());
-                        self.f_cons[d_idx] -= 0.5 * a_j * k_wave * (k_wave * q).sin();
-                    }
-                    let k_wall = 400.0; // N/m conservative end stop
-                    if let Some(lo) = min_m
-                        && q < *lo
-                    {
-                        let pen = *lo - q;
-                        u_total += 0.5 * k_wall * pen * pen;
-                        self.f_cons[d_idx] += k_wall * pen;
-                    }
-                    if let Some(hi) = max_m
-                        && q > *hi
-                    {
-                        let pen = q - *hi;
-                        u_total += 0.5 * k_wall * pen * pen;
-                        self.f_cons[d_idx] -= k_wall * pen;
+                    if !atomic_mode {
+                        if *pmf_amplitude_mev > 0.0 && *pmf_period_a > 0.0 {
+                            let a_j = *pmf_amplitude_mev * MEV_TO_J;
+                            let k_wave = TAU / (*pmf_period_a * ANGSTROM_TO_M);
+                            u_total += 0.5 * a_j * (1.0 - (k_wave * q).cos());
+                            self.f_cons[d_idx] -= 0.5 * a_j * k_wave * (k_wave * q).sin();
+                        }
+                        let k_wall = 400.0; // N/m conservative end stop
+                        if let Some(lo) = min_m
+                            && q < *lo
+                        {
+                            let pen = *lo - q;
+                            u_total += 0.5 * k_wall * pen * pen;
+                            self.f_cons[d_idx] += k_wall * pen;
+                        }
+                        if let Some(hi) = max_m
+                            && q > *hi
+                        {
+                            let pen = q - *hi;
+                            u_total += 0.5 * k_wall * pen * pen;
+                            self.f_cons[d_idx] -= k_wall * pen;
+                        }
                     }
                 }
                 MachineJointSpec::StewartStrut {
@@ -2776,127 +2916,228 @@ impl MultibodySimulation {
             }
         }
 
-        // 2. Coupling constraints: GearMesh (simple + planetary epicyclic) and HardStop.
-        for joint in &self.spec.joints {
-            match joint {
-                MachineJointSpec::GearMesh {
-                    driving_joint,
-                    driven_joint,
-                    carrier_joint,
-                    ratio,
-                    phase_offset_rad,
-                    tooth_stiffness_nm_rad,
-                    backlash_rad,
-                    mesh_damping_nms_rad,
-                    contact_profile,
-                    ..
-                } => {
-                    let Some(d_driven) = self.joint_to_dof[*driven_joint] else {
-                        continue;
-                    };
-                    let q_driven = self.q[d_driven];
-                    let v_driven = self.p[d_driven] / self.dofs[d_driven].inertia_si;
+        // 2. Inter-part forces: either real-time pairwise surface-atom contact (`AtomicContact`)
+        //    or analytical coupling constraints (`IdealizedKinematic`: `GearMesh` & `HardStop`).
+        if atomic_mode {
+            // 2a. Resolve hierarchical joint parent & world transforms (zero heap allocations).
+            let n_joints = self.spec.joints.len();
+            self.joint_world_tf.resize(n_joints, None);
+            self.joint_parent_tf
+                .resize(n_joints, RigidTransform::IDENTITY);
+            self.joint_world_tf.fill(None);
+            self.joint_parent_tf.fill(RigidTransform::IDENTITY);
 
-                    let (d_driver_opt, q_driver, v_driver) = match driving_joint {
-                        Some(dj) => match self.joint_to_dof[*dj] {
-                            Some(dd) => {
-                                (Some(dd), self.q[dd], self.p[dd] / self.dofs[dd].inertia_si)
-                            }
-                            None => (None, 0.0, 0.0),
-                        },
-                        None => (None, 0.0, 0.0),
-                    };
-                    let (d_carrier_opt, q_carrier, v_carrier) = match carrier_joint {
-                        Some(cj) => match self.joint_to_dof[*cj] {
-                            Some(dc) => {
-                                (Some(dc), self.q[dc], self.p[dc] / self.dofs[dc].inertia_si)
-                            }
-                            None => (None, 0.0, 0.0),
-                        },
-                        None => (None, 0.0, 0.0),
-                    };
-
-                    let phi = q_driver - q_carrier;
-                    let (eff_delta, r_inst, zero_backlash) = if let Some(prof) = contact_profile
-                        && prof.samples.len() >= 4
+            for _pass in 0..n_joints.max(1) {
+                let mut progress = false;
+                for j_idx in 0..n_joints {
+                    if self.joint_world_tf[j_idx].is_some()
+                        || !self.spec.joints[j_idx].is_primary_dof()
                     {
-                        // Phase-exact atomic contact envelope `[\delta_{\min}(\phi), \delta_{\max}(\phi)]`
-                        // with exact analytical chain-rule ratio `r_inst = r + \delta'(\phi)`.
-                        let delta = q_driven - (*ratio) * phi;
-                        let (d_min, dd_min, d_max, dd_max) = prof.evaluate(phi);
-                        if delta > d_max {
-                            (delta - d_max, *ratio + dd_max, false)
-                        } else if delta < d_min {
-                            (delta - d_min, *ratio + dd_min, false)
-                        } else {
-                            (0.0, *ratio, false)
-                        }
-                    } else {
-                        // Exact epicyclic tooth deflection δ = q_driven - ratio * (q_driver - q_carrier) - phase_0
-                        let delta = q_driven - (*ratio) * phi - *phase_offset_rad;
-                        let half_bl = 0.5 * backlash_rad.max(0.0);
-                        let ed = if delta > half_bl {
-                            delta - half_bl
-                        } else if delta < -half_bl {
-                            delta + half_bl
-                        } else {
-                            0.0
-                        };
-                        (ed, *ratio, half_bl == 0.0)
+                        continue;
+                    }
+                    let parent_tf = match self.spec.joints[j_idx].parent_joint() {
+                        None => RigidTransform::IDENTITY,
+                        Some(pj) => match self.joint_world_tf.get(pj).and_then(|o| *o) {
+                            Some(tf) => tf,
+                            None => continue,
+                        },
                     };
-                    let delta_dot = v_driven - r_inst * (v_driver - v_carrier);
-
-                    if eff_delta != 0.0 {
-                        let k = tooth_stiffness_nm_rad.max(0.0);
-                        u_total += 0.5 * k * eff_delta * eff_delta;
-                        // Exact analytical conservative generalized forces (`F = -∂U/∂q`):
-                        let f_delta = -k * eff_delta;
-                        self.f_cons[d_driven] += f_delta;
-                        if let Some(dd) = d_driver_opt {
-                            self.f_cons[dd] -= r_inst * f_delta;
-                        }
-                        if let Some(dc) = d_carrier_opt {
-                            self.f_cons[dc] += r_inst * f_delta;
-                        }
-                    }
-
-                    // Relative viscous mesh damping along the exact contact normal (`P = -c·ġ² <= 0`).
-                    if *mesh_damping_nms_rad > 0.0 && (zero_backlash || eff_delta != 0.0) {
-                        let f_damp = -(*mesh_damping_nms_rad) * delta_dot;
-                        self.f_mesh_damp[d_driven] += f_damp;
-                        if let Some(dd) = d_driver_opt {
-                            self.f_mesh_damp[dd] -= r_inst * f_damp;
-                        }
-                        if let Some(dc) = d_carrier_opt {
-                            self.f_mesh_damp[dc] += r_inst * f_damp;
-                        }
-                    }
-                }
-                MachineJointSpec::HardStop {
-                    target_joint,
-                    min_q,
-                    max_q,
-                    wall_stiffness_si,
-                    cubic_wall_si,
-                    ..
-                } => {
-                    let Some(d_t) = self.joint_to_dof[*target_joint] else {
+                    let Some(d_idx) = self.joint_to_dof[j_idx] else {
                         continue;
                     };
-                    let q = self.q[d_t];
-                    let k2 = wall_stiffness_si.max(0.0);
-                    let k4 = cubic_wall_si.max(0.0);
-                    if q < *min_q {
-                        let pen = *min_q - q;
-                        u_total += 0.5 * k2 * pen * pen + 0.25 * k4 * pen * pen * pen * pen;
-                        self.f_cons[d_t] += k2 * pen + k4 * pen * pen * pen;
-                    } else if q > *max_q {
-                        let pen = q - *max_q;
-                        u_total += 0.5 * k2 * pen * pen + 0.25 * k4 * pen * pen * pen * pen;
-                        self.f_cons[d_t] -= k2 * pen + k4 * pen * pen * pen;
-                    }
+                    let local_tf = local_joint_transform(&self.spec.joints[j_idx], self.q[d_idx]);
+                    self.joint_parent_tf[j_idx] = parent_tf;
+                    self.joint_world_tf[j_idx] = Some(compose_rigid(parent_tf, local_tf));
+                    progress = true;
                 }
-                _ => {}
+                if !progress {
+                    break;
+                }
+            }
+
+            // 2b. Compute world transform, COM, and exact spatial velocity `(v_com, omega)` per part.
+            for pid in 0..self.num_parts {
+                let rest_com = self.atomic_contact.part_rest_com_a(pid);
+                let chain = &self.part_chain[pid];
+                if let Some(&leaf_d) = chain.last() {
+                    let leaf_j = self.dofs[leaf_d].joint_index;
+                    let tf = self.joint_world_tf[leaf_j].unwrap_or(RigidTransform::IDENTITY);
+                    let world_com_a = tf.transform_point(rest_com);
+                    let mut lin_v = DVec3::ZERO;
+                    let mut ang_v = DVec3::ZERO;
+                    for &d in chain {
+                        let j_idx = self.dofs[d].joint_index;
+                        let v_d = self.p[d] / self.dofs[d].inertia_si;
+                        let (u_lin, u_ang) = joint_unit_velocity(
+                            &self.spec.joints[j_idx],
+                            self.joint_parent_tf[j_idx],
+                            world_com_a,
+                        );
+                        lin_v += u_lin * v_d;
+                        ang_v += u_ang * v_d;
+                    }
+                    self.part_states[pid] = PartSpatialState {
+                        transform: tf,
+                        world_com_a,
+                        linear_vel_ms: lin_v,
+                        angular_vel_rad_s: ang_v,
+                    };
+                } else {
+                    self.part_states[pid] = PartSpatialState {
+                        transform: RigidTransform::IDENTITY,
+                        world_com_a: rest_com,
+                        linear_vel_ms: DVec3::ZERO,
+                        angular_vel_rad_s: DVec3::ZERO,
+                    };
+                }
+            }
+
+            // 2c. Evaluate real inter-part shifted-force LJ/Pauli wrenches & project via exact J^T.
+            let (u_atomic_j, wrenches) = self.atomic_contact.evaluate_wrenches(&self.part_states);
+            u_total += u_atomic_j;
+            for pid in 0..self.num_parts {
+                let chain = &self.part_chain[pid];
+                if chain.is_empty() {
+                    continue;
+                }
+                let w = wrenches[pid];
+                let world_com_a = self.part_states[pid].world_com_a;
+                for &d in chain {
+                    let j_idx = self.dofs[d].joint_index;
+                    let (u_lin, u_ang) = joint_unit_velocity(
+                        &self.spec.joints[j_idx],
+                        self.joint_parent_tf[j_idx],
+                        world_com_a,
+                    );
+                    self.f_cons[d] +=
+                        u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
+                    self.f_mesh_damp[d] +=
+                        u_lin.dot(w.force_damp_n) + u_ang.dot(w.torque_damp_nm);
+                }
+            }
+        } else {
+            for joint in &self.spec.joints {
+                match joint {
+                    MachineJointSpec::GearMesh {
+                        driving_joint,
+                        driven_joint,
+                        carrier_joint,
+                        ratio,
+                        phase_offset_rad,
+                        tooth_stiffness_nm_rad,
+                        backlash_rad,
+                        mesh_damping_nms_rad,
+                        contact_profile,
+                        ..
+                    } => {
+                        let Some(d_driven) = self.joint_to_dof[*driven_joint] else {
+                            continue;
+                        };
+                        let q_driven = self.q[d_driven];
+                        let v_driven = self.p[d_driven] / self.dofs[d_driven].inertia_si;
+
+                        let (d_driver_opt, q_driver, v_driver) = match driving_joint {
+                            Some(dj) => match self.joint_to_dof[*dj] {
+                                Some(dd) => {
+                                    (Some(dd), self.q[dd], self.p[dd] / self.dofs[dd].inertia_si)
+                                }
+                                None => (None, 0.0, 0.0),
+                            },
+                            None => (None, 0.0, 0.0),
+                        };
+                        let (d_carrier_opt, q_carrier, v_carrier) = match carrier_joint {
+                            Some(cj) => match self.joint_to_dof[*cj] {
+                                Some(dc) => {
+                                    (Some(dc), self.q[dc], self.p[dc] / self.dofs[dc].inertia_si)
+                                }
+                                None => (None, 0.0, 0.0),
+                            },
+                            None => (None, 0.0, 0.0),
+                        };
+
+                        let phi = q_driver - q_carrier;
+                        let (eff_delta, r_inst, zero_backlash) =
+                            if let Some(prof) = contact_profile
+                                && prof.samples.len() >= 4
+                            {
+                                // Phase-exact atomic contact envelope `[\delta_{\min}(\phi), \delta_{\max}(\phi)]`
+                                // with exact analytical chain-rule ratio `r_inst = r + \delta'(\phi)`.
+                                let delta = q_driven - (*ratio) * phi;
+                                let (d_min, dd_min, d_max, dd_max) = prof.evaluate(phi);
+                                if delta > d_max {
+                                    (delta - d_max, *ratio + dd_max, false)
+                                } else if delta < d_min {
+                                    (delta - d_min, *ratio + dd_min, false)
+                                } else {
+                                    (0.0, *ratio, false)
+                                }
+                            } else {
+                                // Exact epicyclic tooth deflection δ = q_driven - ratio * (q_driver - q_carrier) - phase_0
+                                let delta = q_driven - (*ratio) * phi - *phase_offset_rad;
+                                let half_bl = 0.5 * backlash_rad.max(0.0);
+                                let ed = if delta > half_bl {
+                                    delta - half_bl
+                                } else if delta < -half_bl {
+                                    delta + half_bl
+                                } else {
+                                    0.0
+                                };
+                                (ed, *ratio, half_bl == 0.0)
+                            };
+                        let delta_dot = v_driven - r_inst * (v_driver - v_carrier);
+
+                        if eff_delta != 0.0 {
+                            let k = tooth_stiffness_nm_rad.max(0.0);
+                            u_total += 0.5 * k * eff_delta * eff_delta;
+                            // Exact analytical conservative generalized forces (`F = -∂U/∂q`):
+                            let f_delta = -k * eff_delta;
+                            self.f_cons[d_driven] += f_delta;
+                            if let Some(dd) = d_driver_opt {
+                                self.f_cons[dd] -= r_inst * f_delta;
+                            }
+                            if let Some(dc) = d_carrier_opt {
+                                self.f_cons[dc] += r_inst * f_delta;
+                            }
+                        }
+
+                        // Relative viscous mesh damping along the exact contact normal (`P = -c·ġ² <= 0`).
+                        if *mesh_damping_nms_rad > 0.0 && (zero_backlash || eff_delta != 0.0) {
+                            let f_damp = -(*mesh_damping_nms_rad) * delta_dot;
+                            self.f_mesh_damp[d_driven] += f_damp;
+                            if let Some(dd) = d_driver_opt {
+                                self.f_mesh_damp[dd] -= r_inst * f_damp;
+                            }
+                            if let Some(dc) = d_carrier_opt {
+                                self.f_mesh_damp[dc] += r_inst * f_damp;
+                            }
+                        }
+                    }
+                    MachineJointSpec::HardStop {
+                        target_joint,
+                        min_q,
+                        max_q,
+                        wall_stiffness_si,
+                        cubic_wall_si,
+                        ..
+                    } => {
+                        let Some(d_t) = self.joint_to_dof[*target_joint] else {
+                            continue;
+                        };
+                        let q = self.q[d_t];
+                        let k2 = wall_stiffness_si.max(0.0);
+                        let k4 = cubic_wall_si.max(0.0);
+                        if q < *min_q {
+                            let pen = *min_q - q;
+                            u_total += 0.5 * k2 * pen * pen + 0.25 * k4 * pen * pen * pen * pen;
+                            self.f_cons[d_t] += k2 * pen + k4 * pen * pen * pen;
+                        } else if q > *max_q {
+                            let pen = q - *max_q;
+                            u_total += 0.5 * k2 * pen * pen + 0.25 * k4 * pen * pen * pen * pen;
+                            self.f_cons[d_t] -= k2 * pen + k4 * pen * pen * pen;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -2939,6 +3180,10 @@ impl MultibodySimulation {
     }
 
     /// Advances the coupled multibody machine by `n_steps` symmetric BAOAB Langevin steps.
+    ///
+    /// In [`MachinePhysicsMode::AtomicContact`], automatically substeps any `dt_fs > 5.0` into
+    /// micro-steps of `<= 5.0 fs` so stiff `1/r¹²` Pauli collisions stay symplectically accurate
+    /// and conserve First-Law energy to `< 1e-4`.
     pub fn step_n(&mut self, n_steps: usize) -> Result<(), MultibodyError> {
         let dt_s = self.spec.dt_fs * FS_TO_S;
         if !dt_s.is_finite() || dt_s <= 0.0 {
@@ -2946,73 +3191,86 @@ impl MultibodySimulation {
                 "Invalid integration timestep".to_string(),
             ));
         }
-        let half_dt = 0.5 * dt_s;
+        let substeps = if self.spec.physics_mode == MachinePhysicsMode::AtomicContact
+            && self.spec.dt_fs > 5.0
+        {
+            (self.spec.dt_fs / 5.0).ceil().clamp(1.0, 8.0) as usize
+        } else {
+            1
+        };
+        let dt_sub_s = dt_s / (substeps as f64);
+        let half_dt = 0.5 * dt_sub_s;
         let kbt = BOLTZMANN_J_PER_K * self.spec.temperature_k.max(0.0);
         let n_dof = self.dofs.len();
 
         for _ in 0..n_steps {
-            // B (dt/2): first momentum half-kick + exact discrete work/damping accounting
-            for i in 0..n_dof {
-                let m = self.dofs[i].inertia_si;
-                let v0 = self.p[i] / m;
-                self.p[i] += half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
-                let v1 = self.p[i] / m;
-                let dq_b1 = 0.5 * (v0 + v1) * half_dt;
-                self.drive_work_j += self.f_drive[i] * dq_b1;
-                self.mesh_damping_heat_j -= self.f_mesh_damp[i] * dq_b1;
-            }
-
-            // A (dt/2): coordinate half-drift
-            for i in 0..n_dof {
-                self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
-            }
-
-            // O (dt): exact Ornstein-Uhlenbeck Langevin thermostat with exact ΔQ_bath accounting
-            for i in 0..n_dof {
-                let gamma = self.dofs[i].drag_si;
-                if gamma > 0.0 {
+            for _ in 0..substeps {
+                // B (dt/2): first momentum half-kick + exact discrete work/damping accounting
+                for i in 0..n_dof {
                     let m = self.dofs[i].inertia_si;
-                    let c1 = (-gamma * dt_s / m).exp();
-                    let ke_before = 0.5 * self.p[i] * self.p[i] / m;
-                    let noise = if kbt > 0.0 {
-                        let c2 = (1.0 - c1 * c1).max(0.0).sqrt();
-                        c2 * (m * kbt).sqrt() * self.rng.next_normal()
-                    } else {
-                        0.0
-                    };
-                    self.p[i] = c1 * self.p[i] + noise;
-                    let ke_after = 0.5 * self.p[i] * self.p[i] / m;
-                    self.bath_heat_j += ke_before - ke_after;
+                    let v0 = self.p[i] / m;
+                    self.p[i] +=
+                        half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
+                    let v1 = self.p[i] / m;
+                    let dq_b1 = 0.5 * (v0 + v1) * half_dt;
+                    self.drive_work_j += self.f_drive[i] * dq_b1;
+                    self.mesh_damping_heat_j -= self.f_mesh_damp[i] * dq_b1;
+                }
+
+                // A (dt/2): coordinate half-drift
+                for i in 0..n_dof {
+                    self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
+                }
+
+                // O (dt): exact Ornstein-Uhlenbeck Langevin thermostat with exact ΔQ_bath accounting
+                for i in 0..n_dof {
+                    let gamma = self.dofs[i].drag_si;
+                    if gamma > 0.0 {
+                        let m = self.dofs[i].inertia_si;
+                        let c1 = (-gamma * dt_sub_s / m).exp();
+                        let ke_before = 0.5 * self.p[i] * self.p[i] / m;
+                        let noise = if kbt > 0.0 {
+                            let c2 = (1.0 - c1 * c1).max(0.0).sqrt();
+                            c2 * (m * kbt).sqrt() * self.rng.next_normal()
+                        } else {
+                            0.0
+                        };
+                        self.p[i] = c1 * self.p[i] + noise;
+                        let ke_after = 0.5 * self.p[i] * self.p[i] / m;
+                        self.bath_heat_j += ke_before - ke_after;
+                    }
+                }
+
+                // A (dt/2): second coordinate half-drift
+                for i in 0..n_dof {
+                    self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
+                }
+
+                self.time_s += dt_sub_s;
+
+                // Force evaluation at new coordinates (and updated velocity for servo/damping).
+                self.evaluate_forces();
+
+                // B (dt/2): second momentum half-kick + exact discrete work/damping accounting
+                for i in 0..n_dof {
+                    let m = self.dofs[i].inertia_si;
+                    let v2 = self.p[i] / m;
+                    self.p[i] +=
+                        half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
+                    if !self.q[i].is_finite() || !self.p[i].is_finite() {
+                        return Err(MultibodyError::Numerical(format!(
+                            "Non-finite state on DOF {i} at step {} (try smaller dt_fs)",
+                            self.step_count
+                        )));
+                    }
+                    let v3 = self.p[i] / m;
+                    let dq_b2 = 0.5 * (v2 + v3) * half_dt;
+                    self.drive_work_j += self.f_drive[i] * dq_b2;
+                    self.mesh_damping_heat_j -= self.f_mesh_damp[i] * dq_b2;
                 }
             }
 
-            // A (dt/2): second coordinate half-drift
-            for i in 0..n_dof {
-                self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
-            }
-
-            self.time_s += dt_s;
             self.step_count += 1;
-
-            // Force evaluation at new coordinates (and updated velocity for servo/damping).
-            self.evaluate_forces();
-
-            // B (dt/2): second momentum half-kick + exact discrete work/damping accounting
-            for i in 0..n_dof {
-                let m = self.dofs[i].inertia_si;
-                let v2 = self.p[i] / m;
-                self.p[i] += half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
-                if !self.q[i].is_finite() || !self.p[i].is_finite() {
-                    return Err(MultibodyError::Numerical(format!(
-                        "Non-finite state on DOF {i} at step {} (try smaller dt_fs)",
-                        self.step_count
-                    )));
-                }
-                let v3 = self.p[i] / m;
-                let dq_b2 = 0.5 * (v2 + v3) * half_dt;
-                self.drive_work_j += self.f_drive[i] * dq_b2;
-                self.mesh_damping_heat_j -= self.f_mesh_damp[i] * dq_b2;
-            }
 
             let e_now = self.kinetic_energy_j() + self.potential_j;
             self.energy_scale_j = self
@@ -3239,6 +3497,12 @@ impl MultibodySimulation {
             0.0
         };
 
+        let contact_tel = if self.spec.physics_mode == MachinePhysicsMode::AtomicContact {
+            self.atomic_contact.last_telemetry()
+        } else {
+            crate::atomic_contact::AtomicContactTelemetry::default()
+        };
+
         MultibodyTelemetry {
             step_count: self.step_count,
             time_ps: self.time_s * 1.0e12,
@@ -3253,7 +3517,82 @@ impl MultibodySimulation {
             instantaneous_temp_k: inst_temp_k,
             rms_thermal_jitter_pm,
             stewart_tip_jitter_pm: self.stewart_tip_jitter_pm,
+            physics_mode: self.spec.physics_mode,
+            active_contact_pairs: contact_tel.active_repulsive_pairs,
+            min_contact_dist_a: contact_tel.min_contact_dist_a,
+            peak_contact_force_nn: contact_tel.peak_part_force_nn,
             joints: joints_tel,
+        }
+    }
+}
+
+/// Exact instantaneous unit spatial velocity `(v_lin_ms_per_qdot, omega_rad_s_per_qdot)` at
+/// world point `world_point_a` (`Å`) produced by a unit generalized velocity `q̇ = 1` on `joint`
+/// whose parent frame sits at `parent_tf`.
+///
+/// Using this exact same Jacobian column for both forward velocity accumulation (`v = Σ J_d q̇_d`)
+/// and transpose wrench projection (`Q_d = J_dᵀ W`) guarantees exact virtual-work energy
+/// conservation (`Σ Q_d q̇_d ≡ F·v + τ·ω ≡ -dU/dt`) across arbitrary joint trees.
+fn joint_unit_velocity(
+    joint: &MachineJointSpec,
+    parent_tf: RigidTransform,
+    world_point_a: DVec3,
+) -> (DVec3, DVec3) {
+    match joint {
+        MachineJointSpec::RevoluteBearing {
+            axis_origin_a,
+            axis_dir,
+            ..
+        } => {
+            let axis_w = (parent_tf.rotation * DVec3::from_array(*axis_dir)).normalize_or(DVec3::Z);
+            let origin_w = parent_tf.transform_point(DVec3::from_array(*axis_origin_a));
+            let r_m = (world_point_a - origin_w) * ANGSTROM_TO_M;
+            (axis_w.cross(r_m), axis_w)
+        }
+        MachineJointSpec::PrismaticSlide { axis_dir, .. } => {
+            let axis_w = (parent_tf.rotation * DVec3::from_array(*axis_dir)).normalize_or(DVec3::Z);
+            (axis_w, DVec3::ZERO)
+        }
+        MachineJointSpec::HelicalScrew {
+            axis_origin_a,
+            axis_dir,
+            pitch_a_per_rev,
+            ..
+        } => {
+            let axis_w = (parent_tf.rotation * DVec3::from_array(*axis_dir)).normalize_or(DVec3::Z);
+            let origin_w = parent_tf.transform_point(DVec3::from_array(*axis_origin_a));
+            let r_m = (world_point_a - origin_w) * ANGSTROM_TO_M;
+            let lead_m_per_rad = (*pitch_a_per_rev * ANGSTROM_TO_M) / TAU;
+            (axis_w.cross(r_m) + axis_w * lead_m_per_rad, axis_w)
+        }
+        MachineJointSpec::StewartStrut {
+            base_anchor_a,
+            platform_anchor_a,
+            ..
+        } => {
+            let dir_local =
+                (DVec3::from_array(*platform_anchor_a) - DVec3::from_array(*base_anchor_a))
+                    .normalize_or(DVec3::Z);
+            let dir_w = (parent_tf.rotation * dir_local).normalize_or(DVec3::Z);
+            (dir_w, DVec3::ZERO)
+        }
+        MachineJointSpec::CompliantFlexure {
+            axis_origin_a,
+            axis_dir,
+            is_rotational,
+            ..
+        } => {
+            let axis_w = (parent_tf.rotation * DVec3::from_array(*axis_dir)).normalize_or(DVec3::Z);
+            if *is_rotational {
+                let origin_w = parent_tf.transform_point(DVec3::from_array(*axis_origin_a));
+                let r_m = (world_point_a - origin_w) * ANGSTROM_TO_M;
+                (axis_w.cross(r_m), axis_w)
+            } else {
+                (axis_w, DVec3::ZERO)
+            }
+        }
+        MachineJointSpec::GearMesh { .. } | MachineJointSpec::HardStop { .. } => {
+            (DVec3::ZERO, DVec3::ZERO)
         }
     }
 }
@@ -3510,6 +3849,7 @@ mod tests {
 
         MachineSpec {
             name: "Planetary 4:1 Test".to_string(),
+            physics_mode: MachinePhysicsMode::IdealizedKinematic,
             temperature_k: temp_k,
             dt_fs: 5.0,
             seed: 42,
@@ -3581,6 +3921,7 @@ mod tests {
         let k_npm = 40.0; // N/m -> analytical sigma = sqrt(k_B * 300 / 40) = 10.18 pm
         let spec = MachineSpec {
             name: "Equipartition Oscillator".to_string(),
+            physics_mode: MachinePhysicsMode::IdealizedKinematic,
             temperature_k: 300.0,
             dt_fs: 10.0,
             seed: 99,
@@ -3648,6 +3989,7 @@ mod tests {
 
         let spec = MachineSpec {
             name: "Screw + HardStop".to_string(),
+            physics_mode: MachinePhysicsMode::IdealizedKinematic,
             temperature_k: 0.0,
             dt_fs: 2.0,
             seed: 7,
@@ -3719,6 +4061,7 @@ mod tests {
         }
         let spec = MachineSpec {
             name: "Rotor Test".to_string(),
+            physics_mode: MachinePhysicsMode::IdealizedKinematic,
             temperature_k: 0.0,
             dt_fs: 5.0,
             seed: 42,
@@ -3792,6 +4135,7 @@ mod tests {
         });
         let spec = MachineSpec {
             name: "Wheel Sim".to_string(),
+            physics_mode: MachinePhysicsMode::IdealizedKinematic,
             temperature_k: 0.0,
             dt_fs: 5.0,
             seed: 7,
@@ -3914,6 +4258,7 @@ mod tests {
 
         let mut spec = MachineSpec {
             name: "Phantom Gap Test".to_string(),
+            physics_mode: MachinePhysicsMode::IdealizedKinematic,
             temperature_k: 0.0,
             dt_fs: 10.0,
             seed: 7,
@@ -4036,6 +4381,7 @@ mod tests {
 
         let spec = MachineSpec {
             name: "Rippled NVE Gear Test".to_string(),
+            physics_mode: MachinePhysicsMode::IdealizedKinematic,
             temperature_k: 0.0,
             dt_fs: 0.5,
             seed: 42,
@@ -4090,6 +4436,210 @@ mod tests {
             tel.first_law_residual < 1.0e-4,
             "C1 periodic contact_profile must conserve NVE energy strictly (residual={:.3e})",
             tel.first_law_residual
+        );
+    }
+
+    #[test]
+    fn atomic_contact_conserves_first_law_nve_energy_across_revolute_and_prismatic_collisions() {
+        // Two rigid multi-atom clusters: Part 0 slides linearly along +X (`PrismaticSlide`) and
+        // strikes an eccentric arm on Part 1 (`RevoluteBearing` about Z) — ZERO GearMesh or
+        // HardStop constraints! Momentum transfers purely via shifted-force LJ/Pauli atoms.
+        let mut asm = Assembly::new("Atomic Impact NVE Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Slider Striker".to_string(),
+            material_summary: "H-terminated diamond".to_string(),
+            frozen: false,
+            visible: true,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Pivoting Cam Arm".to_string(),
+            material_summary: "H-terminated diamond".to_string(),
+            frozen: false,
+            visible: true,
+        });
+        let mut sid = 1u32;
+        for iz in -1..=1 {
+            for iy in -1..=1 {
+                asm.atoms.push(Atom::new(
+                    [-4.2, 6.0 + f64::from(iy) * 1.6, f64::from(iz) * 1.6],
+                    Element::H,
+                    Hybridization::Sp3,
+                    0,
+                    sid,
+                ));
+                sid += 1;
+                asm.atoms.push(Atom::new(
+                    [0.0, 6.0 + f64::from(iy) * 1.6, f64::from(iz) * 1.6],
+                    Element::H,
+                    Hybridization::Sp3,
+                    1,
+                    sid,
+                ));
+                sid += 1;
+            }
+        }
+        // Add heavy anchor atoms on Part 1 near the pivot so inertia is realistic.
+        for k in 0..8 {
+            let a = TAU * f64::from(k) / 8.0;
+            asm.atoms.push(Atom::new(
+                [3.0 * a.cos(), 3.0 * a.sin(), 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                1,
+                sid,
+            ));
+            sid += 1;
+        }
+
+        let spec = MachineSpec {
+            name: "Atomic Collision NVE".to_string(),
+            physics_mode: MachinePhysicsMode::AtomicContact,
+            temperature_k: 0.0,
+            dt_fs: 1.0,
+            seed: 7,
+            joints: vec![
+                MachineJointSpec::PrismaticSlide {
+                    name: "Striker".to_string(),
+                    part_id: 0,
+                    parent_joint: None,
+                    axis_dir: [1.0, 0.0, 0.0],
+                    pmf_amplitude_mev: 0.0,
+                    pmf_period_a: 2.5,
+                    lateral_stiffness_npm: 200.0,
+                    drag_coeff_ns_m: 0.0,
+                    q_init_m: 0.0,
+                    v_init_m_s: 900.0, // 900 m/s (~0.04 eV) nanomechanical striker moving toward +X
+                    min_m: None,
+                    max_m: None,
+                },
+                MachineJointSpec::RevoluteBearing {
+                    name: "Cam Arm".to_string(),
+                    part_id: 1,
+                    parent_joint: None,
+                    axis_origin_a: [0.0, 0.0, 0.0],
+                    axis_dir: [0.0, 0.0, 1.0],
+                    pmf_amplitude_mev: 0.0,
+                    pmf_harmonics: 6,
+                    radial_stiffness_npm: 200.0,
+                    drag_coeff_nms_rad: 0.0,
+                    q_init_rad: 0.0,
+                    v_init_rad_s: 0.0,
+                },
+            ],
+            drives: Vec::new(),
+            stewart_binding: None,
+        };
+
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        sim.step_n(800).expect("step");
+        let tel = sim.telemetry();
+        let q_cam = sim.joint_position(1).expect("cam");
+        assert!(
+            q_cam.abs() > 0.15,
+            "pure interatomic Pauli impact must rotate pivoting cam arm, got q_cam={q_cam:.4} rad"
+        );
+        assert!(
+            tel.first_law_residual < 1.0e-4,
+            "AtomicContact NVE collision must strictly conserve First-Law energy (residual={:.3e})",
+            tel.first_law_residual
+        );
+    }
+
+    #[test]
+    fn atomic_contact_refuses_phantom_torque_across_empty_air() {
+        // Two gears placed 5.0 Å apart (too far for physical contact), with a telepathic
+        // `GearMesh` declared in the spec. In `AtomicContact` mode, the driven gear MUST stay
+        // stationary — proving zero phantom torque across empty vacuum!
+        let mut asm = Assembly::new("Phantom Gap Refusal Test");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Driver".to_string(),
+            material_summary: "H".to_string(),
+            frozen: false,
+            visible: true,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Disconnected Follower".to_string(),
+            material_summary: "H".to_string(),
+            frozen: false,
+            visible: true,
+        });
+        asm.atoms.push(Atom::new(
+            [10.0, 0.0, 0.0],
+            Element::H,
+            Hybridization::Sp3,
+            0,
+            1,
+        ));
+        asm.atoms.push(Atom::new(
+            [16.0, 0.0, 0.0], // 6.0 Å away -> beyond 5.0 Å cutoff!
+            Element::H,
+            Hybridization::Sp3,
+            1,
+            2,
+        ));
+
+        let spec = MachineSpec {
+            name: "Disconnected Gear Test".to_string(),
+            physics_mode: MachinePhysicsMode::AtomicContact,
+            temperature_k: 0.0,
+            dt_fs: 5.0,
+            seed: 11,
+            joints: vec![
+                MachineJointSpec::RevoluteBearing {
+                    name: "Driver".to_string(),
+                    part_id: 0,
+                    parent_joint: None,
+                    axis_origin_a: [0.0, 0.0, 0.0],
+                    axis_dir: [0.0, 0.0, 1.0],
+                    pmf_amplitude_mev: 0.0,
+                    pmf_harmonics: 6,
+                    radial_stiffness_npm: 200.0,
+                    drag_coeff_nms_rad: 0.0,
+                    q_init_rad: 0.0,
+                    v_init_rad_s: 5.0e10,
+                },
+                MachineJointSpec::RevoluteBearing {
+                    name: "Follower".to_string(),
+                    part_id: 1,
+                    parent_joint: None,
+                    axis_origin_a: [26.0, 0.0, 0.0],
+                    axis_dir: [0.0, 0.0, 1.0],
+                    pmf_amplitude_mev: 0.0,
+                    pmf_harmonics: 6,
+                    radial_stiffness_npm: 200.0,
+                    drag_coeff_nms_rad: 0.0,
+                    q_init_rad: 0.0,
+                    v_init_rad_s: 0.0,
+                },
+                MachineJointSpec::GearMesh {
+                    name: "Phantom Mesh".to_string(),
+                    driving_joint: Some(0),
+                    driven_joint: 1,
+                    carrier_joint: None,
+                    ratio: -1.0,
+                    phase_offset_rad: 0.0,
+                    tooth_stiffness_nm_rad: 3.0e-17,
+                    backlash_rad: 0.0,
+                    mesh_damping_nms_rad: 0.0,
+                    contact_profile: None,
+                },
+            ],
+            drives: Vec::new(),
+            stewart_binding: None,
+        };
+
+        let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+        sim.step_n(400).expect("step");
+        let q_drv = sim.joint_position(0).expect("drv");
+        let q_fol = sim.joint_position(1).expect("fol");
+        assert!(q_drv > 0.05, "driver should rotate");
+        assert!(
+            q_fol.abs() < 1.0e-6,
+            "AtomicContact must NOT teleport torque across 6 Å empty air (q_fol={q_fol:.4} rad)"
         );
     }
 }

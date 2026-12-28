@@ -2344,6 +2344,7 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     let mut steps: usize = 2_000;
     let mut dt_fs_override: Option<f64> = None;
     let mut temp_override: Option<f64> = None;
+    let mut physics_override: Option<eutactic_phys::MachinePhysicsMode> = None;
     let mut drive_scale: f64 = 1.0;
     let mut check_envelope = false;
     let mut envelope_samples: usize = 16;
@@ -2414,6 +2415,24 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                     Ok(v) if v.is_finite() => drive_scale = v,
                     _ => {
                         eprintln!("Invalid --drive-scale '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--physics" if i + 1 < args.len() => {
+                match args[i + 1].to_ascii_lowercase().as_str() {
+                    "atomic" | "atomic_contact" => {
+                        physics_override = Some(eutactic_phys::MachinePhysicsMode::AtomicContact);
+                    }
+                    "idealized" | "kinematic" | "idealized_kinematic" => {
+                        physics_override =
+                            Some(eutactic_phys::MachinePhysicsMode::IdealizedKinematic);
+                    }
+                    other => {
+                        eprintln!(
+                            "Invalid --physics '{other}'; expected 'atomic' or 'idealized'."
+                        );
                         return ExitCode::from(2);
                     }
                 }
@@ -2526,6 +2545,9 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     if let Some(t) = temp_override {
         spec.temperature_k = t;
     }
+    if let Some(mode) = physics_override {
+        spec.physics_mode = mode;
+    }
 
     let mut sim = match MultibodySimulation::new(&built.assembly, spec) {
         Ok(s) => s,
@@ -2586,6 +2608,22 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
             built.assembly.parts.len(),
             built.drc.error_count
         );
+        match tel.physics_mode {
+            eutactic_phys::MachinePhysicsMode::AtomicContact => {
+                let min_s = tel
+                    .min_contact_dist_a
+                    .map_or_else(|| "none".to_string(), |d| format!("{d:.2} Å"));
+                println!(
+                    "Physics Mode: Atomic Contact (real pairwise LJ/Pauli · {} active pairs · min {} · peak {:.2} nN)",
+                    tel.active_contact_pairs, min_s, tel.peak_contact_force_nn
+                );
+            }
+            eutactic_phys::MachinePhysicsMode::IdealizedKinematic => {
+                println!(
+                    "Physics Mode: Idealized Kinematic (analytical GearMesh / HardStop / PMF couplings)"
+                );
+            }
+        }
         for ma in &mesh_audits {
             match ma.status {
                 eutactic_phys::GearMeshContactStatus::Calibrated => println!(
