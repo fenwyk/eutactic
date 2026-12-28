@@ -122,11 +122,45 @@ impl OrbitCamera {
         let dir = (far_p - near_p).normalize_or(Vec3::NEG_Z);
         (self.eye(), dir)
     }
+
+    /// Intersects the screen ray at normalized UV `(u, v)` with the camera-facing plane passing
+    /// through `plane_point` (Ångströms), enabling 1:1 view-plane atom sculpting at any orbit angle.
+    #[must_use]
+    pub fn ray_plane_intersection_at_uv(
+        &self,
+        u: f32,
+        v: f32,
+        aspect: f32,
+        plane_point: Vec3,
+    ) -> Option<Vec3> {
+        let (_, _, forward) = self.basis();
+        let (ray_o, ray_d) = self.ray_from_uv(u, v, aspect);
+        let denom = ray_d.dot(forward);
+        if denom.abs() < 1.0e-5 {
+            return None;
+        }
+        let t = (plane_point - ray_o).dot(forward) / denom;
+        (t > 0.0).then_some(ray_o + ray_d * t)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ray_plane_intersection_center_uv_hits_target() {
+        let cam = OrbitCamera::default();
+        let hit = cam
+            .ray_plane_intersection_at_uv(0.5, 0.5, 16.0 / 9.0, cam.target)
+            .expect("center ray hits target plane");
+        assert!(
+            hit.distance(cam.target) < 1.0e-3,
+            "expected center hit near target {}, got {}",
+            cam.target,
+            hit
+        );
+    }
 
     #[test]
     fn trackpad_scroll_zoom_is_fine_grained_and_invertible() {

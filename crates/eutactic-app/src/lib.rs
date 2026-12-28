@@ -342,6 +342,19 @@ pub fn run() {
             }),
         )
         .shortcut(
+            Shortcut::key_only(Key::S),
+            "Toggle 3D Sculpt / Live FIRE Displacer Mode",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                state
+                    .borrow_mut()
+                    .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
+                ui.bump_scene();
+            }),
+        )
+        .shortcut(
             Shortcut::new(Modifier::Shift, Key::Slash),
             "Keyboard Shortcuts Directory",
             clone!([state, ui], move || {

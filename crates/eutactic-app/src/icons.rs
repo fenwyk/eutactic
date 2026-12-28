@@ -241,3 +241,8 @@ pub const CHEVRON_RIGHT: IconSource = IconSource::Svg(
 pub const SEARCH: IconSource = IconSource::Svg(
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4"/></svg>"##,
 );
+
+/// Interactive live-FIRE atomic sculpting / displacer icon.
+pub const SCULPT: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="15" r="3"/><circle cx="17" cy="7" r="2.5"/><path d="M11.2 12.8 15.2 8.8"/><path d="M15 3h6v6"/><path d="M4 15H2.5M9 20v1.5"/></svg>"##,
+);

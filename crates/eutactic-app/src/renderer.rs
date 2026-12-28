@@ -141,7 +141,7 @@ pub struct JointDriveOverlay {
     pub intensity: f32,
 }
 
-/// Active interactive 3D Part Transform Gizmo mode in the viewport.
+/// Active interactive 3D Part Transform Gizmo or Atomic Sculpt mode in the viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TransformGizmoMode {
     /// Transform gizmo hidden (standard orbit/pan/pick).
@@ -151,6 +151,8 @@ pub enum TransformGizmoMode {
     Translate,
     /// Interactive X/Y/Z orthogonal rotation rings (`E`).
     Rotate,
+    /// Interactive live-FIRE local-patch atomic sculpting (`S`).
+    Sculpt,
 }
 
 /// Cardinal world axis handle of the 3D Part Transform Gizmo.
@@ -477,6 +479,11 @@ pub struct AtomicRenderer {
     cached_positions: Vec<Vec3>,
     cached_radii: Vec<f32>,
     cached_cut_exempt: Vec<bool>,
+    cached_gpu_atoms: Vec<GpuAtom>,
+    atom_to_gpu_slot: Vec<usize>,
+    cached_bond_slots: Vec<(usize, usize, GpuBond)>,
+    sculpt_patch_mark: Vec<u32>,
+    sculpt_patch_epoch: u32,
     cached_ao: Vec<f32>,
     cached_bulk_interior: Vec<bool>,
     cached_ao_key: Option<(u64, usize, bool, Vec<bool>)>,
@@ -701,6 +708,11 @@ impl AtomicRenderer {
             cached_positions: Vec::new(),
             cached_radii: Vec::new(),
             cached_cut_exempt: Vec::new(),
+            cached_gpu_atoms: Vec::new(),
+            atom_to_gpu_slot: Vec::new(),
+            cached_bond_slots: Vec::new(),
+            sculpt_patch_mark: Vec::new(),
+            sculpt_patch_epoch: 0,
             cached_ao: Vec::new(),
             cached_bulk_interior: Vec::new(),
             cached_ao_key: None,
@@ -856,7 +868,9 @@ impl AtomicRenderer {
         }
 
         let mut surface_atoms = Vec::with_capacity(n);
+        let mut surface_indices = Vec::with_capacity(n);
         let mut interior_atoms = Vec::new();
+        let mut interior_indices = Vec::new();
         self.cached_positions.clear();
         self.cached_positions.reserve(n);
         self.cached_radii.clear();
@@ -865,6 +879,7 @@ impl AtomicRenderer {
         self.cached_cut_exempt.reserve(n);
         self.cached_part_ids.clear();
         self.cached_part_ids.reserve(n);
+        self.cached_bond_slots.clear();
 
         for (idx, (atom, pos)) in assembly.atoms.iter().zip(rest_positions.iter()).enumerate() {
             let p3 = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
@@ -998,14 +1013,30 @@ impl AtomicRenderer {
             };
             if is_interior {
                 interior_atoms.push(gpu_atom);
+                interior_indices.push(idx);
             } else {
                 surface_atoms.push(gpu_atom);
+                surface_indices.push(idx);
             }
         }
 
         let surface_count = surface_atoms.len();
         surface_atoms.extend_from_slice(&interior_atoms);
         let gpu_atoms = surface_atoms;
+        self.atom_to_gpu_slot.clear();
+        self.atom_to_gpu_slot.resize(n, usize::MAX);
+        for (slot, &atom_idx) in surface_indices.iter().enumerate() {
+            if let Some(s) = self.atom_to_gpu_slot.get_mut(atom_idx) {
+                *s = slot;
+            }
+        }
+        for (offset, &atom_idx) in interior_indices.iter().enumerate() {
+            if let Some(s) = self.atom_to_gpu_slot.get_mut(atom_idx) {
+                *s = surface_count + offset;
+            }
+        }
+        self.cached_gpu_atoms = gpu_atoms;
+        let gpu_atoms = &self.cached_gpu_atoms;
 
         // Reserve a tail block after solid atoms so live 6-DOF fluid molecules patch in `< 10 µs`
         // without rebuilding solid geometry or recomputing cavity AO.
@@ -1024,7 +1055,7 @@ impl AtomicRenderer {
         }
         if !gpu_atoms.is_empty() {
             self.queue
-                .write_buffer(&self.atom_buf, 0, bytemuck::cast_slice(&gpu_atoms));
+                .write_buffer(&self.atom_buf, 0, bytemuck::cast_slice(gpu_atoms));
         }
         self.surface_atom_count = u32::try_from(surface_count).unwrap_or(0);
         self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
@@ -1091,12 +1122,14 @@ impl AtomicRenderer {
                         .atoms
                         .get(j)
                         .map_or(u32::from(atom_i.part_id), |aj| u32::from(aj.part_id));
-                    gpu_bonds.push(GpuBond {
+                    let bond_rec = GpuBond {
                         a_pos: [pa.x, pa.y, pa.z, bond_r * radius_scale],
                         b_pos: [pb.x, pb.y, pb.z, dim],
                         color: [rgb[0], rgb[1], rgb[2], cut_exempt],
                         part_ids: [u32::from(atom_i.part_id), part_b, 0, 0],
-                    });
+                    };
+                    self.cached_bond_slots.push((i, j, bond_rec));
+                    gpu_bonds.push(bond_rec);
                 }
             } else {
                 for (i, atom) in assembly.atoms.iter().enumerate() {
@@ -1139,12 +1172,14 @@ impl AtomicRenderer {
                             .atoms
                             .get(j)
                             .map_or(u32::from(atom.part_id), |aj| u32::from(aj.part_id));
-                        gpu_bonds.push(GpuBond {
+                        let bond_rec = GpuBond {
                             a_pos: [pa.x, pa.y, pa.z, bond_r],
                             b_pos: [pb.x, pb.y, pb.z, dim],
                             color: [0.58, 0.59, 0.62, cut_exempt],
                             part_ids: [u32::from(atom.part_id), part_b, 0, 0],
-                        });
+                        };
+                        self.cached_bond_slots.push((i, j, bond_rec));
+                        gpu_bonds.push(bond_rec);
                     }
                 }
             }
@@ -1217,7 +1252,10 @@ impl AtomicRenderer {
 
         // Render interactive 3D Part Transform Gizmo (Translate arrows or Rotate rings) on selected part.
         if let Some(gizmo) = diag.transform_gizmo
-            && gizmo.mode != TransformGizmoMode::Off
+            && matches!(
+                gizmo.mode,
+                TransformGizmoMode::Translate | TransformGizmoMode::Rotate
+            )
         {
             append_transform_gizmo_bonds(&mut gpu_bonds, gizmo);
         }
@@ -1710,6 +1748,9 @@ impl AtomicRenderer {
         self.cached_cut_exempt.reserve(total_pick_cap);
         self.cached_part_ids.clear();
         self.cached_part_ids.reserve(total_pick_cap);
+        self.cached_gpu_atoms.clear();
+        self.atom_to_gpu_slot.clear();
+        self.cached_bond_slots.clear();
 
         for (idx, (atom, pos)) in workstation.atoms.iter().zip(positions.iter()).enumerate() {
             let p3 = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
@@ -1987,6 +2028,115 @@ impl AtomicRenderer {
         self.fluid_site_count = u32::try_from(count).unwrap_or(0);
         self.upload_rev = self.upload_rev.wrapping_add(1);
         self.last_render_key = None;
+    }
+
+    /// Patches a small local set of atom positions and their incident covalent bonds directly inside
+    /// `atom_buf` and `bond_buf` (`< 50 µs`, zero AO rebuild or buffer reallocation) for interactive
+    /// live-FIRE atomic sculpting.
+    pub fn patch_local_positions(
+        &mut self,
+        updates: &[(usize, [f32; 3])],
+        anchor_atom: Option<usize>,
+    ) {
+        if updates.is_empty() || self.atom_to_gpu_slot.is_empty() {
+            return;
+        }
+        let n = self.cached_positions.len();
+        if self.sculpt_patch_mark.len() < n {
+            self.sculpt_patch_mark.resize(n, 0);
+        }
+        self.sculpt_patch_epoch = self.sculpt_patch_epoch.wrapping_add(1);
+        if self.sculpt_patch_epoch == 0 {
+            self.sculpt_patch_mark.fill(0);
+            self.sculpt_patch_epoch = 1;
+        }
+        let epoch = self.sculpt_patch_epoch;
+        let atom_stride = std::mem::size_of::<GpuAtom>() as u64;
+
+        for &(atom_idx, pos) in updates {
+            if let Some(cp) = self.cached_positions.get_mut(atom_idx) {
+                *cp = Vec3::from_array(pos);
+            }
+            if let Some(mark) = self.sculpt_patch_mark.get_mut(atom_idx) {
+                *mark = epoch;
+            }
+            if let Some(&slot) = self.atom_to_gpu_slot.get(atom_idx)
+                && let Some(gpu_atom) = self.cached_gpu_atoms.get_mut(slot)
+            {
+                gpu_atom.pos_radius[0] = pos[0];
+                gpu_atom.pos_radius[1] = pos[1];
+                gpu_atom.pos_radius[2] = pos[2];
+                if anchor_atom == Some(atom_idx) {
+                    gpu_atom.flags[0] = 1;
+                }
+                let byte_offset = (slot as u64) * atom_stride;
+                self.queue
+                    .write_buffer(&self.atom_buf, byte_offset, bytemuck::bytes_of(gpu_atom));
+            }
+        }
+
+        if !self.cached_bond_slots.is_empty() {
+            let bond_stride = std::mem::size_of::<GpuBond>() as u64;
+            for (slot, (a, b, bond_rec)) in self.cached_bond_slots.iter_mut().enumerate() {
+                let touched_a = self.sculpt_patch_mark.get(*a).copied() == Some(epoch);
+                let touched_b = self.sculpt_patch_mark.get(*b).copied() == Some(epoch);
+                if !touched_a && !touched_b {
+                    continue;
+                }
+                if let Some(&pa) = self.cached_positions.get(*a) {
+                    bond_rec.a_pos[0] = pa.x;
+                    bond_rec.a_pos[1] = pa.y;
+                    bond_rec.a_pos[2] = pa.z;
+                }
+                if let Some(&pb) = self.cached_positions.get(*b) {
+                    bond_rec.b_pos[0] = pb.x;
+                    bond_rec.b_pos[1] = pb.y;
+                    bond_rec.b_pos[2] = pb.z;
+                }
+                let byte_offset = (slot as u64) * bond_stride;
+                self.queue
+                    .write_buffer(&self.bond_buf, byte_offset, bytemuck::bytes_of(bond_rec));
+            }
+        }
+
+        self.upload_rev = self.upload_rev.wrapping_add(1);
+        self.last_render_key = None;
+    }
+
+    /// Projects a normalized viewport UV `(u, v)` onto the camera-facing plane through `world_point`
+    /// (Ångströms), returning the 3D world intersection point.
+    #[must_use]
+    pub fn ray_plane_intersection_at_uv(&self, u: f32, v: f32, world_point: Vec3) -> Option<Vec3> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        self.camera
+            .ray_plane_intersection_at_uv(u, v, aspect, world_point)
+    }
+
+    /// Converts a world-space point into the rest-coordinate frame of `part_id` using the active
+    /// uploaded rigid transform for that part.
+    #[must_use]
+    pub fn world_to_part_rest(&self, part_id: u16, world_point: Vec3) -> Vec3 {
+        if let Some(cols) = self.cached_part_transforms.get(usize::from(part_id)) {
+            glam::Mat4::from_cols_array_2d(cols)
+                .inverse()
+                .transform_point3(world_point)
+        } else {
+            world_point
+        }
+    }
+
+    /// Converts a rest-coordinate point on `part_id` into world space using the active uploaded
+    /// rigid transform for that part.
+    #[must_use]
+    pub fn part_rest_to_world(&self, part_id: u16, rest_point: Vec3) -> Vec3 {
+        if let Some(cols) = self.cached_part_transforms.get(usize::from(part_id)) {
+            glam::Mat4::from_cols_array_2d(cols).transform_point3(rest_point)
+        } else {
+            rest_point
+        }
     }
 
     /// Encodes one 3D impostor frame only when camera, viewport size, scene upload, or
@@ -2276,7 +2426,10 @@ impl AtomicRenderer {
         scale: f32,
         mode: TransformGizmoMode,
     ) -> Option<TransformGizmoAxis> {
-        if mode == TransformGizmoMode::Off || self.width == 0 || self.height == 0 {
+        if matches!(mode, TransformGizmoMode::Off | TransformGizmoMode::Sculpt)
+            || self.width == 0
+            || self.height == 0
+        {
             return None;
         }
         let aspect = (self.width as f32) / (self.height.max(1) as f32);
@@ -2285,7 +2438,7 @@ impl AtomicRenderer {
         let mut best: Option<(TransformGizmoAxis, f32)> = None;
 
         match mode {
-            TransformGizmoMode::Off => None,
+            TransformGizmoMode::Off | TransformGizmoMode::Sculpt => None,
             TransformGizmoMode::Translate => {
                 let hit_tol = (s * 0.16).max(1.4);
                 for axis in TransformGizmoAxis::ALL {
@@ -2594,7 +2747,7 @@ fn append_transform_gizmo_bonds(gpu_bonds: &mut Vec<GpuBond>, gizmo: TransformGi
         let v = dir.cross(u).normalize_or(Vec3::X);
 
         match gizmo.mode {
-            TransformGizmoMode::Off => {}
+            TransformGizmoMode::Off | TransformGizmoMode::Sculpt => {}
             TransformGizmoMode::Translate => {
                 let tip = gizmo.origin + dir * s;
                 let head_len = (s * 0.25).clamp(2.0, 7.2);

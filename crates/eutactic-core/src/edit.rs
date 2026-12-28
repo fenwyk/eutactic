@@ -243,6 +243,14 @@ pub enum AtomicEditOp {
         /// Translation offset in Ångströms.
         delta_angstrom: DVec3,
     },
+    /// Applies exact local-patch world/rest positions (committed by interactive `Displacer` sculpting
+    /// or 1-click local FIRE settling as a single atomic Undo/Redo step).
+    ApplyLocalPositions {
+        /// `(atom_index, new_position_angstrom)` updates.
+        updates: Vec<(usize, DVec3)>,
+        /// Plain-language label for undo history and toasts.
+        label: String,
+    },
     /// Deletes an entire subassembly part, remapping remaining bonds and removing mates targeting it.
     DeletePart {
         /// Subassembly part ID to remove.
@@ -729,6 +737,19 @@ pub fn apply_atomic_edit(assembly: &mut Assembly, op: &AtomicEditOp) -> AtomicEd
             }
             AtomicEditSummary {
                 description: format!("Nudged {count} atom(s)"),
+                affected_atoms: count,
+            }
+        }
+        AtomicEditOp::ApplyLocalPositions { updates, label } => {
+            let mut count = 0usize;
+            for &(idx, pos) in updates {
+                if let Some(a) = assembly.atoms.get_mut(idx) {
+                    a.pos = [pos.x, pos.y, pos.z];
+                    count += 1;
+                }
+            }
+            AtomicEditSummary {
+                description: format!("{label} ({count} atom(s))"),
                 affected_atoms: count,
             }
         }

@@ -45,6 +45,18 @@ pub enum CommandId {
     ToggleMoveGizmo,
     /// Toggle the 3D Rotate part transform gizmo (`E`).
     ToggleRotateGizmo,
+    /// Toggle 3D Sculpt / live-FIRE local-patch displacer mode (`S`).
+    ToggleSculptMode,
+    /// Run 1-click bounded-radius local FIRE relaxation around the selected atom(s).
+    SettleLocalPatch,
+    /// Covalently graft an Adamantane Cage (`C₁₀H₁₅`) onto the selected atom and settle locally.
+    GraftAdamantane,
+    /// Covalently graft a DCB6Ge dimer deposition tooltip head onto the selected atom and settle locally.
+    GraftDcb6GeTooltip,
+    /// Export only the currently selected part as a standalone `.mmp` file.
+    ExportSelectedPartMmp,
+    /// Export only the currently selected part as a standalone `.mol2` file.
+    ExportSelectedPartMol2,
     /// Passivate the inner bore (`≤ 12.5 Å`) with Fluorine (`F`).
     FluorinateInnerBore,
     /// Apply a valence-safe Silicon (`Si`) tension band on the outer rim (`≥ 14.5 Å`).
@@ -203,6 +215,54 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "Parts",
         shortcut: "E",
         keywords: "rotate spin gizmo rings angle orientation",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleSculptMode,
+        title: "Toggle 3D Sculpt / Live FIRE Displacer Mode",
+        subtitle: "Drag any atom in the view plane with real-time bounded-radius FIRE relaxation",
+        category: "Edit",
+        shortcut: "S",
+        keywords: "sculpt displacer drag atom fire live relax pull bend interactive",
+    },
+    PaletteCommand {
+        id: CommandId::SettleLocalPatch,
+        title: "Settle Local Patch Around Selected Atom (FIRE)",
+        subtitle: "Relax the 2-hop covalent neighborhood around selected atom(s) in milliseconds",
+        category: "Edit",
+        shortcut: "",
+        keywords: "settle local patch fire relax junction strain motif",
+    },
+    PaletteCommand {
+        id: CommandId::GraftAdamantane,
+        title: "Graft Adamantane Cage (C₁₀H₁₅) & Settle",
+        subtitle: "Covalently attach a rigid tetrahedral diamondoid cage onto the selected atom",
+        category: "Edit",
+        shortcut: "",
+        keywords: "graft motif adamantane cage diamondoid attach build bottom up",
+    },
+    PaletteCommand {
+        id: CommandId::GraftDcb6GeTooltip,
+        title: "Graft DCB6Ge Tooltip Head (GeC₂) & Settle",
+        subtitle: "Covalently attach a Freitas-Merkle GeC₂ mechanosynthetic tooltip head",
+        category: "Edit",
+        shortcut: "",
+        keywords: "graft motif dcb6ge tooltip germanium dimer mechanosynthesis tip",
+    },
+    PaletteCommand {
+        id: CommandId::ExportSelectedPartMmp,
+        title: "Export Selected Part (.mmp)…",
+        subtitle: "Save only the selected sculpted part as a centered NanoEngineer-1 file for recipes",
+        category: "Export",
+        shortcut: "",
+        keywords: "export part standalone mmp nanoengineer sculpted import reusable",
+    },
+    PaletteCommand {
+        id: CommandId::ExportSelectedPartMol2,
+        title: "Export Selected Part (.mol2)…",
+        subtitle: "Save only the selected sculpted part as a bond-preserving Tripos .mol2 file",
+        category: "Export",
+        shortcut: "",
+        keywords: "export part standalone mol2 tripos samson sculpted import reusable",
     },
     PaletteCommand {
         id: CommandId::FluorinateInnerBore,
@@ -512,6 +572,58 @@ pub fn execute_palette_command(
             drop(st);
             ui.bump_scene();
         }
+        CommandId::ToggleSculptMode => {
+            let mut st = state.borrow_mut();
+            let next = if st.transform_gizmo_mode == TransformGizmoMode::Sculpt {
+                TransformGizmoMode::Off
+            } else {
+                TransformGizmoMode::Sculpt
+            };
+            st.set_transform_gizmo_mode(next);
+            drop(st);
+            ui.bump_scene();
+        }
+        CommandId::SettleLocalPatch => {
+            let atoms = {
+                let st = state.borrow();
+                if !st.batch_selected_atoms.is_empty() {
+                    st.batch_selected_atoms.clone()
+                } else if !st.caliper_atoms.is_empty() {
+                    st.caliper_atoms.clone()
+                } else if let Some(idx) = st.view.selected_atom {
+                    vec![idx]
+                } else {
+                    Vec::new()
+                }
+            };
+            if atoms.is_empty() {
+                let _ = ui
+                    .toasts
+                    .info("Click an atom in the 3D viewport first to settle its local patch.");
+            } else {
+                match state.borrow_mut().settle_selected_local_patch(&atoms) {
+                    Ok(msg) => {
+                        let _ = ui.toasts.success(msg);
+                        ui.bump_scene();
+                    }
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+            }
+        }
+        CommandId::GraftAdamantane => {
+            graft_palette_motif(eutactic_core::NanomechMotif::AdamantaneCage, state, ui);
+        }
+        CommandId::GraftDcb6GeTooltip => {
+            graft_palette_motif(eutactic_core::NanomechMotif::Dcb6GeTooltip, state, ui);
+        }
+        CommandId::ExportSelectedPartMmp => {
+            export_selected_part_cmd(false, state, ui);
+        }
+        CommandId::ExportSelectedPartMol2 => {
+            export_selected_part_cmd(true, state, ui);
+        }
         CommandId::FluorinateInnerBore => {
             let idx = selected_part_idx(state);
             let res = state.borrow_mut().visual_add_passivation_region(
@@ -640,6 +752,66 @@ fn selected_part_id(state: &Rc<RefCell<WorkbenchState>>) -> u16 {
 
 fn selected_part_idx(state: &Rc<RefCell<WorkbenchState>>) -> usize {
     usize::from(selected_part_id(state))
+}
+
+fn graft_palette_motif(
+    motif: eutactic_core::NanomechMotif,
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) {
+    let target = {
+        let st = state.borrow();
+        st.view
+            .selected_atom
+            .or_else(|| st.caliper_atoms.first().copied())
+            .or_else(|| st.batch_selected_atoms.first().copied())
+    };
+    let Some(atom_idx) = target else {
+        let _ = ui
+            .toasts
+            .info("Click a surface atom in the 3D viewport first to graft a motif.");
+        return;
+    };
+    match state
+        .borrow_mut()
+        .graft_motif_and_settle(atom_idx, motif, 0.0, true)
+    {
+        Ok(msg) => {
+            let _ = ui.toasts.success(msg);
+            ui.bump_scene();
+        }
+        Err(err) => {
+            let _ = ui.toasts.error(err);
+        }
+    }
+}
+
+fn export_selected_part_cmd(as_mol2: bool, state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let extracted = state.borrow().extract_selected_part();
+    match extracted {
+        Ok((part_asm, slug)) => {
+            let res = if as_mol2 {
+                crate::platform_io::save_mol2_file(&part_asm, &format!("{slug}.mol2"))
+            } else {
+                crate::platform_io::save_mmp_file(&part_asm, &format!("{slug}.mmp"))
+            };
+            match res {
+                Ok(Some(dest)) => {
+                    let _ = ui.toasts.success(format!(
+                        "Exported part ({} atoms) to {dest}.",
+                        part_asm.atoms.len()
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = ui.toasts.error(err);
+                }
+            }
+        }
+        Err(err) => {
+            let _ = ui.toasts.error(err);
+        }
+    }
 }
 
 fn create_template_cmd(

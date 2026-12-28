@@ -248,6 +248,11 @@ pub fn build_3d_viewport(
                         {
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
+                            if st.try_begin_sculpt_drag(u, v) {
+                                drop(st);
+                                ui.bump_scene();
+                                return EventResult::ConsumeAndCapture;
+                            }
                             if st.try_begin_gizmo_drag(u, v) {
                                 drop(st);
                                 ui.bump_scene();
@@ -258,6 +263,20 @@ pub fn build_3d_viewport(
                     }
                     ViewportEvent::PointerMove(e) => {
                         let mut st = state.borrow_mut();
+                        if st.sculpt_dragging && e.buttons_down != 0 {
+                            let dx = e.local_x - st.last_pos[0];
+                            let dy = e.local_y - st.last_pos[1];
+                            st.drag_distance += dx.hypot(dy);
+                            st.last_pos = [e.local_x, e.local_y];
+                            if e.view_width > 0.0 && e.view_height > 0.0 {
+                                let u = e.local_x / e.view_width;
+                                let v = e.local_y / e.view_height;
+                                st.update_sculpt_drag(u, v);
+                                drop(st);
+                                ui.bump_hud();
+                                return EventResult::Consume;
+                            }
+                        }
                         if st.gizmo_dragging && e.buttons_down != 0 {
                             let dx = e.local_x - st.last_pos[0];
                             let dy = e.local_y - st.last_pos[1];
@@ -303,6 +322,22 @@ pub fn build_3d_viewport(
                     }
                     ViewportEvent::PointerUp(e) => {
                         let mut st = state.borrow_mut();
+                        if st.sculpt_dragging {
+                            let was_click_only = st.drag_distance < 4.0;
+                            st.pointer_down = false;
+                            let committed = st.finish_sculpt_drag();
+                            if !was_click_only {
+                                drop(st);
+                                if let Some(desc) = committed {
+                                    let _ = ui.toasts.success(desc);
+                                }
+                                ui.bump_scene();
+                                return EventResult::Consume;
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                            return EventResult::Consume;
+                        }
                         if st.gizmo_dragging {
                             let was_click_only = st.drag_distance < 5.0;
                             st.pointer_down = false;
@@ -435,6 +470,8 @@ fn build_viewport_transform_gizmo_chip(
     let (
         mode,
         dragging,
+        sculpt_dragging,
+        sculpt_hud,
         active_axis,
         delta_a,
         angle_deg,
@@ -451,9 +488,19 @@ fn build_viewport_transform_gizmo_chip(
             .selected_part
             .or_else(|| st.assembly.parts.first().map(|p| p.id))
             .unwrap_or(0);
+        let sculpt_hud = st.sculpt_last_report.as_ref().map(|r| {
+            (
+                r.anchor_displacement_angstrom,
+                r.patch_mobile_atoms,
+                r.max_bond_stretch_pct,
+                r.elapsed_ms,
+            )
+        });
         (
             st.transform_gizmo_mode,
             st.gizmo_dragging,
+            st.sculpt_dragging,
+            sculpt_hud,
             st.transform_gizmo_axis,
             st.gizmo_drag_delta_a,
             st.gizmo_drag_angle_deg,
@@ -473,6 +520,7 @@ fn build_viewport_transform_gizmo_chip(
     with_control_size(ControlSize::Small, || {
         let move_on = mode == crate::renderer::TransformGizmoMode::Translate;
         let rot_on = mode == crate::renderer::TransformGizmoMode::Rotate;
+        let sculpt_on = mode == crate::renderer::TransformGizmoMode::Sculpt;
         let move_btn =
             Tooltip::new("Move Part Gizmo (W): drag X/Y/Z arrows with live clearance readout")
                 .trigger(
@@ -519,7 +567,69 @@ fn build_viewport_transform_gizmo_chip(
                 )
                 .build();
 
-        let mut items = vec![move_btn, rotate_btn];
+        let sculpt_btn = Tooltip::new(
+            "Sculpt Atoms (S): drag any atom in the view plane with live local FIRE relaxation",
+        )
+        .trigger(
+            button("Sculpt")
+                .variant(if sculpt_on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::SCULPT)
+                .active(sculpt_on)
+                .on_click(clone!([state, ui], move || {
+                    state
+                        .borrow_mut()
+                        .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("viewport-gizmo-sculpt-btn")
+                .no_shrink(),
+        )
+        .build();
+
+        let mut items = vec![move_btn, rotate_btn, sculpt_btn];
+
+        if sculpt_on {
+            if sculpt_dragging && let Some((disp_a, mobile_n, stretch_pct, step_ms)) = sculpt_hud {
+                items.push(
+                    label(format!(
+                        "Δ {} · {mobile_n} atoms · {step_ms:.1} ms",
+                        unit.format_angstrom(disp_a)
+                    ))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .build()
+                    .no_shrink(),
+                );
+                let var = if stretch_pct > 12.0 {
+                    BadgeVariant::Error
+                } else if stretch_pct > 6.0 {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Success
+                };
+                items.push(
+                    badge(format!("Stretch {stretch_pct:.1}%"))
+                        .variant(var)
+                        .build()
+                        .key("viewport-sculpt-hud-badge")
+                        .no_shrink(),
+                );
+            } else {
+                items.push(
+                    badge("Drag any atom · Live FIRE")
+                        .variant(BadgeVariant::Info)
+                        .build()
+                        .key("viewport-sculpt-hint-badge")
+                        .no_shrink(),
+                );
+            }
+        }
 
         if can_snap && (move_on || rot_on) {
             let snap_btn = Tooltip::new(
@@ -595,7 +705,8 @@ fn build_viewport_transform_gizmo_chip(
                     };
                     format!("Rotate {axis_lbl} {deg:+.1}°")
                 }
-                crate::renderer::TransformGizmoMode::Off => String::new(),
+                crate::renderer::TransformGizmoMode::Off
+                | crate::renderer::TransformGizmoMode::Sculpt => String::new(),
             };
             items.push(
                 label(delta_txt)
@@ -3326,5 +3437,196 @@ mod headless_tests {
         assert!(add_toml.is_empty());
         assert_eq!(st.assembly.parts.len(), orig_parts + 1);
         assert_eq!(st.assembly.parts[0].name, initial_part0_name);
+    }
+
+    #[test]
+    fn track2_sculpt_gizmo_motif_palette_and_project_roundtrip_work_end_to_end() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // Use the default 10,801-atom 2-part Heteroatomic Bearing so we test live sculpting,
+        // covalent grafting, standalone single-part extraction, and .eutactic round-trip at real scale.
+        {
+            let mut st = state.borrow_mut();
+            // Pick highest-Z surface H atom on the assembly.
+            let top_h = st
+                .assembly
+                .atoms
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.element == eutactic_core::Element::H)
+                .max_by(|(_, a), (_, b)| {
+                    a.pos[2]
+                        .partial_cmp(&b.pos[2])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .expect("bearing has surface hydrogens");
+            st.select_atom_for_caliper(Some(top_h), false);
+            st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
+        }
+
+        // 1. Verify Sculpt gizmo button, hint badge, Motif Palette, Settle Local & Export Part lay out cleanly.
+        let vp1 = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root1 = build_workbench_shell(&state, &ui, vp1);
+        let mut tree = ViewTree::new(root1).expect("track2 tree");
+        tree.compute_layout(1360.0, 840.0).expect("track2 layout");
+        for key in [
+            "viewport-gizmo-sculpt-btn",
+            "viewport-sculpt-hint-badge",
+            "inspector-motif-select",
+            "inspector-motif-twist",
+            "inspector-graft-motif-btn",
+            "inspector-settle-local-btn",
+            "inspector-export-part-mmp-btn",
+            "inspector-export-part-mol2-btn",
+        ] {
+            let b = tree
+                .find_view_by_key(key)
+                .and_then(|id| tree.get_bounds(id))
+                .unwrap_or_else(|| panic!("Track 2 widget '{key}' must have layout"));
+            assert!(
+                b.width >= 16.0 && b.height >= 16.0,
+                "Track 2 widget '{key}' collapsed: {b:?}"
+            );
+        }
+
+        // 2. Verify live Sculpt drag HUD badge lays out cleanly while dragging.
+        {
+            let mut st = state.borrow_mut();
+            let anchor = st.view.selected_atom.expect("selected atom");
+            let mut session = eutactic_phys::LocalPatchDisplacer::new(
+                &st.assembly,
+                &[anchor],
+                eutactic_phys::LocalPatchConfig::default(),
+                None,
+            )
+            .expect("init sculpt session");
+            let target = session.anchor_start_centroid() + glam::DVec3::new(0.0, 0.0, 0.35);
+            let rep = session.step_toward(target);
+            assert!(
+                rep.elapsed_ms < 50.0,
+                "local patch step should be fast, got {:.2} ms",
+                rep.elapsed_ms
+            );
+            st.sculpt_session = Some(session);
+            st.sculpt_dragging = true;
+            st.sculpt_anchor_atom = Some(anchor);
+            st.sculpt_last_report = Some(rep);
+        }
+        let vp2 = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root2 = build_workbench_shell(&state, &ui, vp2);
+        let mut tree_drag = ViewTree::new(root2).expect("track2 drag tree");
+        tree_drag
+            .compute_layout(1360.0, 840.0)
+            .expect("track2 drag layout");
+        let hud_b = tree_drag
+            .find_view_by_key("viewport-sculpt-hud-badge")
+            .and_then(|id| tree_drag.get_bounds(id))
+            .expect("viewport-sculpt-hud-badge must be visible while sculpt dragging");
+        assert!(
+            hud_b.width >= 16.0 && hud_b.height >= 16.0,
+            "viewport-sculpt-hud-badge unexpected bounds: {hud_b:?}"
+        );
+
+        // Commit sculpt drag and verify Undo restores exact coordinates.
+        let pre_sculpt_pos = state.borrow().assembly.atoms[0].pos;
+        let commit_msg = state
+            .borrow_mut()
+            .finish_sculpt_drag()
+            .expect("sculpt drag commits an undo step");
+        assert!(commit_msg.contains("Sculpted"));
+        assert!(state.borrow_mut().undo_direct_edit());
+        assert_eq!(state.borrow().assembly.atoms[0].pos, pre_sculpt_pos);
+
+        // 3. Graft DCB6Ge tooltip head + local settle -> 0 DRC errors, extract part, .eutactic round-trip, Undo/Redo!
+        let (pre_graft_n, target_h) = {
+            let st = state.borrow();
+            let top_h = st
+                .assembly
+                .atoms
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.element == eutactic_core::Element::H)
+                .max_by(|(_, a), (_, b)| {
+                    a.pos[2]
+                        .partial_cmp(&b.pos[2])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .expect("surface H");
+            (st.assembly.atoms.len(), top_h)
+        };
+        let graft_msg = state
+            .borrow_mut()
+            .graft_motif_and_settle(
+                target_h,
+                eutactic_core::NanomechMotif::Dcb6GeTooltip,
+                0.0,
+                true,
+            )
+            .expect("graft DCB6Ge tooltip and settle");
+        assert!(graft_msg.contains("DCB6Ge"), "unexpected msg: {graft_msg}");
+        let post_graft_n = state.borrow().assembly.atoms.len();
+        assert!(post_graft_n > pre_graft_n);
+        assert_eq!(
+            state.borrow().drc.error_count,
+            0,
+            "grafted & settled DCB6Ge tooltip must pass Atomic DRC with 0 errors"
+        );
+
+        // Standalone part extraction for .mmp / .mol2 export (must isolate ONLY the selected part).
+        let (part_asm, slug) = state
+            .borrow()
+            .extract_selected_part()
+            .expect("extract sculpted part");
+        let expected_part_atoms = {
+            let st = state.borrow();
+            let pid = st.selected_part.expect("selected part");
+            st.assembly
+                .atoms
+                .iter()
+                .filter(|a| a.part_id == pid)
+                .count()
+        };
+        assert_eq!(part_asm.atoms.len(), expected_part_atoms);
+        assert!(
+            part_asm.atoms.len() < post_graft_n,
+            "extract_selected_part must isolate the single selected part from a multi-part assembly"
+        );
+        assert!(!slug.is_empty());
+        let mol2 = eutactic_phys::export_mol2_string(&part_asm).expect("export part mol2");
+        assert!(mol2.contains("@<TRIPOS>ATOM"));
+
+        // .eutactic ProjectBundle save -> load round-trip preserves direct sculpted & grafted edits!
+        let bundle = state
+            .borrow()
+            .export_project_bundle(crate::state::WorkbenchMode::Design);
+        assert!(bundle.edits.has_direct_overrides);
+        assert!(bundle.edits.assembly_override.is_some());
+        let mut reloaded = WorkbenchState::new_default();
+        let _mode = reloaded
+            .load_project_bundle(bundle)
+            .expect("reload project bundle");
+        assert_eq!(reloaded.assembly.atoms.len(), post_graft_n);
+        assert_eq!(reloaded.drc.error_count, 0);
+
+        // Single-step Undo reverts graft + settle atomically; Redo restores it.
+        assert!(state.borrow_mut().undo_direct_edit());
+        assert_eq!(state.borrow().assembly.atoms.len(), pre_graft_n);
+        assert!(state.borrow_mut().redo_direct_edit());
+        assert_eq!(state.borrow().assembly.atoms.len(), post_graft_n);
+
+        // Standalone Settle Local works cleanly on selected atom.
+        let sel = state.borrow().view.selected_atom.unwrap_or(0);
+        let settle_msg = state
+            .borrow_mut()
+            .settle_selected_local_patch(&[sel])
+            .expect("settle local patch");
+        assert!(settle_msg.contains("Settled"));
     }
 }

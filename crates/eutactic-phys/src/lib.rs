@@ -18,6 +18,7 @@ pub mod multibody;
 pub mod reactive;
 pub mod roundtrip;
 pub mod samson_export;
+pub mod sculpt;
 pub mod steric_bridge;
 pub mod stewart_ik;
 pub mod stiffness;
@@ -107,6 +108,10 @@ pub use roundtrip::{
 pub use samson_export::{
     SamsonExportReport, export_mol2_string, generate_samson_setup_script, sybyl_atom_type,
     write_mol2_file, write_mol2_to, write_samson_bundle,
+};
+pub use sculpt::{
+    DisplacerStepReport, LocalPatchConfig, LocalPatchDisplacer, LocalSettleReport,
+    settle_local_patch,
 };
 pub use steric_bridge::{
     AMU_TO_KG, AnharmonicPmfFit, EV_PER_ANGSTROM_TO_NEWTON, InclineFrictionFit, MacroFrictionFit,

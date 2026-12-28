@@ -302,6 +302,30 @@ pub fn save_mmp_file(assembly: &Assembly, default_name: &str) -> Result<Option<S
     Ok(Some(default_name.to_string()))
 }
 
+/// Saves a standalone bond-preserving Tripos `.mol2` file on desktop or downloads it on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_mol2_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export Standalone Part (.mol2)")
+        .set_file_name(default_name)
+        .add_filter("Tripos MOL2", &["mol2"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    let content = eutactic_phys::export_mol2_string(assembly).map_err(|e| e.to_string())?;
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Downloads a standalone bond-preserving Tripos `.mol2` file via a browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_mol2_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
+    let content = eutactic_phys::export_mol2_string(assembly).map_err(|e| e.to_string())?;
+    download_text(default_name, &content)?;
+    Ok(Some(default_name.to_string()))
+}
+
 /// Saves a standalone bond-preserving Hybrid-36 `.pdb` file on desktop or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_pdb_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {

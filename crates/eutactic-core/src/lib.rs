@@ -10,6 +10,7 @@ pub mod element;
 pub mod import;
 pub mod lattice;
 pub mod mechanosynthesis;
+pub mod motifs;
 pub mod passivation;
 pub mod spatial;
 pub mod subbox;
@@ -51,6 +52,9 @@ pub use mechanosynthesis::{
     classify_mechanosynthetic_outcome, find_diamond_100_dimer_sites,
     find_diamond_100_epitaxial_pairs, resolve_dimer_partner, resolve_mechanosynthetic_target,
     splice_mechanosynthetic_result,
+};
+pub use motifs::{
+    MotifGraftOptions, MotifGraftResult, NanomechMotif, extract_part_assembly, graft_nanomech_motif,
 };
 pub use passivation::{
     ConcavePolicy, Passivant, PassivationOptions, PassivationRegion, PassivationStats,

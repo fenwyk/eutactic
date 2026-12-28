@@ -30,21 +30,22 @@ use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
     CamPreflightReport, CamStepOp, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmBuildMode,
     DfmConfig, DfmReport, DrcConfig, DrcReport, DynamicBond, Element, ImportOptions, ImportSummary,
-    MechanosyntheticOp, PartMeta, PartPairClearance, PassivationStats, SiteApproachCone,
-    SweptDrcFinding, SweptDrcReport, TooltipKind, TooltipRack, apply_atomic_edit, apply_cam_step,
-    auto_align_assembly_to_build_plate, diff_dynamic_bonds, evaluate_site_approach,
-    find_diamond_100_epitaxial_pairs, import_structure_str, infer_dynamic_bonds,
-    preflight_cam_target, resolve_dimer_partner, resolve_mechanosynthetic_target, run_atomic_dfm,
-    run_drc,
+    MechanosyntheticOp, MotifGraftOptions, NanomechMotif, PartMeta, PartPairClearance,
+    PassivationStats, SiteApproachCone, SweptDrcFinding, SweptDrcReport, TooltipKind, TooltipRack,
+    apply_atomic_edit, apply_cam_step, auto_align_assembly_to_build_plate, diff_dynamic_bonds,
+    evaluate_site_approach, extract_part_assembly, find_diamond_100_epitaxial_pairs,
+    graft_nanomech_motif, import_structure_str, infer_dynamic_bonds, preflight_cam_target,
+    resolve_dimer_partner, resolve_mechanosynthetic_target, run_atomic_dfm, run_drc,
 };
 use eutactic_phys::{
-    BoundarySpringCalibration, EnergyBreakdown, FactoryExecutionReport, FireConfig,
-    ForceFieldTopology, GpuFireSolver, LammpsExportOptions, LammpsPotential, LangevinConfig,
-    MechanosynthConfig, MechanosynthStrokeReport, MotifCache, PartStiffnessReport, PmfCurve,
-    ReactiveBackendKind, ReactiveRunReport, RelaxedComparisonReport, StewartPose,
-    StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential, apply_relaxed_positions,
-    compare_relaxed_structure, evaluate_forces, evaluate_forces_with_two_scale_delta,
-    md_drives_from_assembly_mates, measure_part_rotation_deg, solve_stewart_mechanics,
+    BoundarySpringCalibration, DisplacerStepReport, EnergyBreakdown, FactoryExecutionReport,
+    FireConfig, ForceFieldTopology, GpuFireSolver, LammpsExportOptions, LammpsPotential,
+    LangevinConfig, LocalPatchConfig, LocalPatchDisplacer, MechanosynthConfig,
+    MechanosynthStrokeReport, MotifCache, PartStiffnessReport, PmfCurve, ReactiveBackendKind,
+    ReactiveRunReport, RelaxedComparisonReport, StewartPose, StiffnessProbeConfig, Trajectory,
+    TwoScaleDeltaPotential, apply_relaxed_positions, compare_relaxed_structure, evaluate_forces,
+    evaluate_forces_with_two_scale_delta, md_drives_from_assembly_mates, measure_part_rotation_deg,
+    settle_local_patch, solve_stewart_mechanics,
 };
 use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
 use lumina::Signal;
@@ -492,12 +493,24 @@ pub struct WorkbenchState {
     pub recipe_undo_stack: Vec<Option<AssemblyRecipe>>,
     /// Parallel recipe AST redo stack synchronized with `redo_stack`.
     pub recipe_redo_stack: Vec<Option<AssemblyRecipe>>,
-    /// Active 3D Part Transform Gizmo mode (`Off`, `Translate`, `Rotate`).
+    /// Active 3D Part Transform Gizmo or Atomic Sculpt mode (`Off`, `Translate`, `Rotate`, `Sculpt`).
     pub transform_gizmo_mode: TransformGizmoMode,
     /// Currently hovered or actively dragged 3D transform gizmo axis (`X`, `Y`, `Z`).
     pub transform_gizmo_axis: Option<TransformGizmoAxis>,
     /// Whether the user is actively dragging a 3D transform gizmo handle.
     pub gizmo_dragging: bool,
+    /// Active bounded-radius live-FIRE `Displacer` session while dragging an atom in `Sculpt` mode.
+    pub sculpt_session: Option<LocalPatchDisplacer>,
+    /// Whether the user is actively dragging an atom in `Sculpt` mode.
+    pub sculpt_dragging: bool,
+    /// Anchor atom index currently grabbed in `Sculpt` mode.
+    pub sculpt_anchor_atom: Option<usize>,
+    /// Part ID of the anchor atom being sculpted (for mate-frame world ↔ rest conversion).
+    pub sculpt_anchor_part_id: u16,
+    /// World-space plane anchor point (`Å`) locked at pointer-down for 1:1 view-plane dragging.
+    pub sculpt_plane_world: Vec3,
+    /// Latest live-FIRE telemetry report from the active `Sculpt` drag (for the floating HUD chip).
+    pub sculpt_last_report: Option<DisplacerStepReport>,
     /// Part ID currently being transformed via the 3D gizmo.
     pub gizmo_drag_part_id: u16,
     /// Part centroid (`Å`) at the start of the active gizmo drag.
@@ -741,6 +754,12 @@ impl WorkbenchState {
             transform_gizmo_mode: TransformGizmoMode::Off,
             transform_gizmo_axis: None,
             gizmo_dragging: false,
+            sculpt_session: None,
+            sculpt_dragging: false,
+            sculpt_anchor_atom: None,
+            sculpt_anchor_part_id: 0,
+            sculpt_plane_world: Vec3::ZERO,
+            sculpt_last_report: None,
             gizmo_drag_part_id: 0,
             gizmo_drag_origin: Vec3::ZERO,
             gizmo_drag_delta_a: Vec3::ZERO,
@@ -2890,7 +2909,7 @@ impl WorkbenchState {
         Ok((desc, toml))
     }
 
-    /// Sets the active 3D Part Transform Gizmo mode (`Off`, `Translate`, `Rotate`).
+    /// Sets the active 3D Part Transform Gizmo or Atomic Sculpt mode (`Off`, `Translate`, `Rotate`, `Sculpt`).
     pub fn set_transform_gizmo_mode(&mut self, mode: TransformGizmoMode) {
         if self.transform_gizmo_mode == mode {
             self.transform_gizmo_mode = TransformGizmoMode::Off;
@@ -2899,6 +2918,10 @@ impl WorkbenchState {
         }
         self.transform_gizmo_axis = None;
         self.gizmo_dragging = false;
+        self.sculpt_session = None;
+        self.sculpt_dragging = false;
+        self.sculpt_anchor_atom = None;
+        self.sculpt_last_report = None;
         self.gizmo_drag_delta_a = Vec3::ZERO;
         self.gizmo_drag_angle_deg = Vec3::ZERO;
         self.gizmo_drag_min_clearance_a = None;
@@ -2998,7 +3021,10 @@ impl WorkbenchState {
     /// Returns the live 3D Part Transform Gizmo overlay descriptor for `SceneDiagnostics`.
     #[must_use]
     pub fn active_transform_gizmo_overlay(&self) -> Option<TransformGizmoOverlay> {
-        if self.transform_gizmo_mode == TransformGizmoMode::Off {
+        if matches!(
+            self.transform_gizmo_mode,
+            TransformGizmoMode::Off | TransformGizmoMode::Sculpt
+        ) {
             return None;
         }
         let (_pid, origin, scale) = self.selected_part_centroid_and_scale()?;
@@ -3013,7 +3039,13 @@ impl WorkbenchState {
     /// Updates hovered 3D transform gizmo axis highlight (`gold`) while moving pointer without dragging.
     /// Returns `true` only when the hovered axis actually changed, avoiding redundant GPU uploads.
     pub fn update_gizmo_hover(&mut self, u: f32, v: f32) -> bool {
-        if self.gizmo_dragging || self.transform_gizmo_mode == TransformGizmoMode::Off {
+        if self.gizmo_dragging
+            || self.sculpt_dragging
+            || matches!(
+                self.transform_gizmo_mode,
+                TransformGizmoMode::Off | TransformGizmoMode::Sculpt
+            )
+        {
             return false;
         }
         let hit = self
@@ -3033,7 +3065,10 @@ impl WorkbenchState {
 
     /// Attempts to begin an interactive 3D gizmo drag at normalized viewport UV `(u, v)`.
     pub fn try_begin_gizmo_drag(&mut self, u: f32, v: f32) -> bool {
-        if self.transform_gizmo_mode == TransformGizmoMode::Off {
+        if matches!(
+            self.transform_gizmo_mode,
+            TransformGizmoMode::Off | TransformGizmoMode::Sculpt
+        ) {
             return false;
         }
         let Some((pid, origin, scale)) = self.selected_part_centroid_and_scale() else {
@@ -3090,7 +3125,7 @@ impl WorkbenchState {
                     TransformGizmoAxis::Z => self.gizmo_drag_angle_deg.z += d_deg,
                 }
             }
-            TransformGizmoMode::Off => return,
+            TransformGizmoMode::Off | TransformGizmoMode::Sculpt => return,
         }
 
         let mate_tfs = self.assembly.part_rigid_transforms();
@@ -3339,11 +3374,251 @@ impl WorkbenchState {
             .then(|| (best_a, best_b, f64::from(best_d2.sqrt())))
     }
 
+    /// Attempts to begin an interactive live-FIRE local-patch `Sculpt` drag on the atom picked at
+    /// normalized viewport UV `(u, v)`. Returns `true` when an atom was grabbed.
+    pub fn try_begin_sculpt_drag(&mut self, u: f32, v: f32) -> bool {
+        if self.transform_gizmo_mode != TransformGizmoMode::Sculpt
+            || self.active_mode != WorkbenchMode::Design
+            || self.factory_scene_mounted
+        {
+            return false;
+        }
+        let view_settings = self.view;
+        let Some(picked) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.pick_atom_at_uv(u, v, view_settings))
+        else {
+            return false;
+        };
+        let Some(atom) = self.assembly.atoms.get(picked) else {
+            return false;
+        };
+        let pid = atom.part_id;
+        let (delta, _) = self.active_delta_for_assembly(&self.assembly);
+        let Ok(session) = LocalPatchDisplacer::new(
+            &self.assembly,
+            &[picked],
+            LocalPatchConfig::default(),
+            delta,
+        ) else {
+            return false;
+        };
+        let rest_c = session.anchor_start_centroid();
+        let rest_c_f32 = Vec3::new(rest_c.x as f32, rest_c.y as f32, rest_c.z as f32);
+        let world_plane = self
+            .renderer
+            .as_ref()
+            .map_or(rest_c_f32, |r| r.part_rest_to_world(pid, rest_c_f32));
+
+        self.select_atom_for_caliper(Some(picked), false);
+        self.sculpt_session = Some(session);
+        self.sculpt_dragging = true;
+        self.sculpt_anchor_atom = Some(picked);
+        self.sculpt_anchor_part_id = pid;
+        self.sculpt_plane_world = world_plane;
+        self.sculpt_last_report = None;
+        true
+    }
+
+    /// Advances an active live-FIRE `Sculpt` drag toward cursor UV `(u, v)`, stepping the bounded
+    /// local patch (`< 2 ms`) and patching only the touched GPU atom & bond slots (`< 50 µs`).
+    pub fn update_sculpt_drag(&mut self, u: f32, v: f32) {
+        if !self.sculpt_dragging {
+            return;
+        }
+        let Some(world_target) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.ray_plane_intersection_at_uv(u, v, self.sculpt_plane_world))
+        else {
+            return;
+        };
+        let rest_target_f32 = self.renderer.as_ref().map_or(world_target, |r| {
+            r.world_to_part_rest(self.sculpt_anchor_part_id, world_target)
+        });
+        let rest_target = DVec3::new(
+            f64::from(rest_target_f32.x),
+            f64::from(rest_target_f32.y),
+            f64::from(rest_target_f32.z),
+        );
+        let report = {
+            let Some(session) = self.sculpt_session.as_mut() else {
+                return;
+            };
+            session.step_toward(rest_target)
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            let patch: Vec<(usize, [f32; 3])> = report
+                .updates
+                .iter()
+                .map(|&(idx, p)| (idx, [p.x as f32, p.y as f32, p.z as f32]))
+                .collect();
+            renderer.patch_local_positions(&patch, self.sculpt_anchor_atom);
+        }
+        self.sculpt_last_report = Some(report);
+    }
+
+    /// Commits a completed live-FIRE `Sculpt` drag into a single `⌘Z` Undo step
+    /// (`AtomicEditOp::ApplyLocalPositions`), refreshing Atomic DRC and full GPU buffers.
+    pub fn finish_sculpt_drag(&mut self) -> Option<String> {
+        if !self.sculpt_dragging {
+            return None;
+        }
+        self.sculpt_dragging = false;
+        let session = self.sculpt_session.take();
+        let last_report = self.sculpt_last_report.take();
+        self.sculpt_anchor_atom = None;
+
+        let Some(session) = session else {
+            self.gpu_dirty = true;
+            return None;
+        };
+        let moved = last_report
+            .as_ref()
+            .is_some_and(|r| r.anchor_displacement_angstrom > 0.02);
+        if !moved {
+            self.gpu_dirty = true;
+            return None;
+        }
+        let updates = session.commit_updates();
+        let disp_a = last_report
+            .as_ref()
+            .map_or(0.0, |r| r.anchor_displacement_angstrom);
+        let stretch_pct = last_report.as_ref().map_or(0.0, |r| r.max_bond_stretch_pct);
+        let label = format!(
+            "Sculpted {} local atoms (Δ {disp_a:.2} Å, peak bond stretch {stretch_pct:.1}%).",
+            updates.len()
+        );
+        let sum = self.apply_direct_edit(&AtomicEditOp::ApplyLocalPositions {
+            updates,
+            label: label.clone(),
+        });
+        Some(sum.description)
+    }
+
+    /// Covalently grafts a [`NanomechMotif`] onto `atom_idx` (replacing a selected terminal
+    /// passivant automatically) and optionally runs 1-click bounded-radius FIRE settling (`settle`)
+    /// inside a single atomic `⌘Z` Undo step.
+    pub fn graft_motif_and_settle(
+        &mut self,
+        atom_idx: usize,
+        motif: NanomechMotif,
+        twist_deg: f64,
+        settle: bool,
+    ) -> Result<String, String> {
+        let mut working = self.assembly.clone();
+        let opts = MotifGraftOptions {
+            twist_deg,
+            auto_optimize_twist: true,
+            replace_terminal_passivant: true,
+        };
+        let graft = graft_nanomech_motif(&mut working, atom_idx, motif, opts)?;
+        let mut settle_note = String::new();
+        if settle && !graft.added_atom_indices.is_empty() {
+            let mut seeds = Vec::with_capacity(graft.added_atom_indices.len() + 1);
+            seeds.push(graft.host_atom_index);
+            seeds.extend_from_slice(&graft.added_atom_indices);
+            let (delta, _) = self.active_delta_for_assembly(&working);
+            if let Ok(rep) = settle_local_patch(&working, &seeds, 2, 80, delta) {
+                let _ = apply_atomic_edit(
+                    &mut working,
+                    &AtomicEditOp::ApplyLocalPositions {
+                        updates: rep.updates,
+                        label: "Post-graft local settle".to_string(),
+                    },
+                );
+                settle_note = format!(
+                    " Settled {} local atoms ({:.1} ms, max F {:.2} eV/Å).",
+                    rep.mobile_atoms, rep.elapsed_ms, rep.final_max_force_ev_a
+                );
+            }
+        }
+
+        self.push_undo_snapshot();
+        self.assembly = working;
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
+        self.is_relaxed = false;
+        self.dfm = None;
+        self.pmf_curve = None;
+        self.stiffness_report = None;
+        self.trajectory = None;
+        self.traj_frame = 0;
+        self.traj_playing = false;
+        self.batch_selected_atoms.clear();
+        self.caliper_atoms = vec![graft.host_atom_index];
+        self.refresh_pose_and_drc();
+        self.sync_caliper_to_view();
+
+        let drc_note = if self.drc.error_count == 0 {
+            "DRC clean (0 errors)."
+        } else {
+            "Check Atomic DRC drawer for tight contacts."
+        };
+        Ok(format!("{}{settle_note} {drc_note}", graft.description))
+    }
+
+    /// Runs 1-click bounded-radius FIRE relaxation around `atoms` and commits one `⌘Z` Undo step.
+    pub fn settle_selected_local_patch(&mut self, atoms: &[usize]) -> Result<String, String> {
+        let (delta, _) = self.active_delta_for_assembly(&self.assembly);
+        let rep = settle_local_patch(&self.assembly, atoms, 2, 80, delta)?;
+        let label = format!(
+            "Settled {} local atoms ({} steps, ΔE {:+.2} eV, max F {:.2} eV/Å in {:.1} ms).",
+            rep.mobile_atoms,
+            rep.steps_taken,
+            rep.final_energy_ev - rep.initial_energy_ev,
+            rep.final_max_force_ev_a,
+            rep.elapsed_ms
+        );
+        let sum = self.apply_direct_edit(&AtomicEditOp::ApplyLocalPositions {
+            updates: rep.updates,
+            label,
+        });
+        Ok(sum.description)
+    }
+
+    /// Extracts the currently selected part (including sculpted edits and grafted motifs) as a
+    /// standalone centered [`Assembly`] ready to export to `.mmp` or `.mol2` for reuse as
+    /// `kind = "import"` in `.eutactic.toml` recipes.
+    pub fn extract_selected_part(&self) -> Result<(Assembly, String), String> {
+        let pid = self
+            .selected_part
+            .or_else(|| {
+                self.view
+                    .selected_atom
+                    .and_then(|idx| self.assembly.atoms.get(idx).map(|a| a.part_id))
+            })
+            .or_else(|| self.assembly.parts.first().map(|p| p.id))
+            .ok_or_else(|| "No part is currently selected to export.".to_string())?;
+        let part_asm = extract_part_assembly(&self.assembly, pid)?;
+        let slug: String = part_asm
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('_')
+            .to_string();
+        let clean_slug = if slug.is_empty() {
+            format!("part_{pid}")
+        } else {
+            slug
+        };
+        Ok((part_asm, clean_slug))
+    }
+
     /// Returns the live 3D closest-pair clearance laser overlay when the Transform Gizmo is active.
     #[must_use]
     pub fn active_closest_pair_overlay(&self) -> Option<ClosestPairOverlay> {
-        if self.transform_gizmo_mode == TransformGizmoMode::Off
-            || self.active_mode != WorkbenchMode::Design
+        if matches!(
+            self.transform_gizmo_mode,
+            TransformGizmoMode::Off | TransformGizmoMode::Sculpt
+        ) || self.active_mode != WorkbenchMode::Design
             || self.factory_scene_mounted
             || self.assembly.parts.len() < 2
         {
@@ -6563,6 +6838,10 @@ pub struct WorkbenchUiInner {
     pub transmute_select: SelectState,
     /// Direct atomic edit functional group attachment selector (indexed by `FunctionalGroup::ALL`).
     pub group_select: SelectState,
+    /// Nanomechanics Motif Palette selector (indexed by `NanomechMotif::ALL`).
+    pub motif_select: SelectState,
+    /// Nanomechanics Motif Palette axial twist angle input (`0°..=360°`).
+    pub motif_twist_input: NumberInputState,
     /// Active kinematic mate selector when an assembly has multiple movable mates.
     pub mate_select: SelectState,
     /// Visual CAD primitive selector (`VisualPartTemplate::ALL`).
@@ -6790,6 +7069,8 @@ impl WorkbenchUi {
             force_model_select: SelectState::new(Some(prefs.default_force_model.index())),
             transmute_select: SelectState::new(Some(0)),
             group_select: SelectState::new(Some(0)),
+            motif_select: SelectState::new(Some(0)),
+            motif_twist_input: NumberInputState::new(0.0),
             mate_select: SelectState::new(Some(0)),
             cad_part_template_select: SelectState::new(Some(0)),
             cad_boolean_select: SelectState::new(Some(0)),

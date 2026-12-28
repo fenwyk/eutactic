@@ -8,8 +8,8 @@ use eutactic_cad::{
     generate_stewart_pick_and_place_trajectory,
 };
 use eutactic_core::{
-    AtomFlags, AtomicEditOp, BondOrder, CaliperMeasurement, Element, FunctionalGroup, Passivant,
-    measure_caliper,
+    AtomFlags, AtomicEditOp, BondOrder, CaliperMeasurement, Element, FunctionalGroup,
+    NanomechMotif, Passivant, measure_caliper,
 };
 use glam::DVec3;
 use lumina::{AlignItems, Overflow, Space, View, clone};
@@ -42,6 +42,16 @@ const GROUP_OPTIONS: &[&str] = &[
     "Hydroxyl (–OH)",
     "Thiol (–SH)",
     "Methyl (–CH₃)",
+];
+const MOTIF_OPTIONS: &[&str] = &[
+    "Adamantane Cage (C₁₀H₁₅)",
+    "Diamantane Cage (C₁₄H₁₉)",
+    "DCB6Ge Dimer Tooltip (GeC₂)",
+    "Ethynyl Radical Tip (–C≡C•)",
+    "Ortho-Benzyne Carrier (C₆H₃)",
+    "Armchair (5,5) CNT Stub",
+    "Alkyne Rigid Linker (–C₄H)",
+    "Fluorosilane Anchor (–SiF₃)",
 ];
 const FORCE_MODEL_BASE_OPTIONS: &[&str] = &[
     "UFF Baseline",
@@ -595,6 +605,120 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .fill_width(),
                     );
 
+                    // Nanomechanics Motif Palette (covalent grafting + 1-click local FIRE settle)
+                    let primary_atom_for_graft = selected_ids[0];
+                    let target_ids_settle = selected_ids.clone();
+                    edit_rows.push(
+                        label("Nanomechanics Motif Palette")
+                            .caption()
+                            .secondary()
+                            .build(),
+                    );
+                    edit_rows.push(
+                        hstack([
+                            select_with_state(MOTIF_OPTIONS, &ui.motif_select)
+                                .build()
+                                .key("inspector-motif-select")
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                            Tooltip::new(
+                                "Axial twist offset (°) around the grafted covalent bond (auto-staggers to maximize clearance)",
+                            )
+                            .trigger(
+                                number_input(&ui.motif_twist_input)
+                                    .key("inspector-motif-twist")
+                                    .range(0.0, 360.0)
+                                    .step(15.0)
+                                    .precision(0)
+                                    .build()
+                                    .with_style(|s| s.width(74.0)),
+                            )
+                            .build(),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+                    edit_rows.push(
+                        hstack([
+                            Tooltip::new(
+                                "Covalently graft the chosen nanomechanics motif onto the selected atom (auto-replacing terminal H/F/Cl) and relax the local junction",
+                            )
+                            .trigger(
+                                button("Graft & Settle")
+                                    .variant(ButtonVariant::Secondary)
+                                    .icon(icons::ATOM_PLACE)
+                                    .disabled(is_busy)
+                                    .on_click(clone!([state, ui], move || {
+                                        let m_idx = ui
+                                            .motif_select
+                                            .selected_signal()
+                                            .get_untracked()
+                                            .unwrap_or(0);
+                                        let motif = NanomechMotif::ALL
+                                            .get(m_idx)
+                                            .copied()
+                                            .unwrap_or(NanomechMotif::AdamantaneCage);
+                                        let twist_deg = f64::from(
+                                            ui.motif_twist_input.signal().get_untracked(),
+                                        );
+                                        let res = state.borrow_mut().graft_motif_and_settle(
+                                            primary_atom_for_graft,
+                                            motif,
+                                            twist_deg,
+                                            true,
+                                        );
+                                        match res {
+                                            Ok(msg) => {
+                                                let _ = ui.toasts.success(msg);
+                                            }
+                                            Err(err) => {
+                                                let _ = ui.toasts.error(err);
+                                            }
+                                        }
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("inspector-graft-motif-btn")
+                                    .with_style(|s| s.flex_grow(1.0)),
+                            )
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0)),
+                            Tooltip::new(
+                                "Run fast local-patch FIRE relaxation around the selected atom(s) without relaxing the entire machine",
+                            )
+                            .trigger(
+                                button("Settle Local")
+                                    .variant(ButtonVariant::Ghost)
+                                    .icon(icons::RELAX)
+                                    .disabled(is_busy)
+                                    .on_click(clone!([state, ui, target_ids_settle], move || {
+                                        let res = state
+                                            .borrow_mut()
+                                            .settle_selected_local_patch(&target_ids_settle);
+                                        match res {
+                                            Ok(msg) => {
+                                                let _ = ui.toasts.success(msg);
+                                            }
+                                            Err(err) => {
+                                                let _ = ui.toasts.error(err);
+                                            }
+                                        }
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("inspector-settle-local-btn")
+                                    .with_style(|s| s.flex_grow(1.0)),
+                            )
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0)),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+
                     let target_ids_pin = selected_ids.clone();
                     let target_ids_act = selected_ids.clone();
                     let next_freeze = !any_frozen;
@@ -768,6 +892,90 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             }))
                             .build()
                             .fill_width(),
+                    );
+                    edit_rows.push(
+                        hstack([
+                            Tooltip::new(
+                                "Export only this part as a standalone NanoEngineer-1 .mmp file for reuse as an imported part in recipes",
+                            )
+                            .trigger(
+                                button("Export Part (.mmp)")
+                                    .variant(ButtonVariant::Ghost)
+                                    .icon(icons::EXPORT)
+                                    .disabled(is_busy)
+                                    .on_click(clone!([state, ui], move || {
+                                        let extracted = state.borrow().extract_selected_part();
+                                        match extracted {
+                                            Ok((part_asm, slug)) => {
+                                                let fname = format!("{slug}.mmp");
+                                                match platform_io::save_mmp_file(&part_asm, &fname)
+                                                {
+                                                    Ok(Some(dest)) => {
+                                                        let _ = ui.toasts.success(format!(
+                                                            "Exported part ({} atoms) to {dest}.",
+                                                            part_asm.atoms.len()
+                                                        ));
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(err) => {
+                                                        let _ = ui.toasts.error(err);
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = ui.toasts.error(err);
+                                            }
+                                        }
+                                    }))
+                                    .build()
+                                    .key("inspector-export-part-mmp-btn")
+                                    .with_style(|s| s.flex_grow(1.0)),
+                            )
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0)),
+                            Tooltip::new(
+                                "Export only this part as a standalone bond-preserving Tripos .mol2 file for recipes or SAMSON handoff",
+                            )
+                            .trigger(
+                                button("Export Part (.mol2)")
+                                    .variant(ButtonVariant::Ghost)
+                                    .icon(icons::EXPORT)
+                                    .disabled(is_busy)
+                                    .on_click(clone!([state, ui], move || {
+                                        let extracted = state.borrow().extract_selected_part();
+                                        match extracted {
+                                            Ok((part_asm, slug)) => {
+                                                let fname = format!("{slug}.mol2");
+                                                match platform_io::save_mol2_file(&part_asm, &fname)
+                                                {
+                                                    Ok(Some(dest)) => {
+                                                        let _ = ui.toasts.success(format!(
+                                                            "Exported part ({} atoms) to {dest}.",
+                                                            part_asm.atoms.len()
+                                                        ));
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(err) => {
+                                                        let _ = ui.toasts.error(err);
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = ui.toasts.error(err);
+                                            }
+                                        }
+                                    }))
+                                    .build()
+                                    .key("inspector-export-part-mol2-btn")
+                                    .with_style(|s| s.flex_grow(1.0)),
+                            )
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0)),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
                     );
                 }
 
