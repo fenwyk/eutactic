@@ -1,5 +1,6 @@
 /target
 /web/dist
+/site/dist
 /training/data*
 /training/.venv
 /training/models/*_hetero*.json

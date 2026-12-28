@@ -27,10 +27,11 @@ cargo run --release -p eutactic-app -- --recipe ./my_bearing.eutactic.toml
 
 Ready-to-edit examples live in `examples/recipes/`:
 - `examples/recipes/sleeve_bearing.eutactic.toml` — Parametric diamondoid housing + concentric `(10,10)` CNT shaft + revolute mate.
-- `examples/recipes/sic_flexure.eutactic.toml` — Monolithic diamondoid flexure with Si-doped mid-span, pinned anchor, and fluorinated end tab.
+- `examples/recipes/sic_flexure.eutactic.toml` — Monolithic diamondoid flexure with Si-doped mid-span, pinned anchor, fluorinated end tab, and zero-magic-number auto-calibrated `[machine]` compliance (`ORB3-D3 Δ-NN`).
 - `examples/recipes/diamond_111_workpiece.eutactic.toml` — `(111)`-oriented diamond substrate with pinned base and central bare `ACTIVE_SITE` radical patch.
-- `examples/recipes/planetary_gearbox.eutactic.toml` — Coupled rotary diamondoid gear pair with declarative `[machine]` BAOAB multibody dynamics.
-- `examples/recipes/orthogonal_gears.eutactic.toml` — 90° orthogonal `(111)` diamondoid gear pair with concentric `(8,8)` CNT journal bearings, hexagonal thrust caps, `[machine]` co-simulation, `[camera]` hero framing, and full-atomistic tooth-contact MD support (`eutactic md --recipe examples/recipes/orthogonal_gears.eutactic.toml --drive-mates`).
+- `examples/recipes/planetary_gearbox.eutactic.toml` — Interlocking 8-tooth diamondoid spur gear pair driving `-1:1` purely under `AtomicContact` BAOAB dynamics.
+- `examples/recipes/orthogonal_gears.eutactic.toml` — 90° orthogonal FIRE-relaxed exact `C_8` spoked diamondoid ring gears (`kind = "spoked_ring_gear"`) on `(12,12)` CNT axles covalently welded (`weld_to`) into flush `(111)` hexagonal endcaps, supporting `1-DOF`, `Free 6-DOF`, `Modal`, and full-atomistic tooth-contact MD (`eutactic md --recipe examples/recipes/orthogonal_gears.eutactic.toml --drive-mates`).
+- `examples/recipes/molecular_pump.eutactic.toml` — 3-part diamondoid piston compressor packing `64` explicit 6-DOF Neon (`Ne`) molecules (`[[machine.fluid_zones]]`) that physically compress to `292 MPa`, lift an un-driven passive Si-doped check-valve `+10.45 Å`, and eject out the exhaust throat (`3,583 mol/ns`).
 
 ---
 
@@ -105,22 +106,44 @@ Each part declares `id` (unique slug referenced by mates), `name` (plain-languag
 
 When `coupled_to` references another mate's `id` or `name`, scrubbing or posing the driving mate automatically drives the follower mate at `ratio * driver_value` in lockstep.
 
-### 4. Multibody Machine Co-Simulation (`[machine]`, `[[machine.joints]]`, `[[machine.drives]]`)
+### 4. Multibody Machine Co-Simulation (`[machine]`, `[[machine.joints]]`, `[[machine.drives]]`, `[[machine.fluid_zones]]`)
 
-Optionally declare live coupled BAOAB multibody dynamics directly in a recipe (see `examples/recipes/planetary_gearbox.eutactic.toml`) to drive the assembly in `eutactic machine --recipe <file>` or the workbench **Machine Sim** drawer tab at `>= 60 fps` via zero-copy per-part GPU `Mat4` transforms:
+Optionally declare live coupled BAOAB multibody dynamics directly in a recipe (see `examples/recipes/planetary_gearbox.eutactic.toml`, `examples/recipes/orthogonal_gears.eutactic.toml`, and `examples/recipes/molecular_pump.eutactic.toml`) to drive the assembly under real `AtomicContact` (`AIREBO` / `ORB3-D3` Δ-NN) in `eutactic machine --recipe <file>` or the workbench **Machine Sim** drawer at `>= 60 fps` via zero-copy per-part GPU `Mat4` transforms:
 
-- **`[machine]`:** `temperature_k` (default `300.0`; `0.0` for pure conservative NVE), `dt_fs` (default `20.0`).
+- **`[machine]`:**
+  - `temperature_k` (default `300.0`; `0.0` for pure conservative NVE)
+  - `dt_fs` (default `20.0`; automatically sub-stepped to `≤ 7.5 fs` for `1-DOF`, `≤ 5.0 fs` for `Free 6-DOF`, `≤ 3.0 fs` for `Modal`, and `≤ 2.0 / 1.25 fs` for monatomic / polyatomic working fluids)
+  - `modal_elastic_parts = ["part_id_a", ...]` (optional list of deformable parts to equip with Craig–Bampton covalent elastic bending modes)
 - **`[[machine.joints]]` (`kind`):**
   - `revolute_bearing { id, name, part, parent?, axis_origin, axis_dir, pmf_amplitude_mev?, pmf_harmonics?, radial_stiffness_npm?, drag_coeff_nms_rad? }`
   - `prismatic_slide { id, name, part, parent?, axis_dir, pmf_amplitude_mev?, pmf_period_a?, lateral_stiffness_npm?, drag_coeff_ns_m? }`
   - `helical_screw { id, name, part, parent?, axis_origin, axis_dir, pitch_a_per_rev, pmf_amplitude_mev?, pmf_harmonics?, drag_coeff_nms_rad? }`
-  - `gear_mesh { name, driving?, driven, carrier?, ratio, tooth_stiffness_nm_rad?, backlash_rad?, mesh_damping_nms_rad? }` — omitting `backlash_rad` automatically derives the exact physical van der Waals flank-contact deadband, Pauli contact stiffness, and critical impact damping directly from the assembly's atomic coordinates (zero magic numbers). (omit `driving` for a fixed stationary planetary outer ring)
-  - `compliant_flexure { id, name, part, axis_origin, axis_dir, is_rotational?, stiffness_si, cubic_stiffness_si?, drag_coeff_si? }`
+  - `free_rigid_body { id, name, part, drive_axis_origin?, drive_axis_dir?, drag_lin_ns_m?, drag_rot_nms_rad? }` — full unconstrained 6-DOF rigid body (DLM quaternion BAOAB) held solely by atomic bearing/endcap contacts; you can also promote any 1-DOF recipe at runtime via `--free-6dof` or the **`Free 6-DOF`** toolbar toggle.
+  - `gear_mesh { name, driving?, driven, carrier?, ratio, tooth_stiffness_nm_rad?, backlash_rad?, mesh_damping_nms_rad? }` — used only in `IdealizedKinematic` mode (`AtomicContact` resolves tooth-on-tooth contact directly from real surface atoms); omitting `backlash_rad` auto-derives the physical vdW flank-contact profile from atomic coordinates.
+  - `compliant_flexure { id, name, part, axis_origin, axis_dir, is_rotational?, stiffness_si?, cubic_stiffness_si?, drag_coeff_si? }` — omitting `stiffness_si` (or passing `--calibrate-compliance` / clicking **Calibrate**) runs a 4-point symmetric FIRE probe under `AIREBO` / `ORB3-D3` Δ-NN to derive exact linear `k₂`, cubic `k₄`, and phonon drag with zero magic numbers.
   - `hard_stop { name, target, min_q, max_q, wall_stiffness_si }`
 - **`[[machine.drives]]` (`kind`):**
   - `constant_torque { name, target, effort_si }`
   - `velocity_servo { name, target, target_vel_si, kp_si, max_effort_si }`
   - `harmonic_oscillator { name, target, amplitude_si, frequency_hz }`
+- **`[[machine.fluid_zones]]` (Explicit 6-DOF Working Fluid & Feedstock Molecules):**
+  Pack explicit rigid-body molecules into a cavity volume (`box` or `cylinder`) with 2-way Newton's 3rd Law coupling onto solid pistons, rotors, and passive check-valves:
+  ```toml
+  [[machine.fluid_zones]]
+  name = "Compression Chamber (Ne)"
+  species = "ne"                # ne | ar | h2 | ch4 | h2o | c2h2 | c2h4
+  molecule_count = 64           # or omit / set 0 and pass target_pressure_mpa
+  # target_pressure_mpa = 25.0
+  shape = "cylinder"            # cylinder | box
+  center = [0.0, 0.0, 0.5]      # for cylinder (box uses min = [...], max = [...])
+  axis = [0.0, 0.0, 1.0]
+  radius = 9.5
+  half_length = 7.5
+  temperature_k = 300.0
+  port_origin = [0.0, 0.0, 13.5]       # optional exhaust port for mol/ns telemetry
+  port_normal = [0.0, 0.0, 1.0]
+  port_aperture_radius = 12.0
+  ```
 
 ### 5. Default Hero Camera Framing (`[camera]`)
 

@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-base="./">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>eutactic — Interactive Atomic CAD &amp; 60 fps Atomistic Physics</title>
+  <meta name="description" content="Pure-Rust atomic CAD, 60 fps AIREBO/ORB3-D3 Δ-NN multibody & fluid simulation, Atomic DRC, and zero-install WebGPU workbench for diamondoid nanomechanics." />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <script>
+    // Preserve 100% backward compatibility for legacy https://fenwyk.github.io/eutactic/?tour=<key> links.
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      if (params.has('tour')) {
+        window.location.replace('./app/' + window.location.search + window.location.hash);
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" stroke="#38C6D4" />
+          <line x1="12" y1="2" x2="12" y2="22" stroke="#38C6D4" stroke-opacity="0.7" />
+          <line x1="3" y1="7" x2="21" y2="17" stroke="#38C6D4" stroke-opacity="0.55" />
+          <line x1="21" y1="7" x2="3" y2="17" stroke="#38C6D4" stroke-opacity="0.55" />
+        </svg>
+        <span>eutactic</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./docs/physics.html">Physics</a>
+        <a href="./docs/recipes.html">Recipes</a>
+        <a href="./docs/cli-and-interop.html">CLI &amp; Interop</a>
+        <a href="./docs/m1-spec.html">Architecture</a>
+        <a href="./docs/roadmap.html">Roadmap</a>
+      </nav>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-actions">
+        <button type="button" class="icon-btn" id="search-open-btn" aria-label="Search documentation">
+          <span>Search</span><kbd>⌘K</kbd>
+        </button>
+        <button type="button" class="icon-btn" id="theme-toggle-btn">Light</button>
+        <a class="icon-btn" href="https://github.com/fenwyk/eutactic" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="./app/">Launch WebGPU App →</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero-wrap">
+      <section class="hero">
+        <div>
+          <div class="eyebrow">Pure Rust · WebGPU · Zero Magic Numbers</div>
+          <h1>Interactive atomic CAD with 60 fps atomistic physics.</h1>
+          <p class="lead">
+            Design, passivate, verify, and co-simulate diamondoid nanomachines—gears, bearings,
+            flexures, Stewart arms, and molecular fluid pumps—at interactive frame rates with
+            quantitative parity against <code>LAMMPS CH.airebo</code> and <code>ORB-v3 + PBE-D3</code>.
+          </p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary btn-lg" href="./app/?tour=pump">Launch WebGPU Workbench →</a>
+            <a class="btn btn-secondary btn-lg" href="./docs/physics.html">Read Physics Docs</a>
+          </div>
+          <div class="hero-meta tabular">
+            <span><strong>0.019 Å</strong> vs. live AIREBO</span>
+            <span><strong>60–69 fps</strong> 6-DOF + Modal + Fluid</span>
+            <span><strong>Zero</strong> Python / CUDA deps</span>
+          </div>
+        </div>
+
+        <div class="showcase-frame">
+          <div class="showcase-tabs" role="tablist" aria-label="Live simulation gallery">
+            <button type="button" class="showcase-tab active"
+              data-src="./assets/physics_phase4_fluid_pump.jpg"
+              data-alt="Cutaway molecular piston pump compressing 64 explicit Neon molecules to lift a passive check-valve"
+              data-title="Molecular Fluid Pump (Phase 4)"
+              data-meta="64 explicit Ne · 292 MPa · passive valve +10.45 Å · 69 fps"
+              data-href="./app/?tour=pump">Fluid Pump</button>
+            <button type="button" class="showcase-tab"
+              data-src="./assets/physics_phase3_modal_6dof.jpg"
+              data-alt="90 degree orthogonal diamondoid gears running unconstrained Free 6-DOF and covalent modal elasticity"
+              data-title="90° Orthogonal Gears (6-DOF + Modal)"
+              data-meta="CNT axles &amp; hex endcaps · AIREBO Δ-NN · First Law 1.7e-4"
+              data-href="./app/?tour=gears">6-DOF + Modal Gears</button>
+            <button type="button" class="showcase-tab"
+              data-src="./assets/physics_phase3_flexure_calibrated.jpg"
+              data-alt="SiC flexure hinge auto-calibrated via 4-point ORB3-D3 FIRE probe"
+              data-title="SiC Flexure Auto-Calibration (Phase 3)"
+              data-meta="k₂ = 31.93 N/m · ORB3-D3 Δ-NN · First Law 1.1e-6"
+              data-href="./app/?tour=recipe">Auto-Calibrated Flexure</button>
+            <button type="button" class="showcase-tab"
+              data-src="./assets/workbench.png"
+              data-alt="Heteroatomic strained-shell bearing cutaway in Lattice Dark workbench"
+              data-title="Heteroatomic Bearing Cutaway"
+              data-meta="10,801 atoms · C/Si/O/S/N/F/H · 0.00% ORB3-D3 PMF parity"
+              data-href="./app/?tour=bearing">Strained-Shell Bearing</button>
+          </div>
+          <div class="showcase-viewport">
+            <img id="showcase-img" src="./assets/physics_phase4_fluid_pump.jpg" alt="Cutaway molecular piston pump compressing 64 explicit Neon molecules to lift a passive check-valve" />
+          </div>
+          <div class="showcase-caption tabular">
+            <div>
+              <strong id="showcase-title">Molecular Fluid Pump (Phase 4)</strong>
+              <span style="margin:0 6px;opacity:0.45;">·</span>
+              <span id="showcase-meta">64 explicit Ne · 292 MPa · passive valve +10.45 Å · 69 fps</span>
+            </div>
+            <a id="showcase-launch" href="./app/?tour=pump">Open in WebGPU →</a>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="section-header">
+        <div class="section-kicker">The Trust Contract</div>
+        <h2>Every run declares its exact physical fidelity tier.</h2>
+        <p>
+          <strong>Atomic Contact</strong> is the default in both the workbench and headless CLI. Promote any mechanism
+          with one click from fast 1-DOF surface contact all the way to unconstrained 6-DOF, covalent modal elasticity,
+          explicit working fluids, full-atom GPU MD, and production LAMMPS / SAMSON export.
+        </p>
+      </div>
+      <div class="ladder-grid tabular">
+        <article class="ladder-card">
+          <span class="tier-pill amber">Analytical Fallback</span>
+          <h3>Idealized Kinematic</h3>
+          <p>Phase-resolved atomic backlash profiles and analytical stops for early kinematic layout sketching.</p>
+          <div class="ladder-stat"><strong>&lt; 5 µs/step</strong> · 120 fps</div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill">Default · Phase 1</span>
+          <h3>Atomic Contact (1-DOF · Δ-NN)</h3>
+          <p>Pre-tabulated <code>AIREBO</code> &amp; <code>ORB3-D3</code> cubic-Hermite pair LUTs + Wolf/DSF electrostatics + dual-shell r-RESPA.</p>
+          <div class="ladder-stat"><strong>0.019 Å</strong> vs. live AIREBO · <strong>75 µs/step</strong></div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill">Phase 2</span>
+          <h3>Free 6-DOF (DLM Bearings)</h3>
+          <p>Drops all mathematical rails. Parts are restrained strictly by atomic CNT journals &amp; endcaps with live runout/tilt telemetry.</p>
+          <div class="ladder-stat"><strong>&lt; 1e-6</strong> NVE · <strong>68 µs/micro-step</strong></div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill">Phase 3</span>
+          <h3>Modal Elasticity &amp; Calibration</h3>
+          <p>4-point FIRE auto-calibrated flexure stiffness + Craig–Bampton covalent tooth bending coupled symplectically to atomic contact.</p>
+          <div class="ladder-stat"><strong>0.99%</strong> FIRE parity · <strong>3.3e-7</strong> NVE</div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill accent">Phase 4</span>
+          <h3>Explicit 6-DOF Working Fluid</h3>
+          <p>Rigid 3/5/6-DOF gas molecules (<code>Ne</code>, <code>CH₄</code>, <code>H₂O</code>, <code>C₂H₂</code>) with exact Newton's 3rd Law wrenches &amp; virial pressure.</p>
+          <div class="ladder-stat"><strong>292 MPa</strong> pump · <strong>+10.45 Å</strong> valve lift</div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill accent">Ground Truth Handoff</span>
+          <h3>GPU Atom MD → LAMMPS / SAMSON</h3>
+          <p>In-viewport WGSL Langevin MD with active drives, streaming LAMMPS/SAMSON bundles, and closed relaxed-structure drift verification.</p>
+          <div class="ladder-stat"><strong>5.7e-6 eV/Å</strong> GPU vs. CPU f64 parity</div>
+        </article>
+      </div>
+    </section>
+
+    <div class="section-alt">
+      <section class="section">
+        <div class="section-header">
+          <div class="section-kicker">Four-Phase Physics Parity</div>
+          <h2>Built from first principles, verified against primary oracles.</h2>
+          <p>
+            Every phase closed a concrete gap between interactive CAD simulation and full-atomistic MD—without
+            hardcoded magic numbers or external Python/CUDA stacks.
+          </p>
+        </div>
+
+        <div class="phase-grid">
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/physics_phase1_airebo.jpg" alt="Phase 1 AIREBO Delta-NN pair LUTs on 90 degree orthogonal gears" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill">Phase 1 · Inter-Part Potentials</span>
+              <h3>Pre-Tabulated AIREBO / ORB3-D3 Pair LUTs &amp; r-RESPA</h3>
+              <p>
+                <code>256</code>-knot <code>r²</code>-indexed cubic-Hermite tables unify UFF, bundled <code>AIREBO C/H</code> or
+                <code>ORB3-D3 Hetero-8</code> Δ-NN residuals, and Gasteiger Wolf/DSF electrostatics with zero <code>sqrt()</code>
+                in inner loops and dual-shell symplectic r-RESPA integration.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">0.019 Å vs. CH.airebo</span>
+                <span class="metric-chip">0.00% ORB3-D3 PMF</span>
+                <span class="metric-chip">60 fps @ 23.9k atoms</span>
+              </div>
+              <a href="./docs/physics.html#phase-1-pre-tabulated-airebo-orb3-d3-nn-pair-luts-wolf-dsf-r-respa">Read Phase 1 details →</a>
+            </div>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/physics_phase2_free_6dof.jpg" alt="Phase 2 Unconstrained Free 6-DOF DLM bearing dynamics" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill">Phase 2 · Bearing-Only Dynamics</span>
+              <h3>Unconstrained Free 6-DOF Rigid-Body Dynamics</h3>
+              <p>
+                Jacobi principal-axis diagonalization and 5-step Dullweber–Leimkuhler–McLachlan (DLM) quaternion
+                BAOAB let rotors wobble, tilt, and ride strictly on their atomic CNT journals and hexagonal thrust
+                endcaps—exposing axial walk-off immediately if an endcap is missing.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">First Law 2.6e-5 live</span>
+                <span class="metric-chip">+53.3 Å uncapped ejection</span>
+                <span class="metric-chip">Live runout / tilt HUD</span>
+              </div>
+              <a href="./docs/physics.html#phase-2-unconstrained-6-dof-rigid-body-dynamics-free-6-dof">Read Phase 2 details →</a>
+            </div>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/physics_phase3_flexure_calibrated.jpg" alt="Phase 3 FIRE compliance auto-calibration and Craig-Bampton modal elasticity" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill">Phase 3 · Deformable Mechanics</span>
+              <h3>Auto-Calibrated Flexures &amp; Craig–Bampton Modal Elasticity</h3>
+              <p>
+                Eliminates hand-typed <code>stiffness_si</code> via 4-point symmetric FIRE + Δ-NN calibration probes
+                and augments slender gear teeth with mass-orthogonalized covalent bending modes coupled symplectically
+                into real-time atomic contact.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">0.99% FIRE stiffness parity</span>
+                <span class="metric-chip">3.33e-7 modal NVE</span>
+                <span class="metric-chip">Calibrated vs. Hand-Typed badges</span>
+              </div>
+              <a href="./docs/physics.html#phase-3-auto-calibrated-deformable-compliance-craig-bampton-modal-elasticity">Read Phase 3 details →</a>
+            </div>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/physics_phase4_fluid_pump.jpg" alt="Phase 4 explicit 6-DOF working fluid compressing in cutaway molecular pump" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill accent">Phase 4 · Molecular Fluidics</span>
+              <h3>Explicit 6-DOF Working Fluid &amp; Passive Check-Valves</h3>
+              <p>
+                Declare <code>[[machine.fluid_zones]]</code> to pack explicit rigid gas and feedstock molecules that
+                compress under driven pistons, report Clausius virial pressure (<code>MPa</code>) and port throughput
+                (<code>mol/ns</code>), and physically lift passive check-valves with zero scripted pressure waves.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">1.8% / 5.1% Ne/CH₄ EOS</span>
+                <span class="metric-chip">292 MPa → +10.45 Å lift</span>
+                <span class="metric-chip">0.0000 Å dry control</span>
+              </div>
+              <a href="./docs/physics.html#phase-4-explicit-6-dof-working-fluid-feedstock-molecules">Read Phase 4 details →</a>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="section-header">
+        <div class="section-kicker">Quantitative Ground Truth</div>
+        <h2>Verified parity across scales and force models.</h2>
+        <p>All numbers below are enforced automatically in CI across <code>eutactic-phys</code>, <code>eutactic-cad</code>, and <code>eutactic-app</code>.</p>
+      </div>
+      <div class="table-wrap tabular">
+        <table>
+          <thead>
+            <tr>
+              <th>Verification Gate</th>
+              <th><code>eutactic</code> Result</th>
+              <th>Primary Ground Truth</th>
+              <th>Throughput</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>90° Orthogonal Gears Flank Contact</strong> (<code>10.8k</code> atoms)</td>
+              <td><code>0.019 Å</code> gap / <code>0.043°</code> backlash delta</td>
+              <td>Live <code>lmp_serial CH.airebo</code></td>
+              <td><code>75–86 µs/step</code> (60 fps)</td>
+            </tr>
+            <tr>
+              <td><strong>Heteroatomic Bearing Corrugation PMF</strong> (<code>10.8k</code> atoms)</td>
+              <td><code>448.72 meV</code> (<strong>0.00%</strong> error)</td>
+              <td>Full-atom <code>ORB3-D3</code> Δ-NN PMF</td>
+              <td><code>~80 µs/step</code> (60 fps)</td>
+            </tr>
+            <tr>
+              <td><strong>Free 6-DOF Bearing Retention vs. Uncapped Shock</strong></td>
+              <td>Capped <code>+4.5 Å</code> retained · Uncapped <code>+53.3 Å</code> ejected</td>
+              <td>DLM NVE <code>&lt; 1e-6</code>, <code>3 k_B T</code> bath</td>
+              <td><code>68.5 µs</code> / 5 fs micro-step</td>
+            </tr>
+            <tr>
+              <td><strong>Flexure Compliance Auto-Calibration</strong> (<code>flexure_hinge</code> / <code>SiC</code>)</td>
+              <td><code>k₂ = 114.56 N/m</code> (<strong>0.99%</strong> error) · SiC <code>31.93 N/m</code></td>
+              <td>Independent constrained FIRE + <code>ORB3-D3</code></td>
+              <td>Cached by <code>(rev, model)</code></td>
+            </tr>
+            <tr>
+              <td><strong>Craig–Bampton Modal Tooth Elasticity</strong> (<code>1-DOF</code> &amp; <code>6-DOF</code>)</td>
+              <td>NVE <code>3.33e-7</code> (26.7 pm) · Driven <code>1.28e-4</code> / <code>1.69e-4</code></td>
+              <td><code>½ k_B T</code> modal equipartition</td>
+              <td><code>89 µs</code> / 3 fs micro-step</td>
+            </tr>
+            <tr>
+              <td><strong>64-Molecule Working Fluid EOS &amp; Molecular Pump</strong></td>
+              <td><code>Ne</code> <code>1.8%</code> / <code>CH₄</code> <code>5.1%</code> · <code>292 MPa</code> lifts valve <code>+10.45 Å</code></td>
+              <td>Clausius virial / Ideal-vdW + <code>0.0000 Å</code> dry control</td>
+              <td><code>69 fps</code> live cutaway</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="section-alt">
+      <section class="section">
+        <div class="section-header">
+          <div class="section-kicker">Zero-Install WebGPU Showcase</div>
+          <h2>Try 8 interactive scenes directly in your browser.</h2>
+          <p>
+            Runs the exact same Rust + <code>wgpu</code> analytical ray-impostor engine compiled to
+            <code>wasm32-unknown-unknown</code>—no install, no server, no Python.
+          </p>
+        </div>
+        <div class="tour-grid">
+          <a class="tour-card" href="./app/?tour=pump">
+            <span class="tour-num">01 · FLUIDS</span>
+            <strong>Molecular Fluid Pump</strong>
+            <span>64 explicit Ne molecules · passive check-valve under housing cutaway</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=gears">
+            <span class="tour-num">02 · FREE 6-DOF</span>
+            <strong>90° Orthogonal Gears</strong>
+            <span>Spoked diamondoid gears on CNT axles &amp; hex endcaps · AIREBO Δ-NN</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=simulate">
+            <span class="tour-num">03 · GEARBOX</span>
+            <strong>Planetary Reducer</strong>
+            <span>23.9k-atom 4:1 Willis epicyclic gearbox running live 60 fps BAOAB</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=bearing">
+            <span class="tour-num">04 · BEARING</span>
+            <strong>Strained-Shell Bearing</strong>
+            <span>7-element C/Si/O/S/N/F/H cutaway with baked cavity ambient occlusion</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=stewart">
+            <span class="tour-num">05 · MANIPULATOR</span>
+            <strong>6-DOF Stewart Arm</strong>
+            <span>Diamondoid hexapod manipulator with interactive inverse kinematics</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=dfm">
+            <span class="tour-num">06 · ATOMIC DFM</span>
+            <strong>Tooltip Reachability</strong>
+            <span>5-axis DCB6Ge mechanosynthetic approach-cone audit lens</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=reactive">
+            <span class="tour-num">07 · MULTISCALE</span>
+            <strong>Reactive Sub-Box</strong>
+            <span>Graph-convex active zone coupled via calibrated 6×6 boundary springs</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=recipe">
+            <span class="tour-num">08 · CODE-FIRST</span>
+            <strong>Live Recipe Editor</strong>
+            <span>Edit declarative <code>.eutactic.toml</code> geometry and press ⌘Enter to build</span>
+          </a>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="section-header">
+        <div class="section-kicker">Native Desktop &amp; CLI</div>
+        <h2>Run locally in one command.</h2>
+        <p>Full Apple Metal / Vulkan / DX12 acceleration, bundled <code>AIREBO</code> &amp; <code>ORB3-D3</code> neural Δ-packs, and headless CI commands.</p>
+      </div>
+      <div class="code-block">
+        <div class="code-head">
+          <span>bash</span>
+          <button type="button" class="copy-btn">Copy</button>
+        </div>
+        <pre><code># Launch the native 3D workbench with bundled 8-element DFT Δ-NN
+cargo run --release -p eutactic-app -- --delta-potential bundled-dft
+
+# Run the molecular piston pump &amp; passive check-valve in the workbench or CLI
+cargo run --release -p eutactic-app -- --recipe examples/recipes/molecular_pump.eutactic.toml
+cargo run --release -p eutactic-cad --bin eutactic -- machine --preset orthogonal-gears --free-6dof --modal-elastic --steps 2000</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>eutactic</strong> — Dual-licensed MIT / Apache-2.0 · Pure Rust (<code>unsafe_code = "forbid"</code>)</div>
+      <div class="footer-links">
+        <a href="./docs/physics.html">Physics Docs</a>
+        <a href="./docs/recipes.html">Recipes</a>
+        <a href="./docs/cli-and-interop.html">CLI &amp; Interop</a>
+        <a href="./app/">WebGPU Workbench</a>
+        <a href="https://github.com/fenwyk/eutactic" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/fenwyk/steric" target="_blank" rel="noopener">steric EDA</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="search-backdrop" id="search-backdrop" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-modal">
+      <div class="search-input-row">
+        <input type="search" id="search-input" placeholder="Search physics, recipes, CLI, LAMMPS, fluids…" autocomplete="off" />
+        <kbd>Esc</kbd>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="./site.js"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
-# `eutactic` — Phased Roadmap (M1–M9+)
+# `eutactic` — Phased Roadmap (M1–M12 & Physics Parity)
 
-> **Vision:** Close the physical-to-circuit vertical stack for atomically precise manufacturing (APM): author and verify `10³–4×10⁶`-atom nanomechanical assemblies on a home workstation, feed calibrated physical cell parameters up into `../steric` for chip-scale reversible mechanical computing, and design a fully verified 6-DOF nanomechanical manipulator arm.
+> **Vision:** Close the physical-to-circuit vertical stack for atomically precise manufacturing (APM): author and verify `10³–4×10⁶`-atom nanomechanical assemblies on a home workstation at interactive `60 fps` with quantitative atomistic parity against `LAMMPS` / `ORB-v3` / `SAMSON`, feed calibrated physical cell parameters up into `../steric` for chip-scale reversible mechanical computing, and design fully verified 6-DOF nanomechanical manipulators and molecular machines.
 
 ---
 
@@ -12,8 +12,11 @@ M1 (Crystal Kernel + Virtual-Carbon Passivation + Atomic DRC + 1M-Atom Impostor 
         ├─► M3 (Parametric Nanomechanics Library + Closed-Loop `steric` PDK-0/PDK-1 Bridge)
         └─► M4 (Generalized 6-DOF 20–30 nm Mechanical Arm Showcase: ~150k–300k Atoms)
               └─► M5 (Atomic DFM 5-Axis Accessibility + Multiscale Reactive Sub-Box Coupling)
-                    └─► M6–M9 (Declarative Recipes, Two-Scale Δ-NN GPU Solver, 300 K MD,
-                               6×6 Stiffness, Streaming Topologies, Full CAD Round-Trip & Direct Editing)
+                    └─► M6–M12 (Declarative Recipes, Two-Scale Δ-NN GPU Solver, 300 K MD,
+                                6×6 Stiffness, Additive Nanofactory CAM, Visual CAD & Round-Trip)
+                          └─► Physics Parity Phases 1–4 (Δ-NN Pair LUTs + Wolf/DSF + r-RESPA,
+                                Unconstrained 6-DOF DLM Bearings, Auto-Calibrated Compliance &
+                                Craig–Bampton Modal Elasticity, Explicit 6-DOF Working Fluids)
 ```
 
 ---
@@ -99,6 +102,20 @@ See [M1_SPEC.md](M1_SPEC.md) for the complete specification.
 2. **M5b — Multiscale Reactive Sub-Box Bridge *(Complete)*:**
    - Extracts a calibrated ~300–1,500 atom active sub-box (end-effector tool tip + target diamond workpiece patch) with discrete graph-convexity boundary closure, automatic severed-bond H capping, and harmonic boundary springs calibrated to the M4 arm's `6×6` Cartesian stiffness tensor (`eutactic-core::subbox`, `eutactic-phys::{reactive, mlip_client}`, `eutactic-cad::reactive_subbox`, `eutactic reactive-subbox` CLI).
    - Drives reactive bond-making/breaking live via local LAMMPS `AIREBO` or a pluggable localhost MLIP HTTP/JSON server (MACE / ORB / Meta UMA; see [MLIP_ADAPTER.md](MLIP_ADAPTER.md)), with $O(N)$ per-frame dynamic covalent bond inference highlighting newly formed bonds in emerald and stretched transition states in amber inside the Trajectory viewer.
+
+---
+
+## M6–M12 & Real-Time Atomistic Physics Parity (Phases 1–4) *(Complete)*
+
+See [PHYSICS.md](PHYSICS.md) and [RECIPES.md](RECIPES.md) for the complete technical specification and verification results.
+
+- **Two-Scale Conservative Neural Δ-Solver:** Embedded pure-Rust + WebGPU `AIREBO C/H` (`40.4 KB`) and 8-element `ORB-v3 + PBE-D3(BJ)` (`213.5 KB` `.edelta`) force models with mathematically zero covalent leakage across sliding interfaces.
+- **Additive Nanofactory & Visual Parametric CAD (`M11–M12`):** Layer-by-layer Atomic CAM (`MotifCache`, Freitas–Merkle reliability), non-destructive 4-mode workbench (`Design` / `Place` / `Simulate` / `Factory`), bi-directional `.eutactic.toml` authoring, `⌘K` Command Palette, Design Sweep optimizer, and closed LAMMPS/SAMSON relaxed-structure round-trip.
+- **Physics Parity Phases 1–4 (`AtomicContact` at `60 fps`):**
+  - **Phase 1:** Pre-tabulated `AIREBO` / `ORB3-D3` `r²`-indexed cubic-Hermite pair LUTs + Wolf/DSF polar electrostatics + dual-shell symplectic r-RESPA (`0.019 Å` / `0.043°` vs. `lmp_serial CH.airebo`, `0.00%` vs. `ORB3-D3` PMF).
+  - **Phase 2:** Unconstrained 6-DOF rigid-body dynamics (`FreeRigidBody`, 5-step DLM quaternion BAOAB, `Free 6-DOF` toggle, live runout/axial/tilt telemetry, bearing-only orthogonal gear retention + uncapped ejection proof).
+  - **Phase 3:** Zero-magic-number FIRE flexure compliance auto-calibration (`0.99%` error on `flexure_hinge`, `ORB3-D3` on `sic_flexure`) and Craig–Bampton covalent modal elasticity (`3.33e-7` NVE, `1.28e-4`–`1.69e-4` driven `1-DOF`/`6-DOF + Modal`).
+  - **Phase 4:** Explicit 6-DOF working-fluid & feedstock molecules (`FluidEngine`, `[[machine.fluid_zones]]`, live 3D GPU tail rendering, `1.8%`/`5.1%` `Ne`/`CH₄` EOS parity, `292 MPa` molecular piston pump physically lifting an un-driven passive check-valve `+10.45 Å` with `0.0000 Å` dry negative control).
 
 ---
 

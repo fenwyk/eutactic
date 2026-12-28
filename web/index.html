@@ -262,38 +262,54 @@
         cutaway surfaces directly on your GPU using WebGPU. Open this page in Chrome 113+, Edge 113+,
         Safari 26+, or Firefox with WebGPU enabled — or run the native desktop workbench locally:
       </p>
-      <code>cargo run --release -p eutactic-app</code>
+      <code>cargo run --release -p eutactic-app -- --delta-potential bundled-dft</code>
+      <p style="margin-top:4px;font-size:12px;">
+        <a href="../" style="color:var(--accent);text-decoration:none;">← Overview &amp; Benchmarks</a>
+        &nbsp;·&nbsp;
+        <a href="../docs/physics.html" style="color:var(--accent);text-decoration:none;">Read Physics Documentation →</a>
+      </p>
     </div>
   </div>
 
   <aside id="tour-dock" aria-label="Guided Tour">
     <div class="tour-header">
       <span class="tour-title">Guided Tour</span>
-      <button type="button" class="tour-toggle" id="tour-collapse-btn">Hide</button>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <a href="../docs/physics.html" class="tour-toggle" style="text-decoration:none;">Docs</a>
+        <button type="button" class="tour-toggle" id="tour-collapse-btn">Hide</button>
+      </div>
     </div>
     <div class="tour-body">
+      <button type="button" class="tour-btn" data-tour="pump">
+        <strong>1. Molecular Fluid Pump</strong>
+        <span>64 explicit Ne · passive check-valve cutaway</span>
+      </button>
+      <button type="button" class="tour-btn" data-tour="gears">
+        <strong>2. 90° Orthogonal Gears</strong>
+        <span>Unconstrained Free 6-DOF · AIREBO Δ-NN</span>
+      </button>
+      <button type="button" class="tour-btn" data-tour="simulate">
+        <strong>3. Planetary Gearbox</strong>
+        <span>4:1 Willis epicyclic · live 60 fps BAOAB</span>
+      </button>
       <button type="button" class="tour-btn" data-tour="bearing">
-        <strong>1. Strained-Shell Bearing</strong>
+        <strong>4. Strained-Shell Bearing</strong>
         <span>C/Si/O/S/N/F/H · live housing cutaway</span>
       </button>
       <button type="button" class="tour-btn" data-tour="stewart">
-        <strong>2. 6-DOF Stewart Arm</strong>
+        <strong>5. 6-DOF Stewart Arm</strong>
         <span>Diamondoid hexapod · interactive IK poses</span>
       </button>
-      <button type="button" class="tour-btn" data-tour="simulate">
-        <strong>3. Machine Co-Simulator</strong>
-        <span>4:1 planetary gearbox · live 60 fps BAOAB</span>
-      </button>
       <button type="button" class="tour-btn" data-tour="dfm">
-        <strong>4. Atomic DFM Audit</strong>
+        <strong>6. Atomic DFM Audit</strong>
         <span>5-axis mechanosynthetic tooltip clearance</span>
       </button>
       <button type="button" class="tour-btn" data-tour="reactive">
-        <strong>5. Reactive Sub-Box</strong>
+        <strong>7. Reactive Sub-Box</strong>
         <span>Boundary spring coupling &amp; active zone</span>
       </button>
       <button type="button" class="tour-btn" data-tour="recipe">
-        <strong>6. Live Recipe Editor</strong>
+        <strong>8. Live Recipe Editor</strong>
         <span>Edit .eutactic.toml · ⌘Enter to build</span>
       </button>
     </div>
