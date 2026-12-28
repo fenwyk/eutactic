@@ -19,6 +19,7 @@ use glam::{DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::orthogonal_gears::{SpokedRingGearSpec, build_spoked_ring_gear_local};
 use crate::presets::{BuildOutput, prune_undercoordinated_stubs};
 use crate::recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_locals, eval_vec3};
 
@@ -332,6 +333,40 @@ pub enum RecipeGeometry {
         /// When `true`, preserve multiple imported chains/components as distinct subassembly parts.
         #[serde(default)]
         split_parts: bool,
+        /// Optional intrinsic XYZ Euler rotation in degrees.
+        #[serde(default)]
+        rotation_deg: Option<Vec3Expr>,
+        /// Optional world translation in Ångströms.
+        #[serde(default)]
+        translation: Option<Vec3Expr>,
+    },
+    /// Exact `C_N`-symmetric spoked diamondoid ring gear constructed via cylindrical sector
+    /// mapping (inner bearing collar + narrow radial spokes + thin curved circular outer hoop +
+    /// rounded tapered radial teeth) and relaxed to equilibrium with FIRE.
+    SpokedRingGear {
+        /// Number of quantized radial teeth (`4..=16`, default `8`).
+        tooth_count: ScalarExpr,
+        /// Axial face thickness in Ångströms (`6.0..=12.0`).
+        face_width: ScalarExpr,
+        /// Inner bearing-collar bore radius (`Å`).
+        bore_radius: ScalarExpr,
+        /// Outer radius of the inner bearing collar (`Å`).
+        collar_outer_radius: ScalarExpr,
+        /// Inner radius of the thin circular outer hoop (`Å`).
+        hoop_inner_radius: ScalarExpr,
+        /// Outer radius of the thin circular outer hoop (`Å`).
+        hoop_outer_radius: ScalarExpr,
+        /// Outer rounded tooth tip radius (`Å`).
+        tip_radius: ScalarExpr,
+        /// Optional slender tooth half-width at body (`Å`, default `2.0`).
+        #[serde(default)]
+        tooth_half_width: Option<ScalarExpr>,
+        /// Optional narrow radial spoke half-width (`Å`, default `1.65`).
+        #[serde(default)]
+        spoke_half_width: Option<ScalarExpr>,
+        /// Optional FIRE equilibrium relaxation steps (default `300`).
+        #[serde(default)]
+        relax_steps: Option<usize>,
         /// Optional intrinsic XYZ Euler rotation in degrees.
         #[serde(default)]
         rotation_deg: Option<Vec3Expr>,
@@ -1075,14 +1110,14 @@ pub(crate) fn weld_atoms_covalently(
     for (idx, a) in child_atoms.iter().enumerate() {
         child_grid.insert(idx, a.position());
     }
-    // Step 1: Drop only true hard overlaps (< 1.38 Å) so covalent bond distances (1.38..1.85 Å)
-    // and 1-3 bilayer neighbors (2.0..2.6 Å) survive intact into bond inference.
+    // Step 1: Drop only true atomic collisions (< 1.15 Å) so covalent bond distances (1.15..1.85 Å,
+    // which relax to ~1.52 Å under FIRE) and 1-3 bilayer neighbors survive intact into bond inference.
     host_atoms.retain(|ha| {
         let p = ha.position();
         let mut overlap = false;
-        child_grid.for_each_in_radius(p, 1.38, |j| {
+        child_grid.for_each_in_radius(p, 1.15, |j| {
             if let Some(ca) = child_atoms.get(j)
-                && p.distance(ca.position()) < 1.38
+                && p.distance(ca.position()) < 1.15
             {
                 overlap = true;
             }
@@ -1126,6 +1161,7 @@ pub(crate) fn weld_atoms_covalently(
         for i in 0..cur_host_len {
             let ai = &host_atoms[i];
             let pi = ai.position();
+            let host_bonded_to_child = ai.bonds.iter().any(|b| b.target() >= cur_host_len);
             let host_needs_h = ai.bond_count() < ai.target_valence();
             for c in cur_host_len..host_atoms.len() {
                 let ac = &host_atoms[c];
@@ -1137,10 +1173,15 @@ pub(crate) fn weld_atoms_covalently(
                     continue;
                 }
                 let child_needs_h = ac.bond_count() < ac.target_valence();
-                let min_allowed = if host_needs_h {
+                let min_allowed = if host_bonded_to_child && !host_needs_h {
+                    // Already covalently anchored to the CNT (0 H atoms on this carbon): only
+                    // drop if there is a true non-1-3 steric collision (< 1.85 Å) so FIRE can
+                    // relax `dz ~ 1.23 Å` heterojunction seams cleanly to 1.52 Å.
+                    1.85
+                } else if host_needs_h {
                     3.05
                 } else if child_needs_h {
-                    2.60
+                    2.80
                 } else {
                     2.15
                 };
@@ -1560,6 +1601,91 @@ pub fn build_recipe(
                     )
                 }
             }
+            RecipeGeometry::SpokedRingGear {
+                tooth_count,
+                face_width,
+                bore_radius,
+                collar_outer_radius,
+                hoop_inner_radius,
+                hoop_outer_radius,
+                tip_radius,
+                tooth_half_width,
+                spoke_half_width,
+                relax_steps,
+                rotation_deg,
+                translation,
+            } => {
+                let z = tooth_count.eval(&params)?.round().clamp(4.0, 16.0) as u32;
+                let fw = face_width.eval(&params)?;
+                let br = bore_radius.eval(&params)?;
+                let co = collar_outer_radius.eval(&params)?;
+                let hi = hoop_inner_radius.eval(&params)?;
+                let ho = hoop_outer_radius.eval(&params)?;
+                let tr = tip_radius.eval(&params)?;
+                let thw = match tooth_half_width {
+                    Some(e) => e.eval(&params)?,
+                    None => 2.00,
+                };
+                let shw = match spoke_half_width {
+                    Some(e) => e.eval(&params)?,
+                    None => 1.65,
+                };
+                let pass =
+                    part.passivation
+                        .as_ref()
+                        .map_or(Passivant::Hydrogen, |p| match p.default {
+                            RecipePassivantKind::Hydrogen => Passivant::Hydrogen,
+                            RecipePassivantKind::Fluorine => Passivant::Fluorine,
+                            RecipePassivantKind::Chlorine => Passivant::Chlorine,
+                            RecipePassivantKind::Bare => Passivant::BareActiveSite,
+                        });
+                let spec = SpokedRingGearSpec {
+                    tooth_count: z,
+                    face_width_a: fw,
+                    bore_radius_a: br,
+                    collar_outer_radius_a: co,
+                    hoop_inner_radius_a: hi,
+                    hoop_outer_radius_a: ho,
+                    tip_radius_a: tr,
+                    tooth_half_width_a: thw,
+                    spoke_half_width_a: shw,
+                    passivant: pass,
+                    relax_steps: relax_steps.unwrap_or(300),
+                };
+                let (mut atoms, st) =
+                    build_spoked_ring_gear_local(spec, pid, &mut asm.next_stable_id, &budget)?;
+                combined_stats.passivants_added += st.passivants_added;
+                combined_stats.concave_bridges_inserted += st.concave_bridges_inserted;
+                let rot = match rotation_deg {
+                    Some(r_expr) => {
+                        let r_deg = eval_vec3(r_expr, &params)?;
+                        DQuat::from_euler(
+                            EulerRot::XYZ,
+                            r_deg.x.to_radians(),
+                            r_deg.y.to_radians(),
+                            r_deg.z.to_radians(),
+                        )
+                    }
+                    None => DQuat::IDENTITY,
+                };
+                let trans = match translation {
+                    Some(t) => eval_vec3(t, &params)?,
+                    None => DVec3::ZERO,
+                };
+                if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                    part_local_xform = Some((trans, rot));
+                    for a in &mut atoms {
+                        let p = rot * a.position() + trans;
+                        a.pos = [p.x, p.y, p.z];
+                    }
+                }
+                (
+                    atoms,
+                    format!("C{z} spoked cubic diamond ({})", pass.display_name()),
+                    false,
+                    true, // Already symmetrically passivated & FIRE-relaxed.
+                )
+            }
         };
 
         // Covalently graft any child parts declaring `weld_to = "<part.id>"` into this part
@@ -1742,7 +1868,7 @@ pub fn build_recipe(
                         }
                         (atoms, mat_label)
                     }
-                    RecipeGeometry::Import { .. } => {
+                    RecipeGeometry::Import { .. } | RecipeGeometry::SpokedRingGear { .. } => {
                         return Err(RecipeError::Validation(format!(
                             "Part '{}': weld_to currently supports 'cnt' and 'crystal' parts.",
                             child.id
@@ -1845,6 +1971,41 @@ pub fn build_recipe(
             combined_stats.concave_clashes_detected += st.concave_clashes_detected;
             combined_stats.concave_bridges_inserted += st.concave_bridges_inserted;
             combined_stats.passivants_added += st.passivants_added;
+        }
+
+        // Equilibrium-relax covalent weld junctions (`weld_to`) with FIRE so cross-interface
+        // C(sp²)-C(sp³) bonds settle cleanly without unrelaxed bond-length/angle strain.
+        if welded_children.contains_key(part.id.as_str()) && !part_atoms.is_empty() {
+            let mut tmp_asm = Assembly::new("Welded Part Relax");
+            tmp_asm.atoms = part_atoms;
+            for a in &mut tmp_asm.atoms {
+                a.flags = a.flags.without(AtomFlags::FROZEN);
+            }
+            tmp_asm.parts.push(PartMeta {
+                id: pid,
+                name: part.name.clone(),
+                material_summary: material_summary.clone(),
+                visible: true,
+                frozen: false,
+            });
+            let topo = eutactic_phys::ForceFieldTopology::from_assembly(&tmp_asm, &[]);
+            let init_pos: Vec<DVec3> = tmp_asm.atoms.iter().map(Atom::position).collect();
+            let relaxed = eutactic_phys::relax_fire_cpu(
+                &topo,
+                &init_pos,
+                &eutactic_phys::FireConfig {
+                    max_steps: 80,
+                    force_tol_ev_a: 0.08,
+                    ..eutactic_phys::FireConfig::default()
+                },
+            );
+            for (a, p) in tmp_asm.atoms.iter_mut().zip(relaxed.positions.iter()) {
+                a.pos = p.to_array();
+                if part.frozen && part.freeze_regions.is_empty() {
+                    a.flags = a.flags.with(AtomFlags::FROZEN);
+                }
+            }
+            part_atoms = tmp_asm.atoms;
         }
 
         // Propagate FROZEN flag to passivants bonded exclusively to frozen hosts.

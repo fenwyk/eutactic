@@ -1,13 +1,15 @@
-# 90° Orthogonal Diamondoid Gear Pair with Concentric CNT Journal & Thrust-Flange Bearings
-# Replicates a right-angle molecular gear transmission with (111)-faceted hexagonal thrust caps,
-# dark armchair (8,8) CNT bearing sleeves, live 300 K [machine] co-simulation, and full-atomistic
-# tooth-contact MD (`eutactic md --recipe examples/recipes/orthogonal_gears.eutactic.toml --drive-mates`).
+# 90° Orthogonal Diamondoid Spoked Ring Gear Pair with Wide Welded CNT Axles
+# Matches a right-angle SAMSON diamondoid gear transmission: two FIRE-relaxed exact C_8 spoked
+# ring gears meshing at 90°, riding on wide (12,12) armchair CNT journal axles (~80% of the
+# hexagonal end-cap width) covalently welded directly into flush (111) hexagonal end-caps &
+# solid rear thrust discs, with live 300 K [machine] co-simulation and driven full-atomistic MD
+# (`eutactic md --recipe examples/recipes/orthogonal_gears.eutactic.toml --drive-mates`).
 schema_version = 1
 name = "90° Orthogonal Diamondoid Gear Pair"
-description = "Two 8-tooth (111) cubic-diamond gears meshing at 90° on concentric (8,8) CNT journal & hexagonal thrust-cap bearings"
+description = "Two FIRE-relaxed exact C_8 spoked diamondoid ring gears meshing at 90° on wide (12,12) CNT axles covalently welded into flush hexagonal (111) end-caps"
 
 [params.face_width]
-value = 8.4
+value = 8.2
 min = 6.4
 max = 10.0
 step = 0.4
@@ -15,120 +17,68 @@ unit = "Å"
 label = "Gear face width"
 
 [params.pitch_radius]
-value = 29.3
-min = 28.5
-max = 34.0
+value = 35.4
+min = 34.8
+max = 40.0
 step = 0.5
 unit = "Å"
 label = "Pitch radius"
 
 [locals]
 half_t = "face_width * 0.5"
-bore_r = "9.73"
-root_r = "pitch_radius - half_t - 5.0"
-tip_r = "pitch_radius + 1.2"
-r_mid = "0.55 * root_r + 0.45 * tip_r"
-front_cap_z0 = "half_t + 8.0"
-front_cap_z1 = "front_cap_z0 + 5.6"
-rear_cap_z0 = "half_t + 3.4"
+cnt_r = "8.136"
+bore_r = "cnt_r + 4.30"
+collar_out_r = "bore_r + 2.70"
+hoop_out_r = "pitch_radius - half_t - 6.8"
+hoop_in_r = "hoop_out_r - 3.75"
+tip_r = "pitch_radius + 0.6"
+cap_apothem = "cnt_r + 2.10"
+rear_cap_r = "bore_r + 1.10"
+front_cap_z0 = "half_t + 9.6"
+front_cap_z1 = "front_cap_z0 + 6.2"
+rear_cap_z0 = "half_t + 4.3"
 rear_cap_z1 = "rear_cap_z0 + 3.6"
-# Align CNT rims ~1.43 Å from both (111) diamond bonding faces (k=+6 at +12.356 Å & k=-4 at -7.723 Å)
-# so `weld_to` forms real C(sp²)-C(sp³) covalent heterojunction bonds around both 360° rims.
-cnt_len = "17.4"
-cnt_z_mid = "0.5 * (front_cap_z0 - rear_cap_z0)"
+# Front cap (lattice_offset z=-0.45, k=+7 face at +13.97 Å -> ~9.6 Å / 5-6 dark CNT rings) &
+# rear cap (lattice_offset z=-0.85, k=-4 face at -8.57 Å) span 22.54 Å = 8 CNT cells (19.68 Å)
+# + 2 × 1.43 Å C(sp²)-C(sp³) covalent bonds at BOTH rims, zero air gap.
+cnt_len = "19.8"
+cnt_z_mid = "2.697"
 
 [[parts]]
 id = "top_gear"
 name = "Top Horizontal Drive Gear (8T)"
-kind = "crystal"
-align_miller_to_z = [1, 1, 1]
+kind = "spoked_ring_gear"
+tooth_count = 8
+face_width = "face_width"
+bore_radius = "bore_r"
+collar_outer_radius = "collar_out_r"
+hoop_inner_radius = "hoop_in_r"
+hoop_outer_radius = "hoop_out_r"
+tip_radius = "tip_r"
+tooth_half_width = 1.95
+spoke_half_width = 1.45
+relax_steps = 300
+rotation_deg = [0.0, 0.0, -90.0]
 translation = [0.0, 0.0, "pitch_radius"]
-motif = { type = "cubic_diamond" }
-passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
-[parts.volume]
-op = "union"
-items = [
-  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "root_r", half_length = "half_t" },
-  { op = "transform", rotation_deg = [0.0, 0.0, -90.0], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, -45.0], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 0.0], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 45.0], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 90.0], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 135.0], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 180.0], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 225.0], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-]
+passivation = { default = "hydrogen" }
 
 [[parts]]
 id = "front_gear"
 name = "Front Vertical Follower Gear (8T)"
-kind = "crystal"
-align_miller_to_z = [1, 1, 1]
-rotation_deg = [90.0, 0.0, 0.0]
+kind = "spoked_ring_gear"
+tooth_count = 8
+face_width = "face_width"
+bore_radius = "bore_r"
+collar_outer_radius = "collar_out_r"
+hoop_inner_radius = "hoop_in_r"
+hoop_outer_radius = "hoop_out_r"
+tip_radius = "tip_r"
+tooth_half_width = 1.95
+spoke_half_width = 1.45
+relax_steps = 300
+rotation_deg = [90.0, 0.0, 112.5]
 translation = [0.0, "-pitch_radius", 0.0]
-motif = { type = "cubic_diamond" }
-passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
-[parts.volume]
-op = "union"
-items = [
-  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "root_r", half_length = "half_t" },
-  { op = "transform", rotation_deg = [0.0, 0.0, 112.5], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 157.5], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 202.5], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 247.5], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 292.5], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 337.5], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 22.5], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-  { op = "transform", rotation_deg = [0.0, 0.0, 67.5], inner = { op = "union", items = [
-    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
-    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
-  ] } },
-]
+passivation = { default = "hydrogen" }
 
 [[parts]]
 id = "top_caps"
@@ -136,23 +86,38 @@ name = "Top Axle & Hexagonal Thrust Caps"
 kind = "crystal"
 frozen = true
 align_miller_to_z = [1, 1, 1]
+lattice_offset = [0.0, 0.0, -0.45]
 translation = [0.0, 0.0, "pitch_radius"]
 motif = { type = "cubic_diamond" }
 passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
 [parts.volume]
-op = "union"
+op = "intersect"
 items = [
-  { op = "intersect", items = [
-    { op = "cylinder", center = [0.0, 0.0, "0.5 * (front_cap_z0 + front_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 15.6, half_length = "0.5 * (front_cap_z1 - front_cap_z0)" },
-    { op = "half_space", normal = [1.0, 0.0, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [0.5, 0.8660254, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [-0.5, 0.8660254, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [-1.0, 0.0, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [-0.5, -0.8660254, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [0.5, -0.8660254, 0.0], offset = 12.53 },
-  ] },
-  { op = "cylinder", center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 12.53, half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)" },
+  { op = "cylinder", center = [0.0, 0.0, "0.5 * (front_cap_z0 + front_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = "cap_apothem * 1.25", half_length = "0.5 * (front_cap_z1 - front_cap_z0)" },
+  { op = "half_space", normal = [1.0, 0.0, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [0.5, 0.8660254, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [-0.5, 0.8660254, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [-1.0, 0.0, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [-0.5, -0.8660254, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [0.5, -0.8660254, 0.0], offset = "cap_apothem" },
 ]
+
+[[parts]]
+id = "top_rear_cap"
+name = "Top Rear Thrust Disc"
+kind = "crystal"
+weld_to = "top_caps"
+frozen = true
+align_miller_to_z = [1, 1, 1]
+lattice_offset = [0.0, 0.0, -0.85]
+translation = [0.0, 0.0, "pitch_radius"]
+motif = { type = "cubic_diamond" }
+[parts.volume]
+op = "cylinder"
+center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"]
+axis = [0.0, 0.0, 1.0]
+radius = "rear_cap_r"
+half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)"
 
 [[parts]]
 id = "top_cnt"
@@ -160,8 +125,8 @@ name = "Top CNT Bearing Sleeve"
 kind = "cnt"
 weld_to = "top_caps"
 frozen = true
-n = 8
-m = 8
+n = 12
+m = 12
 length = "cnt_len"
 translation = [0.0, 0.0, "pitch_radius + cnt_z_mid"]
 passivation = { default = "hydrogen" }
@@ -172,24 +137,40 @@ name = "Front Axle & Hexagonal Thrust Caps"
 kind = "crystal"
 frozen = true
 align_miller_to_z = [1, 1, 1]
+lattice_offset = [0.0, 0.45, 0.0]
 rotation_deg = [90.0, 0.0, 0.0]
 translation = [0.0, "-pitch_radius", 0.0]
 motif = { type = "cubic_diamond" }
 passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
 [parts.volume]
-op = "union"
+op = "intersect"
 items = [
-  { op = "intersect", items = [
-    { op = "cylinder", center = [0.0, 0.0, "0.5 * (front_cap_z0 + front_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 15.6, half_length = "0.5 * (front_cap_z1 - front_cap_z0)" },
-    { op = "half_space", normal = [1.0, 0.0, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [0.5, 0.8660254, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [-0.5, 0.8660254, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [-1.0, 0.0, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [-0.5, -0.8660254, 0.0], offset = 12.53 },
-    { op = "half_space", normal = [0.5, -0.8660254, 0.0], offset = 12.53 },
-  ] },
-  { op = "cylinder", center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 12.53, half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)" },
+  { op = "cylinder", center = [0.0, 0.0, "0.5 * (front_cap_z0 + front_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = "cap_apothem * 1.25", half_length = "0.5 * (front_cap_z1 - front_cap_z0)" },
+  { op = "half_space", normal = [1.0, 0.0, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [0.5, 0.8660254, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [-0.5, 0.8660254, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [-1.0, 0.0, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [-0.5, -0.8660254, 0.0], offset = "cap_apothem" },
+  { op = "half_space", normal = [0.5, -0.8660254, 0.0], offset = "cap_apothem" },
 ]
+
+[[parts]]
+id = "front_rear_cap"
+name = "Front Rear Thrust Disc"
+kind = "crystal"
+weld_to = "front_caps"
+frozen = true
+align_miller_to_z = [1, 1, 1]
+lattice_offset = [0.0, 0.85, 0.0]
+rotation_deg = [90.0, 0.0, 0.0]
+translation = [0.0, "-pitch_radius", 0.0]
+motif = { type = "cubic_diamond" }
+[parts.volume]
+op = "cylinder"
+center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"]
+axis = [0.0, 0.0, 1.0]
+radius = "rear_cap_r"
+half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)"
 
 [[parts]]
 id = "front_cnt"
@@ -197,8 +178,8 @@ name = "Front CNT Bearing Sleeve"
 kind = "cnt"
 weld_to = "front_caps"
 frozen = true
-n = 8
-m = 8
+n = 12
+m = 12
 length = "cnt_len"
 rotation_deg = [90.0, 0.0, 0.0]
 translation = [0.0, "-pitch_radius - cnt_z_mid", 0.0]
@@ -240,7 +221,7 @@ part = "top_gear"
 axis_origin = [0.0, 0.0, "pitch_radius"]
 axis_dir = [0.0, 0.0, 1.0]
 pmf_amplitude_mev = 12.0
-pmf_harmonics = 8
+pmf_harmonics = 12
 radial_stiffness_npm = 290.0
 drag_coeff_nms_rad = 1.8e-30
 
@@ -252,7 +233,7 @@ part = "front_gear"
 axis_origin = [0.0, "-pitch_radius", 0.0]
 axis_dir = [0.0, 1.0, 0.0]
 pmf_amplitude_mev = 12.0
-pmf_harmonics = 8
+pmf_harmonics = 12
 radial_stiffness_npm = 290.0
 drag_coeff_nms_rad = 1.8e-30
 
@@ -275,5 +256,6 @@ kp_si = 4.0e-29
 max_effort_si = 2.5e-18
 
 [camera]
-yaw_deg = -72.0
-pitch_deg = 12.0
+yaw_deg = -68.0
+pitch_deg = 13.0
+distance = 185.0

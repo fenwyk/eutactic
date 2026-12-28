@@ -1751,6 +1751,51 @@ pub fn recipe_inspect_part(
                 substitutions,
             })
         }
+        RecipeGeometry::SpokedRingGear {
+            tooth_count,
+            face_width,
+            hoop_outer_radius,
+            tip_radius,
+            rotation_deg,
+            translation,
+            ..
+        } => {
+            let t_vec = translation
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let r_vec = rotation_deg
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let z = tooth_count
+                .eval(&env)
+                .unwrap_or(8.0)
+                .round()
+                .clamp(4.0, 16.0) as u32;
+            let fw = face_width.eval(&env).unwrap_or(8.2);
+            let ho = hoop_outer_radius.eval(&env).unwrap_or(24.5);
+            let tr = tip_radius.eval(&env).unwrap_or(36.0);
+            Some(PartInspectorSnapshot {
+                part_idx,
+                id: part.id.clone(),
+                name: part.name.clone(),
+                frozen: part.frozen,
+                translation_a: t_vec.to_array(),
+                rotation_deg: r_vec.to_array(),
+                align_miller_to_z: None,
+                polar_repeat_count,
+                geometry: EditablePartGeometry::CrystalGear {
+                    hub_radius_a: ho,
+                    teeth: z,
+                    tooth_radius_a: (tr - ho).max(1.5),
+                    thickness_a: fw,
+                },
+                csg_features: Vec::new(),
+                passivation_regions,
+                substitutions,
+            })
+        }
     }
 }
 
@@ -2109,6 +2154,11 @@ pub fn recipe_set_part_transform(
             ref mut translation,
             ref mut rotation_deg,
             ..
+        }
+        | RecipeGeometry::SpokedRingGear {
+            ref mut translation,
+            ref mut rotation_deg,
+            ..
         } => {
             *translation = t_opt;
             *rotation_deg = r_opt;
@@ -2160,7 +2210,8 @@ fn part_world_center(part: &RecipePart, env: &BTreeMap<String, f64>) -> DVec3 {
     match &part.geometry {
         RecipeGeometry::Crystal { translation, .. }
         | RecipeGeometry::Cnt { translation, .. }
-        | RecipeGeometry::Import { translation, .. } => translation
+        | RecipeGeometry::Import { translation, .. }
+        | RecipeGeometry::SpokedRingGear { translation, .. } => translation
             .as_ref()
             .and_then(|v| eval_vec3(v, env).ok())
             .unwrap_or(DVec3::ZERO),
@@ -2642,9 +2693,9 @@ pub fn recipe_link_concentric_clearance(
             };
             replace_base_volume_mut(target, &env, linked_shaft);
         }
-        RecipeGeometry::Import { .. } => {
+        RecipeGeometry::Import { .. } | RecipeGeometry::SpokedRingGear { .. } => {
             return Err(format!(
-                "Cannot parametrically resize imported structure '{r_name}'."
+                "Cannot parametrically resize '{r_name}' via concentric tube linking."
             ));
         }
     }
@@ -2806,7 +2857,8 @@ pub fn recipe_scale_assembly(
                     scale_vec3_literal(t, s);
                 }
             }
-            RecipeGeometry::Import { translation, .. } => {
+            RecipeGeometry::Import { translation, .. }
+            | RecipeGeometry::SpokedRingGear { translation, .. } => {
                 if let Some(t) = translation {
                     scale_vec3_literal(t, s);
                 }
@@ -3071,6 +3123,10 @@ pub fn recipe_translate_part(
         | RecipeGeometry::Import {
             ref mut translation,
             ..
+        }
+        | RecipeGeometry::SpokedRingGear {
+            ref mut translation,
+            ..
         } => {
             let cur = translation
                 .as_ref()
@@ -3142,6 +3198,10 @@ pub fn recipe_rotate_part(
             ..
         }
         | RecipeGeometry::Import {
+            ref mut rotation_deg,
+            ..
+        }
+        | RecipeGeometry::SpokedRingGear {
             ref mut rotation_deg,
             ..
         } => {

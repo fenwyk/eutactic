@@ -1909,13 +1909,13 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         "CNT bearing index (n,n)",
                         "ortho-cnt",
                         &ui.num_bore_r,
-                        7.0,
                         10.0,
+                        16.0,
                         1.0,
                         clone!([state, ui], move |v| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::OrthogonalGears(ref mut p) = st.params {
-                                p.bearing_cnt_n = v.round().clamp(7.0, 10.0) as u32;
+                                p.bearing_cnt_n = v.round().clamp(10.0, 16.0) as u32;
                                 st.request_rebuild(false);
                             }
                             drop(st);

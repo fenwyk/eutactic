@@ -3111,7 +3111,18 @@ impl WorkbenchState {
     /// spin purely from interatomic tooth-on-tooth contact).
     pub fn request_driven_md(&mut self) {
         self.build_error = None;
-        let delta = self.selected_delta();
+        // Prefer the bundled AIREBO C/H Two-Scale Δ-NN whenever the active assembly is pure C/H
+        // (matching our diamondoid + CNT gears), otherwise fall back to the selected force model.
+        let is_ch_only = !self.assembly.atoms.is_empty()
+            && self.assembly.atoms.iter().all(|a| {
+                matches!(
+                    a.element,
+                    eutactic_core::Element::C | eutactic_core::Element::H
+                )
+            });
+        let delta = self
+            .selected_delta()
+            .or_else(|| is_ch_only.then(|| self.bundled_delta.clone()).flatten());
         let gpu = self.gpu_solver.clone();
         let drives = md_drives_from_assembly_mates(
             &self.assembly,
@@ -4302,8 +4313,9 @@ impl WorkbenchState {
                         } else if self.active_recipe.is_none()
                             && matches!(self.params, PresetParams::OrthogonalGears(_))
                         {
-                            r.camera.yaw = (-72.0_f32).to_radians();
-                            r.camera.pitch = (12.0_f32).to_radians();
+                            r.camera.yaw = (-68.0_f32).to_radians();
+                            r.camera.pitch = (13.0_f32).to_radians();
+                            r.camera.distance *= 1.18;
                         }
                     }
                 }
@@ -4770,8 +4782,9 @@ impl WorkbenchState {
                 } else if self.active_recipe.is_none()
                     && matches!(self.params, PresetParams::OrthogonalGears(_))
                 {
-                    r.camera.yaw = (-72.0_f32).to_radians();
-                    r.camera.pitch = (12.0_f32).to_radians();
+                    r.camera.yaw = (-68.0_f32).to_radians();
+                    r.camera.pitch = (13.0_f32).to_radians();
+                    r.camera.distance *= 1.18;
                 }
             }
         }
