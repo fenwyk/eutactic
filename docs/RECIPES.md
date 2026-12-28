@@ -114,7 +114,7 @@ Optionally declare live coupled BAOAB multibody dynamics directly in a recipe (s
   - `revolute_bearing { id, name, part, parent?, axis_origin, axis_dir, pmf_amplitude_mev?, pmf_harmonics?, radial_stiffness_npm?, drag_coeff_nms_rad? }`
   - `prismatic_slide { id, name, part, parent?, axis_dir, pmf_amplitude_mev?, pmf_period_a?, lateral_stiffness_npm?, drag_coeff_ns_m? }`
   - `helical_screw { id, name, part, parent?, axis_origin, axis_dir, pitch_a_per_rev, pmf_amplitude_mev?, pmf_harmonics?, drag_coeff_nms_rad? }`
-  - `gear_mesh { name, driving?, driven, carrier?, ratio, tooth_stiffness_nm_rad?, backlash_rad?, mesh_damping_nms_rad? }` (omit `driving` for a fixed stationary planetary outer ring)
+  - `gear_mesh { name, driving?, driven, carrier?, ratio, tooth_stiffness_nm_rad?, backlash_rad?, mesh_damping_nms_rad? }` — omitting `backlash_rad` automatically derives the exact physical van der Waals flank-contact deadband, Pauli contact stiffness, and critical impact damping directly from the assembly's atomic coordinates (zero magic numbers). (omit `driving` for a fixed stationary planetary outer ring)
   - `compliant_flexure { id, name, part, axis_origin, axis_dir, is_rotational?, stiffness_si, cubic_stiffness_si?, drag_coeff_si? }`
   - `hard_stop { name, target, min_q, max_q, wall_stiffness_si }`
 - **`[[machine.drives]]` (`kind`):**

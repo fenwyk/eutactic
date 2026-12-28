@@ -244,7 +244,6 @@ driving = "top_shaft"
 driven = "front_shaft"
 ratio = 1.0
 tooth_stiffness_nm_rad = 3.4e-17
-backlash_rad = 0.02
 mesh_damping_nms_rad = 4.0e-31
 
 [[machine.drives]]

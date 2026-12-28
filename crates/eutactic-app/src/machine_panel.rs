@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{PlanetaryReducerParams, PresetKind, PresetParams, StewartWorkstationParams};
-use eutactic_phys::JointDriveKind;
+use eutactic_phys::{GearMeshContactStatus, JointDriveKind};
 use lumina::{AlignItems, Overflow, Role, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
@@ -67,6 +67,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         selected_joint_idx,
         joint_driven_flags,
         selected_joint_setup,
+        mesh_audits,
     ) = {
         let mut st = state.borrow_mut();
         if st.machine_sim.is_none() {
@@ -138,6 +139,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             sel_row_idx,
             driven_flags,
             sel_setup,
+            st.machine_mesh_audits.clone(),
         )
     };
 
@@ -984,6 +986,81 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .tabular_nums()
             .build(),
     ];
+
+    if let Some(first_mesh) = mesh_audits.first() {
+        let mut row_items: Vec<View> = Vec::new();
+        match first_mesh.status {
+            GearMeshContactStatus::Calibrated => {
+                let half_bl_deg = 0.5 * first_mesh.configured_backlash_rad.to_degrees();
+                row_items.push(
+                    badge(format!(
+                        "Tooth Contact ±{half_bl_deg:.1}° ({})",
+                        unit.format_angstrom(first_mesh.contact_dist_a)
+                    ))
+                    .variant(BadgeVariant::Success)
+                    .build()
+                    .no_shrink(),
+                );
+            }
+            GearMeshContactStatus::PhantomGap {
+                premature_deg,
+                gap_a,
+            } => {
+                row_items.push(
+                    badge(format!(
+                        "Phantom Gap {premature_deg:.1}° early ({})",
+                        unit.format_angstrom(gap_a)
+                    ))
+                    .variant(BadgeVariant::Warning)
+                    .build()
+                    .no_shrink(),
+                );
+                row_items.push(
+                    with_control_size(ControlSize::Small, || {
+                        button("Auto-Fit Contact")
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(clone!([state, ui], move || {
+                                state.borrow_mut().calibrate_machine_gear_meshes();
+                                ui.bump_scene();
+                            }))
+                            .build()
+                    })
+                    .key("machine-calibrate-contact-btn")
+                    .no_shrink(),
+                );
+            }
+            GearMeshContactStatus::OverlapAtZero { min_dist_a } => {
+                row_items.push(
+                    badge(format!(
+                        "Preloaded Contact ({})",
+                        unit.format_angstrom(min_dist_a)
+                    ))
+                    .variant(BadgeVariant::Default)
+                    .build()
+                    .no_shrink(),
+                );
+            }
+            GearMeshContactStatus::NoPhysicalContact { min_dist_a } => {
+                row_items.push(
+                    badge(format!(
+                        "No Tooth Contact (min {})",
+                        unit.format_angstrom(min_dist_a)
+                    ))
+                    .variant(BadgeVariant::Error)
+                    .build()
+                    .no_shrink(),
+                );
+            }
+        }
+        gpu_card_children.push(
+            hstack(row_items)
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .key("machine-mesh-contact-row")
+                .fill_width(),
+        );
+    }
 
     if let Some(ref env) = swept_drc {
         for (p_idx, pair) in env.part_pair_clearances.iter().take(2).enumerate() {

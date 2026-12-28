@@ -44,8 +44,8 @@ pub use recipe::{
     RecipeFormat, RecipeGeometry, RecipeMachine, RecipeMachineDrive, RecipeMachineJoint,
     RecipeMate, RecipeMotif, RecipeMotifSite, RecipeParam, RecipePart, RecipePassivantKind,
     RecipePassivation, RecipePassivationRegion, RecipeRepeat, RecipeSubstitution, RecipeTemplate,
-    RecipeVolume, build_recipe, compile_recipe_machine, recipe_machine_from_spec,
-    recipe_machine_to_toml_snippet,
+    RecipeVolume, build_recipe, compile_recipe_machine, compile_recipe_machine_for_assembly,
+    recipe_machine_from_spec, recipe_machine_to_toml_snippet,
 };
 pub use recipe_builder::{
     CoaxialAlignResult, CsgFeatureItem, EditablePartGeometry, NewMachineTemplate,

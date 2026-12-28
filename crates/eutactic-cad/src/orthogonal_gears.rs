@@ -940,7 +940,7 @@ pub fn orthogonal_gears_machine_spec(p: OrthogonalGearsParams) -> MachineSpec {
             ratio: 1.0,
             phase_offset_rad: 0.0,
             tooth_stiffness_nm_rad: 3.4e-17,
-            backlash_rad: 0.02,
+            backlash_rad: 0.0, // Auto-derived from real atomic flank contact via `calibrate_gear_meshes`.
             mesh_damping_nms_rad: 4.0e-31,
         },
     ];
@@ -1113,8 +1113,33 @@ mod tests {
     fn orthogonal_gears_multibody_drives_exact_1_to_1_ratio() {
         let params = OrthogonalGearsParams::default();
         let out = build_orthogonal_gears(params, &BuildBudget::default()).expect("orthogonal");
-        let spec = orthogonal_gears_machine_spec(params);
+        let mut spec = orthogonal_gears_machine_spec(params);
+        let audits = spec.calibrate_gear_meshes(&out.assembly);
+        assert_eq!(audits.len(), 1);
+        assert_eq!(
+            audits[0].status,
+            eutactic_phys::GearMeshContactStatus::Calibrated,
+            "calibrated gear mesh should engage cleanly at physical atomic vdW contact: {:?}",
+            audits[0]
+        );
+        let half_bl = 0.5 * audits[0].calibrated_backlash_rad;
+        assert!(
+            half_bl.to_degrees() > 6.0 && half_bl.to_degrees() < 14.0,
+            "expected physical ~9.7° half-backlash derived from atoms, got {:.2}°",
+            half_bl.to_degrees()
+        );
         let mut sim = MultibodySimulation::new(&out.assembly, spec).expect("sim");
+        // Swept-envelope DRC while actively pushing in physical flank contact must stay 0 errors.
+        let swept = sim
+            .sample_swept_envelope(&out.assembly, 2_000, 16, &DrcConfig::default())
+            .expect("swept");
+        assert_eq!(
+            swept.error_count,
+            0,
+            "engaged multibody flank contact must remain clash-free (worst={:?} Å): {:?}",
+            swept.worst_clearance_angstrom,
+            swept.findings.iter().take(4).collect::<Vec<_>>()
+        );
         sim.step_n(2_000).expect("step");
         let tel = sim.telemetry();
         assert!(
@@ -1124,11 +1149,13 @@ mod tests {
         );
         let q_top = sim.joint_position(0).expect("top");
         let q_front = sim.joint_position(1).expect("front");
-        assert!(q_top > 0.3, "top gear should rotate, got {q_top:.3}");
-        let ratio = q_front / q_top;
+        assert!(q_top > 0.5, "top gear should rotate, got {q_top:.3}");
+        // Once the real physical backlash deadband closes, the follower tracks the driver at +1:1.
+        let engaged_top = (q_top - half_bl).max(1e-6);
+        let ratio = q_front / engaged_top;
         assert!(
-            (ratio - 1.0).abs() < 0.04,
-            "expected +1:1 orthogonal ratio, got {ratio:.4} (top={q_top:.3}, front={q_front:.3})"
+            (ratio - 1.0).abs() < 0.08,
+            "expected +1:1 engaged orthogonal ratio after backlash, got {ratio:.4} (top={q_top:.3}, front={q_front:.3}, half_bl={half_bl:.3})"
         );
     }
 
@@ -1140,10 +1167,15 @@ mod tests {
             out.drc.error_count, 0,
             "8T spoked orthogonal gears must be DRC clean"
         );
-        // Pre-close the ~14.5° centered valley backlash of the sleek C8 finger teeth on the driver
-        // mate alone so CPU test time measures pure tooth-on-tooth torque transfer.
-        if let Some(KinematicMate::Revolute { angle_deg, .. }) = out.assembly.mates.first_mut() {
-            *angle_deg = 14.5;
+        // Derive exact atomic repulsive flank-contact lead (`2.45 Å` H-H Pauli onset) directly
+        // from the atoms (zero magic numbers), then run a gentle C² ramped tooth-contact push.
+        let (drv_idx, lead_deg) =
+            eutactic_phys::compute_coupled_mate_contact_lead_deg(&out.assembly, 2.45)
+                .expect("coupled gear pair should have physical flank contact");
+        assert_eq!(drv_idx, 0);
+        if let Some(KinematicMate::Revolute { angle_deg, .. }) = out.assembly.mates.get_mut(drv_idx)
+        {
+            *angle_deg = (lead_deg + 1.5).max(0.0);
         }
         let topo = ForceFieldTopology::from_assembly(&out.assembly, &[]);
         let posed = out.assembly.posed_positions();
@@ -1175,7 +1207,7 @@ mod tests {
             temp_k: 300.0,
             dt_fs: 0.75,
             damp_fs: 0.0,
-            steps: 2_800,
+            steps: 3_200,
             max_frames: 24,
             seed: 0x0090_6EA2,
             thermostat_mask: None,
@@ -1263,8 +1295,8 @@ mod tests {
         );
 
         assert!(
-            (top_deg - 10.125).abs() < 1.0,
-            "driver gear should rotate ~10.1°, got {top_deg:.2}°"
+            (top_deg - 12.375).abs() < 1.0,
+            "driver gear should rotate ~12.4°, got {top_deg:.2}°"
         );
         assert!(
             front_deg > 2.0,

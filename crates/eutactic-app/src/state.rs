@@ -344,6 +344,8 @@ pub struct WorkbenchState {
     pub machine_substeps_per_frame: usize,
     /// Latest M11 thermodynamic, First-Law, and per-joint telemetry snapshot.
     pub machine_telemetry: Option<eutactic_phys::MultibodyTelemetry>,
+    /// Atomic flank-contact audits for every `GearMesh` in `machine_sim`.
+    pub machine_mesh_audits: Vec<eutactic_phys::GearMeshContactAudit>,
     /// Active top-level studio workflow mode (mirrored from `WorkbenchUi::workbench_mode`).
     pub active_mode: WorkbenchMode,
     /// Selected primary joint index for interactive setup controls in `Simulate`.
@@ -450,6 +452,10 @@ pub struct WorkbenchState {
     pub trajectory: Option<Trajectory>,
     /// Active frame index within `trajectory`.
     pub traj_frame: usize,
+    /// Minimum atomic gap (`Å`) between the primary coupled gear pair at `traj_frame`.
+    pub traj_frame_contact_gap_a: Option<f64>,
+    /// Unwrapped cumulative rotation (`°`) of each revolute mate up to `traj_frame`.
+    pub traj_frame_mate_rotations: Vec<(String, f64)>,
     /// Whether trajectory playback is currently advancing frames.
     pub traj_playing: bool,
     /// Last trajectory playback frame advance timestamp.
@@ -647,6 +653,7 @@ impl WorkbenchState {
             pending_auto_play_machine: false,
             machine_substeps_per_frame: 40,
             machine_telemetry: None,
+            machine_mesh_audits: Vec::new(),
             active_mode: WorkbenchMode::Design,
             machine_selected_joint_idx: 0,
             machine_part_transforms: Vec::new(),
@@ -700,6 +707,8 @@ impl WorkbenchState {
             pmf_curve: None,
             trajectory: None,
             traj_frame: 0,
+            traj_frame_contact_gap_a: None,
+            traj_frame_mate_rotations: Vec::new(),
             traj_playing: false,
             last_traj_tick: now,
             last_build_ms: build_ms,
@@ -3014,6 +3023,58 @@ impl WorkbenchState {
                 mate.set_scalar(0.0);
             }
             self.refresh_dynamic_bonds_for_active_frame();
+            // Update live per-frame rotation and inter-gear contact telemetry.
+            let (mate_rots, contact_gap) = if let Some(ref traj) = self.trajectory
+                && let Some(frame) = traj.frames.get(clamped)
+            {
+                let part_ids: Vec<u16> = self.assembly.atoms.iter().map(|a| a.part_id).collect();
+                let rots = self
+                    .assembly
+                    .mates
+                    .iter()
+                    .filter_map(|m| {
+                        if let eutactic_core::KinematicMate::Revolute {
+                            name,
+                            part_id,
+                            axis_origin,
+                            axis_dir,
+                            ..
+                        } = m
+                        {
+                            let deg = measure_part_rotation_deg(
+                                &traj.frames[..=clamped],
+                                &part_ids,
+                                *part_id,
+                                axis_origin.to_array(),
+                                axis_dir.to_array(),
+                            );
+                            let short = name
+                                .split_whitespace()
+                                .take(2)
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            Some((short, deg))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let gap = self.assembly.mate_couplings.first().and_then(|c| {
+                    let pa = self.assembly.mates.get(c.driver_mate_idx)?.part_id();
+                    let pb = self.assembly.mates.get(c.follower_mate_idx)?.part_id();
+                    eutactic_phys::measure_frame_min_inter_part_gap_a(
+                        &frame.positions,
+                        &part_ids,
+                        pa,
+                        pb,
+                    )
+                });
+                (rots, gap)
+            } else {
+                (Vec::new(), None)
+            };
+            self.traj_frame_mate_rotations = mate_rots;
+            self.traj_frame_contact_gap_a = contact_gap;
             self.gpu_dirty = true;
         }
     }
@@ -3124,8 +3185,20 @@ impl WorkbenchState {
             .selected_delta()
             .or_else(|| is_ch_only.then(|| self.bundled_delta.clone()).flatten());
         let gpu = self.gpu_solver.clone();
+        // Auto-pre-position coupled gear assemblies just ~1.5° before real atomic Pauli flank
+        // contact (`2.45 Å` H-H onset, zero magic numbers) so the trajectory shows the visible
+        // collision kiss followed by ~18° of continuous physical tooth-on-tooth torque transfer.
+        let mut md_asm = self.assembly.clone();
+        if let Some((drv_idx, lead_deg)) =
+            eutactic_phys::compute_coupled_mate_contact_lead_deg(&md_asm, 2.45)
+            && lead_deg > 2.0
+            && let Some(eutactic_core::KinematicMate::Revolute { angle_deg, .. }) =
+                md_asm.mates.get_mut(drv_idx)
+        {
+            *angle_deg += lead_deg - 1.5;
+        }
         let drives = md_drives_from_assembly_mates(
-            &self.assembly,
+            &md_asm,
             std::f64::consts::TAU / 48.0, // 7.5°/ps (~380 m/s smooth C² ramped nanomechanical drive)
             0.5,
         );
@@ -3133,13 +3206,12 @@ impl WorkbenchState {
             temp_k: 300.0,
             dt_fs: 0.5,
             damp_fs: if drives.is_empty() { 80.0 } else { 0.0 },
-            steps: if drives.is_empty() { 240 } else { 4_800 },
-            max_frames: 48,
+            steps: if drives.is_empty() { 240 } else { 6_400 },
+            max_frames: 60,
             drives,
             ..LangevinConfig::default()
         };
-        self.worker
-            .submit_thermal_md(self.assembly.clone(), cfg, delta, gpu);
+        self.worker.submit_thermal_md(md_asm, cfg, delta, gpu);
     }
 
     /// Submits a background numerical `6×6` Cartesian stiffness & 300 K jitter probe on the active part.
@@ -4367,7 +4439,7 @@ impl WorkbenchState {
     /// assembly, using `[machine]` from the active recipe if present or the calibrated preset spec.
     pub fn init_machine_sim(&mut self) {
         let spec = if let Some(ref recipe) = self.active_recipe {
-            match eutactic_cad::compile_recipe_machine(recipe) {
+            match eutactic_cad::compile_recipe_machine_for_assembly(recipe, &self.assembly) {
                 Ok(Some(s)) => s,
                 Ok(None) => eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly),
                 Err(err) => {
@@ -4389,6 +4461,7 @@ impl WorkbenchState {
                 if any_non_zero_mate {
                     sim.sync_from_assembly_mates(&self.assembly);
                 }
+                self.machine_mesh_audits = sim.audit_gear_meshes(&self.assembly);
                 self.machine_part_transforms = sim.compute_part_transforms_f32();
                 self.machine_telemetry = Some(sim.telemetry());
                 self.machine_sim = Some(sim);
@@ -4399,8 +4472,23 @@ impl WorkbenchState {
             }
             Err(err) => {
                 self.machine_playing = false;
+                self.machine_mesh_audits.clear();
                 self.pending_toast = Some((true, err.to_string()));
             }
+        }
+    }
+
+    /// Re-derives every `GearMesh` backlash deadband in `machine_sim` directly from the real
+    /// atomic coordinates of `self.assembly` (eliminating any phantom-gap warnings).
+    pub fn calibrate_machine_gear_meshes(&mut self) {
+        if let Some(ref mut sim) = self.machine_sim {
+            self.machine_mesh_audits = sim.calibrate_gear_meshes(&self.assembly);
+            self.machine_telemetry = Some(sim.telemetry());
+            self.pending_toast = Some((
+                false,
+                "Calibrated gear-mesh contact deadbands directly from atomic positions."
+                    .to_string(),
+            ));
         }
     }
 

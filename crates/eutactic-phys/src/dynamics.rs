@@ -248,6 +248,118 @@ pub fn measure_part_com_drift_a(frames: &[TrajectoryFrame], part_ids: &[u16], pa
         .fold(0.0_f64, f64::max)
 }
 
+/// Measures the exact positive driver rotation angle (`°`) required for the primary coupled
+/// revolute gear mate in `assembly` to reach physical van der Waals flank contact
+/// (`contact_dist_a`, typically `2.60–2.75 Å`) against its coupled follower gear.
+///
+/// Returns `Some((driver_mate_idx, contact_lead_deg))` when `assembly` has at least one coupled
+/// revolute mate pair that physically meshes, or `None` otherwise.
+#[must_use]
+pub fn compute_coupled_mate_contact_lead_deg(
+    assembly: &Assembly,
+    contact_dist_a: f64,
+) -> Option<(usize, f64)> {
+    let coupling = assembly.mate_couplings.first()?;
+    let drv_mate = assembly.mates.get(coupling.driver_mate_idx)?;
+    let fol_mate = assembly.mates.get(coupling.follower_mate_idx)?;
+    let (
+        KinematicMate::Revolute {
+            part_id: drv_pid,
+            axis_origin: drv_orig,
+            axis_dir: drv_dir,
+            angle_deg: cur_drv_deg,
+            ..
+        },
+        KinematicMate::Revolute {
+            part_id: fol_pid,
+            axis_origin: fol_orig,
+            axis_dir: fol_dir,
+            ..
+        },
+    ) = (drv_mate, fol_mate)
+    else {
+        return None;
+    };
+    let (delta_neg, delta_pos, _min0, min_any) = crate::multibody::scan_rotational_mesh_contact(
+        assembly,
+        crate::multibody::RevoluteAxisRef {
+            part_id: *drv_pid,
+            origin: *drv_orig,
+            axis: drv_dir.normalize_or(DVec3::Z),
+        },
+        crate::multibody::RevoluteAxisRef {
+            part_id: *fol_pid,
+            origin: *fol_orig,
+            axis: fol_dir.normalize_or(DVec3::Z),
+        },
+        coupling.ratio,
+        contact_dist_a,
+        1,
+    )?;
+    if min_any > 3.50 {
+        return None;
+    }
+    // Positive driver rotation corresponds to negative `delta = q_driven - ratio * q_driver`
+    // when `ratio > 0`, and positive `delta` when `ratio < 0`.
+    let lead_rad = if coupling.ratio >= 0.0 {
+        (-delta_neg) / coupling.ratio.abs().max(1e-6)
+    } else {
+        delta_pos / coupling.ratio.abs().max(1e-6)
+    };
+    let remaining_deg = (lead_rad.to_degrees() - *cur_drv_deg).max(0.0);
+    Some((coupling.driver_mate_idx, remaining_deg))
+}
+
+/// Measures the exact minimum Euclidean distance (`Å`) between atoms of `part_a` and `part_b`
+/// in a single trajectory frame (fast spatial-hashed scan for live `Trajectory` contact badges).
+#[must_use]
+pub fn measure_frame_min_inter_part_gap_a(
+    positions: &[DVec3],
+    part_ids: &[u16],
+    part_a: u16,
+    part_b: u16,
+) -> Option<f64> {
+    let mut a_pts: Vec<DVec3> = Vec::new();
+    let mut b_pts: Vec<DVec3> = Vec::new();
+    for (&p, &pid) in positions.iter().zip(part_ids.iter()) {
+        if pid == part_a {
+            a_pts.push(p);
+        } else if pid == part_b {
+            b_pts.push(p);
+        }
+    }
+    if a_pts.is_empty() || b_pts.is_empty() {
+        return None;
+    }
+    let mut grid = eutactic_core::SpatialHash::new(4.5);
+    for (idx, &p) in b_pts.iter().enumerate() {
+        grid.insert(idx, p);
+    }
+    let mut best_d2 = f64::INFINITY;
+    for &pa in &a_pts {
+        let r = best_d2.sqrt().min(8.0);
+        grid.for_each_in_radius(pa, r, |j| {
+            let d2 = pa.distance_squared(b_pts[j]);
+            if d2 < best_d2 {
+                best_d2 = d2;
+            }
+        });
+    }
+    if best_d2.is_finite() {
+        Some(best_d2.sqrt())
+    } else {
+        for &pa in &a_pts {
+            for &pb in &b_pts {
+                let d2 = pa.distance_squared(pb);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                }
+            }
+        }
+        best_d2.is_finite().then(|| best_d2.sqrt())
+    }
+}
+
 /// Configuration for BAOAB Langevin or NVE velocity-Verlet molecular dynamics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LangevinConfig {

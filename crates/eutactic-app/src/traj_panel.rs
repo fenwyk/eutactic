@@ -19,7 +19,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (traj_opt, active_idx, playing, unit, bond_diff, dyn_enabled) = {
+    let (traj_opt, active_idx, playing, unit, bond_diff, dyn_enabled, contact_gap_a, mate_rots) = {
         let st = state.borrow();
         (
             st.trajectory.clone(),
@@ -28,6 +28,8 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             st.length_unit,
             st.frame_bond_diff.clone(),
             st.dynamic_bonds_enabled,
+            st.traj_frame_contact_gap_a,
+            st.traj_frame_mate_rotations.clone(),
         )
     };
     ui.dynamic_bonds_toggle.set(dyn_enabled);
@@ -89,14 +91,24 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
     let jitter_str = unit.format_angstrom(traj.max_atom_jitter_angstrom);
     let step_num = active_frame.map_or(0, |f| f.step);
 
+    let rot_suffix = if mate_rots.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = mate_rots
+            .iter()
+            .map(|(n, deg)| format!("{n} {deg:+.1}°"))
+            .collect();
+        format!(" · {}", parts.join(" · "))
+    };
     let summary = format!(
-        "{} · Frame {} / {} (step {}) · RMSD {} · Peak jitter {}",
+        "{} · Frame {} / {} (step {}) · RMSD {} · Peak jitter {}{}",
         traj.source,
         clamped_idx + 1,
         n_frames,
         step_num,
         rmsd_str,
-        jitter_str
+        jitter_str,
+        rot_suffix
     );
 
     let action_bar = with_control_size(ControlSize::Small, || {
@@ -150,6 +162,25 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             .no_shrink();
 
         let mut bar_items: Vec<View> = vec![play_btn, scrubber, load_btn, dyn_toggle];
+        if let Some(gap_a) = contact_gap_a {
+            let (lbl, variant) = if gap_a < 2.40 {
+                (
+                    format!("Clash {}", unit.format_angstrom(gap_a)),
+                    BadgeVariant::Error,
+                )
+            } else if gap_a <= 3.10 {
+                (
+                    format!("Contact {}", unit.format_angstrom(gap_a)),
+                    BadgeVariant::Success,
+                )
+            } else {
+                (
+                    format!("Gap {}", unit.format_angstrom(gap_a)),
+                    BadgeVariant::Warning,
+                )
+            };
+            bar_items.push(badge(lbl).variant(variant).build().no_shrink());
+        }
         if let Some(ref diff) = bond_diff {
             let n_formed = diff.formed.len();
             let n_broken = diff.broken.len();

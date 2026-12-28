@@ -389,7 +389,11 @@ pub fn default_machine_spec_for_preset(
 ) -> eutactic_phys::MachineSpec {
     match *params {
         PresetParams::PlanetaryReducer(p) => planetary_reducer_machine_spec(p),
-        PresetParams::OrthogonalGears(p) => orthogonal_gears_machine_spec(p),
+        PresetParams::OrthogonalGears(p) => {
+            let mut spec = orthogonal_gears_machine_spec(p);
+            let _ = spec.calibrate_gear_meshes(assembly);
+            spec
+        }
         PresetParams::StewartWorkstation(p) => stewart_workstation_machine_spec(p),
         PresetParams::Pdk0Interlock(_) => {
             let mut spec = eutactic_phys::MachineSpec::from_assembly_mates(assembly);

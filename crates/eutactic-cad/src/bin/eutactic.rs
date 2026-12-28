@@ -8,9 +8,9 @@ use eutactic_cad::{
     PlanetaryReducerParams, PresetKind, PresetParams, ProjectBundle, ReactiveArmScale,
     ReactiveScenario, ReactiveSubboxParams, RecipeTemplate, StewartPlatformParams,
     StewartWorkstationParams, audit_all_builtin_presets, build_factory_target, build_preset,
-    build_reactive_subbox_full, build_recipe, build_stewart_platform, compile_recipe_machine,
-    default_machine_spec_for_preset, generate_stewart_pick_and_place_trajectory,
-    write_engineering_package,
+    build_reactive_subbox_full, build_recipe, build_stewart_platform,
+    compile_recipe_machine_for_assembly, default_machine_spec_for_preset,
+    generate_stewart_pick_and_place_trajectory, write_engineering_package,
 };
 use eutactic_core::{
     AtomicCamPlan, BuildBudget, CamConfig, ComplianceClass, DfmBuildMode, DfmConfig, DrcConfig,
@@ -2483,7 +2483,7 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let spec = match compile_recipe_machine(&recipe) {
+        let spec = match compile_recipe_machine_for_assembly(&recipe, &built.assembly) {
             Ok(Some(s)) => s,
             Ok(None) => MachineSpec::from_assembly_mates(&built.assembly),
             Err(e) => {
@@ -2536,6 +2536,7 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     };
     sim.drive_scale = drive_scale;
 
+    let mesh_audits = sim.audit_gear_meshes(&built.assembly);
     let swept_drc = if check_envelope {
         match sim.sample_swept_envelope(
             &built.assembly,
@@ -2585,6 +2586,34 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
             built.assembly.parts.len(),
             built.drc.error_count
         );
+        for ma in &mesh_audits {
+            match ma.status {
+                eutactic_phys::GearMeshContactStatus::Calibrated => println!(
+                    "Mesh Contact: {} -> CALIBRATED (backlash ±{:.2}° · vdW contact {:.2} Å)",
+                    ma.name,
+                    0.5 * ma.configured_backlash_rad.to_degrees(),
+                    ma.contact_dist_a
+                ),
+                eutactic_phys::GearMeshContactStatus::PhantomGap {
+                    premature_deg,
+                    gap_a,
+                } => println!(
+                    "Mesh Contact: {} -> WARNING: phantom torque {:.1}° before contact (gap {:.2} Å; auto-fit ±{:.2}°)",
+                    ma.name,
+                    premature_deg,
+                    gap_a,
+                    0.5 * ma.calibrated_backlash_rad.to_degrees()
+                ),
+                eutactic_phys::GearMeshContactStatus::OverlapAtZero { min_dist_a } => println!(
+                    "Mesh Contact: {} -> OVERLAP at rest ({:.2} Å)",
+                    ma.name, min_dist_a
+                ),
+                eutactic_phys::GearMeshContactStatus::NoPhysicalContact { min_dist_a } => println!(
+                    "Mesh Contact: {} -> WARNING: no physical tooth contact (min {:.2} Å)",
+                    ma.name, min_dist_a
+                ),
+            }
+        }
         println!(
             "Simulated:    {:.2} ps ({} steps @ {:.1} fs) in {:.2} ms",
             tel.time_ps, tel.step_count, sim.spec.dt_fs, elapsed_ms
@@ -3063,7 +3092,7 @@ fn run_report_cli(args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let spec = compile_recipe_machine(&recipe)
+            let spec = compile_recipe_machine_for_assembly(&recipe, &built.assembly)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| MachineSpec::from_assembly_mates(&built.assembly));

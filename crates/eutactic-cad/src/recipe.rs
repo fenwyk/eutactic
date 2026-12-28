@@ -2263,11 +2263,23 @@ pub fn compile_recipe_machine(
     };
     let params = recipe.resolved_env()?;
     let mut part_lookup: HashMap<&str, u16> = HashMap::new();
-    for (idx, p) in recipe.parts.iter().enumerate() {
-        let pid = u16::try_from(idx).map_err(|_| {
+    let mut next_pid: u16 = 0;
+    for p in &recipe.parts {
+        if p.weld_to.is_some() {
+            continue;
+        }
+        let pid = next_pid;
+        next_pid = next_pid.checked_add(1).ok_or_else(|| {
             RecipeError::Validation("Recipe exceeded maximum 65,535 parts.".to_string())
         })?;
         part_lookup.insert(p.id.as_str(), pid);
+    }
+    for p in &recipe.parts {
+        if let Some(ref target) = p.weld_to
+            && let Some(&pid) = part_lookup.get(target.as_str())
+        {
+            part_lookup.insert(p.id.as_str(), pid);
+        }
     }
 
     // First pass: collect primary joint slug -> index mapping.
@@ -2555,6 +2567,48 @@ pub fn compile_recipe_machine(
         drives: compiled_drives,
         stewart_binding: None,
     }))
+}
+
+/// Compiles an [`AssemblyRecipe`]'s `[machine]` section AND automatically derives exact physical
+/// van der Waals flank-contact deadbands from `assembly`'s real atomic coordinates for every
+/// `GearMesh` whose `backlash_rad` was omitted (`None`) in the recipe.
+pub fn compile_recipe_machine_for_assembly(
+    recipe: &AssemblyRecipe,
+    assembly: &Assembly,
+) -> Result<Option<eutactic_phys::MachineSpec>, RecipeError> {
+    let Some(mut spec) = compile_recipe_machine(recipe)? else {
+        return Ok(None);
+    };
+    let Some(ref m) = recipe.machine else {
+        return Ok(Some(spec));
+    };
+    let auto_indices: Vec<usize> = m
+        .joints
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, j)| {
+            matches!(
+                j,
+                RecipeMachineJoint::GearMesh {
+                    backlash_rad: None,
+                    ..
+                }
+            )
+            .then_some(idx)
+        })
+        .collect();
+    if !auto_indices.is_empty() {
+        let mut calibrated_copy = spec.clone();
+        let _ = calibrated_copy.calibrate_gear_meshes(assembly);
+        for &idx in &auto_indices {
+            if let (Some(src), Some(dst)) =
+                (calibrated_copy.joints.get(idx), spec.joints.get_mut(idx))
+            {
+                *dst = src.clone();
+            }
+        }
+    }
+    Ok(Some(spec))
 }
 
 fn slugify_identifier(raw: &str, fallback_prefix: &str, index: usize) -> String {
