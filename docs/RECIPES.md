@@ -29,6 +29,8 @@ Ready-to-edit examples live in `examples/recipes/`:
 - `examples/recipes/sleeve_bearing.eutactic.toml` — Parametric diamondoid housing + concentric `(10,10)` CNT shaft + revolute mate.
 - `examples/recipes/sic_flexure.eutactic.toml` — Monolithic diamondoid flexure with Si-doped mid-span, pinned anchor, and fluorinated end tab.
 - `examples/recipes/diamond_111_workpiece.eutactic.toml` — `(111)`-oriented diamond substrate with pinned base and central bare `ACTIVE_SITE` radical patch.
+- `examples/recipes/planetary_gearbox.eutactic.toml` — Coupled rotary diamondoid gear pair with declarative `[machine]` BAOAB multibody dynamics.
+- `examples/recipes/orthogonal_gears.eutactic.toml` — 90° orthogonal `(111)` diamondoid gear pair with concentric `(8,8)` CNT journal bearings, hexagonal thrust caps, `[machine]` co-simulation, `[camera]` hero framing, and full-atomistic tooth-contact MD support (`eutactic md --recipe examples/recipes/orthogonal_gears.eutactic.toml --drive-mates`).
 
 ---
 

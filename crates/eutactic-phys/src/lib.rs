@@ -33,9 +33,10 @@ pub use delta_mlp::{
     evaluate_forces_with_two_scale_delta,
 };
 pub use dynamics::{
-    ACCEL_CONV_A_FS2, BOLTZMANN_EV_PER_K, KE_CONV_EV, LangevinConfig, LangevinResult, MdStepSample,
-    kinetic_energy_and_temp, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
-    run_langevin_md_generic, sample_maxwell_boltzmann_velocities,
+    ACCEL_CONV_A_FS2, BOLTZMANN_EV_PER_K, KE_CONV_EV, LangevinConfig, LangevinResult, MdDrive,
+    MdDriveKind, MdStepSample, kinetic_energy_and_temp, md_drives_from_assembly_mates,
+    measure_part_com_drift_a, measure_part_rotation_deg, run_langevin_md_cpu,
+    run_langevin_md_cpu_with_delta, run_langevin_md_generic, sample_maxwell_boltzmann_velocities,
 };
 
 pub use extxyz::export_extxyz;

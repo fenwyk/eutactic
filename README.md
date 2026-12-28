@@ -89,6 +89,7 @@ cargo run --release -p eutactic-cad --bin eutactic -- build --preset sleeve-bear
 cargo run --release -p eutactic-cad --bin eutactic -- import-info --input ./diamondoid.mmp
 cargo run --release -p eutactic-cad --bin eutactic -- relax --preset sleeve-bearing --steps 150 --delta-potential bundled
 cargo run --release -p eutactic-cad --bin eutactic -- md --preset telescoping-strut --steps 300 --temp 300 --delta-potential bundled
+cargo run --release -p eutactic-cad --bin eutactic -- md --preset orthogonal-gears --drive-mates --steps 3000 --damp 0 --out ./ortho_gears_md.xyz
 cargo run --release -p eutactic-cad --bin eutactic -- stiffness --preset telescoping-strut --delta-potential bundled-dft
 cargo run --release -p eutactic-cad --bin eutactic -- pmf --preset heteroatomic-bearing --samples 19 --delta-potential bundled-dft
 cargo run --release -p eutactic-cad --bin eutactic -- dfm --preset heteroatomic-bearing --tooltip dcb6ge --mode layer-z

@@ -40,6 +40,7 @@ const PRESET_LABELS: &[&str] = &[
     PresetKind::TelescopingStrut.display_name(),
     PresetKind::StewartArm.display_name(),
     PresetKind::PlanetaryReducer.display_name(),
+    PresetKind::OrthogonalGears.display_name(),
     PresetKind::StewartWorkstation.display_name(),
     PresetKind::ReactiveSubbox.display_name(),
     PresetKind::Diamond100Seed.display_name(),
@@ -2156,6 +2157,15 @@ mod headless_tests {
             assert!(
                 env_btn.width >= 32.0 && env_btn.height >= 20.0,
                 "Check Motion Envelope button collapsed at {w}x{h}: {env_btn:?}"
+            );
+
+            let driven_md_btn = tree
+                .find_view_by_key("machine-driven-md-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("machine-driven-md-btn must have layout");
+            assert!(
+                driven_md_btn.width >= 32.0 && driven_md_btn.height >= 20.0,
+                "Full-Atom MD button collapsed at {w}x{h}: {driven_md_btn:?}"
             );
 
             let overlay_chip = tree

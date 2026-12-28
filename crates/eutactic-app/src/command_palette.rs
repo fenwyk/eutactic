@@ -61,6 +61,8 @@ pub enum CommandId {
     RelaxFire,
     /// Run 300 K BAOAB Langevin thermal MD (`M`).
     ThermalMd300K,
+    /// Run GPU full-atomistic driven MD (primary shafts actuated, follower gears free).
+    DrivenFullAtomMd,
     /// Toggle the Atomic DRC diagnostics drawer (`D`).
     ToggleDrcDrawer,
     /// Switch 3D lens to standard CPK element colors.
@@ -265,6 +267,14 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "Physics",
         shortcut: "M",
         keywords: "md molecular dynamics 300k thermal temperature heat langevin",
+    },
+    PaletteCommand {
+        id: CommandId::DrivenFullAtomMd,
+        title: "Run Driven Full-Atom MD (Tooth-Contact Dynamics)",
+        subtitle: "Drive primary shafts on the GPU while follower gears spin via interatomic contact",
+        category: "Physics",
+        shortcut: "",
+        keywords: "md driven gear rotate torque full-atom contact samson dynamics",
     },
     PaletteCommand {
         id: CommandId::ToggleDrcDrawer,
@@ -549,6 +559,10 @@ pub fn execute_palette_command(
         }
         CommandId::ThermalMd300K => {
             state.borrow_mut().request_thermal_md();
+            ui.bump_scene();
+        }
+        CommandId::DrivenFullAtomMd => {
+            state.borrow_mut().request_driven_md();
             ui.bump_scene();
         }
         CommandId::ToggleDrcDrawer => {

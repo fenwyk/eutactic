@@ -464,6 +464,9 @@ pub fn run() {
                             }
                         }
                         if open_traj {
+                            ui_render
+                                .workbench_mode
+                                .set(crate::state::WorkbenchMode::Design);
                             ui_render.drawer_open.set(true);
                             ui_render.drawer_tab.set(2);
                         }

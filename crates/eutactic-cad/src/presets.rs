@@ -14,6 +14,9 @@ use crate::machine_presets::{
     PlanetaryReducerParams, StewartWorkstationParams, build_planetary_reducer,
     build_stewart_workstation, planetary_reducer_machine_spec, stewart_workstation_machine_spec,
 };
+use crate::orthogonal_gears::{
+    OrthogonalGearsParams, build_orthogonal_gears, orthogonal_gears_machine_spec,
+};
 use crate::reactive_subbox::{ReactiveSubboxParams, build_reactive_subbox};
 use crate::standard_parts::{
     FlexureHingeParams, InvoluteGearParams, Pdk0InterlockParams, Pdk1RotaryParams,
@@ -48,6 +51,8 @@ pub enum PresetKind {
     FlexureHinge,
     /// M3 Meshing diamondoid sun-and-planet involute-quantized gear pair.
     InvoluteGear,
+    /// 90° Orthogonal diamondoid right-angle gear pair with concentric CNT bearings & `(111)` thrust caps.
+    OrthogonalGears,
     /// L-shaped cubic diamond channel exercising `(100) 2×1` dimers & concave-corner passivation.
     ConcaveChannel,
     /// ~1,000,000-atom cubic-diamond benchmark block for 60 fps viewport testing.
@@ -56,12 +61,13 @@ pub enum PresetKind {
 
 impl PresetKind {
     /// Ordered list of all built-in presets.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::HeteroatomicBearing,
         Self::SleeveBearing,
         Self::TelescopingStrut,
         Self::StewartArm,
         Self::PlanetaryReducer,
+        Self::OrthogonalGears,
         Self::StewartWorkstation,
         Self::ReactiveSubbox,
         Self::Diamond100Seed,
@@ -82,6 +88,7 @@ impl PresetKind {
             Self::TelescopingStrut => "Telescoping Nanotube Strut",
             Self::StewartArm => "6-DOF Mechanical Arm (Hexapod)",
             Self::PlanetaryReducer => "Planetary Diamondoid Reducer",
+            Self::OrthogonalGears => "90° Orthogonal Gear Pair",
             Self::StewartWorkstation => "Stewart Workstation + Carousel",
             Self::ReactiveSubbox => "Reactive Tool-Tip Sub-Box",
             Self::Diamond100Seed => "Diamond (100) 2×1 Seed",
@@ -103,6 +110,7 @@ impl PresetKind {
             Self::TelescopingStrut => "telescoping-strut",
             Self::StewartArm => "stewart-arm",
             Self::PlanetaryReducer => "planetary-reducer",
+            Self::OrthogonalGears => "orthogonal-gears",
             Self::StewartWorkstation => "stewart-workstation",
             Self::ReactiveSubbox => "reactive-subbox",
             Self::Diamond100Seed => "diamond-100-seed",
@@ -124,6 +132,7 @@ impl PresetKind {
             "telescoping-strut" => Some(Self::TelescopingStrut),
             "stewart-arm" => Some(Self::StewartArm),
             "planetary-reducer" => Some(Self::PlanetaryReducer),
+            "orthogonal-gears" => Some(Self::OrthogonalGears),
             "stewart-workstation" => Some(Self::StewartWorkstation),
             "reactive-subbox" => Some(Self::ReactiveSubbox),
             "diamond-100-seed" => Some(Self::Diamond100Seed),
@@ -273,6 +282,8 @@ pub enum PresetParams {
     FlexureHinge(FlexureHingeParams),
     /// Meshing diamondoid involute gear pair.
     InvoluteGear(InvoluteGearParams),
+    /// 90° Orthogonal diamondoid right-angle gear pair with CNT bearings & `(111)` thrust caps.
+    OrthogonalGears(OrthogonalGearsParams),
     /// Concave diamond channel.
     ConcaveChannel(ConcaveChannelParams),
     /// ~1,000,000-atom diamond cube benchmark.
@@ -304,6 +315,7 @@ impl PresetParams {
             PresetKind::Pdk1Rotary => Self::Pdk1Rotary(Pdk1RotaryParams::default()),
             PresetKind::FlexureHinge => Self::FlexureHinge(FlexureHingeParams::default()),
             PresetKind::InvoluteGear => Self::InvoluteGear(InvoluteGearParams::default()),
+            PresetKind::OrthogonalGears => Self::OrthogonalGears(OrthogonalGearsParams::default()),
             PresetKind::ConcaveChannel => Self::ConcaveChannel(ConcaveChannelParams::default()),
             PresetKind::MillionAtomBenchmark => Self::MillionAtomBenchmark,
         }
@@ -325,6 +337,7 @@ impl PresetParams {
             Self::Pdk1Rotary(_) => PresetKind::Pdk1Rotary,
             Self::FlexureHinge(_) => PresetKind::FlexureHinge,
             Self::InvoluteGear(_) => PresetKind::InvoluteGear,
+            Self::OrthogonalGears(_) => PresetKind::OrthogonalGears,
             Self::ConcaveChannel(_) => PresetKind::ConcaveChannel,
             Self::MillionAtomBenchmark => PresetKind::MillionAtomBenchmark,
         }
@@ -361,6 +374,7 @@ pub fn build_preset(
         PresetParams::Pdk1Rotary(p) => build_pdk1_rotary(p, budget),
         PresetParams::FlexureHinge(p) => build_flexure_hinge(p, budget),
         PresetParams::InvoluteGear(p) => build_involute_gear_pair(p, budget),
+        PresetParams::OrthogonalGears(p) => build_orthogonal_gears(p, budget),
         PresetParams::ConcaveChannel(p) => build_concave_channel(p, budget),
         PresetParams::MillionAtomBenchmark => build_million_atom_benchmark(budget),
     }
@@ -375,6 +389,7 @@ pub fn default_machine_spec_for_preset(
 ) -> eutactic_phys::MachineSpec {
     match *params {
         PresetParams::PlanetaryReducer(p) => planetary_reducer_machine_spec(p),
+        PresetParams::OrthogonalGears(p) => orthogonal_gears_machine_spec(p),
         PresetParams::StewartWorkstation(p) => stewart_workstation_machine_spec(p),
         PresetParams::Pdk0Interlock(_) => {
             let mut spec = eutactic_phys::MachineSpec::from_assembly_mates(assembly);

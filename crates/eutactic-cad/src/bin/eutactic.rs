@@ -20,17 +20,19 @@ use eutactic_core::{
 };
 use eutactic_phys::{
     BoundarySpringCalibration, FactoryExecutionConfig, FireConfig, ForceFieldTopology,
-    LammpsExportOptions, LammpsPotential, LangevinConfig, MachineSpec, MechanosynthConfig,
-    MlipClientConfig, MlipHttpClient, MotifCache, MultibodySimulation, ReactiveBackendKind,
-    ReactiveDriveProtocol, RoundTripVerdict, StericCalibrationConfig, StiffnessProbeConfig,
-    TwoScaleDeltaPotential, calibrate_steric_cell, calibrate_steric_cell_with_delta,
-    compare_relaxed_structure, compute_mate_pmf, compute_mate_pmf_with_delta,
-    compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta, execute_cam_plan_with_cache,
-    execute_mechanosynthetic_stroke, export_extxyz, export_reactive_subbox_lammps_deck,
-    parse_trajectory_bytes_auto, relax_fire_cpu, relax_fire_cpu_with_delta,
-    run_lammps_reactive_subbox, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
-    run_mlip_reactive_subbox, write_gromacs_streaming, write_lammps_deck_streaming, write_mmp_file,
-    write_pdb_file, write_psf_pdb_streaming, write_reactive_lammps_deck, write_samson_bundle,
+    LammpsExportOptions, LammpsPotential, LangevinConfig, MachineSpec, MdDrive, MdDriveKind,
+    MechanosynthConfig, MlipClientConfig, MlipHttpClient, MotifCache, MultibodySimulation,
+    ReactiveBackendKind, ReactiveDriveProtocol, RoundTripVerdict, StericCalibrationConfig,
+    StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
+    calibrate_steric_cell_with_delta, compare_relaxed_structure, compute_mate_pmf,
+    compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
+    execute_cam_plan_with_cache, execute_mechanosynthetic_stroke, export_extxyz,
+    export_reactive_subbox_lammps_deck, md_drives_from_assembly_mates, measure_part_com_drift_a,
+    measure_part_rotation_deg, parse_trajectory_bytes_auto, relax_fire_cpu,
+    relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
+    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
+    write_lammps_deck_streaming, write_mmp_file, write_pdb_file, write_psf_pdb_streaming,
+    write_reactive_lammps_deck, write_samson_bundle,
 };
 
 fn main() -> ExitCode {
@@ -109,7 +111,7 @@ fn print_usage() {
         "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <relaxed.xyz>] [--json]"
     );
     println!(
-        "  md                 (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <traj.xyz>] [--json]"
+        "  md                 (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--drive-mates] [--omega <rad/ps>] [--torque <eV>] [--max-frames <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <traj.xyz>] [--json]"
     );
     println!(
         "  stiffness          (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
@@ -143,7 +145,7 @@ fn print_usage() {
     println!("  audit-presets      [--include-million] [--json]");
     println!("  project            (info | pack | unpack) --in <path> [--out <path>] [--json]");
     println!(
-        "  export-lammps      (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded|reaxff|mace] [--potential-dir <dir>] [--steps <n>] [--actuation-steps <n>] [--no-part-groups] [--skip-drc] [--max-atoms <n>] [--json]"
+        "  export-lammps      (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded|reaxff|mace] [--potential-dir <dir>] [--steps <n>] [--actuation-steps <n>] [--actuation-period <ps>] [--no-part-groups] [--skip-drc] [--max-atoms <n>] [--json]"
     );
     println!(
         "  export-samson      (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] --out <dir> [--slug <name>] [--json]"
@@ -562,6 +564,13 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
     let actuation_steps = flag_value(args, "--actuation-steps")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    let actuation_period_ps = match parse_f64_flag(args, "--actuation-period", 50.0) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
     let include_part_groups = !has_flag(args, "--no-part-groups");
 
     let out = match build_from_cli_source(args) {
@@ -579,6 +588,7 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
         potential_dir: flag_value(args, "--potential-dir").map(str::to_string),
         include_part_groups,
         actuation_steps,
+        actuation_period_ps,
         ..LammpsExportOptions::default()
     };
 
@@ -1227,6 +1237,18 @@ fn run_md(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let drive_mates = has_flag(args, "--drive-mates");
+    let omega_rad_ps = match parse_f64_flag(args, "--omega", std::f64::consts::TAU / 48.0) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let torque_ev = flag_value(args, "--torque").and_then(|s| s.parse::<f64>().ok());
+    let max_frames = flag_value(args, "--max-frames")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(48);
 
     let out = match build_from_cli_source(args) {
         Ok(o) => o,
@@ -1236,12 +1258,52 @@ fn run_md(args: &[String]) -> ExitCode {
         }
     };
     let topo = ForceFieldTopology::from_assembly(&out.assembly, &[]);
+    let drives: Vec<MdDrive> = if let Some(tq) = torque_ev {
+        md_drives_from_assembly_mates(&out.assembly, omega_rad_ps, 0.5)
+            .into_iter()
+            .map(|mut d| {
+                if let MdDriveKind::KinematicRotate {
+                    axis_origin_a,
+                    axis_dir,
+                    ..
+                } = d.kind
+                {
+                    d.kind = MdDriveKind::ApplyTorque {
+                        axis_origin_a,
+                        axis_dir,
+                        torque_ev: tq,
+                    };
+                }
+                d
+            })
+            .collect()
+    } else if drive_mates {
+        md_drives_from_assembly_mates(&out.assembly, omega_rad_ps, 0.5)
+    } else {
+        Vec::new()
+    };
     let md_cfg = LangevinConfig {
         temp_k,
         dt_fs,
         damp_fs,
         steps,
+        max_frames,
+        drives,
         ..LangevinConfig::default()
+    };
+    let posed_raw = out.assembly.posed_positions();
+    let start_pos = if !md_cfg.drives.is_empty() {
+        relax_fire_cpu(
+            &topo,
+            &posed_raw,
+            &FireConfig {
+                max_steps: 30,
+                ..FireConfig::default()
+            },
+        )
+        .positions
+    } else {
+        posed_raw
     };
     let res = if let Some(pot_spec) = flag_value(args, "--delta-potential") {
         let delta = match load_cli_delta_potential(pot_spec) {
@@ -1254,13 +1316,7 @@ fn run_md(args: &[String]) -> ExitCode {
         let elements: Vec<_> = out.assembly.atoms.iter().map(|a| a.element).collect();
         let part_ids: Vec<_> = out.assembly.atoms.iter().map(|a| a.part_id).collect();
         match run_langevin_md_cpu_with_delta(
-            &topo,
-            &out.assembly.posed_positions(),
-            None,
-            &elements,
-            &part_ids,
-            &delta,
-            &md_cfg,
+            &topo, &start_pos, None, &elements, &part_ids, &delta, &md_cfg,
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -1269,7 +1325,7 @@ fn run_md(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        run_langevin_md_cpu(&topo, &out.assembly.posed_positions(), None, &md_cfg)
+        run_langevin_md_cpu(&topo, &start_pos, None, &md_cfg)
     };
 
     if let Some(out_traj) = flag_value(args, "--out") {
@@ -1301,7 +1357,40 @@ fn run_md(args: &[String]) -> ExitCode {
         }
     }
 
+    let mut mate_rotations: Vec<(String, u16, f64, f64)> = Vec::new();
+    for mate in &out.assembly.mates {
+        if let eutactic_core::KinematicMate::Revolute {
+            name,
+            part_id,
+            axis_origin,
+            axis_dir,
+            ..
+        } = mate
+        {
+            let deg = measure_part_rotation_deg(
+                &res.trajectory.frames,
+                &topo.part_ids,
+                *part_id,
+                axis_origin.to_array(),
+                axis_dir.to_array(),
+            );
+            let drift = measure_part_com_drift_a(&res.trajectory.frames, &topo.part_ids, *part_id);
+            mate_rotations.push((name.clone(), *part_id, deg, drift));
+        }
+    }
+
     if has_flag(args, "--json") {
+        let rot_json: Vec<_> = mate_rotations
+            .iter()
+            .map(|(name, pid, deg, drift)| {
+                serde_json::json!({
+                    "mate": name,
+                    "part_id": pid,
+                    "rotation_deg": deg,
+                    "com_drift_angstrom": drift,
+                })
+            })
+            .collect();
         let payload = serde_json::json!({
             "name": out.assembly.name,
             "atoms": out.assembly.atoms.len(),
@@ -1314,6 +1403,8 @@ fn run_md(args: &[String]) -> ExitCode {
             "energy_drift_pct": res.energy_drift_pct,
             "max_atom_jitter_angstrom": res.max_atom_jitter_angstrom,
             "mean_atom_jitter_angstrom": res.mean_atom_jitter_angstrom,
+            "active_drives": md_cfg.drives.len(),
+            "mate_rotations": rot_json,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             println!("{text}");
@@ -1346,6 +1437,11 @@ fn run_md(args: &[String]) -> ExitCode {
             res.mean_atom_jitter_angstrom,
             res.mean_atom_jitter_angstrom * 100.0
         );
+        if !md_cfg.drives.is_empty() {
+            for (name, pid, deg, drift) in &mate_rotations {
+                println!("Rotation:     Part {pid} ({name}) = {deg:+.2}° · COM drift {drift:.2} Å");
+            }
+        }
     }
     ExitCode::SUCCESS
 }

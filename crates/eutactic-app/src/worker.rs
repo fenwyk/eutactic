@@ -31,7 +31,7 @@ use eutactic_phys::{
     calibrate_steric_cell, calibrate_steric_cell_with_delta, compute_mate_pmf,
     compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
     evaluate_forces, evaluate_forces_with_two_scale_delta, execute_mechanosynthetic_stroke,
-    export_reactive_subbox_lammps_deck, relax_fire_cpu_recorded,
+    export_reactive_subbox_lammps_deck, relax_fire_cpu, relax_fire_cpu_recorded,
     relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
     run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox,
 };
@@ -454,7 +454,12 @@ impl BuildWorker {
     ) -> u64 {
         #[cfg(target_arch = "wasm32")]
         let _ = gpu_solver;
-        let (job_id, cancel) = self.alloc_job("Running 300 K MD…");
+        let job_label = if config.drives.is_empty() {
+            "Running 300 K MD…"
+        } else {
+            "Running Driven Full-Atom MD…"
+        };
+        let (job_id, cancel) = self.alloc_job(job_label);
         self.dispatch(job_id, move || {
             if cancel.load(Ordering::Relaxed) {
                 return Err(MaterializeError::Cancelled);
@@ -466,7 +471,22 @@ impl BuildWorker {
                 });
             }
             let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
-            let posed = assembly.posed_positions();
+            let posed_raw = assembly.posed_positions();
+            // When running actively driven full-atom MD, clear fresh passivation strain first
+            // so impact temperatures stay physically accurate around 300 K.
+            let posed = if !config.drives.is_empty() {
+                relax_fire_cpu(
+                    &topo,
+                    &posed_raw,
+                    &FireConfig {
+                        max_steps: 30,
+                        ..FireConfig::default()
+                    },
+                )
+                .positions
+            } else {
+                posed_raw
+            };
             let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
             let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
             let (active_delta, model_label, notice) = match delta.as_deref() {

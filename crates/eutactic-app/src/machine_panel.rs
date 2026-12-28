@@ -280,6 +280,37 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
+        let load_ortho = button("90° Gears")
+            .variant(ButtonVariant::Ghost)
+            .on_click(clone!([state, ui], move || {
+                if let Some(idx) = PresetKind::ALL
+                    .iter()
+                    .position(|&k| k == PresetKind::OrthogonalGears)
+                {
+                    ui.preset_select.selected_signal().set(Some(idx));
+                }
+                ui.select_preset_without_mode_override(PresetKind::OrthogonalGears, &state);
+            }))
+            .build()
+            .no_shrink();
+
+        let driven_md_btn = Tooltip::new(
+            "Run GPU full-atomistic molecular dynamics driving primary shafts while follower gears rotate purely from interatomic tooth contact",
+        )
+        .trigger(
+            button("Atom MD")
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::THERMOMETER)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().request_driven_md();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("machine-driven-md-btn")
+                .no_shrink(),
+        )
+        .build();
+
         let load_workstation = button(if is_workstation_full {
             "20 nm Workstation"
         } else {
@@ -313,9 +344,11 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             temp_sel,
             drive_sel,
             spacer().build(),
+            load_ortho,
             load_planetary,
             toggle_100k,
             load_workstation,
+            driven_md_btn,
         ])
         .gap(Space::Xs)
         .align(AlignItems::Center)

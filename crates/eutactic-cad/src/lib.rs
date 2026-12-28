@@ -3,6 +3,7 @@
 pub mod factory;
 pub mod heteroatomic;
 pub mod machine_presets;
+pub mod orthogonal_gears;
 pub mod presets;
 pub mod project;
 pub mod reactive_subbox;
@@ -21,6 +22,10 @@ pub use heteroatomic::{HeteroatomicBearingParams, build_heteroatomic_bearing};
 pub use machine_presets::{
     PlanetaryReducerParams, StewartWorkstationParams, build_planetary_reducer,
     build_stewart_workstation, planetary_reducer_machine_spec, stewart_workstation_machine_spec,
+};
+pub use orthogonal_gears::{
+    OrthogonalGearsDims, OrthogonalGearsParams, build_orthogonal_gears,
+    orthogonal_gears_machine_spec,
 };
 pub use presets::{
     BuildOutput, ConcaveChannelParams, Diamond100SeedParams, PresetKind, PresetParams,

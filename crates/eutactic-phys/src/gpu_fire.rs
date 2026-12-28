@@ -3014,6 +3014,7 @@ mod tests {
                     max_frames: 12,
                     seed: 99,
                     thermostat_mask: None,
+                    drives: Vec::new(),
                 },
             )
             .expect("GPU 300 K Langevin MD with delta");

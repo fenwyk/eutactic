@@ -661,6 +661,7 @@ pub fn measure_phonon_drag_ringdown(
         max_frames: 24,
         seed: 0xD2A6_0002,
         thermostat_mask: Some(thermostat_mask),
+        drives: Vec::new(),
     };
     let elements: Vec<Element> = assembly.atoms.iter().map(|a| a.element).collect();
     let part_ids: Vec<u16> = assembly.atoms.iter().map(|a| a.part_id).collect();

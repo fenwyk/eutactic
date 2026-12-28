@@ -96,6 +96,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_actuation_period_ps() -> f64 {
+    50.0
+}
+
 /// Configuration for exporting a runnable LAMMPS deck.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LammpsExportOptions {
@@ -121,6 +125,9 @@ pub struct LammpsExportOptions {
     /// Optional driven-machine actuation run steps following NVE (`0` emits documented ready-to-enable drive templates only).
     #[serde(default)]
     pub actuation_steps: usize,
+    /// Rotation period (picoseconds per full revolution) for driven revolute/helical mates (default `50.0 ps`).
+    #[serde(default = "default_actuation_period_ps")]
+    pub actuation_period_ps: f64,
 }
 
 impl Default for LammpsExportOptions {
@@ -136,6 +143,7 @@ impl Default for LammpsExportOptions {
             box_padding_angstrom: 10.0,
             include_part_groups: true,
             actuation_steps: 0,
+            actuation_period_ps: default_actuation_period_ps(),
         }
     }
 }
@@ -750,12 +758,23 @@ fn write_lammps_data_and_script<W: IoWrite>(
         let _ = writeln!(script);
     }
 
-    // 4. Kinematic mate actuation stage (emitted from authored assembly mates).
+    // 4. Kinematic mate actuation stage (emitted from primary non-follower authored mates).
+    // Mates listed as `follower_mate_idx` in `assembly.mate_couplings` remain in `free_mobile`
+    // so meshing followers are spun purely by real interatomic contact forces.
     if opts.include_part_groups && !assembly.mates.is_empty() {
+        let follower_indices: Vec<usize> = assembly
+            .mate_couplings
+            .iter()
+            .map(|c| c.follower_mate_idx)
+            .collect();
         let driven_mates: Vec<&KinematicMate> = assembly
             .mates
             .iter()
-            .filter(|m| !matches!(m, KinematicMate::Fixed { .. }))
+            .enumerate()
+            .filter(|(idx, m)| {
+                !matches!(m, KinematicMate::Fixed { .. }) && !follower_indices.contains(idx)
+            })
+            .map(|(_, m)| m)
             .collect();
         if !driven_mates.is_empty() {
             let active = opts.actuation_steps > 0;
@@ -770,6 +789,7 @@ fn write_lammps_data_and_script<W: IoWrite>(
                 }
             );
             let mut driven_groups: Vec<String> = Vec::new();
+            let period_ps = opts.actuation_period_ps.max(1.0);
             for (idx, mate) in driven_mates.iter().enumerate() {
                 let pid = mate.part_id();
                 let Some(gname) = part_group_names.get(&pid) else {
@@ -786,8 +806,15 @@ fn write_lammps_data_and_script<W: IoWrite>(
                         ..
                     } => {
                         let d = axis_dir.normalize_or(DVec3::Z);
-                        let period = if is_charge { 50_000.0 } else { 50.0 };
-                        let _ = writeln!(script, "# Revolute mate '{name}' (1 rev / 50 ps)");
+                        let period = if is_charge {
+                            period_ps * 1_000.0
+                        } else {
+                            period_ps
+                        };
+                        let _ = writeln!(
+                            script,
+                            "# Revolute mate '{name}' (1 rev / {period_ps:.1} ps)"
+                        );
                         let _ = writeln!(
                             script,
                             "{pfx}fix             drive_{idx} {gname} move rotate {:.4} {:.4} {:.4} {:.6} {:.6} {:.6} {:.3}",
@@ -814,7 +841,11 @@ fn write_lammps_data_and_script<W: IoWrite>(
                         ..
                     } => {
                         let d = axis_dir.normalize_or(DVec3::Z);
-                        let period = if is_charge { 50_000.0 } else { 50.0 };
+                        let period = if is_charge {
+                            period_ps * 1_000.0
+                        } else {
+                            period_ps
+                        };
                         let _ = writeln!(
                             script,
                             "# Helical mate '{name}' (pitch {pitch_angstrom:.2} A/rev)"
@@ -1204,6 +1235,60 @@ mod tests {
         assert!(
             mace.input_script
                 .contains("# fix             drive_0 p1_cnt_rotor move rotate")
+        );
+
+        // Coupled follower mate must NOT be kinematically forced in LAMMPS actuation so it spins
+        // freely from interatomic tooth-on-tooth contact.
+        asm.parts.push(PartMeta {
+            id: 2,
+            name: "Follower Gear".to_string(),
+            material_summary: "C/H".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        asm.atoms.push(Atom::new(
+            [12.0, 0.0, 0.0],
+            Element::C,
+            Hybridization::Sp3,
+            2,
+            4,
+        ));
+        asm.mates.push(KinematicMate::Revolute {
+            name: "Follower spin".to_string(),
+            part_id: 2,
+            axis_origin: DVec3::new(12.0, 0.0, 0.0),
+            axis_dir: DVec3::Y,
+            angle_deg: 0.0,
+            min_deg: -180.0,
+            max_deg: 180.0,
+        });
+        asm.mate_couplings.push(eutactic_core::MateCoupling {
+            driver_mate_idx: 0,
+            follower_mate_idx: 1,
+            ratio: 1.0,
+        });
+        let coupled = export_lammps_deck(
+            &asm,
+            &LammpsExportOptions {
+                potential: LammpsPotential::Airebo,
+                actuation_steps: 500,
+                actuation_period_ps: 25.0,
+                ..LammpsExportOptions::default()
+            },
+        )
+        .expect("coupled deck");
+        assert!(
+            coupled
+                .input_script
+                .contains("fix             drive_0 p1_cnt_rotor move rotate")
+        );
+        assert!(
+            coupled.input_script.contains("25.000"),
+            "custom actuation period should appear in script"
+        );
+        assert!(
+            !coupled.input_script.contains("drive_1"),
+            "coupled follower mate must stay free_mobile, not kinematically forced"
         );
     }
 }

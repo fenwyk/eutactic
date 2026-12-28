@@ -1870,6 +1870,89 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     ));
                     sections.push(passivant_row(state, ui));
                 }
+                PresetParams::OrthogonalGears(_) => {
+                    sections.push(param_number_row(
+                        "Tooth count",
+                        "ortho-teeth",
+                        &ui.num_cnt_n,
+                        6.0,
+                        10.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::OrthogonalGears(ref mut p) = st.params {
+                                p.tooth_count = v.round().clamp(6.0, 10.0) as u32;
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "Face width (Å)",
+                        "ortho-width",
+                        &ui.num_length,
+                        6.4,
+                        10.0,
+                        0.4,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::OrthogonalGears(ref mut p) = st.params {
+                                p.face_width_angstrom = f64::from(v);
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(param_number_row(
+                        "CNT bearing index (n,n)",
+                        "ortho-cnt",
+                        &ui.num_bore_r,
+                        7.0,
+                        10.0,
+                        1.0,
+                        clone!([state, ui], move |v| {
+                            let mut st = state.borrow_mut();
+                            if let PresetParams::OrthogonalGears(ref mut p) = st.params {
+                                p.bearing_cnt_n = v.round().clamp(7.0, 10.0) as u32;
+                                st.request_rebuild(false);
+                            }
+                            drop(st);
+                            ui.bump_scene();
+                        }),
+                    ));
+                    sections.push(passivant_row(state, ui));
+                    sections.push(
+                        button("Open Machine Co-Simulator")
+                            .variant(ButtonVariant::Primary)
+                            .icon(icons::MACHINE)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if st.machine_sim.is_none() {
+                                    st.init_machine_sim();
+                                }
+                                st.machine_playing = true;
+                                drop(st);
+                                ui.drawer_tab.set(7);
+                                ui.drawer_open.set(true);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .fill_width(),
+                    );
+                    sections.push(
+                        button("Run Driven Full-Atom MD")
+                            .variant(ButtonVariant::Secondary)
+                            .icon(icons::THERMOMETER)
+                            .on_click(clone!([state, ui], move || {
+                                state.borrow_mut().request_driven_md();
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .fill_width(),
+                    );
+                }
                 PresetParams::ConcaveChannel(_) => {
                     sections.push(param_number_row(
                         "Channel span (Å)",
@@ -2540,6 +2623,7 @@ fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View 
                     PresetParams::Pdk1Rotary(ref mut p) => p.passivant = species,
                     PresetParams::FlexureHinge(ref mut p) => p.passivant = species,
                     PresetParams::InvoluteGear(ref mut p) => p.passivant = species,
+                    PresetParams::OrthogonalGears(ref mut p) => p.passivant = species,
                     PresetParams::ConcaveChannel(ref mut p) => p.passivant = species,
                     PresetParams::HeteroatomicBearing(_)
                     | PresetParams::ReactiveSubbox(_)

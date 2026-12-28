@@ -339,6 +339,8 @@ pub struct ForceFieldTopology {
     pub inv_mass: Vec<f64>,
     /// Per-atom frozen mask (`true` = zero force, zero displacement).
     pub frozen: Vec<bool>,
+    /// Per-atom parent assembly `part_id` (used by part-targeted MD actuators & telemetry).
+    pub part_ids: Vec<u16>,
     /// Non-bonded shifted-force cutoff in Ångströms.
     pub lj_cutoff: f64,
 }
@@ -361,6 +363,7 @@ impl ForceFieldTopology {
         let mut lj_epsilon = Vec::with_capacity(n);
         let mut inv_mass = Vec::with_capacity(n);
         let mut frozen = Vec::with_capacity(n);
+        let mut part_ids = Vec::with_capacity(n);
 
         for (i, atom) in assembly.atoms.iter().enumerate() {
             let (sig, eps) = lj_params_for_element(atom.element);
@@ -369,6 +372,7 @@ impl ForceFieldTopology {
             let is_frozen = atom.flags.contains(AtomFlags::FROZEN)
                 || extra_frozen_parts.contains(&atom.part_id);
             frozen.push(is_frozen);
+            part_ids.push(atom.part_id);
             inv_mass.push(if is_frozen {
                 0.0
             } else {
@@ -517,6 +521,7 @@ impl ForceFieldTopology {
             lj_epsilon,
             inv_mass,
             frozen,
+            part_ids,
             lj_cutoff: LJ_CUTOFF_ANGSTROM,
         }
     }

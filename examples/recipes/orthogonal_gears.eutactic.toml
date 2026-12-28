@@ -1,0 +1,281 @@
+# 90° Orthogonal Diamondoid Gear Pair with Concentric CNT Journal & Thrust-Flange Bearings
+# Replicates a right-angle molecular gear transmission with (111)-faceted hexagonal thrust caps,
+# dark armchair (8,8) CNT bearing sleeves, live 300 K [machine] co-simulation, and full-atomistic
+# tooth-contact MD (`eutactic md --recipe examples/recipes/orthogonal_gears.eutactic.toml --drive-mates`).
+schema_version = 1
+name = "90° Orthogonal Diamondoid Gear Pair"
+description = "Two 8-tooth (111) cubic-diamond gears meshing at 90° on concentric (8,8) CNT journal & hexagonal thrust-cap bearings"
+
+[params.face_width]
+value = 8.4
+min = 6.4
+max = 10.0
+step = 0.4
+unit = "Å"
+label = "Gear face width"
+
+[params.pitch_radius]
+value = 29.3
+min = 28.5
+max = 34.0
+step = 0.5
+unit = "Å"
+label = "Pitch radius"
+
+[locals]
+half_t = "face_width * 0.5"
+bore_r = "9.73"
+root_r = "pitch_radius - half_t - 5.0"
+tip_r = "pitch_radius + 1.2"
+r_mid = "0.55 * root_r + 0.45 * tip_r"
+hub_z0 = "-half_t"
+hub_z1 = "half_t + 3.8"
+front_cap_z0 = "hub_z1 + 5.0"
+front_cap_z1 = "front_cap_z0 + 5.6"
+rear_cap_z0 = "half_t + 5.0"
+rear_cap_z1 = "rear_cap_z0 + 3.2"
+cnt_z_min = "-(rear_cap_z0 - 4.1)"
+cnt_z_max = "front_cap_z0 - 1.0"
+cnt_len = "cnt_z_max - cnt_z_min"
+cnt_z_mid = "0.5 * (cnt_z_min + cnt_z_max)"
+
+[[parts]]
+id = "top_gear"
+name = "Top Horizontal Drive Gear (8T)"
+kind = "crystal"
+align_miller_to_z = [1, 1, 1]
+translation = [0.0, 0.0, "pitch_radius"]
+motif = { type = "cubic_diamond" }
+passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
+[parts.volume]
+op = "union"
+items = [
+  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "root_r", half_length = "half_t" },
+  { op = "tube", center = [0.0, 0.0, "0.5 * (hub_z0 + hub_z1)"], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "bore_r + 4.4", half_length = "0.5 * (hub_z1 - hub_z0)" },
+  { op = "transform", rotation_deg = [0.0, 0.0, -90.0], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, -45.0], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 0.0], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 45.0], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 90.0], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 135.0], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 180.0], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 225.0], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+]
+
+[[parts]]
+id = "front_gear"
+name = "Front Vertical Follower Gear (8T)"
+kind = "crystal"
+align_miller_to_z = [1, 1, 1]
+rotation_deg = [90.0, 0.0, 0.0]
+translation = [0.0, "-pitch_radius", 0.0]
+motif = { type = "cubic_diamond" }
+passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
+[parts.volume]
+op = "union"
+items = [
+  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "root_r", half_length = "half_t" },
+  { op = "tube", center = [0.0, 0.0, "0.5 * (hub_z0 + hub_z1)"], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "bore_r + 4.4", half_length = "0.5 * (hub_z1 - hub_z0)" },
+  { op = "transform", rotation_deg = [0.0, 0.0, 112.5], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 157.5], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 202.5], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 247.5], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 292.5], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 337.5], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 22.5], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 67.5], inner = { op = "union", items = [
+    { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
+    { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
+  ] } },
+]
+
+[[parts]]
+id = "top_cnt"
+name = "Top CNT Bearing Sleeve"
+kind = "cnt"
+frozen = true
+n = 8
+m = 8
+length = "cnt_len"
+translation = [0.0, 0.0, "pitch_radius + cnt_z_mid"]
+passivation = { default = "hydrogen" }
+
+[[parts]]
+id = "top_caps"
+name = "Top Hexagonal Thrust Caps"
+kind = "crystal"
+frozen = true
+align_miller_to_z = [1, 1, 1]
+translation = [0.0, 0.0, "pitch_radius"]
+motif = { type = "cubic_diamond" }
+passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
+[parts.volume]
+op = "union"
+items = [
+  { op = "subtract", base = { op = "intersect", items = [
+    { op = "cylinder", center = [0.0, 0.0, "0.5 * (front_cap_z0 + front_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 15.6, half_length = "0.5 * (front_cap_z1 - front_cap_z0)" },
+    { op = "half_space", normal = [1.0, 0.0, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [0.5, 0.8660254, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [-0.5, 0.8660254, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [-1.0, 0.0, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [-0.5, -0.8660254, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [0.5, -0.8660254, 0.0], offset = 12.53 },
+  ] }, cut = { op = "cylinder", center = [0.0, 0.0, "front_cap_z0 + 1.25"], axis = [0.0, 0.0, 1.0], radius = "bore_r + 0.1", half_length = 1.75 } },
+  { op = "cylinder", center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 12.53, half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)" },
+]
+
+[[parts]]
+id = "front_cnt"
+name = "Front CNT Bearing Sleeve"
+kind = "cnt"
+frozen = true
+n = 8
+m = 8
+length = "cnt_len"
+rotation_deg = [90.0, 0.0, 0.0]
+translation = [0.0, "-pitch_radius - cnt_z_mid", 0.0]
+passivation = { default = "hydrogen" }
+
+[[parts]]
+id = "front_caps"
+name = "Front Hexagonal Thrust Caps"
+kind = "crystal"
+frozen = true
+align_miller_to_z = [1, 1, 1]
+rotation_deg = [90.0, 0.0, 0.0]
+translation = [0.0, "-pitch_radius", 0.0]
+motif = { type = "cubic_diamond" }
+passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
+[parts.volume]
+op = "union"
+items = [
+  { op = "subtract", base = { op = "intersect", items = [
+    { op = "cylinder", center = [0.0, 0.0, "0.5 * (front_cap_z0 + front_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 15.6, half_length = "0.5 * (front_cap_z1 - front_cap_z0)" },
+    { op = "half_space", normal = [1.0, 0.0, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [0.5, 0.8660254, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [-0.5, 0.8660254, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [-1.0, 0.0, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [-0.5, -0.8660254, 0.0], offset = 12.53 },
+    { op = "half_space", normal = [0.5, -0.8660254, 0.0], offset = 12.53 },
+  ] }, cut = { op = "cylinder", center = [0.0, 0.0, "front_cap_z0 + 1.25"], axis = [0.0, 0.0, 1.0], radius = "bore_r + 0.1", half_length = 1.75 } },
+  { op = "cylinder", center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 12.53, half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)" },
+]
+
+[[mates]]
+id = "top_drive"
+kind = "revolute"
+name = "Top gear input shaft (Z)"
+part = "top_gear"
+axis_origin = [0.0, 0.0, "pitch_radius"]
+axis_dir = [0.0, 0.0, 1.0]
+angle_deg = 0.0
+min_deg = -360.0
+max_deg = 360.0
+
+[[mates]]
+id = "front_follower"
+kind = "revolute"
+name = "Front gear output shaft (Y)"
+part = "front_gear"
+axis_origin = [0.0, "-pitch_radius", 0.0]
+axis_dir = [0.0, 1.0, 0.0]
+angle_deg = 0.0
+min_deg = -360.0
+max_deg = 360.0
+coupled_to = "top_drive"
+ratio = 1.0
+
+[machine]
+temperature_k = 300.0
+dt_fs = 15.0
+
+[[machine.joints]]
+kind = "revolute_bearing"
+id = "top_shaft"
+name = "Top Drive Gear (Z-Axis)"
+part = "top_gear"
+axis_origin = [0.0, 0.0, "pitch_radius"]
+axis_dir = [0.0, 0.0, 1.0]
+pmf_amplitude_mev = 12.0
+pmf_harmonics = 8
+radial_stiffness_npm = 290.0
+drag_coeff_nms_rad = 1.8e-30
+
+[[machine.joints]]
+kind = "revolute_bearing"
+id = "front_shaft"
+name = "Front Follower Gear (Y-Axis)"
+part = "front_gear"
+axis_origin = [0.0, "-pitch_radius", 0.0]
+axis_dir = [0.0, 1.0, 0.0]
+pmf_amplitude_mev = 12.0
+pmf_harmonics = 8
+radial_stiffness_npm = 290.0
+drag_coeff_nms_rad = 1.8e-30
+
+[[machine.joints]]
+kind = "gear_mesh"
+name = "90° Right-Angle Tooth Mesh (+1:1)"
+driving = "top_shaft"
+driven = "front_shaft"
+ratio = 1.0
+tooth_stiffness_nm_rad = 3.4e-17
+backlash_rad = 0.02
+mesh_damping_nms_rad = 4.0e-31
+
+[[machine.drives]]
+kind = "velocity_servo"
+name = "Top Shaft Input Servo"
+target = "top_shaft"
+target_vel_si = 5.5e10
+kp_si = 4.0e-29
+max_effort_si = 2.5e-18
+
+[camera]
+yaw_deg = -72.0
+pitch_deg = 12.0

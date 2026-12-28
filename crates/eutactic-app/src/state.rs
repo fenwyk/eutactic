@@ -43,7 +43,7 @@ use eutactic_phys::{
     ReactiveBackendKind, ReactiveRunReport, RelaxedComparisonReport, StewartPose,
     StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential, apply_relaxed_positions,
     compare_relaxed_structure, evaluate_forces, evaluate_forces_with_two_scale_delta,
-    solve_stewart_mechanics,
+    md_drives_from_assembly_mates, measure_part_rotation_deg, solve_stewart_mechanics,
 };
 use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
 use lumina::Signal;
@@ -3106,6 +3106,31 @@ impl WorkbenchState {
             .submit_thermal_md(self.assembly.clone(), cfg, delta, gpu);
     }
 
+    /// Submits a background GPU-accelerated full-atomistic driven MD simulation using the
+    /// assembly's primary authored mates (leaving coupled follower gears unconstrained so they
+    /// spin purely from interatomic tooth-on-tooth contact).
+    pub fn request_driven_md(&mut self) {
+        self.build_error = None;
+        let delta = self.selected_delta();
+        let gpu = self.gpu_solver.clone();
+        let drives = md_drives_from_assembly_mates(
+            &self.assembly,
+            std::f64::consts::TAU / 48.0, // 7.5°/ps (~380 m/s smooth C² ramped nanomechanical drive)
+            0.5,
+        );
+        let cfg = LangevinConfig {
+            temp_k: 300.0,
+            dt_fs: 0.5,
+            damp_fs: if drives.is_empty() { 80.0 } else { 0.0 },
+            steps: if drives.is_empty() { 240 } else { 4_800 },
+            max_frames: 48,
+            drives,
+            ..LangevinConfig::default()
+        };
+        self.worker
+            .submit_thermal_md(self.assembly.clone(), cfg, delta, gpu);
+    }
+
     /// Submits a background numerical `6×6` Cartesian stiffness & 300 K jitter probe on the active part.
     pub fn request_stiffness_probe(&mut self) {
         self.build_error = None;
@@ -3647,8 +3672,38 @@ impl WorkbenchState {
                     let mean_t = result.mean_temperature_k;
                     let max_jit_pm = result.max_atom_jitter_angstrom * 100.0;
                     let n_steps = result.steps_taken;
+                    let part_ids: Vec<u16> =
+                        self.assembly.atoms.iter().map(|a| a.part_id).collect();
+                    let rot_summary: Vec<String> = self
+                        .assembly
+                        .mates
+                        .iter()
+                        .filter_map(|m| {
+                            if let eutactic_core::KinematicMate::Revolute {
+                                part_id,
+                                axis_origin,
+                                axis_dir,
+                                ..
+                            } = m
+                            {
+                                let deg = measure_part_rotation_deg(
+                                    &result.trajectory.frames,
+                                    &part_ids,
+                                    *part_id,
+                                    axis_origin.to_array(),
+                                    axis_dir.to_array(),
+                                );
+                                (deg.abs() >= 1.0).then(|| format!("P{part_id} {deg:+.1}°"))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     self.force_model_notice = force_model_notice;
                     self.last_md_temp_k = Some(mean_t);
+                    self.machine_playing = false;
+                    self.machine_part_transforms.clear();
+                    self.machine_transforms_dirty = true;
                     self.trajectory = Some(result.trajectory);
                     self.dynamic_bonds_enabled = false;
                     self.ref_dynamic_bonds.clear();
@@ -3659,13 +3714,19 @@ impl WorkbenchState {
                     self.pending_open_traj_tab = true;
                     self.apply_trajectory_frame(0);
                     self.last_build_ms = res.elapsed_ms;
-                    self.pending_toast = Some((
-                        false,
+                    let toast_msg = if rot_summary.is_empty() {
                         format!(
                             "300 K MD [{accel} · {model_label}] ({n_steps} steps, {:.0} ms) · mean {mean_t:.0} K · max jitter {max_jit_pm:.1} pm",
                             res.elapsed_ms
-                        ),
-                    ));
+                        )
+                    } else {
+                        format!(
+                            "Driven Full-Atom MD [{accel} · {model_label}] ({n_steps} steps, {:.0} ms) · {} · mean {mean_t:.0} K",
+                            res.elapsed_ms,
+                            rot_summary.join(" → ")
+                        )
+                    };
+                    self.pending_toast = Some((false, toast_msg));
                     self.gpu_dirty = true;
                     state_changed = true;
                 }
@@ -4231,13 +4292,19 @@ impl WorkbenchState {
                         self.view,
                         self.pending_refit,
                     );
-                    if self.pending_refit
-                        && let Some(cam_hint) = self
+                    if self.pending_refit {
+                        if let Some(cam_hint) = self
                             .active_recipe
                             .as_ref()
                             .and_then(|rec| rec.camera.as_ref())
-                    {
-                        apply_recipe_camera_hint(&mut r.camera, cam_hint);
+                        {
+                            apply_recipe_camera_hint(&mut r.camera, cam_hint);
+                        } else if self.active_recipe.is_none()
+                            && matches!(self.params, PresetParams::OrthogonalGears(_))
+                        {
+                            r.camera.yaw = (-72.0_f32).to_radians();
+                            r.camera.pitch = (12.0_f32).to_radians();
+                        }
                     }
                 }
                 self.gpu_dirty = false;
@@ -4693,13 +4760,19 @@ impl WorkbenchState {
             && let Some(r) = self.renderer.as_mut()
         {
             r.camera.fit_bounds(bb);
-            if !self.factory_scene_mounted
-                && let Some(cam_hint) = self
+            if !self.factory_scene_mounted {
+                if let Some(cam_hint) = self
                     .active_recipe
                     .as_ref()
                     .and_then(|rec| rec.camera.as_ref())
-            {
-                apply_recipe_camera_hint(&mut r.camera, cam_hint);
+                {
+                    apply_recipe_camera_hint(&mut r.camera, cam_hint);
+                } else if self.active_recipe.is_none()
+                    && matches!(self.params, PresetParams::OrthogonalGears(_))
+                {
+                    r.camera.yaw = (-72.0_f32).to_radians();
+                    r.camera.pitch = (12.0_f32).to_radians();
+                }
             }
         }
     }
@@ -6450,6 +6523,14 @@ impl WorkbenchUi {
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));
             }
+            PresetParams::OrthogonalGears(p) => {
+                self.num_cnt_n.sync(p.tooth_count as f32);
+                self.num_length.sync(p.face_width_angstrom as f32);
+                self.num_bore_r.sync(p.bearing_cnt_n as f32);
+                self.passivant_select
+                    .selected_signal()
+                    .set(Some(passivant_to_idx(p.passivant)));
+            }
             PresetParams::StewartWorkstation(p) => {
                 self.num_cnt_n.sync(p.carousel_pockets as f32);
                 self.passivant_select
@@ -6796,7 +6877,9 @@ impl WorkbenchUi {
                 self.drawer_tab.set(6);
                 self.drawer_open.set(true);
             }
-            PresetKind::PlanetaryReducer | PresetKind::StewartWorkstation => {
+            PresetKind::PlanetaryReducer
+            | PresetKind::OrthogonalGears
+            | PresetKind::StewartWorkstation => {
                 self.workbench_mode.set(WorkbenchMode::Simulate);
                 self.drawer_tab.set(7);
                 self.drawer_open.set(true);

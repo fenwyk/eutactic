@@ -636,7 +636,9 @@ pub fn audit_all_builtin_presets(include_million_benchmark: bool) -> Vec<PresetA
             .any(|m| m.scalar_range().is_some())
             || matches!(
                 kind,
-                PresetKind::PlanetaryReducer | PresetKind::StewartWorkstation
+                PresetKind::PlanetaryReducer
+                    | PresetKind::OrthogonalGears
+                    | PresetKind::StewartWorkstation
             )
         {
             modes += 1;
