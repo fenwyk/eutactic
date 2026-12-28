@@ -665,6 +665,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                         freeze_regions: Vec::new(),
                         active_site_regions: Vec::new(),
                         repeat: None,
+                        weld_to: None,
                     },
                     RecipePart {
                         id: "shaft".to_string(),
@@ -696,6 +697,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                         freeze_regions: Vec::new(),
                         active_site_regions: Vec::new(),
                         repeat: None,
+                        weld_to: None,
                     },
                 ],
                 mates: vec![RecipeMate::Revolute {
@@ -785,6 +787,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                         freeze_regions: Vec::new(),
                         active_site_regions: Vec::new(),
                         repeat: None,
+                        weld_to: None,
                     },
                     RecipePart {
                         id: "inner_piston".to_string(),
@@ -813,6 +816,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                         freeze_regions: Vec::new(),
                         active_site_regions: Vec::new(),
                         repeat: None,
+                        weld_to: None,
                     },
                 ],
                 mates: vec![RecipeMate::Prismatic {
@@ -901,6 +905,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                     freeze_regions: Vec::new(),
                     active_site_regions: Vec::new(),
                     repeat: None,
+                    weld_to: None,
                 }],
                 mates: Vec::new(),
                 machine: None,
@@ -1341,6 +1346,7 @@ pub fn recipe_add_part_with_reference(
         freeze_regions: Vec::new(),
         active_site_regions: Vec::new(),
         repeat,
+        weld_to: None,
     });
     id
 }
@@ -2868,6 +2874,7 @@ pub fn recipe_add_imported_part(
         freeze_regions: Vec::new(),
         active_site_regions: Vec::new(),
         repeat: None,
+        weld_to: None,
     });
     id
 }

@@ -11,8 +11,9 @@ use eutactic_core::{
     Assembly, Atom, AtomFlags, BuildBudget, CntSpec, ConcavePolicy, CrystalFrame, DrcConfig,
     Element, Hybridization, ImportOptions, InlineBond, KinematicMate, MateCoupling,
     MaterializeError, MillerPlane, Motif, MotifSite, PartMeta, Passivant, PassivationOptions,
-    PassivationRegion, RigidTransform, StructureFormat, UnitCell, VolumeExpr, generate_cnt,
-    import_structure_str, infer_part_bonds, materialize_crystal, passivate_part, run_drc,
+    PassivationRegion, RigidTransform, SpatialHash, StructureFormat, UnitCell, VolumeExpr,
+    generate_cnt, import_structure_str, infer_part_bonds, materialize_crystal, passivate_part,
+    run_drc,
 };
 use glam::{DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
@@ -219,6 +220,11 @@ pub struct RecipePart {
     /// Optional polar or linear pattern array stamping repeated rigid copies of this part.
     #[serde(default)]
     pub repeat: Option<RecipeRepeat>,
+    /// Optional target part `id` to covalently weld/graft this part onto (for example,
+    /// grafting a CNT axle directly into diamondoid endcaps under one monolithic `part_id`
+    /// with zero air gap and inferred cross-interface covalent bonds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weld_to: Option<String>,
 }
 
 /// Polar or linear repetition pattern applied to a [`RecipePart`].
@@ -1010,6 +1016,28 @@ impl AssemblyRecipe {
                 )));
             }
         }
+        for part in &self.parts {
+            if let Some(ref target_id) = part.weld_to {
+                if target_id == &part.id {
+                    return Err(RecipeError::Validation(format!(
+                        "Part '{}' cannot weld_to itself.",
+                        part.id
+                    )));
+                }
+                let Some(&target_idx) = seen.get(target_id.as_str()) else {
+                    return Err(RecipeError::Validation(format!(
+                        "Part '{}' has weld_to referencing unknown part id '{target_id}'.",
+                        part.id
+                    )));
+                };
+                if self.parts[target_idx].weld_to.is_some() {
+                    return Err(RecipeError::Validation(format!(
+                        "Part '{}' cannot weld_to '{target_id}' because '{target_id}' is itself welded to another part.",
+                        part.id
+                    )));
+                }
+            }
+        }
         for mate in &self.mates {
             let pid = match mate {
                 RecipeMate::Fixed { part, .. }
@@ -1024,6 +1052,123 @@ impl AssemblyRecipe {
             }
         }
         Ok(())
+    }
+}
+
+/// Covalently grafts `child_atoms` (for example a CNT journal shaft) onto `host_atoms`
+/// (for example diamondoid thrust endcaps) under a single shared `part_id`.
+///
+/// 1. Removes host atoms closer than `1.38 Å` to any child atom (hard steric overlap) and
+///    prunes under-coordinated host stubs.
+/// 2. Merges `child_atoms` into `host_atoms` and infers all intra-part + cross-interface
+///    covalent bonds (`1.38–1.85 Å`, e.g. `C(sp²)–C(sp³)` heterojunction bonds).
+/// 3. Removes only *unbonded* (non-1-2, non-1-3) surface host atoms sitting in the
+///    `[1.86, 2.75) Å` H–H collision dead zone of `child_atoms`—preserving the covalently
+///    bonded interface atoms AND their 4-coordinated 1-3 diamond bilayer neighbors—then
+///    re-infers clean covalent bonds for passivation.
+pub(crate) fn weld_atoms_covalently(
+    host_atoms: &mut Vec<Atom>,
+    mut child_atoms: Vec<Atom>,
+    part_id: u16,
+) {
+    let mut child_grid = SpatialHash::new(3.0);
+    for (idx, a) in child_atoms.iter().enumerate() {
+        child_grid.insert(idx, a.position());
+    }
+    // Step 1: Drop only true hard overlaps (< 1.38 Å) so covalent bond distances (1.38..1.85 Å)
+    // and 1-3 bilayer neighbors (2.0..2.6 Å) survive intact into bond inference.
+    host_atoms.retain(|ha| {
+        let p = ha.position();
+        let mut overlap = false;
+        child_grid.for_each_in_radius(p, 1.38, |j| {
+            if let Some(ca) = child_atoms.get(j)
+                && p.distance(ca.position()) < 1.38
+            {
+                overlap = true;
+            }
+        });
+        !overlap
+    });
+    prune_undercoordinated_stubs(host_atoms, part_id, 2);
+
+    // Step 2: Merge and infer real cross-interface covalent bonds.
+    let host_len = host_atoms.len();
+    for a in &mut child_atoms {
+        a.part_id = part_id;
+        a.bonds.clear();
+    }
+    host_atoms.extend(child_atoms);
+    infer_part_bonds(host_atoms, part_id);
+
+    // Step 3: Iteratively prune any host atom that has a non-1-2, non-1-3 steric conflict
+    // with any child atom:
+    //   - `< 2.15 Å` against any non-1-2/non-1-3 child atom (prevents C-C intra-part clash)
+    //   - `< 2.85 Å` whenever either atom still has open valence (prevents C-H / H-H clash
+    //     once `passivate_part` caps the remaining dangling bonds).
+    // Directly bonded (1-2) interface atoms and their 1-3 diamond bilayer neighbors are kept
+    // intact so real C(sp²)-C(sp³) covalent heterojunction bonds survive cleanly.
+    let is_12_or_13 = |atoms: &[Atom], u: usize, v: usize| -> bool {
+        if atoms[u].bonds.iter().any(|b| b.target() == v) {
+            return true;
+        }
+        atoms[u].bonds.iter().any(|b| {
+            let mid = b.target();
+            atoms
+                .get(mid)
+                .is_some_and(|am| am.bonds.iter().any(|b2| b2.target() == v))
+        })
+    };
+
+    let mut cur_host_len = host_len;
+    for _ in 0..8 {
+        let mut drop_host = vec![false; cur_host_len];
+        let mut any_dropped = false;
+        for i in 0..cur_host_len {
+            let ai = &host_atoms[i];
+            let pi = ai.position();
+            let host_needs_h = ai.bond_count() < ai.target_valence();
+            for c in cur_host_len..host_atoms.len() {
+                let ac = &host_atoms[c];
+                let d = pi.distance(ac.position());
+                if d >= 3.10 {
+                    continue;
+                }
+                if is_12_or_13(host_atoms, i, c) {
+                    continue;
+                }
+                let child_needs_h = ac.bond_count() < ac.target_valence();
+                let min_allowed = if host_needs_h {
+                    3.05
+                } else if child_needs_h {
+                    2.60
+                } else {
+                    2.15
+                };
+                if d < min_allowed {
+                    drop_host[i] = true;
+                    any_dropped = true;
+                    break;
+                }
+            }
+        }
+        if !any_dropped {
+            break;
+        }
+        let mut new_host: Vec<Atom> = Vec::with_capacity(cur_host_len);
+        for (i, a) in host_atoms.drain(..cur_host_len).enumerate() {
+            if !drop_host[i] {
+                new_host.push(a);
+            }
+        }
+        let kept_child: Vec<Atom> = std::mem::take(host_atoms);
+        prune_undercoordinated_stubs(&mut new_host, part_id, 2);
+        cur_host_len = new_host.len();
+        *host_atoms = new_host;
+        for mut a in kept_child {
+            a.bonds.clear();
+            host_atoms.push(a);
+        }
+        infer_part_bonds(host_atoms, part_id);
     }
 }
 
@@ -1050,7 +1195,21 @@ pub fn build_recipe(
     let mut combined_stats = eutactic_core::PassivationStats::default();
     let mut next_pid_u16: u16 = 0;
 
+    // Collect parts that covalently weld onto a host part so both are combined before passivation.
+    let mut welded_children: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, p) in recipe.parts.iter().enumerate() {
+        if let Some(ref target) = p.weld_to {
+            welded_children
+                .entry(target.as_str())
+                .or_default()
+                .push(idx);
+        }
+    }
+
     for part in &recipe.parts {
+        if part.weld_to.is_some() {
+            continue;
+        }
         budget.check_cancelled()?;
         let pid = next_pid_u16;
         next_pid_u16 = next_pid_u16.checked_add(1).ok_or_else(|| {
@@ -1063,7 +1222,7 @@ pub fn build_recipe(
         let mut active_crystal_frame: Option<CrystalFrame> = None;
         let mut part_local_xform: Option<(DVec3, DQuat)> = None;
 
-        let (mut part_atoms, material_summary, is_cnt, skip_default_passivation) = match &part
+        let (mut part_atoms, mut material_summary, is_cnt, skip_default_passivation) = match &part
             .geometry
         {
             RecipeGeometry::Crystal {
@@ -1402,6 +1561,198 @@ pub fn build_recipe(
                 }
             }
         };
+
+        // Covalently graft any child parts declaring `weld_to = "<part.id>"` into this part
+        // before chemistry/passivation so cross-interface C-C bonds form with zero air gap.
+        if let Some(child_indices) = welded_children.get(part.id.as_str()) {
+            for &cidx in child_indices {
+                let child = &recipe.parts[cidx];
+                part_id_lookup.insert(child.id.clone(), pid);
+                let (child_atoms, child_summary) = match &child.geometry {
+                    RecipeGeometry::Cnt {
+                        n,
+                        m,
+                        around_radius,
+                        target_clearance,
+                        bond_length,
+                        length,
+                        element,
+                        translation,
+                        rotation_deg,
+                    } => {
+                        let bond_a = match bond_length {
+                            Some(bl) => bl.eval(&params)?,
+                            None => 1.42,
+                        };
+                        if !(0.8..=3.0).contains(&bond_a) {
+                            return Err(RecipeError::Validation(format!(
+                                "Part '{}': CNT bond_length {bond_a} Å is outside [0.8, 3.0] Å.",
+                                child.id
+                            )));
+                        }
+                        let (n_u32, m_u32) = if let Some(outer_r_expr) = around_radius {
+                            let outer_r = outer_r_expr.eval(&params)?;
+                            let clear_a = match target_clearance {
+                                Some(tc) => tc.eval(&params)?,
+                                None => 3.4,
+                            };
+                            let target_r = (outer_r - clear_a).max(1.5);
+                            let est = (target_r * std::f64::consts::TAU / (3.0 * bond_a)).floor();
+                            let best_n = est.clamp(3.0, 200.0) as u32;
+                            (best_n, best_n)
+                        } else {
+                            let nv = n
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    RecipeError::Validation(format!(
+                                        "Part '{}': CNT requires either (n, m) or around_radius.",
+                                        child.id
+                                    ))
+                                })?
+                                .eval(&params)?
+                                .round();
+                            let mv = m
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    RecipeError::Validation(format!(
+                                        "Part '{}': CNT requires either (n, m) or around_radius.",
+                                        child.id
+                                    ))
+                                })?
+                                .eval(&params)?
+                                .round();
+                            if nv < 2.0 || mv < 0.0 || nv > 200.0 || mv > 200.0 {
+                                return Err(RecipeError::Validation(format!(
+                                    "Part '{}': invalid CNT chiral indices ({nv}, {mv}).",
+                                    child.id
+                                )));
+                            }
+                            (nv as u32, mv as u32)
+                        };
+                        let len_a = length.eval(&params)?;
+                        if len_a <= 1.0 {
+                            return Err(RecipeError::Validation(format!(
+                                "Part '{}': CNT length must exceed 1.0 Å (got {len_a}).",
+                                child.id
+                            )));
+                        }
+                        let mut spec = CntSpec::carbon(n_u32, m_u32, len_a);
+                        spec.bond_length_angstrom = bond_a;
+                        if let Some(el) = *element {
+                            spec.element = el;
+                        }
+                        let mut atoms = generate_cnt(&spec, pid, asm.next_stable_id, &budget)?;
+                        asm.next_stable_id = asm
+                            .next_stable_id
+                            .wrapping_add(u32::try_from(atoms.len()).unwrap_or(0));
+                        let rot = match rotation_deg {
+                            Some(r_expr) => {
+                                let r_deg = eval_vec3(r_expr, &params)?;
+                                DQuat::from_euler(
+                                    EulerRot::XYZ,
+                                    r_deg.x.to_radians(),
+                                    r_deg.y.to_radians(),
+                                    r_deg.z.to_radians(),
+                                )
+                            }
+                            None => DQuat::IDENTITY,
+                        };
+                        let trans = match translation {
+                            Some(t) => eval_vec3(t, &params)?,
+                            None => DVec3::ZERO,
+                        };
+                        if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                            for a in &mut atoms {
+                                let p = rot * a.position() + trans;
+                                a.pos = [p.x, p.y, p.z];
+                            }
+                        }
+                        (atoms, format!("({n_u32},{m_u32}) CNT"))
+                    }
+                    RecipeGeometry::Crystal {
+                        motif,
+                        align_miller_to_z,
+                        rotation_deg,
+                        translation,
+                        lattice_offset,
+                        volume,
+                        prune_stubs_min_bonds,
+                    } => {
+                        let (core_motif, mat_label) = build_motif(motif, &params)?;
+                        let mut miller_rot = DQuat::IDENTITY;
+                        if let Some([h, k, l]) = *align_miller_to_z
+                            && let Some((normal, _)) = core_motif
+                                .cell
+                                .miller_plane_normal_and_d_spacing(MillerPlane { h, k, l })
+                        {
+                            miller_rot = DQuat::from_rotation_arc(normal, DVec3::Z);
+                        }
+                        let part_rot = match rotation_deg {
+                            Some(r_expr) => {
+                                let r_deg = eval_vec3(r_expr, &params)?;
+                                DQuat::from_euler(
+                                    EulerRot::XYZ,
+                                    r_deg.x.to_radians(),
+                                    r_deg.y.to_radians(),
+                                    r_deg.z.to_radians(),
+                                )
+                            }
+                            None => DQuat::IDENTITY,
+                        };
+                        let part_trans = match translation {
+                            Some(t) => eval_vec3(t, &params)?,
+                            None => DVec3::ZERO,
+                        };
+                        let lat_off = match lattice_offset {
+                            Some(lo) => eval_vec3(lo, &params)?,
+                            None => DVec3::ZERO,
+                        };
+                        let rot = part_rot * miller_rot;
+                        let frame = CrystalFrame {
+                            motif: core_motif,
+                            transform: RigidTransform {
+                                translation: part_trans + lat_off,
+                                rotation: rot,
+                            },
+                        };
+                        let raw_vol = build_volume(volume, &params, Some(&frame))?;
+                        let has_xform = part_trans != DVec3::ZERO || part_rot != DQuat::IDENTITY;
+                        let vol_expr = if has_xform {
+                            VolumeExpr::Transform {
+                                inner: Box::new(raw_vol),
+                                translation: part_trans,
+                                rotation: part_rot,
+                            }
+                        } else {
+                            raw_vol
+                        };
+                        let mut atoms = materialize_crystal(
+                            &frame,
+                            &vol_expr,
+                            pid,
+                            asm.next_stable_id,
+                            &budget,
+                        )?;
+                        asm.next_stable_id = asm
+                            .next_stable_id
+                            .wrapping_add(u32::try_from(atoms.len()).unwrap_or(0));
+                        let min_bonds = prune_stubs_min_bonds.unwrap_or(2);
+                        if min_bonds > 0 {
+                            prune_undercoordinated_stubs(&mut atoms, pid, min_bonds);
+                        }
+                        (atoms, mat_label)
+                    }
+                    RecipeGeometry::Import { .. } => {
+                        return Err(RecipeError::Validation(format!(
+                            "Part '{}': weld_to currently supports 'cnt' and 'crystal' parts.",
+                            child.id
+                        )));
+                    }
+                };
+                weld_atoms_covalently(&mut part_atoms, child_atoms, pid);
+                material_summary = format!("{material_summary} + {child_summary}");
+            }
+        }
 
         let wrap_local_vol = |vol: VolumeExpr| -> VolumeExpr {
             if let Some((t, r)) = part_local_xform {

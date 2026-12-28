@@ -90,6 +90,7 @@ Each part declares `id` (unique slug referenced by mates), `name` (plain-languag
 - **Pattern repetition (`[parts.repeat]`):**
   - `kind = "polar"`: `{ count, axis, center?, step_deg?, separate_parts? }`
   - `kind = "linear"`: `{ count, step, separate_parts? }`
+- **Covalent part welding (`weld_to = "<part_id>"`):** covalently grafts a `kind = "cnt"` or `kind = "crystal"` part directly onto a host part under one shared `part_id` before passivation—automatically inferring cross-interface covalent bonds (such as `C(sp²)–C(sp³)` CNT-to-diamond heterojunctions) with zero air gap.
 - **Heteroatomic substitutions (`[[parts.substitutions]]`):** `{ volume, from?, to, only_bond_count? }` applied prior to passivation so valence and passivants adapt automatically.
 - **Boundary & active-site regions:** `[[parts.freeze_regions]]` (`AtomFlags::FROZEN`) and `[[parts.active_site_regions]]` (`AtomFlags::ACTIVE_SITE`).
 - **Passivation (`[parts.passivation]`):** `default = "hydrogen" | "fluorine" | "chlorine" | "bare"`, `reconstruct_100_dimers`, `concave_policy = "fill_carbon" | "fill_oxygen" | "fill_nitrogen" | "flag_only"`, and ordered `[[parts.passivation.regions]]` overrides.

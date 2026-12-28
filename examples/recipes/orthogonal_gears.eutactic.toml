@@ -28,16 +28,14 @@ bore_r = "9.73"
 root_r = "pitch_radius - half_t - 5.0"
 tip_r = "pitch_radius + 1.2"
 r_mid = "0.55 * root_r + 0.45 * tip_r"
-hub_z0 = "-half_t"
-hub_z1 = "half_t + 3.8"
-front_cap_z0 = "hub_z1 + 5.0"
+front_cap_z0 = "half_t + 8.0"
 front_cap_z1 = "front_cap_z0 + 5.6"
-rear_cap_z0 = "half_t + 5.0"
-rear_cap_z1 = "rear_cap_z0 + 3.2"
-cnt_z_min = "-(rear_cap_z0 - 4.1)"
-cnt_z_max = "front_cap_z0 - 1.0"
-cnt_len = "cnt_z_max - cnt_z_min"
-cnt_z_mid = "0.5 * (cnt_z_min + cnt_z_max)"
+rear_cap_z0 = "half_t + 3.4"
+rear_cap_z1 = "rear_cap_z0 + 3.6"
+# Align CNT rims ~1.43 Å from both (111) diamond bonding faces (k=+6 at +12.356 Å & k=-4 at -7.723 Å)
+# so `weld_to` forms real C(sp²)-C(sp³) covalent heterojunction bonds around both 360° rims.
+cnt_len = "17.4"
+cnt_z_mid = "0.5 * (front_cap_z0 - rear_cap_z0)"
 
 [[parts]]
 id = "top_gear"
@@ -51,7 +49,6 @@ passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
 op = "union"
 items = [
   { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "root_r", half_length = "half_t" },
-  { op = "tube", center = [0.0, 0.0, "0.5 * (hub_z0 + hub_z1)"], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "bore_r + 4.4", half_length = "0.5 * (hub_z1 - hub_z0)" },
   { op = "transform", rotation_deg = [0.0, 0.0, -90.0], inner = { op = "union", items = [
     { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
     { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
@@ -99,7 +96,6 @@ passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
 op = "union"
 items = [
   { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "root_r", half_length = "half_t" },
-  { op = "tube", center = [0.0, 0.0, "0.5 * (hub_z0 + hub_z1)"], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "bore_r + 4.4", half_length = "0.5 * (hub_z1 - hub_z0)" },
   { op = "transform", rotation_deg = [0.0, 0.0, 112.5], inner = { op = "union", items = [
     { op = "aabb", min = ["root_r - 1.4", -3.6, "-half_t"], max = ["r_mid + 0.8", 3.6, "half_t"] },
     { op = "aabb", min = ["r_mid - 0.6", -2.59, "-half_t * 0.94"], max = ["tip_r", 2.59, "half_t * 0.94"] },
@@ -135,19 +131,8 @@ items = [
 ]
 
 [[parts]]
-id = "top_cnt"
-name = "Top CNT Bearing Sleeve"
-kind = "cnt"
-frozen = true
-n = 8
-m = 8
-length = "cnt_len"
-translation = [0.0, 0.0, "pitch_radius + cnt_z_mid"]
-passivation = { default = "hydrogen" }
-
-[[parts]]
 id = "top_caps"
-name = "Top Hexagonal Thrust Caps"
+name = "Top Axle & Hexagonal Thrust Caps"
 kind = "crystal"
 frozen = true
 align_miller_to_z = [1, 1, 1]
@@ -157,7 +142,7 @@ passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
 [parts.volume]
 op = "union"
 items = [
-  { op = "subtract", base = { op = "intersect", items = [
+  { op = "intersect", items = [
     { op = "cylinder", center = [0.0, 0.0, "0.5 * (front_cap_z0 + front_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 15.6, half_length = "0.5 * (front_cap_z1 - front_cap_z0)" },
     { op = "half_space", normal = [1.0, 0.0, 0.0], offset = 12.53 },
     { op = "half_space", normal = [0.5, 0.8660254, 0.0], offset = 12.53 },
@@ -165,25 +150,25 @@ items = [
     { op = "half_space", normal = [-1.0, 0.0, 0.0], offset = 12.53 },
     { op = "half_space", normal = [-0.5, -0.8660254, 0.0], offset = 12.53 },
     { op = "half_space", normal = [0.5, -0.8660254, 0.0], offset = 12.53 },
-  ] }, cut = { op = "cylinder", center = [0.0, 0.0, "front_cap_z0 + 1.25"], axis = [0.0, 0.0, 1.0], radius = "bore_r + 0.1", half_length = 1.75 } },
+  ] },
   { op = "cylinder", center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 12.53, half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)" },
 ]
 
 [[parts]]
-id = "front_cnt"
-name = "Front CNT Bearing Sleeve"
+id = "top_cnt"
+name = "Top CNT Bearing Sleeve"
 kind = "cnt"
+weld_to = "top_caps"
 frozen = true
 n = 8
 m = 8
 length = "cnt_len"
-rotation_deg = [90.0, 0.0, 0.0]
-translation = [0.0, "-pitch_radius - cnt_z_mid", 0.0]
+translation = [0.0, 0.0, "pitch_radius + cnt_z_mid"]
 passivation = { default = "hydrogen" }
 
 [[parts]]
 id = "front_caps"
-name = "Front Hexagonal Thrust Caps"
+name = "Front Axle & Hexagonal Thrust Caps"
 kind = "crystal"
 frozen = true
 align_miller_to_z = [1, 1, 1]
@@ -194,7 +179,7 @@ passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
 [parts.volume]
 op = "union"
 items = [
-  { op = "subtract", base = { op = "intersect", items = [
+  { op = "intersect", items = [
     { op = "cylinder", center = [0.0, 0.0, "0.5 * (front_cap_z0 + front_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 15.6, half_length = "0.5 * (front_cap_z1 - front_cap_z0)" },
     { op = "half_space", normal = [1.0, 0.0, 0.0], offset = 12.53 },
     { op = "half_space", normal = [0.5, 0.8660254, 0.0], offset = 12.53 },
@@ -202,9 +187,22 @@ items = [
     { op = "half_space", normal = [-1.0, 0.0, 0.0], offset = 12.53 },
     { op = "half_space", normal = [-0.5, -0.8660254, 0.0], offset = 12.53 },
     { op = "half_space", normal = [0.5, -0.8660254, 0.0], offset = 12.53 },
-  ] }, cut = { op = "cylinder", center = [0.0, 0.0, "front_cap_z0 + 1.25"], axis = [0.0, 0.0, 1.0], radius = "bore_r + 0.1", half_length = 1.75 } },
+  ] },
   { op = "cylinder", center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"], axis = [0.0, 0.0, 1.0], radius = 12.53, half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)" },
 ]
+
+[[parts]]
+id = "front_cnt"
+name = "Front CNT Bearing Sleeve"
+kind = "cnt"
+weld_to = "front_caps"
+frozen = true
+n = 8
+m = 8
+length = "cnt_len"
+rotation_deg = [90.0, 0.0, 0.0]
+translation = [0.0, "-pitch_radius - cnt_z_mid", 0.0]
+passivation = { default = "hydrogen" }
 
 [[mates]]
 id = "top_drive"

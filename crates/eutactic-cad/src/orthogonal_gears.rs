@@ -9,13 +9,11 @@
 //! - **Part 1 — Front Vertical Follower Gear (`Y`-axis):** rotates around `+Y` centered at
 //!   `(0, -R_pitch, 0)`, offset by half a tooth pitch (`π / Z`) so teeth interleave cleanly at
 //!   `(0, -R_pitch, +R_pitch)` with `+1:1` right-hand coupling (`v = ω R_pitch x̂` for both gears).
-//! - **Part 2 — Top CNT Bearing Sleeve (frozen):** `(n, n)` armchair CNT journal bearing concentric
-//!   inside the Top Gear bore at `~0.35 nm` radial vdW clearance.
-//! - **Part 3 — Top Diamondoid Thrust Caps (frozen):** hexagonal `(111)` upper end-cap & lower
-//!   retainer collar holding the Top Gear axially within its mesh plane.
-//! - **Part 4 — Front CNT Bearing Sleeve (frozen):** exact 90°-rotated twin inside the Front Gear.
-//! - **Part 5 — Front Diamondoid Thrust Caps (frozen):** hexagonal `(111)` front end-cap & rear
-//!   retainer collar retaining the Front Gear axially during unconstrained full-atomistic MD.
+//! - **Part 2 — Top Axle & Hexagonal Thrust Caps (frozen):** monolithic `(n, n)` armchair CNT
+//!   journal shaft covalently welded directly into both its solid hexagonal `(111)` front end-cap
+//!   and solid rear thrust retainer disc (zero air gap).
+//! - **Part 3 — Front Axle & Hexagonal Thrust Caps (frozen):** exact 90°-rotated twin supporting
+//!   the Front Follower Gear during both 60 fps multibody and unconstrained full-atomistic MD.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -30,6 +28,7 @@ use glam::{DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::presets::{BuildOutput, prune_undercoordinated_stubs};
+use crate::recipe::weld_atoms_covalently;
 
 /// Parametric controls for the 90° Orthogonal Diamondoid + CNT-Bearing Gear Pair.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -112,13 +111,14 @@ impl OrthogonalGearsParams {
         // Root-vs-orthogonal-gear-face clearance: R_pitch >= R_root + half_thickness + 5.0 Å.
         let root_clearance_margin = half_thickness + 5.0;
 
-        // Solid front & rear thrust caps + integrated coaxial hub barrel lock gear tilt to < 2°
-        // during unconstrained full-atomistic tooth-contact MD.
-        let hub_front_z = half_thickness + 3.8;
-        let front_cap_inner_z = hub_front_z + 5.0;
+        // Solid front hexagonal (111) end-cap (k=+6 bilayer at +12.356 Å) & solid rear thrust
+        // disc (k=-4 bilayer at -7.723 Å) covalently welded directly onto both ends of the
+        // continuous (n,n) CNT journal shaft (dz ≈ 1.43 Å C(sp²)-C(sp³) covalent heterojunction
+        // at BOTH ends, zero air gap, ~8 Å of exposed dark CNT matching classical molecular gears).
+        let front_cap_inner_z = half_thickness + 8.0;
         let front_cap_thickness = 5.6;
-        let rear_cap_inner_z = half_thickness + 5.0;
-        let rear_cap_thickness = 3.2;
+        let rear_cap_inner_z = half_thickness + 3.4;
+        let rear_cap_thickness = 3.6;
         let rear_cap_outer_z = rear_cap_inner_z + rear_cap_thickness;
         let cap_apothem = bore_radius + 2.8;
         // Ensure the two orthogonal solid rear thrust discs clear each other at the inner corner
@@ -184,8 +184,7 @@ fn make_tapered_tooth_local(d: OrthogonalGearsDims) -> VolumeExpr {
     root_seg.union(tip_seg)
 }
 
-/// Builds one local-Z-axis diamondoid gear wheel (`tube` rim + integrated anti-tilt coaxial
-/// hub barrel + `Z` radial tapered teeth).
+/// Builds one local-Z-axis diamondoid gear wheel (`tube` rim + `Z` radial tapered teeth).
 fn make_gear_volume_local(d: OrthogonalGearsDims, phase_rad: f64) -> VolumeExpr {
     let mut body = VolumeExpr::tube(
         DVec3::ZERO,
@@ -194,19 +193,6 @@ fn make_gear_volume_local(d: OrthogonalGearsDims, phase_rad: f64) -> VolumeExpr 
         d.root_radius,
         d.half_thickness,
     );
-    // Integrated coaxial hub barrel (`-hub_rear_z .. +hub_front_z`, ~12 Å long) riding on the
-    // continuous CNT journal shaft to resist cantilever tipping loads at the 90° tooth mesh.
-    let hub_z0 = -(d.rear_cap_inner_z - 5.0);
-    let hub_z1 = d.front_cap_inner_z - 5.0;
-    let hub_outer_r = (d.bore_radius + 4.4).min(d.root_radius);
-    let hub_barrel = VolumeExpr::tube(
-        DVec3::new(0.0, 0.0, 0.5 * (hub_z0 + hub_z1)),
-        DVec3::Z,
-        d.bore_radius,
-        hub_outer_r,
-        0.5 * (hub_z1 - hub_z0),
-    );
-    body = body.union(hub_barrel);
     let tooth = make_tapered_tooth_local(d);
     for k in 0..d.tooth_count {
         let theta = phase_rad + TAU * f64::from(k) / f64::from(d.tooth_count);
@@ -233,29 +219,16 @@ fn make_hex_cap_local(apothem_a: f64, z_min: f64, z_max: f64) -> VolumeExpr {
     vol
 }
 
-/// Builds the two axial thrust-retainer caps in local gear-shaft coordinates:
-/// - Front hexagonal `(111)` end-cap with an internal coaxial socket clearing the CNT journal
-///   while its wide outer rim overhangs the gear bore as a precision axial thrust face.
-/// - Solid cylindrical rear thrust disc overhanging the gear bore by `~2.7 Å` (`360°`) so the
-///   gear cannot tilt out of plane under 90° tooth-contact cantilever loads.
+/// Builds the two solid axial thrust-retainer caps in local gear-shaft coordinates:
+/// - Solid front hexagonal `(111)` end-cap covalently grafted directly onto the CNT axle.
+/// - Solid cylindrical rear thrust disc covalently grafted onto the opposite end of the CNT axle,
+///   overhanging the gear bore by `~2.7 Å` (`360°`) to lock axial retention & prevent gear tilt.
 fn make_thrust_caps_local(d: OrthogonalGearsDims) -> VolumeExpr {
-    let front_outer = make_hex_cap_local(
+    let front_cap = make_hex_cap_local(
         d.cap_apothem,
         d.front_cap_inner_z,
         d.front_cap_inner_z + d.front_cap_thickness,
     );
-    // Bore a coaxial socket (`z = front_cap_inner_z - 0.5 .. front_cap_inner_z + 3.0`) so the
-    // CNT shaft extends deep inside the cap while the outer 3.6 Å remains a solid (111) face.
-    let socket_z0 = d.front_cap_inner_z - 0.5;
-    let socket_z1 = d.front_cap_inner_z + 3.0;
-    let socket = VolumeExpr::cylinder(
-        DVec3::new(0.0, 0.0, 0.5 * (socket_z0 + socket_z1)),
-        DVec3::Z,
-        d.bore_radius + 0.1,
-        0.5 * (socket_z1 - socket_z0),
-    );
-    let front_cap = front_outer.difference(socket);
-
     let rear_z_mid = -(d.rear_cap_inner_z + 0.5 * d.rear_cap_thickness);
     let rear_cap = VolumeExpr::cylinder(
         DVec3::new(0.0, 0.0, rear_z_mid),
@@ -315,55 +288,90 @@ fn append_diamond_part(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_cnt_sleeve_part(
+fn append_welded_axle_and_caps_part(
     asm: &mut Assembly,
     total_stats: &mut PassivationStats,
+    local_frame: &CrystalFrame,
+    opts: &PassivationOptions,
     d: OrthogonalGearsDims,
     passivant: Passivant,
     budget: &BuildBudget,
     pid: u16,
     name: String,
+    caps_local: &VolumeExpr,
     tf: RigidTransform,
 ) -> Result<(), MaterializeError> {
-    // CNT journal shaft spans cleanly across the entire gear bore (`-rear_cap_inner_z + 4.1`
-    // into the front cap's coaxial socket, stopping 4.0 Å short of both solid diamond faces).
-    let cnt_z_min = -(d.rear_cap_inner_z - 4.1);
-    let cnt_z_max = d.front_cap_inner_z + 3.0 - 4.0;
-    let cnt_len = (cnt_z_max - cnt_z_min).max(10.0);
-    let cnt_z_mid = 0.5 * (cnt_z_min + cnt_z_max);
-    let spec = CntSpec::carbon(d.cnt_n, d.cnt_n, cnt_len);
-    let mut atoms = generate_cnt(&spec, pid, asm.next_stable_id, budget)?;
+    let mut cap_atoms =
+        materialize_crystal(local_frame, caps_local, pid, asm.next_stable_id, budget)?;
     asm.next_stable_id = asm
         .next_stable_id
-        .wrapping_add(u32::try_from(atoms.len()).unwrap_or(0));
-    for a in &mut atoms {
+        .wrapping_add(u32::try_from(cap_atoms.len()).unwrap_or(0));
+    prune_undercoordinated_stubs(&mut cap_atoms, pid, 2);
+
+    // Span the (n,n) CNT journal shaft between the actual rear and front (111) diamond bonding
+    // faces so both CNT rims sit ~1.43 Å from their mating (111) planes (`weld_atoms_covalently`
+    // forms real C(sp²)-C(sp³) bonds around both 360° rims with zero air gap).
+    let rear_cap_face_z = cap_atoms
+        .iter()
+        .filter(|a| a.pos[2] < 0.0)
+        .map(|a| a.pos[2])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let front_cap_face_z = cap_atoms
+        .iter()
+        .filter(|a| a.pos[2] > 0.0)
+        .map(|a| a.pos[2])
+        .fold(f64::INFINITY, f64::min);
+    let (cnt_len, cnt_z_mid) = if rear_cap_face_z.is_finite() && front_cap_face_z.is_finite() {
+        let target_span = (front_cap_face_z - rear_cap_face_z - 2.86).max(10.0);
+        // Snap CNT length just above an integer number of half-cells (1.22976 Å) so both rims
+        // land symmetrically ~1.43 Å from the rear & front (111) diamond faces.
+        let ring_step = 1.42 * 3.0_f64.sqrt() * 0.5;
+        let half_rings = (target_span / (2.0 * ring_step)).round().max(4.0);
+        let len = 2.0 * half_rings * ring_step + 0.16;
+        let mid = 0.5 * (front_cap_face_z + rear_cap_face_z);
+        (len, mid)
+    } else {
+        let cnt_z_min = -(d.rear_cap_inner_z - 1.35);
+        let cnt_z_max = d.front_cap_inner_z - 1.35;
+        (
+            (cnt_z_max - cnt_z_min).max(12.0),
+            0.5 * (cnt_z_min + cnt_z_max),
+        )
+    };
+    let spec = CntSpec::carbon(d.cnt_n, d.cnt_n, cnt_len);
+    let mut cnt_atoms = generate_cnt(&spec, pid, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(cnt_atoms.len()).unwrap_or(0));
+    for a in &mut cnt_atoms {
         a.pos[2] += cnt_z_mid;
     }
-    infer_part_bonds(&mut atoms, pid);
-    let cnt_opts = PassivationOptions {
-        reconstruct_100_dimers: false,
-        default_passivant: passivant,
-        concave_policy: ConcavePolicy::FlagOnly,
-        ..PassivationOptions::default()
-    };
-    let st = passivate_part(&mut atoms, pid, &cnt_opts, &mut asm.next_stable_id, budget)?;
+
+    weld_atoms_covalently(&mut cap_atoms, cnt_atoms, pid);
+    let st = passivate_part(&mut cap_atoms, pid, opts, &mut asm.next_stable_id, budget)?;
     total_stats.passivants_added += st.passivants_added;
-    for a in &mut atoms {
+    total_stats.concave_bridges_inserted += st.concave_bridges_inserted;
+    for a in &mut cap_atoms {
         a.flags = a.flags.with(AtomFlags::FROZEN);
     }
-    transform_part_atoms(&mut atoms, tf);
-    append_remapped_part(&mut asm.atoms, atoms);
+    transform_part_atoms(&mut cap_atoms, tf);
+    append_remapped_part(&mut asm.atoms, cap_atoms);
     asm.parts.push(PartMeta {
         id: pid,
         name,
-        material_summary: format!("({}, {}) CNT bearing sleeve", d.cnt_n, d.cnt_n),
+        material_summary: format!(
+            "Cubic diamond (111) + ({}, {}) CNT ({})",
+            d.cnt_n,
+            d.cnt_n,
+            passivant.display_name()
+        ),
         visible: true,
         frozen: true,
     });
     Ok(())
 }
 
-/// Builds the 6-part 90° Orthogonal Diamondoid + CNT-Bearing Gear Pair (`0` DRC errors).
+/// Builds the 4-part 90° Orthogonal Diamondoid + CNT-Bearing Gear Pair (`0` DRC errors).
 pub fn build_orthogonal_gears(
     p: OrthogonalGearsParams,
     budget: &BuildBudget,
@@ -434,53 +442,32 @@ pub fn build_orthogonal_gears(
         tf_front,
     )?;
 
-    // Part 2 & Part 3: Top CNT bearing sleeve + hexagonal (111) diamondoid thrust caps.
-    append_cnt_sleeve_part(
+    // Part 2 & Part 3: Monolithic CNT journal axles covalently welded to their hexagonal (111)
+    // front end-caps & solid rear thrust discs (zero floating air gap).
+    let caps_local = make_thrust_caps_local(d);
+    append_welded_axle_and_caps_part(
         &mut asm,
         &mut total_stats,
+        &local_frame,
+        &opts,
         d,
         p.passivant,
         budget,
         2,
-        "Top CNT Bearing Sleeve".to_string(),
-        tf_top,
-    )?;
-    let caps_local = make_thrust_caps_local(d);
-    append_diamond_part(
-        &mut asm,
-        &mut total_stats,
-        &local_frame,
-        &opts,
-        p.passivant,
-        budget,
-        3,
-        "Top Hexagonal Thrust Caps".to_string(),
-        true,
+        "Top Axle & Hexagonal Thrust Caps".to_string(),
         &caps_local,
         tf_top,
     )?;
-
-    // Part 4 & Part 5: Front CNT bearing sleeve + hexagonal (111) diamondoid thrust caps.
-    append_cnt_sleeve_part(
-        &mut asm,
-        &mut total_stats,
-        d,
-        p.passivant,
-        budget,
-        4,
-        "Front CNT Bearing Sleeve".to_string(),
-        tf_front,
-    )?;
-    append_diamond_part(
+    append_welded_axle_and_caps_part(
         &mut asm,
         &mut total_stats,
         &local_frame,
         &opts,
+        d,
         p.passivant,
         budget,
-        5,
-        "Front Hexagonal Thrust Caps".to_string(),
-        true,
+        3,
+        "Front Axle & Hexagonal Thrust Caps".to_string(),
         &caps_local,
         tf_front,
     )?;
@@ -615,7 +602,7 @@ mod tests {
     fn orthogonal_gears_passes_static_and_360_swept_drc() {
         let params = OrthogonalGearsParams::default();
         let out = build_orthogonal_gears(params, &BuildBudget::default()).expect("orthogonal");
-        assert_eq!(out.assembly.parts.len(), 6);
+        assert_eq!(out.assembly.parts.len(), 4);
         assert!(
             out.assembly.atoms.len() >= 3_500 && out.assembly.atoms.len() <= 16_000,
             "unexpected atom count: {}",
@@ -635,24 +622,61 @@ mod tests {
             .count();
         assert_eq!(floating, 0, "unexpected floating atoms: {floating}");
 
-        // Verify both front AND rear thrust caps materialized on Part 5 (preventing loose-washer tilt).
+        // Verify both front AND rear thrust caps materialized on Part 3 AND are covalently
+        // bonded to the CNT axle (single connected covalent graph, zero air gap).
         let d = params.dims();
         let front_cap_atoms = out
             .assembly
             .atoms
             .iter()
-            .filter(|a| a.part_id == 5 && a.pos[1] < -d.pitch_radius - 8.0)
+            .filter(|a| a.part_id == 3 && a.pos[1] < -d.pitch_radius - 11.5)
             .count();
         let rear_cap_atoms = out
             .assembly
             .atoms
             .iter()
-            .filter(|a| a.part_id == 5 && a.pos[1] > -d.pitch_radius + 6.0)
+            .filter(|a| a.part_id == 3 && a.pos[1] > -d.pitch_radius + 7.0)
             .count();
         assert!(
             front_cap_atoms >= 200 && rear_cap_atoms >= 150,
             "both front ({front_cap_atoms}) and rear ({rear_cap_atoms}) thrust caps must be solid diamondoid"
         );
+        // Count sp²(CNT)-sp³(diamond) cross-interface covalent bonds at BOTH front and rear
+        // end-caps on both axle parts (2 & 3) so neither end-cap can ever float disconnected.
+        for axle_pid in [2_u16, 3_u16] {
+            let mut front_weld_bonds = 0usize;
+            let mut rear_weld_bonds = 0usize;
+            for (i, a) in out.assembly.atoms.iter().enumerate() {
+                if a.part_id != axle_pid || a.hybridization != eutactic_core::Hybridization::Sp2 {
+                    continue;
+                }
+                let is_front = if axle_pid == 2 {
+                    a.pos[2] > d.pitch_radius
+                } else {
+                    a.pos[1] < -d.pitch_radius
+                };
+                for b in &a.bonds {
+                    let j = b.target();
+                    if j != i
+                        && out.assembly.atoms[j].part_id == axle_pid
+                        && out.assembly.atoms[j].hybridization == eutactic_core::Hybridization::Sp3
+                    {
+                        if is_front {
+                            front_weld_bonds += 1;
+                        } else {
+                            rear_weld_bonds += 1;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "Axle part {axle_pid} covalent sp2-sp3 weld bonds: front={front_weld_bonds}, rear={rear_weld_bonds}"
+            );
+            assert!(
+                front_weld_bonds >= 4 && rear_weld_bonds >= 4,
+                "axle part {axle_pid} must be covalently welded to BOTH end-caps (front={front_weld_bonds}, rear={rear_weld_bonds})"
+            );
+        }
 
         let swept = run_swept_drc(
             &out.assembly,
