@@ -2433,9 +2433,7 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                             Some(eutactic_phys::MachinePhysicsMode::IdealizedKinematic);
                     }
                     other => {
-                        eprintln!(
-                            "Invalid --physics '{other}'; expected 'atomic' or 'idealized'."
-                        );
+                        eprintln!("Invalid --physics '{other}'; expected 'atomic' or 'idealized'.");
                         return ExitCode::from(2);
                     }
                 }

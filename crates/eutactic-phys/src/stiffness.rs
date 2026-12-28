@@ -610,7 +610,15 @@ pub fn probe_flexure_axis_compliance(
     is_rotational: bool,
     cfg: &FlexureProbeConfig,
 ) -> Result<FlexureAxisCalibration, StiffnessProbeError> {
-    probe_flexure_axis_inner(assembly, part_id, axis_origin_a, axis_dir, is_rotational, cfg, None)
+    probe_flexure_axis_inner(
+        assembly,
+        part_id,
+        axis_origin_a,
+        axis_dir,
+        is_rotational,
+        cfg,
+        None,
+    )
 }
 
 /// Measures exact linear (`k₂`) and anharmonic cubic (`k₄`) restoring stiffness along a flexure's
@@ -1074,7 +1082,11 @@ fn compute_part_elastic_modes_inner(
         }
     }
 
-    let rest_pos: Vec<DVec3> = sub_asm.atoms.iter().map(|a| DVec3::from_array(a.pos)).collect();
+    let rest_pos: Vec<DVec3> = sub_asm
+        .atoms
+        .iter()
+        .map(|a| DVec3::from_array(a.pos))
+        .collect();
     let masses_kg: Vec<f64> = sub_asm
         .atoms
         .iter()
@@ -1082,7 +1094,10 @@ fn compute_part_elastic_modes_inner(
         .collect();
     let elements: Vec<Element> = sub_asm.atoms.iter().map(|a| a.element).collect();
     let part_ids = vec![0u16; n];
-    let has_frozen = sub_asm.atoms.iter().any(|a| a.flags.contains(AtomFlags::FROZEN));
+    let has_frozen = sub_asm
+        .atoms
+        .iter()
+        .any(|a| a.flags.contains(AtomFlags::FROZEN));
 
     // 2. Relax baseline intra-part covalent geometry so equilibrium forces vanish cleanly.
     let base_topo = ForceFieldTopology::from_assembly(&sub_asm, &[]);
@@ -1173,7 +1188,11 @@ fn compute_part_elastic_modes_inner(
         };
         evecs[max_col].normalize_or(DVec3::Z)
     };
-    let tmp = if e3.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
+    let tmp = if e3.x.abs() < 0.85 {
+        DVec3::X
+    } else {
+        DVec3::Y
+    };
     let e1 = tmp.cross(e3).normalize_or(DVec3::X);
     let e2 = e3.cross(e1).normalize_or(DVec3::Y);
 
@@ -1307,8 +1326,19 @@ fn compute_part_elastic_modes_inner(
         let mut pos = eq_pos.clone();
         // Fast Bitzek bonded-only FIRE static solve (`K_cov u = F_ext`, zero optical locking).
         let bonded_steps = (cfg.relax_steps * 8).clamp(300, 650);
-        relax_bonded_fire(&load_topo, &elements, &mut pos, Some(ext_f), bonded_steps, 0.002);
-        Ok(pos.iter().zip(eq_pos.iter()).map(|(&p, &p0)| p - p0).collect())
+        relax_bonded_fire(
+            &load_topo,
+            &elements,
+            &mut pos,
+            Some(ext_f),
+            bonded_steps,
+            0.002,
+        );
+        Ok(pos
+            .iter()
+            .zip(eq_pos.iter())
+            .map(|(&p, &p0)| p - p0)
+            .collect())
     };
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1446,9 +1476,7 @@ fn compute_part_elastic_modes_inner(
             .collect::<Result<Vec<_>, _>>()?
     };
     #[cfg(target_arch = "wasm32")]
-    let k_cols: Vec<Vec<f64>> = (0..m_dim)
-        .map(eval_k_col)
-        .collect::<Result<Vec<_>, _>>()?;
+    let k_cols: Vec<Vec<f64>> = (0..m_dim).map(eval_k_col).collect::<Result<Vec<_>, _>>()?;
 
     let mut k_sym = vec![vec![0.0_f64; m_dim]; m_dim];
     for r in 0..m_dim {
@@ -1878,8 +1906,9 @@ mod tests {
             relax_steps: 0,
             ..FlexureProbeConfig::default()
         };
-        let cal = probe_flexure_axis_compliance(&asm, 1, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], false, &cfg)
-            .expect("flexure axis probe");
+        let cal =
+            probe_flexure_axis_compliance(&asm, 1, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], false, &cfg)
+                .expect("flexure axis probe");
         let expected_k = k_bond_ev_a2 * EV_PER_A2_TO_NPM;
         let rel_err = (cal.stiffness_si - expected_k).abs() / expected_k;
         assert!(
@@ -1888,7 +1917,10 @@ mod tests {
             cal.stiffness_si,
             expected_k
         );
-        assert_eq!(cal.calibration_source, ComplianceCalibrationSource::CalibratedUff);
+        assert_eq!(
+            cal.calibration_source,
+            ComplianceCalibrationSource::CalibratedUff
+        );
         assert!(cal.recommended_drag_si > 0.0);
         assert!(cal.resonant_freq_ghz > 0.0);
     }
@@ -1932,7 +1964,10 @@ mod tests {
             ..ModalElasticConfig::default()
         };
         let basis = compute_part_elastic_modes(&asm, 0, &cfg).expect("modal basis");
-        assert!(!basis.modes.is_empty(), "must extract >= 1 covalent elastic mode");
+        assert!(
+            !basis.modes.is_empty(),
+            "must extract >= 1 covalent elastic mode"
+        );
         for mode in &basis.modes {
             assert_eq!(mode.shape.len(), coords.len());
             assert!(mode.modal_mass_kg > 0.0);
@@ -1943,13 +1978,12 @@ mod tests {
                 .iter()
                 .map(|v| DVec3::from_array(*v).length())
                 .fold(0.0_f64, f64::max);
-            assert!((peak - 1.0).abs() < 1e-9, "mode peak must be 1.0, got {peak}");
+            assert!(
+                (peak - 1.0).abs() < 1e-9,
+                "mode peak must be 1.0, got {peak}"
+            );
             // Verify zero net translational momentum (mass-orthogonal to rigid translations).
-            let net_p: DVec3 = mode
-                .shape
-                .iter()
-                .map(|v| DVec3::from_array(*v))
-                .sum();
+            let net_p: DVec3 = mode.shape.iter().map(|v| DVec3::from_array(*v)).sum();
             assert!(
                 net_p.length() < 1e-6,
                 "mode must be mass-orthogonal to rigid translation, got |sum| = {:.3e}",

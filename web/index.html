@@ -6,6 +6,7 @@
   <title>eutactic — Interactive Atomic CAD &amp; Nanomechanics Workbench</title>
   <meta name="description" content="Zero-install WebGPU atomic CAD and nanomechanics workbench: heteroatomic diamondoid bearings, 6-DOF Stewart arms, Atomic DFM, FIRE relaxation, and live .eutactic.toml recipes." />
   <link data-trunk rel="rust" href="../crates/eutactic-app/Cargo.toml" data-bin="eutactic-app" data-cargo-profile="wasm-release" data-wasm-opt="z" />
+  <link data-trunk rel="copy-file" href="worker.js" />
   <style>
     :root {
       --bg: #0B0F14;
@@ -238,6 +239,48 @@
       font-size: 11px;
       color: var(--muted);
     }
+
+    #drop-overlay {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(11, 15, 20, 0.78);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      z-index: 150;
+      pointer-events: none;
+    }
+
+    #drop-overlay.visible {
+      display: flex;
+    }
+
+    .drop-card {
+      padding: 24px 32px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1.5px dashed var(--accent);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-width: 440px;
+    }
+
+    .drop-card strong {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .drop-card span {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+    }
   </style>
 </head>
 <body>
@@ -268,6 +311,13 @@
         &nbsp;·&nbsp;
         <a href="../docs/physics.html" style="color:var(--accent);text-decoration:none;">Read Physics Documentation →</a>
       </p>
+    </div>
+  </div>
+
+  <div id="drop-overlay" aria-hidden="true">
+    <div class="drop-card">
+      <strong>Drop file to open in eutactic</strong>
+      <span>.mmp · .pdb · .xyz · .mol2 · .data · .eutactic.toml · .eutactic · .dcd · .edelta</span>
     </div>
   </div>
 
@@ -318,9 +368,54 @@
   <script>
     (function() {
       var overlay = document.getElementById('loading-overlay');
+      var dropOverlay = document.getElementById('drop-overlay');
       var tourDock = document.getElementById('tour-dock');
       var collapseBtn = document.getElementById('tour-collapse-btn');
       var buttons = Array.prototype.slice.call(document.querySelectorAll('.tour-btn'));
+      var dragDepth = 0;
+
+      window.__eutactic_pending_drops = window.__eutactic_pending_drops || [];
+
+      function isFileDrag(ev) {
+        if (!ev || !ev.dataTransfer || !ev.dataTransfer.types) return false;
+        return Array.prototype.indexOf.call(ev.dataTransfer.types, 'Files') !== -1;
+      }
+
+      window.addEventListener('dragenter', function(ev) {
+        if (!isFileDrag(ev)) return;
+        ev.preventDefault();
+        dragDepth += 1;
+        if (dropOverlay) dropOverlay.classList.add('visible');
+      });
+
+      window.addEventListener('dragover', function(ev) {
+        if (!isFileDrag(ev)) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+      });
+
+      window.addEventListener('dragleave', function(ev) {
+        if (!isFileDrag(ev)) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0 && dropOverlay) dropOverlay.classList.remove('visible');
+      });
+
+      window.addEventListener('drop', function(ev) {
+        if (!isFileDrag(ev)) return;
+        ev.preventDefault();
+        dragDepth = 0;
+        if (dropOverlay) dropOverlay.classList.remove('visible');
+        var files = ev.dataTransfer && ev.dataTransfer.files;
+        if (!files || files.length === 0) return;
+        var file = files[0];
+        if (!file || typeof file.arrayBuffer !== 'function') return;
+        file.arrayBuffer().then(function(buf) {
+          window.__eutactic_pending_drops.push({
+            name: file.name || 'dropped_file',
+            bytes: new Uint8Array(buf)
+          });
+        }).catch(function() {});
+      });
 
       function currentTourKey() {
         var params = new URLSearchParams(window.location.search);

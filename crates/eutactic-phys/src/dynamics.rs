@@ -418,7 +418,7 @@ pub struct MdStepSample {
 }
 
 /// Complete output of a BAOAB Langevin or NVE molecular dynamics run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LangevinResult {
     /// Final atomic coordinates in Ångströms.
     pub positions: Vec<DVec3>,
@@ -620,91 +620,215 @@ pub fn run_langevin_md_generic<F, E>(
 where
     F: FnMut(&[DVec3]) -> Result<ForceEvaluation, E>,
 {
-    let n = topo.atom_count.min(initial_positions.len());
-    let init_pos = &initial_positions[..n];
-    let mut pos = init_pos.to_vec();
+    let mut stepper = BaoabMdStepper::new(topo, initial_positions, initial_velocities, cfg);
+    let mut eval = eval_fn(stepper.positions())?;
+    stepper.record_initial(&mut eval);
 
-    // Compile per-drive atom selections and kinematic override mask.
-    let mut kinematic_mask = vec![false; n];
-    let mut drive_atoms: Vec<Vec<usize>> = Vec::with_capacity(cfg.drives.len());
-    for drive in &cfg.drives {
-        let mut selected = Vec::new();
-        let is_kinematic = matches!(
-            drive.kind,
-            MdDriveKind::KinematicRotate { .. } | MdDriveKind::KinematicTranslate { .. }
-        );
-        for i in 0..n {
-            if topo.part_ids.get(i).copied() != Some(drive.part_id) {
-                continue;
-            }
-            if !is_kinematic
-                && (topo.frozen.get(i).copied().unwrap_or(false)
-                    || topo.inv_mass.get(i).copied().unwrap_or(0.0) <= 0.0)
-            {
-                continue;
-            }
-            if let Some(max_r) = drive.max_radius_from_axis_a {
-                let (origin, u) = match drive.kind {
-                    MdDriveKind::KinematicRotate {
-                        axis_origin_a,
-                        axis_dir,
-                        ..
-                    }
-                    | MdDriveKind::ApplyTorque {
-                        axis_origin_a,
-                        axis_dir,
-                        ..
-                    } => (
-                        DVec3::from_array(axis_origin_a),
-                        DVec3::from_array(axis_dir).normalize_or(DVec3::Z),
-                    ),
-                    MdDriveKind::KinematicTranslate { velocity_a_ps } => (
-                        DVec3::ZERO,
-                        DVec3::from_array(velocity_a_ps).normalize_or(DVec3::Z),
-                    ),
-                };
-                let r = init_pos[i] - origin;
-                let r_perp = (r - u * r.dot(u)).length();
-                if r_perp > max_r {
-                    continue;
-                }
-            }
-            if is_kinematic {
-                kinematic_mask[i] = true;
-            }
-            selected.push(i);
-        }
-        drive_atoms.push(selected);
+    for step in 1..=cfg.steps {
+        stepper.step_pre_force(step, &eval);
+        eval = eval_fn(stepper.positions())?;
+        stepper.step_post_force(step, &mut eval);
     }
 
-    let is_free_mobile = |i: usize| -> bool {
-        !kinematic_mask.get(i).copied().unwrap_or(false)
-            && !topo.frozen.get(i).copied().unwrap_or(false)
-            && topo.inv_mass.get(i).copied().unwrap_or(0.0) > 0.0
-    };
+    Ok(stepper.finish(source_label))
+}
 
-    let ke_and_temp_free = |velocities: &[DVec3]| -> (f64, f64) {
+/// Async BAOAB Langevin / NVE integrator driven by an async force oracle (powers non-blocking
+/// WebGPU `GpuFireSolver` readbacks on `wasm32` and async native runtimes).
+pub async fn run_langevin_md_generic_async<F, Fut, E>(
+    topo: &ForceFieldTopology,
+    initial_positions: &[DVec3],
+    initial_velocities: Option<&[DVec3]>,
+    cfg: &LangevinConfig,
+    source_label: &str,
+    mut eval_fn: F,
+) -> Result<LangevinResult, E>
+where
+    F: FnMut(&[DVec3]) -> Fut,
+    Fut: std::future::Future<Output = Result<ForceEvaluation, E>>,
+{
+    let mut stepper = BaoabMdStepper::new(topo, initial_positions, initial_velocities, cfg);
+    let mut eval = eval_fn(stepper.positions()).await?;
+    stepper.record_initial(&mut eval);
+
+    for step in 1..=cfg.steps {
+        stepper.step_pre_force(step, &eval);
+        eval = eval_fn(stepper.positions()).await?;
+        stepper.step_post_force(step, &mut eval);
+    }
+
+    Ok(stepper.finish(source_label))
+}
+
+struct BaoabMdStepper<'a> {
+    topo: &'a ForceFieldTopology,
+    cfg: &'a LangevinConfig,
+    n: usize,
+    init_pos: Vec<DVec3>,
+    pos: Vec<DVec3>,
+    vel: Vec<DVec3>,
+    kinematic_mask: Vec<bool>,
+    drive_atoms: Vec<Vec<usize>>,
+    dt: f64,
+    half_dt: f64,
+    use_thermostat: bool,
+    c1: f64,
+    c2: f64,
+    kbt_accel: f64,
+    rng: MdRng,
+    frame_stride: usize,
+    sample_stride: usize,
+    frames: Vec<(u64, Option<f64>, Vec<DVec3>)>,
+    samples: Vec<MdStepSample>,
+}
+
+impl<'a> BaoabMdStepper<'a> {
+    fn new(
+        topo: &'a ForceFieldTopology,
+        initial_positions: &[DVec3],
+        initial_velocities: Option<&[DVec3]>,
+        cfg: &'a LangevinConfig,
+    ) -> Self {
+        let n = topo.atom_count.min(initial_positions.len());
+        let init_pos = initial_positions[..n].to_vec();
+        let pos = init_pos.clone();
+
+        let mut kinematic_mask = vec![false; n];
+        let mut drive_atoms: Vec<Vec<usize>> = Vec::with_capacity(cfg.drives.len());
+        for drive in &cfg.drives {
+            let mut selected = Vec::new();
+            let is_kinematic = matches!(
+                drive.kind,
+                MdDriveKind::KinematicRotate { .. } | MdDriveKind::KinematicTranslate { .. }
+            );
+            for i in 0..n {
+                if topo.part_ids.get(i).copied() != Some(drive.part_id) {
+                    continue;
+                }
+                if !is_kinematic
+                    && (topo.frozen.get(i).copied().unwrap_or(false)
+                        || topo.inv_mass.get(i).copied().unwrap_or(0.0) <= 0.0)
+                {
+                    continue;
+                }
+                if let Some(max_r) = drive.max_radius_from_axis_a {
+                    let (origin, u) = match drive.kind {
+                        MdDriveKind::KinematicRotate {
+                            axis_origin_a,
+                            axis_dir,
+                            ..
+                        }
+                        | MdDriveKind::ApplyTorque {
+                            axis_origin_a,
+                            axis_dir,
+                            ..
+                        } => (
+                            DVec3::from_array(axis_origin_a),
+                            DVec3::from_array(axis_dir).normalize_or(DVec3::Z),
+                        ),
+                        MdDriveKind::KinematicTranslate { velocity_a_ps } => (
+                            DVec3::ZERO,
+                            DVec3::from_array(velocity_a_ps).normalize_or(DVec3::Z),
+                        ),
+                    };
+                    let r = init_pos[i] - origin;
+                    let r_perp = (r - u * r.dot(u)).length();
+                    if r_perp > max_r {
+                        continue;
+                    }
+                }
+                if is_kinematic {
+                    kinematic_mask[i] = true;
+                }
+                selected.push(i);
+            }
+            drive_atoms.push(selected);
+        }
+
+        let mut vel = match initial_velocities {
+            Some(v) if v.len() >= n => v[..n].to_vec(),
+            _ => sample_maxwell_boltzmann_velocities(topo, cfg.temp_k, cfg.seed),
+        };
+        for (i, v) in vel.iter_mut().enumerate().take(n) {
+            let free = !kinematic_mask.get(i).copied().unwrap_or(false)
+                && !topo.frozen.get(i).copied().unwrap_or(false)
+                && topo.inv_mass.get(i).copied().unwrap_or(0.0) > 0.0;
+            if !free {
+                *v = DVec3::ZERO;
+            }
+        }
+
+        let dt = cfg.dt_fs.clamp(0.05, 2.0);
+        let half_dt = 0.5 * dt;
+        let use_thermostat = cfg.damp_fs > 0.0 && cfg.temp_k >= 0.0;
+        let (c1, c2) = if use_thermostat {
+            let c1 = (-dt / cfg.damp_fs).exp();
+            let c2 = (1.0 - c1 * c1).max(0.0).sqrt();
+            (c1, c2)
+        } else {
+            (1.0, 0.0)
+        };
+        let kbt_accel = BOLTZMANN_EV_PER_K * cfg.temp_k.max(0.0) * ACCEL_CONV_A_FS2;
+        let rng = MdRng::new(cfg.seed ^ 0xA5A5_5A5A_1234_5678);
+
+        let cap = cfg.max_frames.clamp(2, 256);
+        let frame_stride = (cfg.steps / (cap - 1)).max(1);
+        let sample_stride = (cfg.steps / 100).max(1);
+
+        let mut stepper = Self {
+            topo,
+            cfg,
+            n,
+            init_pos,
+            pos,
+            vel,
+            kinematic_mask,
+            drive_atoms,
+            dt,
+            half_dt,
+            use_thermostat,
+            c1,
+            c2,
+            kbt_accel,
+            rng,
+            frame_stride,
+            sample_stride,
+            frames: Vec::with_capacity(cap + 1),
+            samples: Vec::with_capacity(102),
+        };
+        stepper.apply_kinematic_drives(0.0);
+        stepper
+    }
+
+    fn positions(&self) -> &[DVec3] {
+        &self.pos
+    }
+
+    fn is_free_mobile(&self, i: usize) -> bool {
+        !self.kinematic_mask.get(i).copied().unwrap_or(false)
+            && !self.topo.frozen.get(i).copied().unwrap_or(false)
+            && self.topo.inv_mass.get(i).copied().unwrap_or(0.0) > 0.0
+    }
+
+    fn ke_and_temp_free(&self) -> (f64, f64) {
         let mut ke_ev = 0.0_f64;
         let mut mobile = 0usize;
-        for (i, &inv_m) in topo.inv_mass.iter().enumerate().take(n) {
-            if !is_free_mobile(i) {
+        for (i, &inv_m) in self.topo.inv_mass.iter().enumerate().take(self.n) {
+            if !self.is_free_mobile(i) {
                 continue;
             }
             let m = 1.0 / inv_m;
-            let v2 = velocities
-                .get(i)
-                .copied()
-                .map_or(0.0, DVec3::length_squared);
+            let v2 = self.vel.get(i).copied().map_or(0.0, DVec3::length_squared);
             ke_ev += 0.5 * m * v2 * KE_CONV_EV;
             mobile += 1;
         }
         let dof = (3 * mobile).max(1) as f64;
         let temp_k = (2.0 * ke_ev) / (dof * BOLTZMANN_EV_PER_K);
         (ke_ev, temp_k)
-    };
+    }
 
-    let apply_kinematic_drives = |time_fs: f64, pos: &mut [DVec3], vel: &mut [DVec3]| {
-        for (drive, atoms) in cfg.drives.iter().zip(drive_atoms.iter()) {
+    fn apply_kinematic_drives(&mut self, time_fs: f64) {
+        for (drive, atoms) in self.cfg.drives.iter().zip(self.drive_atoms.iter()) {
             match drive.kind {
                 MdDriveKind::KinematicRotate {
                     axis_origin_a,
@@ -731,26 +855,26 @@ where
                     };
                     let q = DQuat::from_axis_angle(u, theta);
                     for &idx in atoms {
-                        let rel = q * (init_pos[idx] - origin);
-                        pos[idx] = origin + rel;
-                        vel[idx] = u.cross(rel) * inst_omega_fs;
+                        let rel = q * (self.init_pos[idx] - origin);
+                        self.pos[idx] = origin + rel;
+                        self.vel[idx] = u.cross(rel) * inst_omega_fs;
                     }
                 }
                 MdDriveKind::KinematicTranslate { velocity_a_ps } => {
                     let v_fs = DVec3::from_array(velocity_a_ps) * 1.0e-3;
                     let disp = v_fs * time_fs;
                     for &idx in atoms {
-                        pos[idx] = init_pos[idx] + disp;
-                        vel[idx] = v_fs;
+                        self.pos[idx] = self.init_pos[idx] + disp;
+                        self.vel[idx] = v_fs;
                     }
                 }
                 MdDriveKind::ApplyTorque { .. } => {}
             }
         }
-    };
+    }
 
-    let add_torque_forces = |pos: &[DVec3], forces: &mut [DVec3]| {
-        for (drive, atoms) in cfg.drives.iter().zip(drive_atoms.iter()) {
+    fn add_torque_forces(&self, forces: &mut [DVec3]) {
+        for (drive, atoms) in self.cfg.drives.iter().zip(self.drive_atoms.iter()) {
             let MdDriveKind::ApplyTorque {
                 axis_origin_a,
                 axis_dir,
@@ -765,16 +889,15 @@ where
             let origin = DVec3::from_array(axis_origin_a);
             let u = DVec3::from_array(axis_dir).normalize_or(DVec3::Z);
 
-            // Distribute exact pure torque with zero spurious net linear force.
             let mut sum_m = 0.0_f64;
             let mut sum_g = DVec3::ZERO;
             for &idx in atoms {
-                let inv_m = topo.inv_mass.get(idx).copied().unwrap_or(0.0);
+                let inv_m = self.topo.inv_mass.get(idx).copied().unwrap_or(0.0);
                 if inv_m <= 0.0 {
                     continue;
                 }
                 let m = 1.0 / inv_m;
-                let r = pos[idx] - origin;
+                let r = self.pos[idx] - origin;
                 let r_perp = r - u * r.dot(u);
                 sum_m += m;
                 sum_g += u.cross(r_perp) * m;
@@ -785,12 +908,12 @@ where
             let mean_g = sum_g / sum_m;
             let mut s_torque = 0.0_f64;
             for &idx in atoms {
-                let inv_m = topo.inv_mass.get(idx).copied().unwrap_or(0.0);
+                let inv_m = self.topo.inv_mass.get(idx).copied().unwrap_or(0.0);
                 if inv_m <= 0.0 {
                     continue;
                 }
                 let m = 1.0 / inv_m;
-                let r = pos[idx] - origin;
+                let r = self.pos[idx] - origin;
                 let r_perp = r - u * r.dot(u);
                 let g_tilde = (u.cross(r_perp) - mean_g) * m;
                 s_torque += r.cross(g_tilde).dot(u);
@@ -800,12 +923,12 @@ where
             }
             let scale = torque_ev / s_torque;
             for &idx in atoms {
-                let inv_m = topo.inv_mass.get(idx).copied().unwrap_or(0.0);
+                let inv_m = self.topo.inv_mass.get(idx).copied().unwrap_or(0.0);
                 if inv_m <= 0.0 {
                     continue;
                 }
                 let m = 1.0 / inv_m;
-                let r = pos[idx] - origin;
+                let r = self.pos[idx] - origin;
                 let r_perp = r - u * r.dot(u);
                 let g_tilde = (u.cross(r_perp) - mean_g) * m;
                 if let Some(slot) = forces.get_mut(idx) {
@@ -813,120 +936,87 @@ where
                 }
             }
         }
-    };
-
-    let mut vel = match initial_velocities {
-        Some(v) if v.len() >= n => v[..n].to_vec(),
-        _ => sample_maxwell_boltzmann_velocities(topo, cfg.temp_k, cfg.seed),
-    };
-    for (i, v) in vel.iter_mut().enumerate().take(n) {
-        if !is_free_mobile(i) {
-            *v = DVec3::ZERO;
-        }
     }
-    apply_kinematic_drives(0.0, &mut pos, &mut vel);
 
-    let dt = cfg.dt_fs.clamp(0.05, 2.0);
-    let half_dt = 0.5 * dt;
-    let use_thermostat = cfg.damp_fs > 0.0 && cfg.temp_k >= 0.0;
-    let (c1, c2) = if use_thermostat {
-        let c1 = (-dt / cfg.damp_fs).exp();
-        let c2 = (1.0 - c1 * c1).max(0.0).sqrt();
-        (c1, c2)
-    } else {
-        (1.0, 0.0)
-    };
-    let kbt_accel = BOLTZMANN_EV_PER_K * cfg.temp_k.max(0.0) * ACCEL_CONV_A_FS2;
-    let mut rng = MdRng::new(cfg.seed ^ 0xA5A5_5A5A_1234_5678);
+    fn record_initial(&mut self, eval: &mut ForceEvaluation) {
+        self.add_torque_forces(&mut eval.forces);
+        let (ke0, t0) = self.ke_and_temp_free();
+        let pe0 = eval.energy.total_ev;
+        self.frames.push((0, Some(pe0), self.pos.clone()));
+        self.samples.push(MdStepSample {
+            step: 0,
+            time_fs: 0.0,
+            potential_ev: pe0,
+            kinetic_ev: ke0,
+            total_ev: pe0 + ke0,
+            temperature_k: t0,
+        });
+    }
 
-    let mut eval = eval_fn(&pos)?;
-    add_torque_forces(&pos, &mut eval.forces);
-    let (ke0, t0) = ke_and_temp_free(&vel);
-    let pe0 = eval.energy.total_ev;
-
-    let cap = cfg.max_frames.clamp(2, 256);
-    let frame_stride = (cfg.steps / (cap - 1)).max(1);
-    let sample_stride = (cfg.steps / 100).max(1);
-
-    let mut frames: Vec<(u64, Option<f64>, Vec<DVec3>)> = Vec::with_capacity(cap + 1);
-    frames.push((0, Some(pe0), pos.clone()));
-    let mut samples: Vec<MdStepSample> = Vec::with_capacity(102);
-    samples.push(MdStepSample {
-        step: 0,
-        time_fs: 0.0,
-        potential_ev: pe0,
-        kinetic_ev: ke0,
-        total_ev: pe0 + ke0,
-        temperature_k: t0,
-    });
-
-    for step in 1..=cfg.steps {
-        // B: half-step velocity kick
-        for (i, v) in vel.iter_mut().enumerate().take(n) {
-            if !is_free_mobile(i) {
+    fn step_pre_force(&mut self, step: usize, eval: &ForceEvaluation) {
+        for i in 0..self.n {
+            if !self.is_free_mobile(i) {
                 continue;
             }
-            let inv_m = topo.inv_mass[i];
+            let inv_m = self.topo.inv_mass[i];
             let f = eval.forces.get(i).copied().unwrap_or(DVec3::ZERO);
-            *v += f * (half_dt * ACCEL_CONV_A_FS2 * inv_m);
+            self.vel[i] += f * (self.half_dt * ACCEL_CONV_A_FS2 * inv_m);
         }
 
-        // A: half-step position drift
-        for i in 0..n {
-            if !is_free_mobile(i) {
+        for i in 0..self.n {
+            if !self.is_free_mobile(i) {
                 continue;
             }
-            pos[i] += vel[i] * half_dt;
+            self.pos[i] += self.vel[i] * self.half_dt;
         }
 
-        // O: exact Ornstein-Uhlenbeck velocity thermostat
-        if use_thermostat {
-            for (i, v) in vel.iter_mut().enumerate().take(n) {
-                if !is_free_mobile(i) {
+        if self.use_thermostat {
+            for i in 0..self.n {
+                if !self.is_free_mobile(i) {
                     continue;
                 }
-                let inv_m = topo.inv_mass[i];
-                let couple = cfg
+                let inv_m = self.topo.inv_mass[i];
+                let couple = self
+                    .cfg
                     .thermostat_mask
                     .as_ref()
                     .is_none_or(|mask| mask.get(i).copied().unwrap_or(true));
                 if couple {
-                    let sigma = (kbt_accel * inv_m).sqrt();
-                    *v = *v * c1 + rng.next_normal_vec3() * (c2 * sigma);
+                    let sigma = (self.kbt_accel * inv_m).sqrt();
+                    self.vel[i] =
+                        self.vel[i] * self.c1 + self.rng.next_normal_vec3() * (self.c2 * sigma);
                 }
             }
         }
 
-        // A: second half-step position drift
-        for i in 0..n {
-            if !is_free_mobile(i) {
+        for i in 0..self.n {
+            if !self.is_free_mobile(i) {
                 continue;
             }
-            pos[i] += vel[i] * half_dt;
+            self.pos[i] += self.vel[i] * self.half_dt;
         }
 
-        // Advance any kinematic actuators to exact end-of-step time `t = step * dt`
-        let time_fs = (step as f64) * dt;
-        apply_kinematic_drives(time_fs, &mut pos, &mut vel);
+        let time_fs = (step as f64) * self.dt;
+        self.apply_kinematic_drives(time_fs);
+    }
 
-        // Re-evaluate conservative forces at updated coordinates + pure external torques
-        eval = eval_fn(&pos)?;
-        add_torque_forces(&pos, &mut eval.forces);
+    fn step_post_force(&mut self, step: usize, eval: &mut ForceEvaluation) {
+        self.add_torque_forces(&mut eval.forces);
 
-        // B: second half-step velocity kick
-        for (i, v) in vel.iter_mut().enumerate().take(n) {
-            if !is_free_mobile(i) {
+        for i in 0..self.n {
+            if !self.is_free_mobile(i) {
                 continue;
             }
-            let inv_m = topo.inv_mass[i];
+            let inv_m = self.topo.inv_mass[i];
             let f = eval.forces.get(i).copied().unwrap_or(DVec3::ZERO);
-            *v += f * (half_dt * ACCEL_CONV_A_FS2 * inv_m);
+            self.vel[i] += f * (self.half_dt * ACCEL_CONV_A_FS2 * inv_m);
         }
 
-        if step % sample_stride == 0 || step == cfg.steps {
-            let (ke, temp_k) = ke_and_temp_free(&vel);
+        let time_fs = (step as f64) * self.dt;
+        if step.is_multiple_of(self.sample_stride) || step == self.cfg.steps {
+            let (ke, temp_k) = self.ke_and_temp_free();
             let pe = eval.energy.total_ev;
-            samples.push(MdStepSample {
+            self.samples.push(MdStepSample {
                 step,
                 time_fs,
                 potential_ev: pe,
@@ -935,47 +1025,50 @@ where
                 temperature_k: temp_k,
             });
         }
-        if step % frame_stride == 0 || step == cfg.steps {
-            frames.push((step as u64, Some(eval.energy.total_ev), pos.clone()));
+        if step.is_multiple_of(self.frame_stride) || step == self.cfg.steps {
+            self.frames
+                .push((step as u64, Some(eval.energy.total_ev), self.pos.clone()));
         }
     }
 
-    let trajectory = Trajectory::from_frames(source_label, frames).unwrap_or_else(|_| Trajectory {
-        source: source_label.to_string(),
-        frames: Vec::new(),
-        per_atom_rms_jitter_angstrom: Vec::new(),
-        max_atom_jitter_angstrom: 0.0,
-        mean_atom_jitter_angstrom: 0.0,
-    });
+    fn finish(self, source_label: &str) -> LangevinResult {
+        let trajectory =
+            Trajectory::from_frames(source_label, self.frames).unwrap_or_else(|_| Trajectory {
+                source: source_label.to_string(),
+                frames: Vec::new(),
+                per_atom_rms_jitter_angstrom: Vec::new(),
+                max_atom_jitter_angstrom: 0.0,
+                mean_atom_jitter_angstrom: 0.0,
+            });
 
-    // Average thermodynamic observables over the second half of the trajectory (post-equilibration).
-    let half_idx = samples.len() / 2;
-    let tail = samples.get(half_idx..).unwrap_or(&samples);
-    let denom = tail.len().max(1) as f64;
-    let mean_temperature_k = tail.iter().map(|s| s.temperature_k).sum::<f64>() / denom;
-    let mean_potential_ev = tail.iter().map(|s| s.potential_ev).sum::<f64>() / denom;
-    let mean_kinetic_ev = tail.iter().map(|s| s.kinetic_ev).sum::<f64>() / denom;
+        let half_idx = self.samples.len() / 2;
+        let tail = self.samples.get(half_idx..).unwrap_or(&self.samples);
+        let denom = tail.len().max(1) as f64;
+        let mean_temperature_k = tail.iter().map(|s| s.temperature_k).sum::<f64>() / denom;
+        let mean_potential_ev = tail.iter().map(|s| s.potential_ev).sum::<f64>() / denom;
+        let mean_kinetic_ev = tail.iter().map(|s| s.kinetic_ev).sum::<f64>() / denom;
 
-    let e_start = samples.first().map_or(0.0, |s| s.total_ev);
-    let e_end = samples.last().map_or(0.0, |s| s.total_ev);
-    let energy_drift_pct = ((e_end - e_start).abs() / e_start.abs().max(1.0)) * 100.0;
+        let e_start = self.samples.first().map_or(0.0, |s| s.total_ev);
+        let e_end = self.samples.last().map_or(0.0, |s| s.total_ev);
+        let energy_drift_pct = ((e_end - e_start).abs() / e_start.abs().max(1.0)) * 100.0;
 
-    let max_atom_jitter_angstrom = trajectory.max_atom_jitter_angstrom;
-    let mean_atom_jitter_angstrom = trajectory.mean_atom_jitter_angstrom;
+        let max_atom_jitter_angstrom = trajectory.max_atom_jitter_angstrom;
+        let mean_atom_jitter_angstrom = trajectory.mean_atom_jitter_angstrom;
 
-    Ok(LangevinResult {
-        positions: pos,
-        velocities_a_fs: vel,
-        samples,
-        trajectory,
-        mean_temperature_k,
-        mean_potential_ev,
-        mean_kinetic_ev,
-        energy_drift_pct,
-        max_atom_jitter_angstrom,
-        mean_atom_jitter_angstrom,
-        steps_taken: cfg.steps,
-    })
+        LangevinResult {
+            positions: self.pos,
+            velocities_a_fs: self.vel,
+            samples: self.samples,
+            trajectory,
+            mean_temperature_k,
+            mean_potential_ev,
+            mean_kinetic_ev,
+            energy_drift_pct,
+            max_atom_jitter_angstrom,
+            mean_atom_jitter_angstrom,
+            steps_taken: self.cfg.steps,
+        }
+    }
 }
 
 #[cfg(test)]

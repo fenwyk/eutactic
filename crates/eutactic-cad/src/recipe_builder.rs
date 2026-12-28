@@ -2923,6 +2923,17 @@ pub fn recipe_add_imported_part(
     path: String,
     display_name: String,
 ) -> String {
+    recipe_add_imported_part_with_content(recipe, path, display_name, None)
+}
+
+/// Appends an imported structure part to `recipe`, optionally embedding `inline_content` so
+/// browser (`wasm32`) and portable recipes build cleanly without local filesystem access.
+pub fn recipe_add_imported_part_with_content(
+    recipe: &mut AssemblyRecipe,
+    path: String,
+    display_name: String,
+    inline_content: Option<String>,
+) -> String {
     let id = unique_part_slug(recipe, "imported_part");
     recipe.parts.push(RecipePart {
         id: id.clone(),
@@ -2931,6 +2942,7 @@ pub fn recipe_add_imported_part(
         frozen: false,
         geometry: RecipeGeometry::Import {
             path,
+            inline_content,
             format: None,
             center_at_origin: true,
             split_parts: false,

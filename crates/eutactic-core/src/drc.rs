@@ -112,7 +112,36 @@ pub struct DrcReport {
     /// Minimum inter-part atom-to-atom distance in Ångströms (`None` for single-part assemblies).
     pub min_inter_part_clearance_angstrom: Option<f64>,
     /// Per-atom nearest inter-part distance in Ångströms (`f32::INFINITY` if no other part within scan range).
+    #[serde(with = "serde_vec_f32_inf")]
     pub per_atom_clearance_angstrom: Vec<f32>,
+}
+
+mod serde_vec_f32_inf {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(vals: &[f32], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(vals.len()))?;
+        for &v in vals {
+            let opt = v.is_finite().then_some(v);
+            seq.serialize_element(&opt)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opts: Vec<Option<f32>> = Vec::deserialize(deserializer)?;
+        Ok(opts
+            .into_iter()
+            .map(|o| o.unwrap_or(f32::INFINITY))
+            .collect())
+    }
 }
 
 impl DrcReport {

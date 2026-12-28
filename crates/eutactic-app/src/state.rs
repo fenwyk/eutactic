@@ -16,15 +16,15 @@ use eutactic_cad::{
     VisualDopingPreset, VisualMateKind, VisualMateOptions, VisualPartTemplate, VisualSurfaceZone,
     build_new_machine_recipe, build_preset, compile_recipe_machine,
     compute_coaxial_auto_align_with_options, default_machine_spec_for_preset,
-    preset_has_exact_recipe, preset_to_editable_recipe, recipe_add_imported_part,
-    recipe_add_mate_with_options,
-    recipe_add_part_with_reference, recipe_add_passivation_region, recipe_add_substitution,
-    recipe_apply_boolean, recipe_delete_part, recipe_duplicate_part, recipe_inspect_part,
-    recipe_link_concentric_clearance, recipe_remove_csg_feature, recipe_remove_mate,
-    recipe_remove_passivation_region, recipe_remove_substitution, recipe_rotate_part,
-    recipe_scale_assembly, recipe_set_part_miller_align, recipe_set_part_polar_array,
-    recipe_set_part_transform, recipe_subtract_crystal_parts, recipe_translate_part,
-    recipe_update_part_geometry, recipe_update_part_material, recipe_weld_crystal_parts,
+    preset_has_exact_recipe, preset_to_editable_recipe, recipe_add_imported_part_with_content,
+    recipe_add_mate_with_options, recipe_add_part_with_reference, recipe_add_passivation_region,
+    recipe_add_substitution, recipe_apply_boolean, recipe_delete_part, recipe_duplicate_part,
+    recipe_inspect_part, recipe_link_concentric_clearance, recipe_remove_csg_feature,
+    recipe_remove_mate, recipe_remove_passivation_region, recipe_remove_substitution,
+    recipe_rotate_part, recipe_scale_assembly, recipe_set_part_miller_align,
+    recipe_set_part_polar_array, recipe_set_part_transform, recipe_subtract_crystal_parts,
+    recipe_translate_part, recipe_update_part_geometry, recipe_update_part_material,
+    recipe_weld_crystal_parts,
 };
 use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
@@ -1964,7 +1964,10 @@ impl WorkbenchState {
                 Ok(b) => b,
                 Err(err) => {
                     self.undo_stack.pop();
-                    return Err(format!("Failed to build {}: {err}", template.display_name()));
+                    return Err(format!(
+                        "Failed to build {}: {err}",
+                        template.display_name()
+                    ));
                 }
             };
             let new_part_idx = self.assembly.parts.len();
@@ -1972,18 +1975,19 @@ impl WorkbenchState {
                 self.undo_stack.pop();
                 "Maximum part count exceeded.".to_string()
             })?;
-            let mut new_meta = built
-                .assembly
-                .parts
-                .into_iter()
-                .next()
-                .unwrap_or(eutactic_core::PartMeta {
-                    id: new_pid,
-                    name: template.display_name().to_string(),
-                    material_summary: "Diamondoid".to_string(),
-                    visible: true,
-                    frozen: false,
-                });
+            let mut new_meta =
+                built
+                    .assembly
+                    .parts
+                    .into_iter()
+                    .next()
+                    .unwrap_or(eutactic_core::PartMeta {
+                        id: new_pid,
+                        name: template.display_name().to_string(),
+                        material_summary: "Diamondoid".to_string(),
+                        visible: true,
+                        frozen: false,
+                    });
             new_meta.id = new_pid;
             let atom_offset = self.assembly.atoms.len();
             for mut a in built.assembly.atoms {
@@ -2101,7 +2105,10 @@ impl WorkbenchState {
             self.machine_sim = None;
             self.machine_fluid_sites.clear();
             self.machine_playing = false;
-            return Ok((format!("Duplicated {} as {copy_name}.", orig_meta.name), String::new()));
+            return Ok((
+                format!("Duplicated {} as {copy_name}.", orig_meta.name),
+                String::new(),
+            ));
         }
         let rec = self.ensure_editable_recipe_mut();
         let (new_idx, desc) = recipe_duplicate_part(rec, part_idx, [span_x + 4.5, 0.0, 0.0])?;
@@ -2325,10 +2332,12 @@ impl WorkbenchState {
         &mut self,
         path: String,
         display_name: String,
+        inline_content: Option<String>,
     ) -> Result<(String, String), String> {
         self.push_undo_snapshot();
         let rec = self.ensure_editable_recipe_mut();
-        let new_id = recipe_add_imported_part(rec, path, display_name.clone());
+        let new_id =
+            recipe_add_imported_part_with_content(rec, path, display_name.clone(), inline_content);
         let new_part_idx = rec.parts.len().saturating_sub(1);
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
         self.selected_part = u16::try_from(new_part_idx).ok();
@@ -2349,7 +2358,9 @@ impl WorkbenchState {
         op: VisualBooleanOp,
     ) -> Result<String, String> {
         let Some(part_meta) = self.assembly.parts.get(part_idx).cloned() else {
-            return Err(format!("Part index {part_idx} not found in active assembly."));
+            return Err(format!(
+                "Part index {part_idx} not found in active assembly."
+            ));
         };
         let pid = part_meta.id;
         let part_name = part_meta.name.clone();
@@ -2370,7 +2381,11 @@ impl WorkbenchState {
         if count == 0 {
             return Err(format!("Part '{part_name}' has no atoms."));
         }
-        let center = glam::DVec3::new(cx / (count as f64), cy / (count as f64), cz / (count as f64));
+        let center = glam::DVec3::new(
+            cx / (count as f64),
+            cy / (count as f64),
+            cz / (count as f64),
+        );
         for a in &self.assembly.atoms {
             if a.part_id == pid {
                 min_r = min_r.min((a.pos[0] - center.x).hypot(a.pos[1] - center.y));
@@ -2418,11 +2433,16 @@ impl WorkbenchState {
                 let holes: Vec<(f64, f64)> = (0..n_holes)
                     .map(|k| {
                         let ang = std::f64::consts::TAU * f64::from(k) / f64::from(n_holes.max(1));
-                        (center.x + orbit_r * ang.cos(), center.y + orbit_r * ang.sin())
+                        (
+                            center.x + orbit_r * ang.cos(),
+                            center.y + orbit_r * ang.sin(),
+                        )
                     })
                     .collect();
                 (
-                    format!("Drilled {n_holes}× polar bolt holes (R={hole_r:.1} Å) in {part_name}."),
+                    format!(
+                        "Drilled {n_holes}× polar bolt holes (R={hole_r:.1} Å) in {part_name}."
+                    ),
                     Box::new(move |p: glam::DVec3| {
                         holes
                             .iter()
@@ -2461,7 +2481,9 @@ impl WorkbenchState {
                     "No atoms inside {radius_a:.1} Å bore of {part_name} (inner clearance is already {min_r:.1} Å) — increase R above {min_r:.1} Å or select a solid part."
                 ));
             }
-            return Err(format!("Boolean cut did not intersect any atoms of {part_name}."));
+            return Err(format!(
+                "Boolean cut did not intersect any atoms of {part_name}."
+            ));
         }
         if kept_part.is_empty() {
             return Err(format!(
@@ -5167,7 +5189,8 @@ impl WorkbenchState {
         }
         if let Some(ref mut sim) = self.machine_sim {
             let next = sim.physics_mode().toggle();
-            if next == eutactic_phys::MachinePhysicsMode::IdealizedKinematic && self.machine_free_6dof
+            if next == eutactic_phys::MachinePhysicsMode::IdealizedKinematic
+                && self.machine_free_6dof
             {
                 self.machine_free_6dof = false;
                 self.init_machine_sim();
@@ -6859,34 +6882,35 @@ impl WorkbenchUi {
 
     /// Prompts for an external LAMMPS/SAMSON relaxed structure and opens the verification modal.
     pub fn compare_relaxed_structure_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        match crate::platform_io::open_relaxed_structure_file() {
-            Ok(Some((name, text))) => {
+        let ui = self.clone();
+        let state = Rc::clone(state);
+        crate::platform_io::open_relaxed_structure_file(move |result| match result {
+            Ok((name, text)) => {
                 let res = state
                     .borrow_mut()
                     .compare_relaxed_structure_text(&text, &name);
                 match res {
                     Ok(_) => {
-                        if self.export_open.get_untracked() {
-                            self.cancel_export_dialog(state);
+                        if ui.export_open.get_untracked() {
+                            ui.cancel_export_dialog(&state);
                         }
-                        if self.prefs_open.get_untracked() {
-                            self.cancel_preferences_dialog(state);
+                        if ui.prefs_open.get_untracked() {
+                            ui.cancel_preferences_dialog(&state);
                         }
-                        self.shortcuts_open.set(false);
-                        self.new_machine_open.set(false);
-                        self.roundtrip_open.set(true);
-                        self.bump_scene();
+                        ui.shortcuts_open.set(false);
+                        ui.new_machine_open.set(false);
+                        ui.roundtrip_open.set(true);
+                        ui.bump_scene();
                     }
                     Err(err) => {
-                        let _ = self.toasts.error(err);
+                        let _ = ui.toasts.error(err);
                     }
                 }
             }
-            Ok(None) => {}
             Err(err) => {
-                let _ = self.toasts.error(err);
+                let _ = ui.toasts.error(err);
             }
-        }
+        });
     }
 
     /// Opens the New Nanomechanical Machine starter wizard (`File → New Machine…`, `⌘N`).
@@ -7577,108 +7601,248 @@ impl WorkbenchUi {
         self.recipe_editor.set_diagnostics(Vec::new());
     }
 
-    /// Opens a declarative recipe file via the native file picker.
-    pub fn open_recipe_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        match crate::platform_io::open_recipe_file() {
-            Ok(Some((path, text))) => {
-                self.sync_recipe_editor_text(&text);
-                let res = state.borrow_mut().load_recipe_text(&text, Some(path), true);
-                match res {
-                    Ok(rec) => {
-                        self.preset_select.selected_signal().set(None);
-                        self.sync_recipe_param_inputs(&rec);
-                        self.recipe_editor_status
-                            .set(RecipeCompileStatus::Success(format!("Opened {}", rec.name)));
-                        let _ = self.toasts.success(format!(
-                            "Opened recipe '{}' (live reload enabled).",
-                            rec.name
-                        ));
-                    }
-                    Err(err) => {
-                        self.recipe_editor_status
-                            .set(RecipeCompileStatus::Error(err.clone()));
-                        let _ = self.toasts.error(err);
-                    }
-                }
-                self.bump_scene();
+    /// Applies a loaded declarative recipe text and optional disk path into the active workbench.
+    pub fn apply_opened_recipe(
+        &self,
+        path: Option<std::path::PathBuf>,
+        text: &str,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        self.sync_recipe_editor_text(text);
+        let res = state.borrow_mut().load_recipe_text(text, path, true);
+        match res {
+            Ok(rec) => {
+                self.preset_select.selected_signal().set(None);
+                self.sync_recipe_param_inputs(&rec);
+                self.recipe_editor_status
+                    .set(RecipeCompileStatus::Success(format!("Opened {}", rec.name)));
+                #[cfg(not(target_arch = "wasm32"))]
+                let msg = format!("Opened recipe '{}' (live reload enabled).", rec.name);
+                #[cfg(target_arch = "wasm32")]
+                let msg = format!("Opened recipe '{}'.", rec.name);
+                let _ = self.toasts.success(msg);
             }
-            Ok(None) => {}
+            Err(err) => {
+                self.recipe_editor_status
+                    .set(RecipeCompileStatus::Error(err.clone()));
+                let _ = self.toasts.error(err);
+            }
+        }
+        self.bump_scene();
+    }
+
+    /// Opens a declarative recipe file via the native or browser file picker.
+    pub fn open_recipe_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let ui = self.clone();
+        let state = Rc::clone(state);
+        crate::platform_io::open_recipe_file(move |result| match result {
+            Ok((path, text)) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let path_opt = Some(path);
+                #[cfg(target_arch = "wasm32")]
+                let path_opt = {
+                    let _ = path;
+                    None
+                };
+                ui.apply_opened_recipe(path_opt, &text, &state);
+            }
+            Err(err) => {
+                let _ = ui.toasts.error(err);
+            }
+        });
+    }
+
+    /// Applies an imported external atomic structure text into the active workbench.
+    pub fn apply_imported_structure(
+        &self,
+        name: &str,
+        text: &str,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        let res = state.borrow_mut().import_structure_text(name, text);
+        match res {
+            Ok(sum) => {
+                self.preset_select.selected_signal().set(None);
+                let _ = self.toasts.success(format!(
+                    "Imported {} ({} atoms · {} bonds · {} part(s)).",
+                    sum.format.display_name(),
+                    format_count(sum.atom_count),
+                    format_count(sum.bond_count),
+                    sum.part_count,
+                ));
+            }
             Err(err) => {
                 let _ = self.toasts.error(err);
             }
         }
+        self.bump_scene();
     }
 
-    /// Imports an external atomic structure file via the native file picker.
+    /// Imports an external atomic structure file via the native or browser file picker.
     pub fn import_structure_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        match crate::platform_io::open_structure_file() {
-            Ok(Some((name, text))) => {
-                let res = state.borrow_mut().import_structure_text(&name, &text);
-                match res {
-                    Ok(sum) => {
-                        self.preset_select.selected_signal().set(None);
-                        let _ = self.toasts.success(format!(
-                            "Imported {} ({} atoms · {} bonds · {} part(s)).",
-                            sum.format.display_name(),
-                            format_count(sum.atom_count),
-                            format_count(sum.bond_count),
-                            sum.part_count,
-                        ));
-                    }
-                    Err(err) => {
-                        let _ = self.toasts.error(err);
-                    }
-                }
-                self.bump_scene();
-            }
-            Ok(None) => {}
+        let ui = self.clone();
+        let state = Rc::clone(state);
+        crate::platform_io::open_structure_file(move |result| match result {
+            Ok((name, text)) => ui.apply_imported_structure(&name, &text, &state),
             Err(err) => {
-                let _ = self.toasts.error(err);
+                let _ = ui.toasts.error(err);
+            }
+        });
+    }
+
+    /// Applies a loaded trajectory byte buffer and opens the Trajectory drawer tab.
+    pub fn apply_loaded_trajectory(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        match eutactic_phys::parse_trajectory_bytes_auto(name, bytes) {
+            Ok(traj) => {
+                let n_frames = traj.frames.len();
+                let atom_mismatch = traj
+                    .frames
+                    .first()
+                    .is_some_and(|f| f.positions.len() != state.borrow().assembly.atoms.len());
+                if atom_mismatch {
+                    let _ = self.toasts.error(format!(
+                        "Trajectory '{name}' atom count does not match the active assembly."
+                    ));
+                } else {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.trajectory = Some(traj);
+                        st.traj_playing = false;
+                        st.ref_dynamic_bonds.clear();
+                        st.apply_trajectory_frame(0);
+                    }
+                    self.traj_frame_sig.set(0.0);
+                    self.drawer_tab.set(2);
+                    self.drawer_open.set(true);
+                    let _ = self
+                        .toasts
+                        .success(format!("Loaded trajectory '{name}' ({n_frames} frames)."));
+                    self.bump_scene();
+                }
+            }
+            Err(err) => {
+                let _ = self.toasts.error(err.to_string());
             }
         }
     }
 
     /// Loads an external molecular trajectory (`.xyz`, `.dump`, `.dcd`, `.gro`) and opens the Trajectory tab.
     pub fn load_trajectory_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        match crate::platform_io::open_trajectory_file() {
-            Ok(Some((name, bytes))) => {
-                match eutactic_phys::parse_trajectory_bytes_auto(&name, &bytes) {
-                    Ok(traj) => {
-                        let n_frames = traj.frames.len();
-                        let atom_mismatch = traj.frames.first().is_some_and(|f| {
-                            f.positions.len() != state.borrow().assembly.atoms.len()
-                        });
-                        if atom_mismatch {
-                            let _ = self.toasts.error(format!(
-                                "Trajectory '{name}' atom count does not match the active assembly."
-                            ));
-                        } else {
-                            {
-                                let mut st = state.borrow_mut();
-                                st.trajectory = Some(traj);
-                                st.traj_playing = false;
-                                st.ref_dynamic_bonds.clear();
-                                st.apply_trajectory_frame(0);
-                            }
-                            self.traj_frame_sig.set(0.0);
-                            self.drawer_tab.set(2);
-                            self.drawer_open.set(true);
-                            let _ = self.toasts.success(format!(
-                                "Loaded trajectory '{name}' ({n_frames} frames)."
-                            ));
-                            self.bump_scene();
-                        }
-                    }
-                    Err(err) => {
-                        let _ = self.toasts.error(err.to_string());
-                    }
-                }
+        let ui = self.clone();
+        let state = Rc::clone(state);
+        crate::platform_io::open_trajectory_file(move |result| match result {
+            Ok((name, bytes)) => ui.apply_loaded_trajectory(&name, &bytes, &state),
+            Err(err) => {
+                let _ = ui.toasts.error(err);
             }
-            Ok(None) => {}
+        });
+    }
+
+    /// Loads custom Δ-NN weight bytes (`.edelta` or JSON) and switches the active force model.
+    pub fn apply_custom_delta_bytes(
+        &self,
+        name: String,
+        bytes: &[u8],
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        let res = state.borrow_mut().load_custom_delta_bytes(name, bytes);
+        match res {
+            Ok(summary) => {
+                self.force_model_select
+                    .selected_signal()
+                    .set(Some(ForceModelKind::CustomDelta.index()));
+                let _ = self
+                    .toasts
+                    .success(format!("Loaded Δ-NN weights: {summary}"));
+                self.bump_scene();
+            }
             Err(err) => {
                 let _ = self.toasts.error(err);
             }
         }
+    }
+
+    /// Routes a file dropped onto the viewport by extension into the matching workbench loader.
+    pub fn handle_dropped_file(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.ends_with(".edelta") {
+            self.apply_custom_delta_bytes(name.to_string(), bytes, state);
+            return;
+        }
+        if lower.ends_with(".dcd") || lower.ends_with(".lammpstrj") || lower.ends_with(".dump") {
+            self.apply_loaded_trajectory(name, bytes, state);
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            let _ = self.toasts.error(format!(
+                "Could not read '{name}' as UTF-8 text or supported binary trajectory/weight format."
+            ));
+            return;
+        };
+        if lower.ends_with(".eutactic") {
+            match ProjectBundle::from_json_str(text) {
+                Ok(bundle) => self.apply_opened_project(None, bundle, state),
+                Err(err) => {
+                    let _ = self.toasts.error(err.to_string());
+                }
+            }
+            return;
+        }
+        if lower.ends_with(".toml") {
+            self.apply_opened_recipe(None, text, state);
+            return;
+        }
+        if lower.ends_with(".json") {
+            if !lower.ends_with(".eutactic.json")
+                && let Ok(bundle) = ProjectBundle::from_json_str(text)
+            {
+                self.apply_opened_project(None, bundle, state);
+                return;
+            }
+            if AssemblyRecipe::parse_str(text, Some(RecipeFormat::Json)).is_ok() {
+                self.apply_opened_recipe(None, text, state);
+                return;
+            }
+            if TwoScaleDeltaPotential::from_json_str(text).is_ok() {
+                self.apply_custom_delta_bytes(name.to_string(), bytes, state);
+                return;
+            }
+            let _ = self.toasts.error(format!(
+                "Could not recognize '{name}' as a Eutactic project, recipe, or Δ-NN weight pack."
+            ));
+            return;
+        }
+        if lower.ends_with(".xyz")
+            || lower.ends_with(".extxyz")
+            || lower.ends_with(".pdb")
+            || lower.ends_with(".ent")
+            || lower.ends_with(".mmp")
+            || lower.ends_with(".data")
+            || lower.ends_with(".lmpdata")
+            || lower.ends_with(".cif")
+            || lower.ends_with(".mcif")
+            || lower.ends_with(".mmcif")
+            || lower.ends_with(".gro")
+            || lower.ends_with(".mol")
+            || lower.ends_with(".sdf")
+            || lower.ends_with(".mol2")
+        {
+            self.apply_imported_structure(name, text, state);
+            return;
+        }
+        let _ = self.toasts.error(format!(
+            "Unsupported file '{name}'. Drop a structure (.mmp, .pdb, .xyz, .mol2, .data), recipe (.eutactic.toml), project (.eutactic), trajectory (.dcd, .lammpstrj), or Δ-NN weights (.edelta)."
+        ));
     }
 
     /// Toggles pinned mate axis gizmo visibility and emits a subtle toast.
@@ -7882,56 +8046,73 @@ impl WorkbenchUi {
         }
     }
 
-    /// Opens a `.eutactic` project bundle and restores recipe, direct overrides, calipers, motif
-    /// cache, camera pose, cutaways, diagnostic lens, physics overlays, and active workflow mode.
-    pub fn open_project_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        match crate::platform_io::open_project_file() {
-            Ok(Some((path, bundle))) => {
-                let name = bundle.name.clone();
-                let res = state.borrow_mut().load_project_bundle(bundle);
-                match res {
-                    Ok(restored_mode) => {
-                        state.borrow_mut().active_project_path = Some(path);
-                        let (style_idx, lens_idx, recipe_opt, preset_idx, restored_params) = {
-                            let st = state.borrow();
-                            let p_idx =
-                                if st.active_recipe.is_none() && st.last_import_summary.is_none() {
-                                    PresetKind::ALL.iter().position(|&k| k == st.params.kind())
-                                } else {
-                                    None
-                                };
-                            (
-                                st.view.render_style as usize,
-                                st.view.lens as usize,
-                                st.active_recipe.clone(),
-                                p_idx,
-                                st.params,
-                            )
-                        };
-                        self.style_select.selected_signal().set(Some(style_idx));
-                        self.lens_select.selected_signal().set(Some(lens_idx));
-                        self.preset_select.selected_signal().set(preset_idx);
-                        self.sync_inspector_from_params(restored_params);
-                        if let Some(ref rec) = recipe_opt {
-                            self.sync_recipe_param_inputs(rec);
-                            if let Ok(toml) = rec.to_toml_string() {
-                                self.sync_recipe_editor_text(&toml);
-                            }
-                        }
-                        self.set_workbench_mode(restored_mode, state);
-                        let _ = self.toasts.success(format!("Opened project '{name}'."));
-                        self.bump_scene();
-                    }
-                    Err(err) => {
-                        let _ = self.toasts.error(err);
+    /// Applies a loaded `.eutactic` project bundle into the active workbench.
+    pub fn apply_opened_project(
+        &self,
+        path: Option<std::path::PathBuf>,
+        bundle: ProjectBundle,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        let name = bundle.name.clone();
+        let res = state.borrow_mut().load_project_bundle(bundle);
+        match res {
+            Ok(restored_mode) => {
+                state.borrow_mut().active_project_path = path;
+                let (style_idx, lens_idx, recipe_opt, preset_idx, restored_params) = {
+                    let st = state.borrow();
+                    let p_idx = if st.active_recipe.is_none() && st.last_import_summary.is_none() {
+                        PresetKind::ALL.iter().position(|&k| k == st.params.kind())
+                    } else {
+                        None
+                    };
+                    (
+                        st.view.render_style as usize,
+                        st.view.lens as usize,
+                        st.active_recipe.clone(),
+                        p_idx,
+                        st.params,
+                    )
+                };
+                self.style_select.selected_signal().set(Some(style_idx));
+                self.lens_select.selected_signal().set(Some(lens_idx));
+                self.preset_select.selected_signal().set(preset_idx);
+                self.sync_inspector_from_params(restored_params);
+                if let Some(ref rec) = recipe_opt {
+                    self.sync_recipe_param_inputs(rec);
+                    if let Ok(toml) = rec.to_toml_string() {
+                        self.sync_recipe_editor_text(&toml);
                     }
                 }
+                self.set_workbench_mode(restored_mode, state);
+                let _ = self.toasts.success(format!("Opened project '{name}'."));
+                self.bump_scene();
             }
-            Ok(None) => {}
             Err(err) => {
                 let _ = self.toasts.error(err);
             }
         }
+    }
+
+    /// Opens a `.eutactic` project bundle and restores recipe, direct overrides, calipers, motif
+    /// cache, camera pose, cutaways, diagnostic lens, physics overlays, and active workflow mode.
+    pub fn open_project_via_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let ui = self.clone();
+        let state = Rc::clone(state);
+        crate::platform_io::open_project_file(move |result| match result {
+            Ok((path, bundle)) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let path_opt = Some(path);
+                #[cfg(target_arch = "wasm32")]
+                let path_opt = {
+                    let _ = path;
+                    None
+                };
+                ui.apply_opened_project(path_opt, bundle, &state);
+            }
+            Err(err) => {
+                let _ = ui.toasts.error(err);
+            }
+        });
     }
 
     /// Exports a self-contained Engineering Review Package (`REPORT.md`, `report.json`, PDB, MMP,

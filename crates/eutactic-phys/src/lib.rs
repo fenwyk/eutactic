@@ -39,9 +39,14 @@ pub use dynamics::{
     MdDriveKind, MdStepSample, compute_coupled_mate_contact_lead_deg, kinetic_energy_and_temp,
     md_drives_from_assembly_mates, measure_frame_min_inter_part_gap_a, measure_part_com_drift_a,
     measure_part_rotation_deg, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
-    run_langevin_md_generic, sample_maxwell_boltzmann_velocities,
+    run_langevin_md_generic, run_langevin_md_generic_async, sample_maxwell_boltzmann_velocities,
 };
 
+pub use atomic_contact::{
+    ATOMIC_CONTACT_CUTOFF_A, AtomicContactEngine, AtomicContactPotentialKind,
+    AtomicContactTelemetry, PairForceTable, PartSpatialState, PartWrench, Spline1D,
+    compute_gasteiger_charges,
+};
 pub use extxyz::export_extxyz;
 pub use fire::{
     EnergyBreakdown, FireConfig, ForceEvaluation, PmfCurve, PmfSample, RelaxationResult,
@@ -78,11 +83,6 @@ pub use motif_cache::{
     ExecutionProvenance, FactoryExecutionConfig, FactoryExecutionReport, MotifCache,
     MotifCacheError, StepExecutionRecord, VerifiedMotifEntry, estimate_freitas_merkle_reliability,
     execute_cam_plan_with_cache,
-};
-pub use atomic_contact::{
-    ATOMIC_CONTACT_CUTOFF_A, AtomicContactEngine, AtomicContactPotentialKind,
-    AtomicContactTelemetry, PairForceTable, PartSpatialState, PartWrench, Spline1D,
-    compute_gasteiger_charges,
 };
 pub use multibody::{
     ANGSTROM_TO_M, EV_TO_J, FS_TO_S, FlexureCalibrationSummary, GEAR_MESH_CONTACT_DIST_A,

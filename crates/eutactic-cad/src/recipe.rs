@@ -324,6 +324,9 @@ pub enum RecipeGeometry {
     Import {
         /// Path to the structure file (resolved relative to the recipe file when non-absolute).
         path: String,
+        /// Optional embedded structure file text (enables self-contained & browser `wasm32` recipes without disk access).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_content: Option<String>,
         /// Optional format override (`"xyz"`, `"pdb"`, `"mmp"`, `"lammps"`, `"cif"`, `"gro"`, `"sdf"`, `"mol2"`). Auto-detected when omitted.
         #[serde(default)]
         format: Option<String>,
@@ -1554,144 +1557,144 @@ pub fn build_recipe(
             }
             RecipeGeometry::Import {
                 path,
+                inline_content,
                 format,
                 center_at_origin,
                 split_parts,
                 rotation_deg,
                 translation,
             } => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = (
-                        path,
-                        format,
-                        center_at_origin,
-                        split_parts,
-                        rotation_deg,
-                        translation,
-                        import_structure_str,
-                        ImportOptions::default(),
-                        StructureFormat::Xyz,
-                    );
-                    return Err(RecipeError::Validation(
-                        "File-based 'import' parts require the desktop CLI or app (filesystem access is unavailable in WebAssembly)."
-                            .to_string(),
-                    ));
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let raw_path = PathBuf::from(path);
-                    let resolved = if raw_path.is_absolute() {
-                        raw_path
-                    } else if let Some(ref base) = recipe.base_dir {
-                        base.join(raw_path)
+                let (text, filename_hint, display_source): (String, Option<String>, String) =
+                    if let Some(embedded) = inline_content {
+                        let fname = PathBuf::from(path)
+                            .file_name()
+                            .map(|f| f.to_string_lossy().to_string())
+                            .or_else(|| (!path.is_empty()).then(|| path.clone()));
+                        (embedded.clone(), fname, path.clone())
                     } else {
-                        raw_path
-                    };
-                    let text = std::fs::read_to_string(&resolved).map_err(|e| {
-                        RecipeError::Validation(format!(
-                            "Part '{}': could not read import file '{}': {e}",
-                            part.id,
-                            resolved.display()
-                        ))
-                    })?;
-                    let format_override = match format.as_deref() {
-                        None => None,
-                        Some(s) => match StructureFormat::from_hint(s) {
-                            Some(f) => Some(f),
-                            None => {
-                                return Err(RecipeError::Validation(format!(
-                                    "Part '{}': unknown import format '{s}' (expected xyz, pdb, mmp, lammps, cif, gro, sdf, or mol2).",
-                                    part.id
-                                )));
-                            }
-                        },
-                    };
-                    let opts = ImportOptions {
-                        format: format_override,
-                        split_disconnected_parts: *split_parts,
-                        center_at_origin: *center_at_origin,
-                        ..ImportOptions::default()
-                    };
-                    let filename = resolved
-                        .file_name()
-                        .map(|f| f.to_string_lossy().to_string());
-                    let (imported, summary) =
-                        import_structure_str(&part.name, filename.as_deref(), &text, &opts)
-                            .map_err(|e| {
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            return Err(RecipeError::Validation(format!(
+                                "Part '{}': external path '{}' requires embedded inline_content in browser builds (import the structure file from the browser picker instead).",
+                                part.id, path
+                            )));
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let raw_path = PathBuf::from(path);
+                            let resolved = if raw_path.is_absolute() {
+                                raw_path
+                            } else if let Some(ref base) = recipe.base_dir {
+                                base.join(raw_path)
+                            } else {
+                                raw_path
+                            };
+                            let loaded = std::fs::read_to_string(&resolved).map_err(|e| {
                                 RecipeError::Validation(format!(
-                                    "Part '{}': failed to import '{}': {e}",
+                                    "Part '{}': could not read import file '{}': {e}",
                                     part.id,
                                     resolved.display()
                                 ))
                             })?;
-                    let rot = match rotation_deg {
-                        Some(r_expr) => {
-                            let r_deg = eval_vec3(r_expr, &params)?;
-                            DQuat::from_euler(
-                                EulerRot::XYZ,
-                                r_deg.x.to_radians(),
-                                r_deg.y.to_radians(),
-                                r_deg.z.to_radians(),
-                            )
+                            let fname = resolved
+                                .file_name()
+                                .map(|f| f.to_string_lossy().to_string());
+                            let disp = resolved.display().to_string();
+                            (loaded, fname, disp)
                         }
-                        None => DQuat::IDENTITY,
                     };
-                    let trans = match translation {
-                        Some(t) => eval_vec3(t, &params)?,
-                        None => DVec3::ZERO,
-                    };
-                    let mut atoms = imported.atoms;
-                    if *split_parts && imported.parts.len() > 1 {
-                        let mut remap: HashMap<u16, u16> = HashMap::new();
-                        for (k, imp_part) in imported.parts.iter().enumerate() {
-                            let assigned = if k == 0 {
-                                pid
-                            } else {
-                                let np = next_pid_u16;
-                                next_pid_u16 = next_pid_u16.checked_add(1).ok_or_else(|| {
-                                    RecipeError::Validation(
-                                        "Recipe exceeded maximum 65,535 parts.".to_string(),
-                                    )
-                                })?;
-                                extra_imported_parts.push(PartMeta {
-                                    id: np,
-                                    name: format!("{} · {}", part.name, imp_part.name),
-                                    material_summary: imp_part.material_summary.clone(),
-                                    visible: part.visible,
-                                    frozen: part.frozen,
-                                });
-                                np
-                            };
-                            remap.insert(imp_part.id, assigned);
+                let format_override = match format.as_deref() {
+                    None => None,
+                    Some(s) => match StructureFormat::from_hint(s) {
+                        Some(f) => Some(f),
+                        None => {
+                            return Err(RecipeError::Validation(format!(
+                                "Part '{}': unknown import format '{s}' (expected xyz, pdb, mmp, lammps, cif, gro, sdf, or mol2).",
+                                part.id
+                            )));
                         }
-                        for a in &mut atoms {
-                            a.part_id = remap.get(&a.part_id).copied().unwrap_or(pid);
-                            a.stable_id = asm.next_stable_id;
-                            asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
-                            if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
-                                let p = rot * a.position() + trans;
-                                a.pos = [p.x, p.y, p.z];
-                            }
-                        }
-                    } else {
-                        for a in &mut atoms {
-                            a.part_id = pid;
-                            a.stable_id = asm.next_stable_id;
-                            asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
-                            if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
-                                let p = rot * a.position() + trans;
-                                a.pos = [p.x, p.y, p.z];
-                            }
+                    },
+                };
+                let opts = ImportOptions {
+                    format: format_override,
+                    split_disconnected_parts: *split_parts,
+                    center_at_origin: *center_at_origin,
+                    ..ImportOptions::default()
+                };
+                let (imported, summary) =
+                    import_structure_str(&part.name, filename_hint.as_deref(), &text, &opts)
+                        .map_err(|e| {
+                            RecipeError::Validation(format!(
+                                "Part '{}': failed to import '{}': {e}",
+                                part.id, display_source
+                            ))
+                        })?;
+                let rot = match rotation_deg {
+                    Some(r_expr) => {
+                        let r_deg = eval_vec3(r_expr, &params)?;
+                        DQuat::from_euler(
+                            EulerRot::XYZ,
+                            r_deg.x.to_radians(),
+                            r_deg.y.to_radians(),
+                            r_deg.z.to_radians(),
+                        )
+                    }
+                    None => DQuat::IDENTITY,
+                };
+                let trans = match translation {
+                    Some(t) => eval_vec3(t, &params)?,
+                    None => DVec3::ZERO,
+                };
+                let mut atoms = imported.atoms;
+                if *split_parts && imported.parts.len() > 1 {
+                    let mut remap: HashMap<u16, u16> = HashMap::new();
+                    for (k, imp_part) in imported.parts.iter().enumerate() {
+                        let assigned = if k == 0 {
+                            pid
+                        } else {
+                            let np = next_pid_u16;
+                            next_pid_u16 = next_pid_u16.checked_add(1).ok_or_else(|| {
+                                RecipeError::Validation(
+                                    "Recipe exceeded maximum 65,535 parts.".to_string(),
+                                )
+                            })?;
+                            extra_imported_parts.push(PartMeta {
+                                id: np,
+                                name: format!("{} · {}", part.name, imp_part.name),
+                                material_summary: imp_part.material_summary.clone(),
+                                visible: part.visible,
+                                frozen: part.frozen,
+                            });
+                            np
+                        };
+                        remap.insert(imp_part.id, assigned);
+                    }
+                    for a in &mut atoms {
+                        a.part_id = remap.get(&a.part_id).copied().unwrap_or(pid);
+                        a.stable_id = asm.next_stable_id;
+                        asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
+                        if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                            let p = rot * a.position() + trans;
+                            a.pos = [p.x, p.y, p.z];
                         }
                     }
-                    (
-                        atoms,
-                        format!("Imported {}", summary.format.display_name()),
-                        false,
-                        part.passivation.is_none(),
-                    )
+                } else {
+                    for a in &mut atoms {
+                        a.part_id = pid;
+                        a.stable_id = asm.next_stable_id;
+                        asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
+                        if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                            let p = rot * a.position() + trans;
+                            a.pos = [p.x, p.y, p.z];
+                        }
+                    }
                 }
+                (
+                    atoms,
+                    format!("Imported {}", summary.format.display_name()),
+                    false,
+                    part.passivation.is_none(),
+                )
             }
             RecipeGeometry::SpokedRingGear {
                 tooth_count,
@@ -2754,22 +2757,29 @@ pub fn compile_recipe_machine(
                 )));
             }
         };
-        let port_plane = if let (Some(po), Some(pn)) = (fz.port_origin.as_ref(), fz.port_normal.as_ref()) {
-            let aperture = match fz.port_aperture_radius.as_ref() {
-                Some(e) => Some(e.eval(&params)?),
-                None => None,
+        let port_plane =
+            if let (Some(po), Some(pn)) = (fz.port_origin.as_ref(), fz.port_normal.as_ref()) {
+                let aperture = match fz.port_aperture_radius.as_ref() {
+                    Some(e) => Some(e.eval(&params)?),
+                    None => None,
+                };
+                Some(eutactic_phys::FluidPortPlane {
+                    origin_a: eval_vec3(po, &params)?.to_array(),
+                    normal: eval_vec3(pn, &params)?.normalize_or(DVec3::Z).to_array(),
+                    aperture_radius_a: aperture,
+                })
+            } else {
+                None
             };
-            Some(eutactic_phys::FluidPortPlane {
-                origin_a: eval_vec3(po, &params)?.to_array(),
-                normal: eval_vec3(pn, &params)?.normalize_or(DVec3::Z).to_array(),
-                aperture_radius_a: aperture,
-            })
-        } else {
-            None
-        };
         let temp_k = match fz.temperature_k.as_ref() {
             Some(e) => e.eval(&params)?,
-            None => if m.temperature_k > 0.0 { m.temperature_k } else { 300.0 },
+            None => {
+                if m.temperature_k > 0.0 {
+                    m.temperature_k
+                } else {
+                    300.0
+                }
+            }
         };
         let target_p = match fz.target_pressure_mpa.as_ref() {
             Some(e) => Some(e.eval(&params)?),
@@ -4279,5 +4289,55 @@ volume = { op = "cylinder", center = [0.0, 0.0, 4.0], axis = [0.0, 0.0, 1.0], ra
             max_dry_valve_lift_a < 0.25,
             "without working fluid, passive check-valve must remain seated (< 0.25 Å thermal jitter), got {max_dry_valve_lift_a:.3} Å"
         );
+    }
+
+    #[test]
+    fn inline_import_part_builds_without_filesystem_access() {
+        let mmp = "\
+mmpformat 050920 required; 051103 preferred
+mol (Adamantane) def
+atom 1 (6) (892, 892, 892) def
+atom 2 (6) (-892, -892, 892) def
+atom 3 (6) (-892, 892, -892) def
+atom 4 (6) (892, -892, -892) def
+atom 5 (6) (0, 0, 1784) def
+bond1 1 2
+atom 6 (6) (0, 1784, 0) def
+bond1 1 3
+atom 7 (6) (1784, 0, 0) def
+bond1 1 4
+atom 8 (6) (-1784, 0, 0) def
+bond1 2 3
+atom 9 (6) (0, -1784, 0) def
+bond1 2 4
+atom 10 (6) (0, 0, -1784) def
+bond1 3 4
+end
+";
+        let mut recipe = AssemblyRecipe::parse_str(
+            RecipeTemplate::SleeveBearing.toml_source(),
+            Some(RecipeFormat::Toml),
+        )
+        .expect("parse base recipe");
+        let id = crate::recipe_builder::recipe_add_imported_part_with_content(
+            &mut recipe,
+            "nonexistent_browser_path/adamantane.mmp".to_string(),
+            "Adamantane Cage".to_string(),
+            Some(mmp.to_string()),
+        );
+        let toml = recipe.to_toml_string().expect("serialize inline recipe");
+        assert!(toml.contains("inline_content"));
+        let reparsed =
+            AssemblyRecipe::parse_str(&toml, Some(RecipeFormat::Toml)).expect("reparse recipe");
+        let built = build_recipe(&reparsed, &BuildBudget::default()).expect("build inline import");
+        assert!(
+            built
+                .assembly
+                .parts
+                .iter()
+                .any(|p| p.name == "Adamantane Cage")
+        );
+        assert!(built.assembly.atoms.len() > 10);
+        assert!(!id.is_empty());
     }
 }

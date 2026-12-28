@@ -1080,7 +1080,10 @@ impl AtomicContactEngine {
         // Apply Wolf/DSF polar electrostatics when running `UffWolf` (DFT-trained `ORB3-D3`
         // `inter_pair` already embeds quantum polar electrostatics for C–F/C–O/C–S/Si–O, so
         // gating Wolf avoids double-counting electrostatics on DFT Δ-NN models).
-        let use_wolf = matches!(pair_table.resolved_kind, AtomicContactPotentialKind::UffWolf);
+        let use_wolf = matches!(
+            pair_table.resolved_kind,
+            AtomicContactPotentialKind::UffWolf
+        );
         let mut part_atoms: Vec<Vec<SurfaceAtom>> = vec![Vec::new(); num_parts];
         let mut part_local_atom_indices: Vec<Vec<usize>> = vec![Vec::new(); num_parts];
         let mut part_local_counters: Vec<usize> = vec![0; num_parts];
@@ -1305,11 +1308,22 @@ impl AtomicContactEngine {
             self.parts[pid].movable = true;
             let num_parts = self.parts.len();
             for other in 0..num_parts {
-                if other == pid || self.parts[other].atoms.is_empty() || self.parts[pid].atoms.is_empty() {
+                if other == pid
+                    || self.parts[other].atoms.is_empty()
+                    || self.parts[pid].atoms.is_empty()
+                {
                     continue;
                 }
-                let (a, b) = if pid < other { (pid, other) } else { (other, pid) };
-                if !self.active_pairs.iter().any(|p| p.part_a == a && p.part_b == b) {
+                let (a, b) = if pid < other {
+                    (pid, other)
+                } else {
+                    (other, pid)
+                };
+                if !self
+                    .active_pairs
+                    .iter()
+                    .any(|p| p.part_a == a && p.part_b == b)
+                {
                     let m_a = self.parts[a].part_mass_kg;
                     let m_b = self.parts[b].part_mass_kg;
                     let m_red = if self.parts[a].movable && self.parts[b].movable {
@@ -1552,23 +1566,20 @@ impl AtomicContactEngine {
         // 3. Narrowphase spatial-hash scan at `r_list`, emitting compact 16-byte `PairBlock`s.
         for pair_idx in 0..self.live_pairs.len() {
             let pair = self.live_pairs[pair_idx];
-            let ov_min = self.world_aabb_min[pair.part_a]
-                .max(self.world_aabb_min[pair.part_b])
-                - list_vec;
-            let ov_max = self.world_aabb_max[pair.part_a]
-                .min(self.world_aabb_max[pair.part_b])
-                + list_vec;
+            let ov_min =
+                self.world_aabb_min[pair.part_a].max(self.world_aabb_min[pair.part_b]) - list_vec;
+            let ov_max =
+                self.world_aabb_max[pair.part_a].min(self.world_aabb_max[pair.part_b]) + list_vec;
             if ov_min.x > ov_max.x || ov_min.y > ov_max.y || ov_min.z > ov_max.z {
                 continue;
             }
 
-            let (pa, pb) = if self.parts[pair.part_a].atoms.len()
-                <= self.parts[pair.part_b].atoms.len()
-            {
-                (pair.part_a, pair.part_b)
-            } else {
-                (pair.part_b, pair.part_a)
-            };
+            let (pa, pb) =
+                if self.parts[pair.part_a].atoms.len() <= self.parts[pair.part_b].atoms.len() {
+                    (pair.part_a, pair.part_b)
+                } else {
+                    (pair.part_b, pair.part_a)
+                };
 
             grid.clear();
             self.inserted_indices.clear();
@@ -2356,10 +2367,7 @@ impl AtomicContactEngine {
 
     /// Evaluates exact combined (`short + long`) pre-tabulated `UFF + Δ-NN + Wolf/DSF` inter-part
     /// wrenches at `part_states`, returning `(total_potential_j, per_part_wrenches_slice)`.
-    pub fn evaluate_wrenches(
-        &mut self,
-        part_states: &[PartSpatialState],
-    ) -> (f64, &[PartWrench]) {
+    pub fn evaluate_wrenches(&mut self, part_states: &[PartSpatialState]) -> (f64, &[PartWrench]) {
         let (u_s, _) = self.evaluate_short_wrenches(part_states);
         let _ = self.evaluate_short_damping_wrenches(part_states);
         let (u_l, _) = self.evaluate_long_wrenches(part_states);
@@ -2500,8 +2508,13 @@ mod tests {
             frozen: false,
             visible: true,
         });
-        asm.atoms
-            .push(Atom::new([0.0, 0.0, 0.0], Element::C, Hybridization::Sp3, 0, 1));
+        asm.atoms.push(Atom::new(
+            [0.0, 0.0, 0.0],
+            Element::C,
+            Hybridization::Sp3,
+            0,
+            1,
+        ));
         let dirs = [
             [1.0, 1.0, 1.0],
             [1.0, -1.0, -1.0],
@@ -2528,9 +2541,16 @@ mod tests {
         let q = compute_gasteiger_charges(&asm);
         let net: f64 = q.iter().sum();
         assert!(net.abs() < 1.0e-12, "net charge must be 0, got {net:.3e}");
-        assert!(q[0] > 0.30, "C in CF4 must be positively polarized, got {:.3}", q[0]);
+        assert!(
+            q[0] > 0.30,
+            "C in CF4 must be positively polarized, got {:.3}",
+            q[0]
+        );
         for &qf in &q[1..] {
-            assert!(qf < -0.08, "F in CF4 must be negatively polarized, got {qf:.3}");
+            assert!(
+                qf < -0.08,
+                "F in CF4 must be negatively polarized, got {qf:.3}"
+            );
         }
     }
 }

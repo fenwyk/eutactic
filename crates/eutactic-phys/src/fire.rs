@@ -69,7 +69,7 @@ impl Default for FireConfig {
 }
 
 /// Outcome of running FIRE relaxation on an assembly.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaxationResult {
     /// Relaxed real-space coordinates (`Å`).
     pub positions: Vec<DVec3>,

@@ -154,8 +154,10 @@ pub fn save_samson_bundle_streaming(
 
 /// Opens an external relaxed structure or LAMMPS dump file for round-trip verification.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_relaxed_structure_file() -> Result<Option<(String, String)>, String> {
-    let Some(path) = rfd::FileDialog::new()
+pub fn open_relaxed_structure_file(
+    on_result: impl FnOnce(Result<(String, String), String>) + 'static,
+) {
+    if let Some(path) = rfd::FileDialog::new()
         .set_title("Compare Relaxed Structure (.mol2, .pdb, .xyz, .data, .gro, .lammpstrj)")
         .add_filter(
             "Relaxed Structures & Dumps",
@@ -174,21 +176,27 @@ pub fn open_relaxed_structure_file() -> Result<Option<(String, String)>, String>
             ],
         )
         .pick_file()
-    else {
-        return Ok(None);
-    };
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let name = path.file_name().map_or_else(
-        || "relaxed.xyz".to_string(),
-        |s| s.to_string_lossy().to_string(),
-    );
-    Ok(Some((name, text)))
+    {
+        let name = path.file_name().map_or_else(
+            || "relaxed.xyz".to_string(),
+            |s| s.to_string_lossy().to_string(),
+        );
+        match std::fs::read_to_string(&path) {
+            Ok(text) => on_result(Ok((name, text))),
+            Err(err) => on_result(Err(format!("Could not read relaxed structure: {err}"))),
+        }
+    }
 }
 
-/// Returns an explanatory message on `wasm32` where arbitrary relaxed-file comparison uses desktop/CLI.
+/// Opens an external relaxed structure or LAMMPS dump file via browser file picker on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn open_relaxed_structure_file() -> Result<Option<(String, String)>, String> {
-    Err("Relaxed-structure file picker is available on native desktop and via `eutactic compare-relaxed` CLI.".to_string())
+pub fn open_relaxed_structure_file(
+    on_result: impl FnOnce(Result<(String, String), String>) + 'static,
+) {
+    pick_browser_file_text(
+        ".mol2,.pdb,.xyz,.extxyz,.data,.lmpdata,.gro,.cif,.mmp,.sdf,.lammpstrj,.dump,text/plain",
+        on_result,
+    );
 }
 
 /// Streams a GROMACS (`system.gro` + `topol.top`) topology directly to a chosen folder on desktop,
@@ -339,59 +347,65 @@ pub fn save_json_file(default_name: &str, content: &str) -> Result<Option<String
     Ok(Some(default_name.to_string()))
 }
 
-/// Opens a LAMMPS dump, binary `.dcd`, multi-frame `.gro`, or Extended XYZ trajectory file on desktop.
+/// Opens a LAMMPS dump, binary `.dcd`, multi-frame `.gro`, or Extended XYZ trajectory file.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_trajectory_file() -> Result<Option<(String, Vec<u8>)>, String> {
-    let Some(path) = rfd::FileDialog::new()
+pub fn open_trajectory_file(on_result: impl FnOnce(Result<(String, Vec<u8>), String>) + 'static) {
+    if let Some(path) = rfd::FileDialog::new()
         .set_title("Open Trajectory (DCD, LAMMPS Dump, GRO, or Extended XYZ)")
         .add_filter(
             "Trajectories",
             &["dcd", "lammpstrj", "dump", "gro", "xyz", "extxyz", "txt"],
         )
         .pick_file()
-    else {
-        return Ok(None);
-    };
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "trajectory".to_string());
-    Ok(Some((name, bytes)))
+    {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "trajectory".to_string());
+        match std::fs::read(&path) {
+            Ok(bytes) => on_result(Ok((name, bytes))),
+            Err(err) => on_result(Err(format!("Could not read trajectory file: {err}"))),
+        }
+    }
 }
 
-/// Browser trajectory file import placeholder (use desktop build for local disk trajectories).
+/// Opens a binary `.dcd`, LAMMPS dump, `.gro`, or Extended XYZ trajectory file via browser picker on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn open_trajectory_file() -> Result<Option<(String, Vec<u8>)>, String> {
-    Err(
-        "Run Relax (FIRE) in browser mode to record trajectories, or open DCD/LAMMPS dumps on desktop."
-            .to_string(),
-    )
+pub fn open_trajectory_file(on_result: impl FnOnce(Result<(String, Vec<u8>), String>) + 'static) {
+    pick_browser_file_bytes(
+        ".dcd,.lammpstrj,.dump,.gro,.xyz,.extxyz,.txt,application/octet-stream,text/plain",
+        on_result,
+    );
 }
 
-/// Opens a declarative `.eutactic.toml` or `.eutactic.json` assembly recipe from disk.
+/// Opens a declarative `.eutactic.toml` or `.eutactic.json` assembly recipe.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_recipe_file() -> Result<Option<(std::path::PathBuf, String)>, String> {
-    let Some(path) = rfd::FileDialog::new()
+pub fn open_recipe_file(
+    on_result: impl FnOnce(Result<(std::path::PathBuf, String), String>) + 'static,
+) {
+    if let Some(path) = rfd::FileDialog::new()
         .set_title("Open Declarative Assembly Recipe")
         .add_filter("Eutactic Recipe", &["toml", "json"])
         .pick_file()
-    else {
-        return Ok(None);
-    };
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    Ok(Some((path, text)))
+    {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => on_result(Ok((path, text))),
+            Err(err) => on_result(Err(format!("Could not read recipe file: {err}"))),
+        }
+    }
 }
 
-/// Loads the built-in starter declarative recipe on `wasm32` where local file paths are unavailable.
+/// Opens a declarative `.eutactic.toml` or `.eutactic.json` assembly recipe via browser picker on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn open_recipe_file() -> Result<Option<(std::path::PathBuf, String)>, String> {
-    Ok(Some((
-        std::path::PathBuf::from("starter_bearing.eutactic.toml"),
-        eutactic_cad::RecipeTemplate::SleeveBearing
-            .toml_source()
-            .to_string(),
-    )))
+pub fn open_recipe_file(
+    on_result: impl FnOnce(Result<(std::path::PathBuf, String), String>) + 'static,
+) {
+    pick_browser_file_text(
+        ".toml,.json,.eutactic.toml,.eutactic.json,application/json,text/plain",
+        move |res| {
+            on_result(res.map(|(name, text)| (std::path::PathBuf::from(name), text)));
+        },
+    );
 }
 
 /// Saves a declarative assembly recipe to disk on desktop, or downloads it as a Blob on `wasm32`.
@@ -422,38 +436,45 @@ pub fn save_recipe_file(
     Ok(Some(std::path::PathBuf::from(default_name)))
 }
 
-/// Opens a serialized two-scale Δ-potential `.edelta` binary or JSON weight pack from disk.
+/// Opens a serialized two-scale Δ-potential `.edelta` binary or JSON weight pack.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_delta_weights_file() -> Result<Option<(String, Vec<u8>)>, String> {
-    let Some(path) = rfd::FileDialog::new()
+pub fn open_delta_weights_file(
+    on_result: impl FnOnce(Result<(String, Vec<u8>), String>) + 'static,
+) {
+    if let Some(path) = rfd::FileDialog::new()
         .set_title("Load Two-Scale Δ-NN Weight Pack (.edelta / JSON)")
         .add_filter("Delta Potential (.edelta / JSON)", &["edelta", "json"])
         .pick_file()
-    else {
-        return Ok(None);
-    };
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "delta_weights.edelta".to_string());
-    Ok(Some((name, bytes)))
+    {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "delta_weights.edelta".to_string());
+        match std::fs::read(&path) {
+            Ok(bytes) => on_result(Ok((name, bytes))),
+            Err(err) => on_result(Err(format!("Could not read weight pack: {err}"))),
+        }
+    }
 }
 
-/// Browser weight-pack picker placeholder (bundled AIREBO C/H and DFT 8-element packs are embedded).
+/// Opens a custom `.edelta` binary or JSON Δ-NN weight pack via browser picker on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn open_delta_weights_file() -> Result<Option<(String, Vec<u8>)>, String> {
-    Err(
-        "The bundled AIREBO C/H and DFT 8-element Δ-NN weight packs are embedded directly in browser builds; use desktop to load custom .edelta or JSON packs."
-            .to_string(),
-    )
+pub fn open_delta_weights_file(
+    on_result: impl FnOnce(Result<(String, Vec<u8>), String>) + 'static,
+) {
+    pick_browser_file_bytes(
+        ".edelta,.json,application/octet-stream,application/json",
+        on_result,
+    );
 }
 
-/// Opens an external atomic structure file (`.xyz`, `.pdb`, `.mmp`, `.data`, `.cif`, `.gro`, `.sdf`, `.mol2`).
-/// Opens an atomic structure file on desktop, returning `(display_name, full_path, contents)`.
+/// Opens an external atomic structure file (`.xyz`, `.pdb`, `.mmp`, `.data`, `.cif`, `.gro`,
+/// `.mol`, `.sdf`, `.mol2`), returning `(display_name, path_or_name, contents)`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_structure_file_with_path() -> Result<Option<(String, String, String)>, String> {
-    let Some(path) = rfd::FileDialog::new()
+pub fn open_structure_file_with_path(
+    on_result: impl FnOnce(Result<(String, String, String), String>) + 'static,
+) {
+    if let Some(path) = rfd::FileDialog::new()
         .set_title("Import Atomic Structure (.xyz, .pdb, .mmp, .data, .cif, .gro, .sdf, .mol2)")
         .add_filter(
             "Atomic Structures",
@@ -463,58 +484,37 @@ pub fn open_structure_file_with_path() -> Result<Option<(String, String, String)
             ],
         )
         .pick_file()
-    else {
-        return Ok(None);
-    };
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "imported_structure.xyz".to_string());
-    let full_path = path.to_string_lossy().to_string();
-    Ok(Some((name, full_path, text)))
+    {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "imported_structure.xyz".to_string());
+        let full_path = path.to_string_lossy().to_string();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => on_result(Ok((name, full_path, text))),
+            Err(err) => on_result(Err(format!("Could not read structure file: {err}"))),
+        }
+    }
 }
 
-/// Opens an atomic structure file on desktop, returning `(display_name, contents)`.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn open_structure_file() -> Result<Option<(String, String)>, String> {
-    Ok(open_structure_file_with_path()?.map(|(name, _path, text)| (name, text)))
-}
-
-/// Loads an embedded NanoEngineer-1 `.mmp` adamantane sample on `wasm32` where local disk dialogs are unavailable.
+/// Opens an external atomic structure file via browser picker on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn open_structure_file_with_path() -> Result<Option<(String, String, String)>, String> {
-    Ok(open_structure_file()?.map(|(name, text)| (name.clone(), name, text)))
+pub fn open_structure_file_with_path(
+    on_result: impl FnOnce(Result<(String, String, String), String>) + 'static,
+) {
+    pick_browser_file_text(
+        ".xyz,.extxyz,.pdb,.ent,.mmp,.data,.lmpdata,.cif,.mcif,.mmcif,.gro,.mol,.sdf,.mol2,text/plain",
+        move |res| {
+            on_result(res.map(|(name, text)| (name.clone(), name, text)));
+        },
+    );
 }
 
-/// Loads an embedded NanoEngineer-1 `.mmp` adamantane sample on `wasm32` where local disk dialogs are unavailable.
-#[cfg(target_arch = "wasm32")]
-pub fn open_structure_file() -> Result<Option<(String, String)>, String> {
-    const SAMPLE_MMP: &str = "\
-mmpformat 050920 required; 051103 preferred
-mol (Adamantane Diamondoid) def
-atom 1 (6) (892, 892, 892) def
-atom 2 (6) (-892, -892, 892) def
-atom 3 (6) (-892, 892, -892) def
-atom 4 (6) (892, -892, -892) def
-atom 5 (6) (0, 0, 1784) def
-bond1 1 2
-atom 6 (6) (0, 1784, 0) def
-bond1 1 3
-atom 7 (6) (1784, 0, 0) def
-bond1 1 4
-atom 8 (6) (-1784, 0, 0) def
-bond1 2 3
-atom 9 (6) (0, -1784, 0) def
-bond1 2 4
-atom 10 (6) (0, 0, -1784) def
-bond1 3 4
-end
-";
-    Ok(Some((
-        "adamantane_sample.mmp".to_string(),
-        SAMPLE_MMP.to_string(),
-    )))
+/// Opens an atomic structure file, returning `(display_name, contents)`.
+pub fn open_structure_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
+    open_structure_file_with_path(move |res| {
+        on_result(res.map(|(name, _path, text)| (name, text)));
+    });
 }
 
 /// Saves a unified `.eutactic` project bundle to disk on desktop, or downloads it on `wasm32`.
@@ -547,29 +547,35 @@ pub fn save_project_file(
     Ok(Some(std::path::PathBuf::from(default_name)))
 }
 
-/// Opens a unified `.eutactic` project file (or `.eutactic/` directory bundle) on desktop.
+/// Opens a unified `.eutactic` project file (or `.eutactic/` directory bundle).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_project_file()
--> Result<Option<(std::path::PathBuf, eutactic_cad::ProjectBundle)>, String> {
-    let Some(path) = rfd::FileDialog::new()
+pub fn open_project_file(
+    on_result: impl FnOnce(Result<(std::path::PathBuf, eutactic_cad::ProjectBundle), String>) + 'static,
+) {
+    if let Some(path) = rfd::FileDialog::new()
         .set_title("Open Eutactic Project Bundle (.eutactic)")
         .add_filter("Eutactic Project", &["eutactic", "json"])
         .pick_file()
-    else {
-        return Ok(None);
-    };
-    let bundle = eutactic_cad::ProjectBundle::read_path(&path).map_err(|e| e.to_string())?;
-    Ok(Some((path, bundle)))
+    {
+        match eutactic_cad::ProjectBundle::read_path(&path) {
+            Ok(bundle) => on_result(Ok((path, bundle))),
+            Err(err) => on_result(Err(err.to_string())),
+        }
+    }
 }
 
-/// Browser placeholder for opening local `.eutactic` project files.
+/// Opens a portable `.eutactic` JSON project bundle via browser picker on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn open_project_file()
--> Result<Option<(std::path::PathBuf, eutactic_cad::ProjectBundle)>, String> {
-    Err(
-        "Use Save Project to download a portable .eutactic bundle, or open local project files on desktop."
-            .to_string(),
-    )
+pub fn open_project_file(
+    on_result: impl FnOnce(Result<(std::path::PathBuf, eutactic_cad::ProjectBundle), String>) + 'static,
+) {
+    pick_browser_file_text(".eutactic,.json,application/json,text/plain", move |res| {
+        on_result(res.and_then(|(name, text)| {
+            let bundle =
+                eutactic_cad::ProjectBundle::from_json_str(&text).map_err(|e| e.to_string())?;
+            Ok((std::path::PathBuf::from(name), bundle))
+        }));
+    });
 }
 
 /// Picks an output directory for a self-contained Engineering Review Package on desktop.
@@ -619,6 +625,28 @@ pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) 
 /// Opens a custom Lumina theme file via browser `<input type="file">` on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
+    pick_browser_file_text(".toml,.json,application/json,text/plain", on_result);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pick_browser_file_text(
+    accept: &str,
+    on_result: impl FnOnce(Result<(String, String), String>) + 'static,
+) {
+    pick_browser_file_bytes(accept, move |res| {
+        on_result(res.and_then(|(name, bytes)| {
+            String::from_utf8(bytes)
+                .map(|text| (name, text))
+                .map_err(|_| "Selected file could not be decoded as UTF-8 text".to_owned())
+        }));
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pick_browser_file_bytes(
+    accept: &str,
+    on_result: impl FnOnce(Result<(String, Vec<u8>), String>) + 'static,
+) {
     use std::cell::RefCell;
     use std::rc::Rc;
     use wasm_bindgen::JsCast;
@@ -641,10 +669,10 @@ pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) 
         return;
     };
     input.set_type("file");
-    input.set_accept(".toml,.json,application/json,text/plain");
+    input.set_accept(accept);
     let _ = input.set_attribute("style", "display:none");
 
-    let cb_slot: Rc<RefCell<Option<Box<dyn FnOnce(Result<(String, String), String>)>>>> =
+    let cb_slot: Rc<RefCell<Option<Box<dyn FnOnce(Result<(String, Vec<u8>), String>)>>>> =
         Rc::new(RefCell::new(Some(Box::new(on_result))));
 
     let input_for_change = input.clone();
@@ -670,20 +698,15 @@ pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) 
             };
             match reader_clone.result() {
                 Ok(val) => {
-                    if let Some(text) = val.as_string() {
-                        cb(Ok((fname.clone(), text)));
-                    } else {
-                        cb(Err(
-                            "Selected theme file could not be decoded as UTF-8 text".to_owned(),
-                        ));
-                    }
+                    let bytes = js_sys::Uint8Array::new(&val).to_vec();
+                    cb(Ok((fname.clone(), bytes)));
                 }
-                Err(_) => cb(Err("Failed reading selected theme file".to_owned())),
+                Err(_) => cb(Err("Failed reading selected file".to_owned())),
             }
         });
         reader.set_onloadend(Some(on_load.as_ref().unchecked_ref()));
         on_load.forget();
-        let _ = reader.read_as_text(&file);
+        let _ = reader.read_as_array_buffer(&file);
         input_for_change.remove();
     });
 

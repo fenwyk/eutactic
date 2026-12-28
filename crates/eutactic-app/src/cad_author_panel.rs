@@ -267,9 +267,22 @@ pub fn build_visual_cad_and_mate_sections(
                     .variant(ButtonVariant::Ghost)
                     .disabled(is_busy)
                     .on_click(clone!([state, ui], move || {
-                        match platform_io::open_structure_file_with_path() {
-                            Ok(Some((name, full_path, _text))) => {
-                                let res = state.borrow_mut().visual_import_part(full_path, name);
+                        let state = Rc::clone(&state);
+                        let ui = ui.clone();
+                        platform_io::open_structure_file_with_path(move |result| match result {
+                            Ok((name, full_path, text)) => {
+                                #[cfg(target_arch = "wasm32")]
+                                let inline_content = Some(text);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let inline_content = {
+                                    let _ = text;
+                                    None
+                                };
+                                let res = state.borrow_mut().visual_import_part(
+                                    full_path,
+                                    name,
+                                    inline_content,
+                                );
                                 match res {
                                     Ok((desc, toml)) => {
                                         ui.preset_select.selected_signal().set(None);
@@ -283,11 +296,10 @@ pub fn build_visual_cad_and_mate_sections(
                                 }
                                 ui.bump_scene();
                             }
-                            Ok(None) => {}
                             Err(err) => {
                                 let _ = ui.toasts.error(err);
                             }
-                        }
+                        });
                     }))
                     .build()
                     .no_shrink(),

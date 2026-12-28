@@ -345,7 +345,7 @@ impl PresetParams {
 }
 
 /// Complete output of a parametric build + Atomic DRC pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildOutput {
     /// Materialized and passivated assembly.
     pub assembly: Assembly,

@@ -803,39 +803,38 @@ mod tests {
                     let mut q_early_deg = 0.0_f64;
                     let mut peak_moved_parts = 0usize;
                     let mut peak_disp = 0.0_f64;
-                    let sample_motion = |sim: &MultibodySimulation,
-                                         peak_moved: &mut usize,
-                                         peak_d: &mut f64| {
-                        let tfs = sim.compute_part_transforms_f32();
-                        let max_d = tfs
-                            .iter()
-                            .map(|m| {
-                                let tx = f64::from(m[3][0]);
-                                let ty = f64::from(m[3][1]);
-                                let tz = f64::from(m[3][2]);
-                                let r_diff = ((f64::from(m[0][0]) - 1.0).abs()
-                                    + (f64::from(m[1][1]) - 1.0).abs()
-                                    + (f64::from(m[2][2]) - 1.0).abs())
-                                    * 10.0;
-                                (tx * tx + ty * ty + tz * tz).sqrt().max(r_diff)
-                            })
-                            .fold(0.0_f64, f64::max);
-                        let moved = tfs
-                            .iter()
-                            .filter(|m| {
-                                let d = (f64::from(m[3][0]).powi(2)
-                                    + f64::from(m[3][1]).powi(2)
-                                    + f64::from(m[3][2]).powi(2))
-                                .sqrt();
-                                let rd = (f64::from(m[0][0]) - 1.0).abs()
-                                    + (f64::from(m[1][1]) - 1.0).abs()
-                                    + (f64::from(m[2][2]) - 1.0).abs();
-                                d > 0.02 || rd > 1e-3
-                            })
-                            .count();
-                        *peak_moved = (*peak_moved).max(moved);
-                        *peak_d = (*peak_d).max(max_d);
-                    };
+                    let sample_motion =
+                        |sim: &MultibodySimulation, peak_moved: &mut usize, peak_d: &mut f64| {
+                            let tfs = sim.compute_part_transforms_f32();
+                            let max_d = tfs
+                                .iter()
+                                .map(|m| {
+                                    let tx = f64::from(m[3][0]);
+                                    let ty = f64::from(m[3][1]);
+                                    let tz = f64::from(m[3][2]);
+                                    let r_diff = ((f64::from(m[0][0]) - 1.0).abs()
+                                        + (f64::from(m[1][1]) - 1.0).abs()
+                                        + (f64::from(m[2][2]) - 1.0).abs())
+                                        * 10.0;
+                                    (tx * tx + ty * ty + tz * tz).sqrt().max(r_diff)
+                                })
+                                .fold(0.0_f64, f64::max);
+                            let moved = tfs
+                                .iter()
+                                .filter(|m| {
+                                    let d = (f64::from(m[3][0]).powi(2)
+                                        + f64::from(m[3][1]).powi(2)
+                                        + f64::from(m[3][2]).powi(2))
+                                    .sqrt();
+                                    let rd = (f64::from(m[0][0]) - 1.0).abs()
+                                        + (f64::from(m[1][1]) - 1.0).abs()
+                                        + (f64::from(m[2][2]) - 1.0).abs();
+                                    d > 0.02 || rd > 1e-3
+                                })
+                                .count();
+                            *peak_moved = (*peak_moved).max(moved);
+                            *peak_d = (*peak_d).max(max_d);
+                        };
                     let mut step_chunks = |sim: &mut MultibodySimulation, total: usize| -> bool {
                         let mut rem = total;
                         while rem > 0 {
@@ -871,9 +870,7 @@ mod tests {
                         if moved_parts == 0 {
                             failures.push(format!("{label} [1-DOF]: zero moving parts"));
                         }
-                        if expects_continuous_spin
-                            && let Some(dj) = continuous_rotary_drive_joint
-                        {
+                        if expects_continuous_spin && let Some(dj) = continuous_rotary_drive_joint {
                             let q_end_deg = sim.joint_position(dj).unwrap_or(0.0).to_degrees();
                             let late_delta = (q_end_deg - q_early_deg).abs();
                             if late_delta < 15.0 {
@@ -899,9 +896,10 @@ mod tests {
                                 j.position_si * 1e10
                             }
                         });
-                        let unit = tel.joints.first().map_or("", |j| {
-                            if j.is_rotational { "°" } else { "Å" }
-                        });
+                        let unit = tel
+                            .joints
+                            .first()
+                            .map_or("", |j| if j.is_rotational { "°" } else { "Å" });
                         format!(
                             "q0={q0:+.1}{unit} mv={moved_parts}/{n_parts} max={max_disp:.1}Å 1L={:.1e}",
                             tel.first_law_residual
@@ -996,12 +994,30 @@ mod tests {
         }
 
         let recipes: [(&str, &str); 6] = [
-            ("rec:sleeve_bearing", include_str!("../../../examples/recipes/sleeve_bearing.eutactic.toml")),
-            ("rec:sic_flexure", include_str!("../../../examples/recipes/sic_flexure.eutactic.toml")),
-            ("rec:diamond_111", include_str!("../../../examples/recipes/diamond_111_workpiece.eutactic.toml")),
-            ("rec:planetary_gearbox", include_str!("../../../examples/recipes/planetary_gearbox.eutactic.toml")),
-            ("rec:orthogonal_gears", include_str!("../../../examples/recipes/orthogonal_gears.eutactic.toml")),
-            ("rec:molecular_pump", include_str!("../../../examples/recipes/molecular_pump.eutactic.toml")),
+            (
+                "rec:sleeve_bearing",
+                include_str!("../../../examples/recipes/sleeve_bearing.eutactic.toml"),
+            ),
+            (
+                "rec:sic_flexure",
+                include_str!("../../../examples/recipes/sic_flexure.eutactic.toml"),
+            ),
+            (
+                "rec:diamond_111",
+                include_str!("../../../examples/recipes/diamond_111_workpiece.eutactic.toml"),
+            ),
+            (
+                "rec:planetary_gearbox",
+                include_str!("../../../examples/recipes/planetary_gearbox.eutactic.toml"),
+            ),
+            (
+                "rec:orthogonal_gears",
+                include_str!("../../../examples/recipes/orthogonal_gears.eutactic.toml"),
+            ),
+            (
+                "rec:molecular_pump",
+                include_str!("../../../examples/recipes/molecular_pump.eutactic.toml"),
+            ),
         ];
         for (name, toml) in recipes {
             let rec = crate::AssemblyRecipe::parse_str(toml, Some(crate::RecipeFormat::Toml))
@@ -1009,7 +1025,9 @@ mod tests {
             let built = crate::build_recipe(&rec, &budget).expect("build");
             let spec = crate::compile_recipe_machine_for_assembly(&rec, &built.assembly)
                 .expect("compile")
-                .unwrap_or_else(|| eutactic_phys::MachineSpec::from_assembly_mates(&built.assembly));
+                .unwrap_or_else(|| {
+                    eutactic_phys::MachineSpec::from_assembly_mates(&built.assembly)
+                });
             eval_case(name, &built.assembly, spec);
         }
 

@@ -218,7 +218,8 @@ pub fn build_planetary_reducer(
     } else {
         PI / f64::from(z_sun)
     };
-    let planet_local_vol = make_external_gear(DVec3::ZERO, d.planet_root, d.planet_tip, planet_phase);
+    let planet_local_vol =
+        make_external_gear(DVec3::ZERO, d.planet_root, d.planet_tip, planet_phase);
 
     // Part 5: Rotating Output Carrier Plate + 3 coaxial planet axle pins.
     let carrier_z_mid = 0.5 * (d.carrier_top_z + d.carrier_bot_z);

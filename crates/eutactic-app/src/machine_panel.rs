@@ -669,8 +669,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                     );
                 } else {
                     row_items.push(
-                        View::new()
-                            .with_style(|s| s.width(12.0).height(12.0).flex_shrink(0.0)),
+                        View::new().with_style(|s| s.width(12.0).height(12.0).flex_shrink(0.0)),
                     );
                 }
                 row_items.push(label(j.name.clone()).caption().build());

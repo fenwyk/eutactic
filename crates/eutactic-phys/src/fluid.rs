@@ -391,18 +391,18 @@ impl FluidVolumeSpec {
     #[must_use]
     pub fn volume_a3(&self) -> f64 {
         match *self {
-            Self::Box { min_a, max_a } => {
-                ((max_a[0] - min_a[0]).max(0.0)
-                    * (max_a[1] - min_a[1]).max(0.0)
-                    * (max_a[2] - min_a[2]).max(0.0))
-                .max(1.0)
-            }
+            Self::Box { min_a, max_a } => ((max_a[0] - min_a[0]).max(0.0)
+                * (max_a[1] - min_a[1]).max(0.0)
+                * (max_a[2] - min_a[2]).max(0.0))
+            .max(1.0),
             Self::Cylinder {
                 radius_a,
                 half_length_a,
                 ..
-            } => (std::f64::consts::PI * radius_a.max(0.0).powi(2) * (2.0 * half_length_a.max(0.0)))
-                .max(1.0),
+            } => {
+                (std::f64::consts::PI * radius_a.max(0.0).powi(2) * (2.0 * half_length_a.max(0.0)))
+                    .max(1.0)
+            }
         }
     }
 
@@ -897,7 +897,11 @@ struct FluidRng {
 impl FluidRng {
     fn new(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
             spare: None,
         }
     }
@@ -1060,7 +1064,9 @@ impl FluidEngine {
             } else if let Some(p_mpa) = zone.target_pressure_mpa {
                 let p_pa = p_mpa.max(0.0) * 1.0e6;
                 let kbt = BOLTZMANN_J_PER_K * zone.temperature_k.max(1.0);
-                ((p_pa * zone.volume.volume_m3()) / kbt).round().clamp(1.0, 512.0) as usize
+                ((p_pa * zone.volume.volume_m3()) / kbt)
+                    .round()
+                    .clamp(1.0, 512.0) as usize
             } else {
                 32
             };
@@ -1151,7 +1157,8 @@ impl FluidEngine {
                     rng.next_normal(),
                 )
                 .normalize();
-                let mut mol = FluidMolecule::new(z_idx, zone.species, p, q, DVec3::ZERO, DVec3::ZERO);
+                let mut mol =
+                    FluidMolecule::new(z_idx, zone.species, p, q, DVec3::ZERO, DVec3::ZERO);
                 if kbt > 0.0 {
                     let sig_v = (kbt * mol.inv_mass_kg).sqrt();
                     let vel = DVec3::new(
@@ -1234,7 +1241,11 @@ impl FluidEngine {
             pressure_samples: 0,
             net_ejected_molecules: 0,
             elapsed_s: 0.0,
-            rng: FluidRng::new(zones.first().map_or(default_fluid_seed(), |z| z.seed ^ 0x55AA)),
+            rng: FluidRng::new(
+                zones
+                    .first()
+                    .map_or(default_fluid_seed(), |z| z.seed ^ 0x55AA),
+            ),
         };
         let rest_states: Vec<PartSpatialState> = (0..num_parts)
             .map(|_| PartSpatialState {
@@ -1265,7 +1276,10 @@ impl FluidEngine {
     /// Total translational + rotational kinetic energy of all fluid molecules (`J`).
     #[must_use]
     pub fn kinetic_energy_j(&self) -> f64 {
-        self.molecules.iter().map(FluidMolecule::kinetic_energy_j).sum()
+        self.molecules
+            .iter()
+            .map(FluidMolecule::kinetic_energy_j)
+            .sum()
     }
 
     /// Total active fluid DOFs (3 per monatomic, 5 per linear, 6 per nonlinear molecule).
@@ -1362,10 +1376,7 @@ impl FluidEngine {
 
     /// Evaluates exact `C¹`-smooth fluid–fluid and fluid–wall forces, accumulating exact Newton's
     /// 3rd Law reaction wrenches on every solid part (`&[PartWrench]`) and returning fluid potential (`J`).
-    pub fn evaluate_forces(
-        &mut self,
-        part_states: &[PartSpatialState],
-    ) -> (f64, &[PartWrench]) {
+    pub fn evaluate_forces(&mut self, part_states: &[PartSpatialState]) -> (f64, &[PartWrench]) {
         for w in &mut self.part_wrenches {
             *w = PartWrench::default();
         }
@@ -1600,11 +1611,7 @@ impl FluidEngine {
         }
 
         // Exact instantaneous Clausius virial pressure (`Pa -> MPa`) inside the chamber volume.
-        let two_ke_trans: f64 = self
-            .molecules
-            .iter()
-            .map(|m| 2.0 * m.trans_ke_j())
-            .sum();
+        let two_ke_trans: f64 = self.molecules.iter().map(|m| 2.0 * m.trans_ke_j()).sum();
         let inv_3v = 1.0 / (3.0 * self.total_volume_m3);
         let p_virial_mpa = ((two_ke_trans + self.mol_mol_virial_j) * inv_3v) * 1.0e-6;
         let p_wall_mpa = (self.wall_virial_j * inv_3v) * 1.0e-6;
@@ -1613,7 +1620,8 @@ impl FluidEngine {
         if self.pressure_samples == 0 {
             self.smoothed_pressure_mpa = p_virial_mpa.max(0.0);
         } else {
-            self.smoothed_pressure_mpa += alpha * (p_virial_mpa.max(0.0) - self.smoothed_pressure_mpa);
+            self.smoothed_pressure_mpa +=
+                alpha * (p_virial_mpa.max(0.0) - self.smoothed_pressure_mpa);
         }
         self.cum_virial_pressure_mpa_sum += p_virial_mpa;
         self.cum_wall_pressure_mpa_sum += p_wall_mpa;
@@ -1676,9 +1684,9 @@ impl FluidEngine {
     /// Returns whether every molecule state is finite.
     #[must_use]
     pub fn all_finite(&self) -> bool {
-        self.molecules
-            .iter()
-            .all(|m| m.x_m.is_finite() && m.p_lin.is_finite() && m.l_body.is_finite() && m.q_rot.is_finite())
+        self.molecules.iter().all(|m| {
+            m.x_m.is_finite() && m.p_lin.is_finite() && m.l_body.is_finite() && m.q_rot.is_finite()
+        })
     }
 }
 

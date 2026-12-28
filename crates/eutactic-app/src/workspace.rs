@@ -3259,7 +3259,10 @@ mod headless_tests {
             .atoms
             .iter()
             .any(|a| a.element == eutactic_core::Element::S);
-        assert!(has_sulfur_before, "Heteroatomic Bearing should contain sulfur");
+        assert!(
+            has_sulfur_before,
+            "Heteroatomic Bearing should contain sulfur"
+        );
 
         // 1. Applying a 4.5 Å bore to the already-hollow housing (Part 0, inner R ~14.2 Å)
         //    must return a helpful error and NEVER replace the canvas with a Sleeve Bearing.
@@ -3288,8 +3291,14 @@ mod headless_tests {
                 eutactic_cad::VisualBooleanOp::ConcentricBore { radius_a: 4.5 },
             )
             .expect("4.5 Å bore through solid heteroatomic rotor should succeed");
-        assert!(toml.is_empty(), "direct assembly cut should not emit starter TOML");
-        assert!(desc.contains("4.5"), "desc should mention bore radius: {desc}");
+        assert!(
+            toml.is_empty(),
+            "direct assembly cut should not emit starter TOML"
+        );
+        assert!(
+            desc.contains("4.5"),
+            "desc should mention bore radius: {desc}"
+        );
         assert!(st.active_recipe.is_none());
         assert_eq!(st.assembly.parts[0].name, initial_part0_name);
         assert!(

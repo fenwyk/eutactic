@@ -5,42 +5,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eutactic_cad::{
     AssemblyRecipe, BuildOutput, FactoryTargetKind, PresetParams, ReactiveArmScale,
-    ReactiveScenario, ReactiveSubboxParams, build_preset, build_reactive_subbox_full, build_recipe,
+    ReactiveScenario,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use eutactic_cad::{
-    FactoryTargetParams, StewartWorkstationParams, attach_factory_downward_tooltip,
-    build_factory_target, build_stewart_workstation, compile_and_execute_factory,
+    FactoryTargetParams, ReactiveSubboxParams, StewartWorkstationParams,
+    attach_factory_downward_tooltip, build_factory_target, build_preset,
+    build_reactive_subbox_full, build_recipe, build_stewart_workstation,
+    compile_and_execute_factory,
 };
 use eutactic_core::{
     Assembly, AtomicCamPlan, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
-    MaterializeError, MechanosyntheticOp, SubboxConfig, SubboxShape, SweptDrcReport,
-    SweptPoseSource, carve_reactive_subbox, run_atomic_dfm, run_drc, run_swept_drc,
-    suggested_subbox_center,
+    MaterializeError, MechanosyntheticOp, SweptDrcReport, run_drc,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use eutactic_core::{CamConfig, ComplianceClass};
-#[cfg(not(target_arch = "wasm32"))]
-use eutactic_phys::FactoryExecutionConfig;
+use eutactic_core::{
+    CamConfig, ComplianceClass, SubboxConfig, SubboxShape, SweptPoseSource, carve_reactive_subbox,
+    run_atomic_dfm, run_swept_drc, suggested_subbox_center,
+};
 use eutactic_phys::{
     BoundarySpringCalibration, FactoryExecutionReport, FireConfig, FlexureCalibrationSummary,
-    FlexureProbeConfig, ForceFieldTopology, GpuFireSolver, LammpsPotential, LangevinConfig,
-    LangevinResult, MachineSpec, MechanosynthConfig, MechanosynthStrokeReport, MlipClientConfig,
-    MlipHttpClient, ModalElasticConfig, ModalPartBasis, MotifCache, PartStiffnessReport, PmfCurve,
-    ReactiveBackendKind, ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult,
-    StericCalibrationConfig, StiffnessProbeConfig, Trajectory, TwoScaleDeltaPotential,
+    ForceFieldTopology, GpuFireSolver, LammpsPotential, LangevinConfig, LangevinResult,
+    MachineSpec, MechanosynthConfig, MechanosynthStrokeReport, MlipClientConfig, MlipHttpClient,
+    ModalPartBasis, MotifCache, PartStiffnessReport, PmfCurve, ReactiveBackendKind,
+    ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult, StiffnessProbeConfig, Trajectory,
+    TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
+    execute_mechanosynthetic_stroke, export_reactive_subbox_lammps_deck,
+    run_lammps_reactive_subbox, run_mlip_reactive_subbox,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use eutactic_phys::{
+    FactoryExecutionConfig, FlexureProbeConfig, ModalElasticConfig, StericCalibrationConfig,
     calibrate_machine_compliance, calibrate_steric_cell, calibrate_steric_cell_with_delta,
     compute_mate_pmf, compute_mate_pmf_with_delta, compute_part_stiffness_6x6,
-    compute_part_stiffness_6x6_with_delta, enable_modal_elasticity, evaluate_forces,
-    evaluate_forces_with_two_scale_delta, execute_mechanosynthetic_stroke,
-    export_reactive_subbox_lammps_deck, relax_fire_cpu, relax_fire_cpu_recorded,
-    relax_fire_cpu_recorded_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
-    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, select_bundled_delta_for_assembly,
+    compute_part_stiffness_6x6_with_delta, enable_modal_elasticity, relax_fire_cpu,
+    relax_fire_cpu_recorded, relax_fire_cpu_recorded_with_delta, run_langevin_md_cpu,
+    run_langevin_md_cpu_with_delta, select_bundled_delta_for_assembly,
 };
+use serde::{Deserialize, Serialize};
 use web_time::Instant;
 
+#[cfg(target_arch = "wasm32")]
+use crate::wasm_worker::{WasmDeltaSpec, WasmWorkerClient, WasmWorkerJob, WasmWorkerRequest};
+
 /// One evaluated point in a Parametric Design-Space Sweep (`Design Sweep` tab).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesignSweepPoint {
     /// Swept parameter value.
     pub value: f64,
@@ -57,7 +66,7 @@ pub struct DesignSweepPoint {
 }
 
 /// Completed Parametric Design-Space Sweep & Auto-Optimization report.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesignSweepReport {
     /// Recipe `[params]` key swept.
     pub param_name: String,
@@ -259,7 +268,9 @@ pub struct BuildWorker {
     #[cfg(not(target_arch = "wasm32"))]
     tx: std::sync::mpsc::Sender<WorkerJobResult>,
     #[cfg(target_arch = "wasm32")]
-    pending: Option<WorkerJobResult>,
+    wasm_completed: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<WorkerJobResult>>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_client: WasmWorkerClient,
     in_flight: Option<(u64, &'static str)>,
 }
 
@@ -275,6 +286,11 @@ impl BuildWorker {
     pub fn new() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let (tx, rx) = std::sync::mpsc::channel();
+        #[cfg(target_arch = "wasm32")]
+        let wasm_completed =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+        #[cfg(target_arch = "wasm32")]
+        let wasm_client = WasmWorkerClient::new(std::rc::Rc::clone(&wasm_completed));
         Self {
             next_job_id: 1,
             active_cancel: None,
@@ -283,7 +299,9 @@ impl BuildWorker {
             #[cfg(not(target_arch = "wasm32"))]
             tx,
             #[cfg(target_arch = "wasm32")]
-            pending: None,
+            wasm_completed,
+            #[cfg(target_arch = "wasm32")]
+            wasm_client,
             in_flight: None,
         }
     }
@@ -323,23 +341,39 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Building…");
-        let budget = BuildBudget {
-            max_atoms,
-            cancel: Some(cancel),
-        };
-        self.dispatch(job_id, move || {
-            let output = build_preset(&params, &budget)?;
-            let (strain, fmag, energy, notice) =
-                evaluate_initial_assembly(&output.assembly, delta.as_deref());
-            Ok(WorkerPayload::Built {
-                output,
-                initial_strain_ev: strain,
-                initial_force_mag: fmag,
-                initial_energy: energy,
-                force_model_notice: notice,
-            })
-        });
-        job_id
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::Build {
+                    params,
+                    max_atoms,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let budget = BuildBudget {
+                max_atoms,
+                cancel: Some(cancel),
+            };
+            self.dispatch(job_id, move || {
+                let output = build_preset(&params, &budget)?;
+                let (strain, fmag, energy, notice) =
+                    evaluate_initial_assembly(&output.assembly, delta.as_deref());
+                Ok(WorkerPayload::Built {
+                    output,
+                    initial_strain_ev: strain,
+                    initial_force_mag: fmag,
+                    initial_energy: energy,
+                    force_model_notice: notice,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a cancel-safe declarative recipe build + DRC + initial strain evaluation.
@@ -350,24 +384,40 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Building Recipe…");
-        let budget = BuildBudget {
-            max_atoms,
-            cancel: Some(cancel),
-        };
-        self.dispatch(job_id, move || {
-            let output = build_recipe(&recipe, &budget)
-                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-            let (strain, fmag, energy, notice) =
-                evaluate_initial_assembly(&output.assembly, delta.as_deref());
-            Ok(WorkerPayload::Built {
-                output,
-                initial_strain_ev: strain,
-                initial_force_mag: fmag,
-                initial_energy: energy,
-                force_model_notice: notice,
-            })
-        });
-        job_id
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::RecipeBuild {
+                    recipe,
+                    max_atoms,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let budget = BuildBudget {
+                max_atoms,
+                cancel: Some(cancel),
+            };
+            self.dispatch(job_id, move || {
+                let output = build_recipe(&recipe, &budget)
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                let (strain, fmag, energy, notice) =
+                    evaluate_initial_assembly(&output.assembly, delta.as_deref());
+                Ok(WorkerPayload::Built {
+                    output,
+                    initial_strain_ev: strain,
+                    initial_force_mag: fmag,
+                    initial_energy: energy,
+                    force_model_notice: notice,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a FIRE energy minimization pass on `assembly` (using GPU when available for large assemblies).
@@ -378,92 +428,164 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
         gpu_solver: Option<Arc<GpuFireSolver>>,
     ) -> u64 {
-        #[cfg(target_arch = "wasm32")]
-        let _ = gpu_solver;
         let (job_id, cancel) = self.alloc_job("Relaxing (FIRE)…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            if assembly.atoms.len() > 150_000 {
-                return Err(MaterializeError::AtomBudgetExceeded {
-                    estimated: assembly.atoms.len(),
-                    max_atoms: 150_000,
-                });
-            }
-            let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
-            let posed = assembly.posed_positions();
-            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
-            let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
-            let (active_delta, model_label, notice) = match delta.as_deref() {
-                Some(d) => match d.check_elements_supported(&elements) {
-                    Ok(()) => (Some(d), "Two-Scale Δ-NN".to_string(), None),
-                    Err(el) => (
-                        None,
-                        "UFF Baseline".to_string(),
-                        Some(unsupported_element_notice(d, el)),
-                    ),
-                },
-                None => (None, "UFF Baseline".to_string(), None),
-            };
-
-            #[cfg(not(target_arch = "wasm32"))]
-            let (result, trajectory, used_gpu) = if let Some(ref gpu) = gpu_solver
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(gpu) = gpu_solver
                 && assembly.atoms.len() >= 1_500
             {
-                let (res, traj) = gpu
-                    .relax_fire_gpu_recorded(
-                        &topo,
-                        &posed,
-                        &elements,
-                        &part_ids,
-                        active_delta,
-                        &config,
-                        24,
+                let completed = std::rc::Rc::clone(&self.wasm_completed);
+                wasm_bindgen_futures::spawn_local(async move {
+                    let start = Instant::now();
+                    let outcome = async {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(MaterializeError::Cancelled);
+                        }
+                        if assembly.atoms.len() > 150_000 {
+                            return Err(MaterializeError::AtomBudgetExceeded {
+                                estimated: assembly.atoms.len(),
+                                max_atoms: 150_000,
+                            });
+                        }
+                        let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
+                        let posed = assembly.posed_positions();
+                        let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                        let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
+                        let (active_delta, model_label, notice) = match delta.as_deref() {
+                            Some(d) => match d.check_elements_supported(&elements) {
+                                Ok(()) => (Some(d), "Two-Scale Δ-NN".to_string(), None),
+                                Err(el) => (
+                                    None,
+                                    "UFF Baseline".to_string(),
+                                    Some(unsupported_element_notice(d, el)),
+                                ),
+                            },
+                            None => (None, "UFF Baseline".to_string(), None),
+                        };
+                        let (result, trajectory) = gpu
+                            .relax_fire_gpu_recorded_async(
+                                &topo,
+                                &posed,
+                                &elements,
+                                &part_ids,
+                                active_delta,
+                                &config,
+                                24,
+                                Some(cancel.as_ref()),
+                            )
+                            .await
+                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(MaterializeError::Cancelled);
+                        }
+                        for (atom, p) in assembly.atoms.iter_mut().zip(result.positions.iter()) {
+                            atom.pos = [p.x, p.y, p.z];
+                        }
+                        for mate in &mut assembly.mates {
+                            mate.set_scalar(0.0);
+                        }
+                        let drc = run_drc(&assembly, &DrcConfig::default());
+                        Ok(WorkerPayload::Relaxed {
+                            result,
+                            drc,
+                            trajectory,
+                            model_label,
+                            used_gpu: true,
+                            force_model_notice: notice,
+                        })
+                    }
+                    .await;
+                    completed.borrow_mut().push_back(WorkerJobResult {
+                        job_id,
+                        elapsed_ms: start.elapsed().as_secs_f64() * 1_000.0,
+                        outcome,
+                    });
+                });
+                return job_id;
+            }
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::RelaxCpu {
+                    assembly,
+                    config,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                if assembly.atoms.len() > 150_000 {
+                    return Err(MaterializeError::AtomBudgetExceeded {
+                        estimated: assembly.atoms.len(),
+                        max_atoms: 150_000,
+                    });
+                }
+                let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
+                let posed = assembly.posed_positions();
+                let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
+                let (active_delta, model_label, notice) = match delta.as_deref() {
+                    Some(d) => match d.check_elements_supported(&elements) {
+                        Ok(()) => (Some(d), "Two-Scale Δ-NN".to_string(), None),
+                        Err(el) => (
+                            None,
+                            "UFF Baseline".to_string(),
+                            Some(unsupported_element_notice(d, el)),
+                        ),
+                    },
+                    None => (None, "UFF Baseline".to_string(), None),
+                };
+
+                let (result, trajectory, used_gpu) = if let Some(ref gpu) = gpu_solver
+                    && assembly.atoms.len() >= 1_500
+                {
+                    let (res, traj) = gpu
+                        .relax_fire_gpu_recorded(
+                            &topo,
+                            &posed,
+                            &elements,
+                            &part_ids,
+                            active_delta,
+                            &config,
+                            24,
+                        )
+                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    (res, traj, true)
+                } else if let Some(d) = active_delta {
+                    let (res, traj) = relax_fire_cpu_recorded_with_delta(
+                        &topo, &posed, &elements, &part_ids, d, &config, 24,
                     )
                     .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                (res, traj, true)
-            } else if let Some(d) = active_delta {
-                let (res, traj) = relax_fire_cpu_recorded_with_delta(
-                    &topo, &posed, &elements, &part_ids, d, &config, 24,
-                )
-                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                (res, traj, false)
-            } else {
-                let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
-                (res, traj, false)
-            };
+                    (res, traj, false)
+                } else {
+                    let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
+                    (res, traj, false)
+                };
 
-            #[cfg(target_arch = "wasm32")]
-            let (result, trajectory, used_gpu) = if let Some(d) = active_delta {
-                let (res, traj) = relax_fire_cpu_recorded_with_delta(
-                    &topo, &posed, &elements, &part_ids, d, &config, 24,
-                )
-                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                (res, traj, false)
-            } else {
-                let (res, traj) = relax_fire_cpu_recorded(&topo, &posed, &config, 24);
-                (res, traj, false)
-            };
-
-            for (atom, p) in assembly.atoms.iter_mut().zip(result.positions.iter()) {
-                atom.pos = [p.x, p.y, p.z];
-            }
-            // Reset mates to zero since `result.positions` are already posed in world coordinates.
-            for mate in &mut assembly.mates {
-                mate.set_scalar(0.0);
-            }
-            let drc = run_drc(&assembly, &DrcConfig::default());
-            Ok(WorkerPayload::Relaxed {
-                result,
-                drc,
-                trajectory,
-                model_label,
-                used_gpu,
-                force_model_notice: notice,
-            })
-        });
-        job_id
+                for (atom, p) in assembly.atoms.iter_mut().zip(result.positions.iter()) {
+                    atom.pos = [p.x, p.y, p.z];
+                }
+                // Reset mates to zero since `result.positions` are already posed in world coordinates.
+                for mate in &mut assembly.mates {
+                    mate.set_scalar(0.0);
+                }
+                let drc = run_drc(&assembly, &DrcConfig::default());
+                Ok(WorkerPayload::Relaxed {
+                    result,
+                    drc,
+                    trajectory,
+                    model_label,
+                    used_gpu,
+                    force_model_notice: notice,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a 300 K BAOAB Langevin thermal dynamics run on `assembly`.
@@ -474,100 +596,192 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
         gpu_solver: Option<Arc<GpuFireSolver>>,
     ) -> u64 {
-        #[cfg(target_arch = "wasm32")]
-        let _ = gpu_solver;
         let job_label = if config.drives.is_empty() {
             "Running 300 K MD…"
         } else {
             "Running Driven Full-Atom MD…"
         };
         let (job_id, cancel) = self.alloc_job(job_label);
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            if assembly.atoms.len() > 150_000 {
-                return Err(MaterializeError::AtomBudgetExceeded {
-                    estimated: assembly.atoms.len(),
-                    max_atoms: 150_000,
-                });
-            }
-            let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
-            let posed_raw = assembly.posed_positions();
-            // When running actively driven full-atom MD, clear fresh passivation strain first
-            // so impact temperatures stay physically accurate around 300 K.
-            let posed = if !config.drives.is_empty() {
-                relax_fire_cpu(
-                    &topo,
-                    &posed_raw,
-                    &FireConfig {
-                        max_steps: 30,
-                        ..FireConfig::default()
-                    },
-                )
-                .positions
-            } else {
-                posed_raw
-            };
-            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
-            let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
-            let (active_delta, model_label, notice) = match delta.as_deref() {
-                Some(d) => match d.check_elements_supported(&elements) {
-                    Ok(()) => (Some(d), "Two-Scale Δ-NN".to_string(), None),
-                    Err(el) => (
-                        None,
-                        "UFF Baseline".to_string(),
-                        Some(unsupported_element_notice(d, el)),
-                    ),
-                },
-                None => (None, "UFF Baseline".to_string(), None),
-            };
-
-            #[cfg(not(target_arch = "wasm32"))]
-            let (result, used_gpu) = if let Some(ref gpu) = gpu_solver
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(gpu) = gpu_solver
                 && assembly.atoms.len() >= 1_500
             {
-                let res = gpu
-                    .run_langevin_md_gpu(
+                let completed = std::rc::Rc::clone(&self.wasm_completed);
+                wasm_bindgen_futures::spawn_local(async move {
+                    let start = Instant::now();
+                    let outcome = async {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(MaterializeError::Cancelled);
+                        }
+                        if assembly.atoms.len() > 150_000 {
+                            return Err(MaterializeError::AtomBudgetExceeded {
+                                estimated: assembly.atoms.len(),
+                                max_atoms: 150_000,
+                            });
+                        }
+                        let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
+                        let posed_raw = assembly.posed_positions();
+                        let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                        let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
+                        let (active_delta, model_label, notice) = match delta.as_deref() {
+                            Some(d) => match d.check_elements_supported(&elements) {
+                                Ok(()) => (Some(d), "Two-Scale Δ-NN".to_string(), None),
+                                Err(el) => (
+                                    None,
+                                    "UFF Baseline".to_string(),
+                                    Some(unsupported_element_notice(d, el)),
+                                ),
+                            },
+                            None => (None, "UFF Baseline".to_string(), None),
+                        };
+                        // For driven full-atom MD, clear passivation strain on GPU first without blocking UI.
+                        let posed = if !config.drives.is_empty() {
+                            let (pre_res, _) = gpu
+                                .relax_fire_gpu_recorded_async(
+                                    &topo,
+                                    &posed_raw,
+                                    &elements,
+                                    &part_ids,
+                                    None,
+                                    &FireConfig {
+                                        max_steps: 30,
+                                        ..FireConfig::default()
+                                    },
+                                    2,
+                                    Some(cancel.as_ref()),
+                                )
+                                .await
+                                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                            pre_res.positions
+                        } else {
+                            posed_raw
+                        };
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(MaterializeError::Cancelled);
+                        }
+                        let result = gpu
+                            .run_langevin_md_gpu_async(
+                                &topo,
+                                &posed,
+                                None,
+                                &elements,
+                                &part_ids,
+                                active_delta,
+                                &config,
+                                Some(cancel.as_ref()),
+                            )
+                            .await
+                            .map_err(|e| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    MaterializeError::Cancelled
+                                } else {
+                                    MaterializeError::InvalidParameters(e.to_string())
+                                }
+                            })?;
+                        Ok(WorkerPayload::ThermalMd {
+                            result: Box::new(result),
+                            model_label,
+                            used_gpu: true,
+                            force_model_notice: notice,
+                        })
+                    }
+                    .await;
+                    completed.borrow_mut().push_back(WorkerJobResult {
+                        job_id,
+                        elapsed_ms: start.elapsed().as_secs_f64() * 1_000.0,
+                        outcome,
+                    });
+                });
+                return job_id;
+            }
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::ThermalMdCpu {
+                    assembly,
+                    config,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                if assembly.atoms.len() > 150_000 {
+                    return Err(MaterializeError::AtomBudgetExceeded {
+                        estimated: assembly.atoms.len(),
+                        max_atoms: 150_000,
+                    });
+                }
+                let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
+                let posed_raw = assembly.posed_positions();
+                // When running actively driven full-atom MD, clear fresh passivation strain first
+                // so impact temperatures stay physically accurate around 300 K.
+                let posed = if !config.drives.is_empty() {
+                    relax_fire_cpu(
                         &topo,
-                        &posed,
-                        None,
-                        &elements,
-                        &part_ids,
-                        active_delta,
-                        &config,
+                        &posed_raw,
+                        &FireConfig {
+                            max_steps: 30,
+                            ..FireConfig::default()
+                        },
+                    )
+                    .positions
+                } else {
+                    posed_raw
+                };
+                let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                let part_ids: Vec<_> = assembly.atoms.iter().map(|a| a.part_id).collect();
+                let (active_delta, model_label, notice) = match delta.as_deref() {
+                    Some(d) => match d.check_elements_supported(&elements) {
+                        Ok(()) => (Some(d), "Two-Scale Δ-NN".to_string(), None),
+                        Err(el) => (
+                            None,
+                            "UFF Baseline".to_string(),
+                            Some(unsupported_element_notice(d, el)),
+                        ),
+                    },
+                    None => (None, "UFF Baseline".to_string(), None),
+                };
+
+                let (result, used_gpu) = if let Some(ref gpu) = gpu_solver
+                    && assembly.atoms.len() >= 1_500
+                {
+                    let res = gpu
+                        .run_langevin_md_gpu(
+                            &topo,
+                            &posed,
+                            None,
+                            &elements,
+                            &part_ids,
+                            active_delta,
+                            &config,
+                        )
+                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    (res, true)
+                } else if let Some(d) = active_delta {
+                    let res = run_langevin_md_cpu_with_delta(
+                        &topo, &posed, None, &elements, &part_ids, d, &config,
                     )
                     .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                (res, true)
-            } else if let Some(d) = active_delta {
-                let res = run_langevin_md_cpu_with_delta(
-                    &topo, &posed, None, &elements, &part_ids, d, &config,
-                )
-                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                (res, false)
-            } else {
-                (run_langevin_md_cpu(&topo, &posed, None, &config), false)
-            };
+                    (res, false)
+                } else {
+                    (run_langevin_md_cpu(&topo, &posed, None, &config), false)
+                };
 
-            #[cfg(target_arch = "wasm32")]
-            let (result, used_gpu) = if let Some(d) = active_delta {
-                let res = run_langevin_md_cpu_with_delta(
-                    &topo, &posed, None, &elements, &part_ids, d, &config,
-                )
-                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                (res, false)
-            } else {
-                (run_langevin_md_cpu(&topo, &posed, None, &config), false)
-            };
-
-            Ok(WorkerPayload::ThermalMd {
-                result: Box::new(result),
-                model_label,
-                used_gpu,
-                force_model_notice: notice,
-            })
-        });
-        job_id
+                Ok(WorkerPayload::ThermalMd {
+                    result: Box::new(result),
+                    model_label,
+                    used_gpu,
+                    force_model_notice: notice,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a general `6×6` Cartesian stiffness & 300 K thermal jitter probe on `target_part`.
@@ -579,47 +793,66 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Measuring 6×6 Stiffness…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            if assembly.atoms.len() > 100_000 {
-                return Err(MaterializeError::AtomBudgetExceeded {
-                    estimated: assembly.atoms.len(),
-                    max_atoms: 100_000,
-                });
-            }
-            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
-            let (report, notice) = match delta.as_deref() {
-                Some(d) => match d.check_elements_supported(&elements) {
-                    Ok(()) => {
-                        let rep = compute_part_stiffness_6x6_with_delta(
-                            &assembly,
-                            target_part,
-                            &config,
-                            d,
-                        )
-                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                        (rep, None)
-                    }
-                    Err(el) => {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::StiffnessProbe {
+                    assembly,
+                    target_part,
+                    config,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                if assembly.atoms.len() > 100_000 {
+                    return Err(MaterializeError::AtomBudgetExceeded {
+                        estimated: assembly.atoms.len(),
+                        max_atoms: 100_000,
+                    });
+                }
+                let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                let (report, notice) = match delta.as_deref() {
+                    Some(d) => match d.check_elements_supported(&elements) {
+                        Ok(()) => {
+                            let rep = compute_part_stiffness_6x6_with_delta(
+                                &assembly,
+                                target_part,
+                                &config,
+                                d,
+                            )
+                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                            (rep, None)
+                        }
+                        Err(el) => {
+                            let rep = compute_part_stiffness_6x6(&assembly, target_part, &config)
+                                .map_err(|e| {
+                                MaterializeError::InvalidParameters(e.to_string())
+                            })?;
+                            (rep, Some(unsupported_element_notice(d, el)))
+                        }
+                    },
+                    None => {
                         let rep = compute_part_stiffness_6x6(&assembly, target_part, &config)
                             .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                        (rep, Some(unsupported_element_notice(d, el)))
+                        (rep, None)
                     }
-                },
-                None => {
-                    let rep = compute_part_stiffness_6x6(&assembly, target_part, &config)
-                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                    (rep, None)
-                }
-            };
-            Ok(WorkerPayload::StiffnessMeasured {
-                report: Box::new(report),
-                force_model_notice: notice,
-            })
-        });
-        job_id
+                };
+                Ok(WorkerPayload::StiffnessMeasured {
+                    report: Box::new(report),
+                    force_model_notice: notice,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a kinematic PMF sweep along `mate_index`.
@@ -631,56 +864,84 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Computing PMF…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            if assembly.atoms.len() > 150_000 {
-                return Err(MaterializeError::AtomBudgetExceeded {
-                    estimated: assembly.atoms.len(),
-                    max_atoms: 150_000,
-                });
-            }
-            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
-            let (curve, notice) = match delta.as_deref() {
-                Some(d) => match d.check_elements_supported(&elements) {
-                    Ok(()) => {
-                        let c = compute_mate_pmf_with_delta(&assembly, mate_index, samples, 0, d)
-                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                        (c, None)
-                    }
-                    Err(el) => (
-                        compute_mate_pmf(&assembly, mate_index, samples, 0),
-                        Some(unsupported_element_notice(d, el)),
-                    ),
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::Pmf {
+                    assembly,
+                    mate_index,
+                    samples,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
                 },
-                None => (compute_mate_pmf(&assembly, mate_index, samples, 0), None),
-            };
-            Ok(WorkerPayload::Pmf {
-                curve,
-                force_model_notice: notice,
-            })
-        });
-        job_id
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                if assembly.atoms.len() > 150_000 {
+                    return Err(MaterializeError::AtomBudgetExceeded {
+                        estimated: assembly.atoms.len(),
+                        max_atoms: 150_000,
+                    });
+                }
+                let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                let (curve, notice) = match delta.as_deref() {
+                    Some(d) => match d.check_elements_supported(&elements) {
+                        Ok(()) => {
+                            let c = compute_mate_pmf_with_delta(
+                                &assembly, mate_index, samples, 0, d,
+                            )
+                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                            (c, None)
+                        }
+                        Err(el) => (
+                            compute_mate_pmf(&assembly, mate_index, samples, 0),
+                            Some(unsupported_element_notice(d, el)),
+                        ),
+                    },
+                    None => (compute_mate_pmf(&assembly, mate_index, samples, 0), None),
+                };
+                Ok(WorkerPayload::Pmf {
+                    curve,
+                    force_model_notice: notice,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a background 5-axis mechanosynthetic Atomic DFM reachability audit.
     pub fn submit_dfm(&mut self, assembly: Assembly, config: DfmConfig) -> u64 {
         let (job_id, cancel) = self.alloc_job("Auditing DFM…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            if assembly.atoms.len() > 150_000 {
-                return Err(MaterializeError::AtomBudgetExceeded {
-                    estimated: assembly.atoms.len(),
-                    max_atoms: 150_000,
-                });
-            }
-            let report = run_atomic_dfm(&assembly, &config);
-            Ok(WorkerPayload::Dfm(report))
-        });
-        job_id
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(job_id, WasmWorkerJob::Dfm { assembly, config });
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                if assembly.atoms.len() > 150_000 {
+                    return Err(MaterializeError::AtomBudgetExceeded {
+                        estimated: assembly.atoms.len(),
+                        max_atoms: 150_000,
+                    });
+                }
+                let report = run_atomic_dfm(&assembly, &config);
+                Ok(WorkerPayload::Dfm(report))
+            });
+            job_id
+        }
     }
 
     /// Submits a background M5b reactive sub-box carve + M4 `6×6` boundary spring calibration.
@@ -691,46 +952,62 @@ impl BuildWorker {
         arm_scale: ReactiveArmScale,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Carving Sub-Box…");
-        let budget = BuildBudget {
-            max_atoms: 500_000,
-            cancel: Some(cancel),
-        };
-        self.dispatch(job_id, move || {
-            let (subbox, calibration, drc) = if let Some(scen) = scenario {
-                let built = build_reactive_subbox_full(
-                    ReactiveSubboxParams {
-                        scenario: scen,
-                        arm_scale,
-                        ..ReactiveSubboxParams::default()
-                    },
-                    &budget,
-                )?;
-                (built.subbox, built.calibration, built.build.drc)
-            } else {
-                let center = suggested_subbox_center(&source_assembly);
-                let carved = carve_reactive_subbox(
-                    &source_assembly,
-                    &SubboxConfig {
-                        center,
-                        shape: SubboxShape::Sphere {
-                            radius_angstrom: 9.0,
-                        },
-                        ..SubboxConfig::default()
-                    },
-                );
-                let mech = arm_scale.mechanics_report();
-                let cal =
-                    BoundarySpringCalibration::from_stiffness_6x6(&carved, mech.stiffness_6x6);
-                let drc = run_drc(&carved.assembly, &DrcConfig::default());
-                (carved, cal, drc)
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::CarveSubbox {
+                    scenario,
+                    source_assembly,
+                    arm_scale,
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let budget = BuildBudget {
+                max_atoms: 500_000,
+                cancel: Some(cancel),
             };
-            Ok(WorkerPayload::ReactiveSubboxCarved {
-                subbox,
-                calibration: Box::new(calibration),
-                drc,
-            })
-        });
-        job_id
+            self.dispatch(job_id, move || {
+                let (subbox, calibration, drc) = if let Some(scen) = scenario {
+                    let built = build_reactive_subbox_full(
+                        ReactiveSubboxParams {
+                            scenario: scen,
+                            arm_scale,
+                            ..ReactiveSubboxParams::default()
+                        },
+                        &budget,
+                    )?;
+                    (built.subbox, built.calibration, built.build.drc)
+                } else {
+                    let center = suggested_subbox_center(&source_assembly);
+                    let carved = carve_reactive_subbox(
+                        &source_assembly,
+                        &SubboxConfig {
+                            center,
+                            shape: SubboxShape::Sphere {
+                                radius_angstrom: 9.0,
+                            },
+                            ..SubboxConfig::default()
+                        },
+                    );
+                    let mech = arm_scale.mechanics_report();
+                    let cal =
+                        BoundarySpringCalibration::from_stiffness_6x6(&carved, mech.stiffness_6x6);
+                    let drc = run_drc(&carved.assembly, &DrcConfig::default());
+                    (carved, cal, drc)
+                };
+                Ok(WorkerPayload::ReactiveSubboxCarved {
+                    subbox,
+                    calibration: Box::new(calibration),
+                    drc,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a live multiscale reactive coupling run (local LAMMPS AIREBO or localhost MLIP HTTP).
@@ -844,40 +1121,58 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Calibrating steric PDK…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            let cfg = StericCalibrationConfig {
-                name: format!("eutactic-{slug}-300k"),
-                samples: 19,
-                relax_steps: 12,
-                ..StericCalibrationConfig::default()
-            };
-            let report = if let Some(ref d) = delta {
-                calibrate_steric_cell_with_delta(&assembly, mate_index, &cfg, d)
-            } else {
-                calibrate_steric_cell(&assembly, mate_index, &cfg)
-            }
-            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-            let json = report
-                .to_steric_json()
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::StericCalibrate {
+                    assembly,
+                    mate_index,
+                    slug,
+                    model_label,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                let cfg = StericCalibrationConfig {
+                    name: format!("eutactic-{slug}-300k"),
+                    samples: 19,
+                    relax_steps: 12,
+                    ..StericCalibrationConfig::default()
+                };
+                let report = if let Some(ref d) = delta {
+                    calibrate_steric_cell_with_delta(&assembly, mate_index, &cfg, d)
+                } else {
+                    calibrate_steric_cell(&assembly, mate_index, &cfg)
+                }
                 .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-            let r_squared = report
-                .material
-                .anharmonic_pmf_fit
-                .map(|a| a.r_squared)
-                .or_else(|| report.material.pmf_fit.map(|f| f.r_squared))
-                .unwrap_or(0.0);
-            Ok(WorkerPayload::StericCalibrated {
-                filename: format!("{slug}_calibrated.json"),
-                json,
-                model_label,
-                stiffness_npm: report.material.steric_stiffness_npm,
-                r_squared,
-            })
-        });
-        job_id
+                let json = report
+                    .to_steric_json()
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                let r_squared = report
+                    .material
+                    .anharmonic_pmf_fit
+                    .map(|a| a.r_squared)
+                    .or_else(|| report.material.pmf_fit.map(|f| f.r_squared))
+                    .unwrap_or(0.0);
+                Ok(WorkerPayload::StericCalibrated {
+                    filename: format!("{slug}_calibrated.json"),
+                    json,
+                    model_label,
+                    stiffness_npm: report.material.steric_stiffness_npm,
+                    r_squared,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a background M12 Atomic CAM compilation + live reactive motif-cache verification
@@ -986,54 +1281,72 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Measuring Joint PMF…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            if assembly.atoms.len() > 150_000 {
-                return Err(MaterializeError::AtomBudgetExceeded {
-                    estimated: assembly.atoms.len(),
-                    max_atoms: 150_000,
-                });
-            }
-            let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
-            let (curve, model_label, notice) = match delta.as_deref() {
-                Some(d) => match d.check_elements_supported(&elements) {
-                    Ok(()) => {
-                        let c = compute_mate_pmf_with_delta(&assembly, mate_index, samples, 0, d)
-                            .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                        (
-                            c,
-                            format!("Two-Scale Δ-NN ({})", d.supported_species_label()),
-                            None,
-                        )
-                    }
-                    Err(el) => (
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::JointPmf {
+                    assembly,
+                    joint_idx,
+                    mate_index,
+                    samples,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                if assembly.atoms.len() > 150_000 {
+                    return Err(MaterializeError::AtomBudgetExceeded {
+                        estimated: assembly.atoms.len(),
+                        max_atoms: 150_000,
+                    });
+                }
+                let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                let (curve, model_label, notice) = match delta.as_deref() {
+                    Some(d) => match d.check_elements_supported(&elements) {
+                        Ok(()) => {
+                            let c = compute_mate_pmf_with_delta(&assembly, mate_index, samples, 0, d)
+                                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                            (
+                                c,
+                                format!("Two-Scale Δ-NN ({})", d.supported_species_label()),
+                                None,
+                            )
+                        }
+                        Err(el) => (
+                            compute_mate_pmf(&assembly, mate_index, samples, 0),
+                            "UFF Baseline".to_string(),
+                            Some(unsupported_element_notice(d, el)),
+                        ),
+                    },
+                    None => (
                         compute_mate_pmf(&assembly, mate_index, samples, 0),
                         "UFF Baseline".to_string(),
-                        Some(unsupported_element_notice(d, el)),
+                        None,
                     ),
-                },
-                None => (
-                    compute_mate_pmf(&assembly, mate_index, samples, 0),
-                    "UFF Baseline".to_string(),
-                    None,
-                ),
-            };
-            let Some(c) = curve else {
-                return Err(MaterializeError::InvalidParameters(
-                    "Selected joint does not map to a movable kinematic mate for PMF measurement."
-                        .to_string(),
-                ));
-            };
-            Ok(WorkerPayload::JointPmfMeasured {
-                joint_idx,
-                barrier_mev: (c.barrier_ev * 1_000.0).max(0.0),
-                model_label,
-                force_model_notice: notice,
-            })
-        });
-        job_id
+                };
+                let Some(c) = curve else {
+                    return Err(MaterializeError::InvalidParameters(
+                        "Selected joint does not map to a movable kinematic mate for PMF measurement."
+                            .to_string(),
+                    ));
+                };
+                Ok(WorkerPayload::JointPmfMeasured {
+                    joint_idx,
+                    barrier_mev: (c.barrier_ev * 1_000.0).max(0.0),
+                    model_label,
+                    force_model_notice: notice,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a background 4-point symmetric FIRE compliance calibration for all
@@ -1041,33 +1354,52 @@ impl BuildWorker {
     pub fn submit_calibrate_machine_compliance(
         &mut self,
         assembly: Assembly,
-        mut spec: MachineSpec,
+        spec: MachineSpec,
         delta: Option<Arc<TwoScaleDeltaPotential>>,
         geometry_rev: u64,
         force_model_key: String,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Calibrating Flexure Compliance…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            let auto_delta = if delta.is_none() {
-                select_bundled_delta_for_assembly(&assembly)
-            } else {
-                None
-            };
-            let delta_ref = delta.as_deref().or(auto_delta.as_ref());
-            let cfg = FlexureProbeConfig::default();
-            let summaries = calibrate_machine_compliance(&assembly, &mut spec, &cfg, delta_ref)
-                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-            Ok(WorkerPayload::ComplianceCalibrated {
-                spec: Box::new(spec),
-                summaries,
-                geometry_rev,
-                force_model_key,
-            })
-        });
-        job_id
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::CalibrateCompliance {
+                    assembly,
+                    spec,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                    geometry_rev,
+                    force_model_key,
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut spec = spec;
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                let auto_delta = if delta.is_none() {
+                    select_bundled_delta_for_assembly(&assembly)
+                } else {
+                    None
+                };
+                let delta_ref = delta.as_deref().or(auto_delta.as_ref());
+                let cfg = FlexureProbeConfig::default();
+                let summaries = calibrate_machine_compliance(&assembly, &mut spec, &cfg, delta_ref)
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                Ok(WorkerPayload::ComplianceCalibrated {
+                    spec: Box::new(spec),
+                    summaries,
+                    geometry_rev,
+                    force_model_key,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a background Craig–Bampton covalent modal-elasticity extraction for all movable
@@ -1075,32 +1407,51 @@ impl BuildWorker {
     pub fn submit_build_modal_modes(
         &mut self,
         assembly: Assembly,
-        mut spec: MachineSpec,
+        spec: MachineSpec,
         delta: Option<Arc<TwoScaleDeltaPotential>>,
         geometry_rev: u64,
         force_model_key: String,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Extracting Covalent Modal Modes…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            let auto_delta = if delta.is_none() {
-                select_bundled_delta_for_assembly(&assembly)
-            } else {
-                None
-            };
-            let delta_ref = delta.as_deref().or(auto_delta.as_ref());
-            let cfg = ModalElasticConfig::default();
-            let bases = enable_modal_elasticity(&assembly, &mut spec, &[], &cfg, delta_ref)
-                .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-            Ok(WorkerPayload::ModalModesBuilt {
-                bases,
-                geometry_rev,
-                force_model_key,
-            })
-        });
-        job_id
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::BuildModalModes {
+                    assembly,
+                    spec,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                    geometry_rev,
+                    force_model_key,
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut spec = spec;
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                let auto_delta = if delta.is_none() {
+                    select_bundled_delta_for_assembly(&assembly)
+                } else {
+                    None
+                };
+                let delta_ref = delta.as_deref().or(auto_delta.as_ref());
+                let cfg = ModalElasticConfig::default();
+                let bases = enable_modal_elasticity(&assembly, &mut spec, &[], &cfg, delta_ref)
+                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                Ok(WorkerPayload::ModalModesBuilt {
+                    bases,
+                    geometry_rev,
+                    force_model_key,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits a background dynamic swept-envelope DRC check across a kinematic mate sweep.
@@ -1111,18 +1462,34 @@ impl BuildWorker {
         samples: usize,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Checking Motion Envelope…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            let report = run_swept_drc(
-                &assembly,
-                &SweptPoseSource::MateSweep { mate_idx, samples },
-                &DrcConfig::default(),
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::SweptDrcMate {
+                    assembly,
+                    mate_index: mate_idx,
+                    samples,
+                },
             );
-            Ok(WorkerPayload::SweptDrc(Box::new(report)))
-        });
-        job_id
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                let report = run_swept_drc(
+                    &assembly,
+                    &SweptPoseSource::MateSweep { mate_idx, samples },
+                    &DrcConfig::default(),
+                );
+                Ok(WorkerPayload::SweptDrc(Box::new(report)))
+            });
+            job_id
+        }
     }
 
     /// Submits a background dynamic swept-envelope DRC check over a coupled multibody rollout.
@@ -1154,14 +1521,31 @@ impl BuildWorker {
         max_samples: usize,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Checking Motion Envelope…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            let report = trajectory.run_swept_drc(&assembly, max_samples, &DrcConfig::default());
-            Ok(WorkerPayload::SweptDrc(Box::new(report)))
-        });
-        job_id
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::SweptDrcTrajectory {
+                    assembly,
+                    trajectory,
+                    max_samples,
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                let report =
+                    trajectory.run_swept_drc(&assembly, max_samples, &DrcConfig::default());
+                Ok(WorkerPayload::SweptDrc(Box::new(report)))
+            });
+            job_id
+        }
     }
 
     /// Submits a cancel-safe off-thread Atomic DRC + force/strain evaluation at the current
@@ -1172,47 +1556,62 @@ impl BuildWorker {
         delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Evaluating Pose…");
-        self.dispatch(job_id, move || {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            let n = assembly.atoms.len();
-            let drc = if n <= 200_000 {
-                Some(run_drc(&assembly, &DrcConfig::default()))
-            } else {
-                None
-            };
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            let (strain_ev, force_mag, energy, force_model_notice) = if n <= 50_000 {
-                evaluate_initial_assembly(&assembly, delta.as_deref())
-            } else {
-                let notice = delta.as_deref().and_then(|d| {
-                    let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
-                    d.check_elements_supported(&elements)
-                        .err()
-                        .map(|el| unsupported_element_notice(d, el))
-                });
-                (
-                    Vec::new(),
-                    Vec::new(),
-                    eutactic_phys::EnergyBreakdown::default(),
-                    notice,
-                )
-            };
-            if cancel.load(Ordering::Relaxed) {
-                return Err(MaterializeError::Cancelled);
-            }
-            Ok(WorkerPayload::PoseEvaluated {
-                drc,
-                strain_ev,
-                force_mag,
-                energy,
-                force_model_notice,
-            })
-        });
-        job_id
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::PoseEval {
+                    assembly,
+                    delta: WasmDeltaSpec::from_delta(delta.as_deref()),
+                },
+            );
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                let n = assembly.atoms.len();
+                let drc = if n <= 200_000 {
+                    Some(run_drc(&assembly, &DrcConfig::default()))
+                } else {
+                    None
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                let (strain_ev, force_mag, energy, force_model_notice) = if n <= 50_000 {
+                    evaluate_initial_assembly(&assembly, delta.as_deref())
+                } else {
+                    let notice = delta.as_deref().and_then(|d| {
+                        let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
+                        d.check_elements_supported(&elements)
+                            .err()
+                            .map(|el| unsupported_element_notice(d, el))
+                    });
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        eutactic_phys::EnergyBreakdown::default(),
+                        notice,
+                    )
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MaterializeError::Cancelled);
+                }
+                Ok(WorkerPayload::PoseEvaluated {
+                    drc,
+                    strain_ev,
+                    force_mag,
+                    energy,
+                    force_model_notice,
+                })
+            });
+            job_id
+        }
     }
 
     /// Submits an off-thread self-contained Engineering Review Package export so static/swept DRC,
@@ -1262,94 +1661,117 @@ impl BuildWorker {
         samples: usize,
     ) -> u64 {
         let (job_id, cancel) = self.alloc_job("Sweeping Design Space…");
-        self.dispatch(job_id, move || {
-            let n = samples.clamp(3, 15);
-            let lo = min_val.min(max_val);
-            let hi = min_val.max(max_val);
-            let (param_label, unit) = recipe.params.get(&param_name).map_or_else(
-                || (param_name.clone(), String::new()),
-                |p| {
-                    (
-                        p.label.clone().unwrap_or_else(|| param_name.clone()),
-                        p.unit.clone().unwrap_or_default(),
-                    )
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cancel;
+            self.dispatch_wasm(
+                job_id,
+                WasmWorkerJob::DesignSweep {
+                    recipe,
+                    param_name,
+                    min_val,
+                    max_val,
+                    samples,
                 },
             );
-            let budget = BuildBudget::default();
-            let mut points = Vec::with_capacity(n);
-            for i in 0..n {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(MaterializeError::InvalidParameters(
-                        "Design sweep cancelled.".to_string(),
-                    ));
-                }
-                let t = if n <= 1 {
-                    0.0
-                } else {
-                    (i as f64) / ((n - 1) as f64)
-                };
-                let val = lo + (hi - lo) * t;
-                let mut trial = recipe.clone();
-                if let Some(p) = trial.params.get_mut(&param_name) {
-                    p.value = val;
-                    if let Some(mn) = p.min
-                        && val < mn
-                    {
-                        p.min = Some(val);
+            return job_id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dispatch(job_id, move || {
+                let n = samples.clamp(3, 15);
+                let lo = min_val.min(max_val);
+                let hi = min_val.max(max_val);
+                let (param_label, unit) = recipe.params.get(&param_name).map_or_else(
+                    || (param_name.clone(), String::new()),
+                    |p| {
+                        (
+                            p.label.clone().unwrap_or_else(|| param_name.clone()),
+                            p.unit.clone().unwrap_or_default(),
+                        )
+                    },
+                );
+                let budget = BuildBudget::default();
+                let mut points = Vec::with_capacity(n);
+                for i in 0..n {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(MaterializeError::InvalidParameters(
+                            "Design sweep cancelled.".to_string(),
+                        ));
                     }
-                    if let Some(mx) = p.max
-                        && val > mx
-                    {
-                        p.max = Some(val);
+                    let t = if n <= 1 {
+                        0.0
+                    } else {
+                        (i as f64) / ((n - 1) as f64)
+                    };
+                    let val = lo + (hi - lo) * t;
+                    let mut trial = recipe.clone();
+                    if let Some(p) = trial.params.get_mut(&param_name) {
+                        p.value = val;
+                        if let Some(mn) = p.min
+                            && val < mn
+                        {
+                            p.min = Some(val);
+                        }
+                        if let Some(mx) = p.max
+                            && val > mx
+                        {
+                            p.max = Some(val);
+                        }
                     }
+                    let built = eutactic_cad::build_recipe(&trial, &budget)
+                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    let atom_count = built.assembly.atoms.len();
+                    let topo = ForceFieldTopology::from_assembly(&built.assembly, &[]);
+                    let posed = built.assembly.posed_positions();
+                    let eval = evaluate_forces(&topo, &posed);
+                    let energy_per_atom_ev = if atom_count > 0 {
+                        eval.energy.total_ev / (atom_count as f64)
+                    } else {
+                        0.0
+                    };
+                    points.push(DesignSweepPoint {
+                        value: val,
+                        atom_count,
+                        drc_errors: built.drc.error_count,
+                        drc_warnings: built.drc.warning_count,
+                        min_clearance_a: built.drc.min_inter_part_clearance_angstrom,
+                        energy_per_atom_ev,
+                    });
                 }
-                let built = eutactic_cad::build_recipe(&trial, &budget)
-                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                let atom_count = built.assembly.atoms.len();
-                let topo = ForceFieldTopology::from_assembly(&built.assembly, &[]);
-                let posed = built.assembly.posed_positions();
-                let eval = evaluate_forces(&topo, &posed);
-                let energy_per_atom_ev = if atom_count > 0 {
-                    eval.energy.total_ev / (atom_count as f64)
-                } else {
-                    0.0
-                };
-                points.push(DesignSweepPoint {
-                    value: val,
-                    atom_count,
-                    drc_errors: built.drc.error_count,
-                    drc_warnings: built.drc.warning_count,
-                    min_clearance_a: built.drc.min_inter_part_clearance_angstrom,
-                    energy_per_atom_ev,
-                });
-            }
 
-            // Pick optimal point: lowest DRC errors first, then closest clearance to 3.45 Å sweet spot,
-            // then lowest potential energy per atom.
-            let best_idx = points
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    a.drc_errors
-                        .cmp(&b.drc_errors)
-                        .then_with(|| {
-                            let ga = a.min_clearance_a.map_or(0.0, |g| (g - 3.45).abs());
-                            let gb = b.min_clearance_a.map_or(0.0, |g| (g - 3.45).abs());
-                            ga.total_cmp(&gb)
-                        })
-                        .then_with(|| a.energy_per_atom_ev.total_cmp(&b.energy_per_atom_ev))
-                })
-                .map(|(i, _)| i);
+                // Pick optimal point: lowest DRC errors first, then closest clearance to 3.45 Å sweet spot,
+                // then lowest potential energy per atom.
+                let best_idx = points
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        a.drc_errors
+                            .cmp(&b.drc_errors)
+                            .then_with(|| {
+                                let ga = a.min_clearance_a.map_or(0.0, |g| (g - 3.45).abs());
+                                let gb = b.min_clearance_a.map_or(0.0, |g| (g - 3.45).abs());
+                                ga.total_cmp(&gb)
+                            })
+                            .then_with(|| a.energy_per_atom_ev.total_cmp(&b.energy_per_atom_ev))
+                    })
+                    .map(|(i, _)| i);
 
-            Ok(WorkerPayload::DesignSweepCompleted(DesignSweepReport {
-                param_name,
-                param_label,
-                unit,
-                points,
-                best_idx,
-            }))
-        });
-        job_id
+                Ok(WorkerPayload::DesignSweepCompleted(DesignSweepReport {
+                    param_name,
+                    param_label,
+                    unit,
+                    points,
+                    best_idx,
+                }))
+            });
+            job_id
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn dispatch_wasm(&self, job_id: u64, job: WasmWorkerJob) {
+        self.wasm_client.submit(WasmWorkerRequest { job_id, job });
     }
 
     fn dispatch<F>(&mut self, job_id: u64, task: F)
@@ -1376,7 +1798,7 @@ impl BuildWorker {
             let start = Instant::now();
             let outcome = task();
             let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
-            self.pending = Some(WorkerJobResult {
+            self.wasm_completed.borrow_mut().push_back(WorkerJobResult {
                 job_id,
                 elapsed_ms,
                 outcome,
@@ -1399,18 +1821,20 @@ impl BuildWorker {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let res = self.pending.take()?;
-            if self.in_flight.is_some_and(|(id, _)| id == res.job_id) {
-                self.in_flight = None;
-                Some(res)
-            } else {
-                None
+            let mut latest = None;
+            let mut q = self.wasm_completed.borrow_mut();
+            while let Some(res) = q.pop_front() {
+                if self.in_flight.is_some_and(|(id, _)| id == res.job_id) {
+                    self.in_flight = None;
+                    latest = Some(res);
+                }
             }
+            latest
         }
     }
 }
 
-fn unsupported_element_notice(
+pub(crate) fn unsupported_element_notice(
     delta: &TwoScaleDeltaPotential,
     el: eutactic_core::Element,
 ) -> String {
@@ -1422,7 +1846,7 @@ fn unsupported_element_notice(
     )
 }
 
-fn evaluate_initial_assembly(
+pub(crate) fn evaluate_initial_assembly(
     assembly: &Assembly,
     delta: Option<&TwoScaleDeltaPotential>,
 ) -> (

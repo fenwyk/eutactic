@@ -25,9 +25,7 @@ use glam::{DMat3, DMat4, DQuat, DVec3, Mat4};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::atomic_contact::{
-    AtomicContactEngine, AtomicContactPotentialKind, PartSpatialState,
-};
+use crate::atomic_contact::{AtomicContactEngine, AtomicContactPotentialKind, PartSpatialState};
 use crate::delta_mlp::TwoScaleDeltaPotential;
 use crate::fluid::{FluidEngine, FluidSiteRender, FluidTelemetry, FluidZoneSpec};
 use crate::steric_bridge::AMU_TO_KG;
@@ -1158,8 +1156,8 @@ impl MachineSpec {
                     old_to_new[old_idx] = Some(new_joints.len());
                     let mut cloned = joint.clone();
                     if let MachineJointSpec::CompliantFlexure { parent_joint, .. } = &mut cloned {
-                        *parent_joint = parent_joint
-                            .and_then(|pj| old_to_new.get(pj).and_then(|o| *o));
+                        *parent_joint =
+                            parent_joint.and_then(|pj| old_to_new.get(pj).and_then(|o| *o));
                     }
                     new_joints.push(cloned);
                 }
@@ -1347,10 +1345,7 @@ pub fn enable_modal_elasticity(
         for joint in &spec.joints {
             if let Some(pid) = joint.part_id()
                 && !ids.contains(&pid)
-                && !assembly
-                    .parts
-                    .iter()
-                    .any(|p| p.id == pid && p.frozen)
+                && !assembly.parts.iter().any(|p| p.id == pid && p.frozen)
             {
                 ids.push(pid);
             }
@@ -2700,7 +2695,11 @@ impl FreeBodyState {
         let radial_a = (disp_a - self.ref_axis * axial_a).length();
         let rot = (self.q_rot * self.q_prin_rest.conjugate()).normalize();
         let live_axis = (rot * self.ref_axis).normalize_or(self.ref_axis);
-        let tilt_deg = live_axis.dot(self.ref_axis).clamp(-1.0, 1.0).acos().to_degrees();
+        let tilt_deg = live_axis
+            .dot(self.ref_axis)
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
         (radial_a * 100.0, axial_a * 100.0, tilt_deg)
     }
 
@@ -3909,7 +3908,10 @@ impl MultibodySimulation {
     /// Returns the instantaneous modal amplitude `u_m` (`m`) for `part_id` and `mode_index`.
     #[must_use]
     pub fn modal_amplitude_m(&self, part_id: u16, mode_index: usize) -> Option<f64> {
-        let idx = self.part_to_modal.get(usize::from(part_id)).and_then(|o| *o)?;
+        let idx = self
+            .part_to_modal
+            .get(usize::from(part_id))
+            .and_then(|o| *o)?;
         let mp = self.modal_parts.get(idx)?;
         if mode_index < mp.n_modes {
             Some(mp.u_m[mode_index])
@@ -3944,12 +3946,17 @@ impl MultibodySimulation {
                 local_counters[pid] += 1;
                 if let Some(m_idx) = self.part_to_modal[pid] {
                     let mp = &self.modal_parts[m_idx];
-                    if let Some(basis) = self.spec.modal_parts.iter().find(|b| b.part_id == atom.part_id)
+                    if let Some(basis) = self
+                        .spec
+                        .modal_parts
+                        .iter()
+                        .find(|b| b.part_id == atom.part_id)
                     {
                         for (m, &u_val) in mp.u_m.iter().enumerate().take(mp.n_modes) {
                             let u_a = u_val / ANGSTROM_TO_M;
                             if u_a != 0.0
-                                && let Some(phi) = basis.modes.get(m).and_then(|bm| bm.shape.get(l_idx))
+                                && let Some(phi) =
+                                    basis.modes.get(m).and_then(|bm| bm.shape.get(l_idx))
                             {
                                 local += DVec3::from_array(*phi) * u_a;
                             }
@@ -3998,7 +4005,9 @@ impl MultibodySimulation {
     #[must_use]
     pub fn free_body_world_ang_mom(&self, joint_index: usize) -> Option<DVec3> {
         let fb_idx = self.joint_to_free.get(joint_index).and_then(|opt| *opt)?;
-        self.free_bodies.get(fb_idx).map(FreeBodyState::ang_mom_world)
+        self.free_bodies
+            .get(fb_idx)
+            .map(FreeBodyState::ang_mom_world)
     }
 
     /// Synchronizes matching primary joint coordinates (`q`) from `assembly.mates` and zeros
@@ -4087,7 +4096,9 @@ impl MultibodySimulation {
             self.atomic_contact
                 .set_part_modal_amplitudes_m(usize::from(mp.part_id), &mp.u_m[..mp.n_modes]);
         }
-        let (u_long_j, wrenches_l) = self.atomic_contact.evaluate_long_wrenches(&self.part_states);
+        let (u_long_j, wrenches_l) = self
+            .atomic_contact
+            .evaluate_long_wrenches(&self.part_states);
         self.u_long_j = u_long_j;
         for pid in 0..self.num_parts {
             let w = wrenches_l[pid];
@@ -4472,8 +4483,9 @@ impl MultibodySimulation {
                 self.atomic_contact
                     .set_part_modal_amplitudes_m(usize::from(mp.part_id), &mp.u_m[..mp.n_modes]);
             }
-            let (u_short_j, wrenches_s) =
-                self.atomic_contact.evaluate_short_wrenches(&self.part_states);
+            let (u_short_j, wrenches_s) = self
+                .atomic_contact
+                .evaluate_short_wrenches(&self.part_states);
             u_total += u_short_j;
             for pid in 0..self.num_parts {
                 let w = wrenches_s[pid];
@@ -4494,8 +4506,7 @@ impl MultibodySimulation {
                         self.joint_parent_tf[j_idx],
                         world_com_a,
                     );
-                    self.f_cons[d] +=
-                        u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
+                    self.f_cons[d] += u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
                 }
             }
             for mp in &mut self.modal_parts {
@@ -4528,8 +4539,7 @@ impl MultibodySimulation {
                             self.joint_parent_tf[j_idx],
                             world_com_a,
                         );
-                        self.f_cons[d] +=
-                            u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
+                        self.f_cons[d] += u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
                     }
                 }
             }
@@ -4542,8 +4552,9 @@ impl MultibodySimulation {
                 for mp in &mut self.modal_parts {
                     mp.q_long_n = [0.0; MAX_MODAL_MODES];
                 }
-                let (u_long_j, wrenches_l) =
-                    self.atomic_contact.evaluate_long_wrenches(&self.part_states);
+                let (u_long_j, wrenches_l) = self
+                    .atomic_contact
+                    .evaluate_long_wrenches(&self.part_states);
                 self.u_long_j = u_long_j;
                 for pid in 0..self.num_parts {
                     let w = wrenches_l[pid];
@@ -4564,8 +4575,7 @@ impl MultibodySimulation {
                             self.joint_parent_tf[j_idx],
                             world_com_a,
                         );
-                        self.f_long[d] +=
-                            u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
+                        self.f_long[d] += u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
                     }
                 }
                 for mp in &mut self.modal_parts {
@@ -4615,34 +4625,33 @@ impl MultibodySimulation {
                         };
 
                         let phi = q_driver - q_carrier;
-                        let (eff_delta, r_inst, zero_backlash) =
-                            if let Some(prof) = contact_profile
-                                && prof.samples.len() >= 4
-                            {
-                                // Phase-exact atomic contact envelope `[\delta_{\min}(\phi), \delta_{\max}(\phi)]`
-                                // with exact analytical chain-rule ratio `r_inst = r + \delta'(\phi)`.
-                                let delta = q_driven - (*ratio) * phi;
-                                let (d_min, dd_min, d_max, dd_max) = prof.evaluate(phi);
-                                if delta > d_max {
-                                    (delta - d_max, *ratio + dd_max, false)
-                                } else if delta < d_min {
-                                    (delta - d_min, *ratio + dd_min, false)
-                                } else {
-                                    (0.0, *ratio, false)
-                                }
+                        let (eff_delta, r_inst, zero_backlash) = if let Some(prof) = contact_profile
+                            && prof.samples.len() >= 4
+                        {
+                            // Phase-exact atomic contact envelope `[\delta_{\min}(\phi), \delta_{\max}(\phi)]`
+                            // with exact analytical chain-rule ratio `r_inst = r + \delta'(\phi)`.
+                            let delta = q_driven - (*ratio) * phi;
+                            let (d_min, dd_min, d_max, dd_max) = prof.evaluate(phi);
+                            if delta > d_max {
+                                (delta - d_max, *ratio + dd_max, false)
+                            } else if delta < d_min {
+                                (delta - d_min, *ratio + dd_min, false)
                             } else {
-                                // Exact epicyclic tooth deflection δ = q_driven - ratio * (q_driver - q_carrier) - phase_0
-                                let delta = q_driven - (*ratio) * phi - *phase_offset_rad;
-                                let half_bl = 0.5 * backlash_rad.max(0.0);
-                                let ed = if delta > half_bl {
-                                    delta - half_bl
-                                } else if delta < -half_bl {
-                                    delta + half_bl
-                                } else {
-                                    0.0
-                                };
-                                (ed, *ratio, half_bl == 0.0)
+                                (0.0, *ratio, false)
+                            }
+                        } else {
+                            // Exact epicyclic tooth deflection δ = q_driven - ratio * (q_driver - q_carrier) - phase_0
+                            let delta = q_driven - (*ratio) * phi - *phase_offset_rad;
+                            let half_bl = 0.5 * backlash_rad.max(0.0);
+                            let ed = if delta > half_bl {
+                                delta - half_bl
+                            } else if delta < -half_bl {
+                                delta + half_bl
+                            } else {
+                                0.0
                             };
+                            (ed, *ratio, half_bl == 0.0)
+                        };
                         let delta_dot = v_driven - r_inst * (v_driver - v_carrier);
 
                         if eff_delta != 0.0 {
@@ -4849,7 +4858,11 @@ impl MultibodySimulation {
             (false, false) => 7.5,
         };
         if has_fluid {
-            let fluid_cap = if self.fluid.has_polyatomic() { 1.25 } else { 2.0 };
+            let fluid_cap = if self.fluid.has_polyatomic() {
+                1.25
+            } else {
+                2.0
+            };
             max_sub_fs = max_sub_fs.min(fluid_cap);
         }
         let substeps = if is_atomic && self.spec.dt_fs > max_sub_fs {
@@ -4907,8 +4920,7 @@ impl MultibodySimulation {
                 for i in 0..n_dof {
                     let m = self.dofs[i].inertia_si;
                     let v0 = self.p[i] / m;
-                    self.p[i] +=
-                        half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
+                    self.p[i] += half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
                     let v1 = self.p[i] / m;
                     let dq_b1 = 0.5 * (v0 + v1) * half_dt;
                     self.drive_work_j += self.f_drive[i] * dq_b1;
@@ -5070,8 +5082,7 @@ impl MultibodySimulation {
                 for i in 0..n_dof {
                     let m = self.dofs[i].inertia_si;
                     let v2 = self.p[i] / m;
-                    self.p[i] +=
-                        half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
+                    self.p[i] += half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
                     if !self.q[i].is_finite() || !self.p[i].is_finite() {
                         return Err(MultibodyError::Numerical(format!(
                             "Non-finite state on DOF {i} at step {} (try smaller dt_fs)",
@@ -5386,7 +5397,8 @@ impl MultibodySimulation {
 
         let n_dof = self.dofs.len();
         let n_modal_dofs: usize = self.modal_parts.iter().map(|mp| mp.n_modes).sum();
-        let total_dofs = n_dof + 6 * self.free_bodies.len() + n_modal_dofs + self.fluid.total_dofs();
+        let total_dofs =
+            n_dof + 6 * self.free_bodies.len() + n_modal_dofs + self.fluid.total_dofs();
         let inst_temp_k = if total_dofs > 0 {
             (2.0 * ke_j) / ((total_dofs as f64) * BOLTZMANN_J_PER_K)
         } else {
@@ -5586,9 +5598,9 @@ fn joint_unit_velocity(
             platform_anchor_a,
             ..
         } => {
-            let dir_local =
-                (DVec3::from_array(*platform_anchor_a) - DVec3::from_array(*base_anchor_a))
-                    .normalize_or(DVec3::Z);
+            let dir_local = (DVec3::from_array(*platform_anchor_a)
+                - DVec3::from_array(*base_anchor_a))
+            .normalize_or(DVec3::Z);
             let dir_w = (parent_tf.rotation * dir_local).normalize_or(DVec3::Z);
             (dir_w, DVec3::ZERO)
         }
@@ -6399,7 +6411,10 @@ mod tests {
             .map(|i| {
                 let phi = TAU * (i as f64) / (n as f64);
                 let ripple = 2.5_f64.to_radians() * (8.0 * phi).sin();
-                [(-10.0_f64.to_radians() + ripple), 10.0_f64.to_radians() - ripple]
+                [
+                    (-10.0_f64.to_radians() + ripple),
+                    10.0_f64.to_radians() - ripple,
+                ]
             })
             .collect();
         let profile = GearMeshContactProfile {
@@ -6801,8 +6816,13 @@ mod tests {
         .iter()
         .enumerate()
         {
-            asm.atoms
-                .push(Atom::new(*p, Element::C, Hybridization::Sp3, 0, (idx + 1) as u32));
+            asm.atoms.push(Atom::new(
+                *p,
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                (idx + 1) as u32,
+            ));
         }
 
         let spec = MachineSpec {
@@ -6868,12 +6888,27 @@ mod tests {
             visible: true,
             frozen: true,
         });
-        asm.atoms
-            .push(Atom::new([0.0, 0.0, 0.0], Element::H, Hybridization::Terminal, 0, 1));
-        asm.atoms
-            .push(Atom::new([3.2, 0.0, 0.0], Element::C, Hybridization::Sp3, 1, 2));
-        asm.atoms
-            .push(Atom::new([4.7, 0.0, 0.0], Element::C, Hybridization::Sp3, 1, 3));
+        asm.atoms.push(Atom::new(
+            [0.0, 0.0, 0.0],
+            Element::H,
+            Hybridization::Terminal,
+            0,
+            1,
+        ));
+        asm.atoms.push(Atom::new(
+            [3.2, 0.0, 0.0],
+            Element::C,
+            Hybridization::Sp3,
+            1,
+            2,
+        ));
+        asm.atoms.push(Atom::new(
+            [4.7, 0.0, 0.0],
+            Element::C,
+            Hybridization::Sp3,
+            1,
+            3,
+        ));
 
         // Attach a compliant +X covalent bending mode to the front atom of Part 1.
         let m_c = Element::C.mass_amu() * AMU_TO_KG;
@@ -6954,8 +6989,13 @@ mod tests {
             visible: true,
             frozen: false,
         });
-        asm.atoms
-            .push(Atom::new([0.0, 0.0, 0.0], Element::C, Hybridization::Sp3, 0, 1));
+        asm.atoms.push(Atom::new(
+            [0.0, 0.0, 0.0],
+            Element::C,
+            Hybridization::Sp3,
+            0,
+            1,
+        ));
         let m_c = Element::C.mass_amu() * AMU_TO_KG;
         let k_mode = 25.0; // N/m -> sigma_u = sqrt(k_B * 300 / 25) = 12.87 pm
         let basis = ModalPartBasis {

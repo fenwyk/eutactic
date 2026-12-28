@@ -37,7 +37,7 @@ pub enum TrajectoryError {
 }
 
 /// Single coordinate snapshot in a molecular trajectory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrajectoryFrame {
     /// Simulation step or frame index.
     pub step: u64,
@@ -67,7 +67,7 @@ pub struct TrajectorySummary {
 }
 
 /// Complete in-memory trajectory ready for workbench timeline scrubbing and thermal-jitter lensing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Trajectory {
     /// Source label (e.g. filename or `"FIRE Relaxation"`).
     pub source: String,

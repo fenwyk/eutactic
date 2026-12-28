@@ -174,12 +174,7 @@ fn shortcut_row(action: &str, binding: &str) -> View {
                 .corner_radius(Radius::Sm)
                 .flex_shrink(0.0)
         })
-        .child(
-            label(binding)
-                .caption()
-                .weight(FontWeight::Medium)
-                .build(),
-        );
+        .child(label(binding).caption().weight(FontWeight::Medium).build());
 
     hstack([
         label(action)

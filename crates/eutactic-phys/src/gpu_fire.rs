@@ -2,38 +2,28 @@
 //! and FIRE energy minimization, verified against the `f64` CPU reference oracle.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(not(target_arch = "wasm32"))]
 use bytemuck::{Pod, Zeroable};
-#[cfg(not(target_arch = "wasm32"))]
 use eutactic_core::Element;
-#[cfg(not(target_arch = "wasm32"))]
 use glam::DVec3;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::delta_mlp::{DeltaAceMlpPotential, DeltaPotentialError, TwoScaleDeltaPotential};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::dynamics::{LangevinConfig, LangevinResult, run_langevin_md_generic};
-#[cfg(not(target_arch = "wasm32"))]
+use crate::dynamics::run_langevin_md_generic;
+use crate::dynamics::{LangevinConfig, LangevinResult, run_langevin_md_generic_async};
 use crate::fire::{EnergyBreakdown, FireConfig, ForceEvaluation, RelaxationResult};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::forcefield::ForceFieldTopology;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::trajectory::Trajectory;
 
 const FIRE_COMPUTE_WGSL: &str = include_str!("fire_compute.wgsl");
 const DELTA_COMPUTE_WGSL: &str = include_str!("delta_compute.wgsl");
 
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_WGSL_SB1: usize = 48;
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_WGSL_SB2: usize = 48;
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_WGSL_DESC: usize = 384;
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_WGSL_HIDDEN: usize = 128;
 
-#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct DeltaUniforms {
@@ -51,7 +41,6 @@ struct DeltaUniforms {
     pair_params: [f32; 4],
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SimUniforms {
@@ -63,7 +52,6 @@ struct SimUniforms {
     pool_bases_b: [u32; 4],
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuCsrBond {
@@ -73,7 +61,6 @@ struct GpuCsrBond {
     _pad: u32,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuCsrAngle {
@@ -1215,7 +1202,6 @@ impl GpuFireSolver {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     fn make_uff_bind_group(
         &self,
@@ -1370,9 +1356,86 @@ impl GpuFireSolver {
             |pos| Ok(session.evaluate(pos)),
         )
     }
+    /// Async GPU-accelerated FIRE energy minimization with non-blocking WebGPU `map_async`
+    /// readbacks (`wasm32` and native) and optional cooperative cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn relax_fire_gpu_recorded_async(
+        &self,
+        topo: &ForceFieldTopology,
+        initial_positions: &[DVec3],
+        elements: &[Element],
+        part_ids: &[u16],
+        delta: Option<&TwoScaleDeltaPotential>,
+        config: &FireConfig,
+        max_frames: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(RelaxationResult, Trajectory), DeltaPotentialError> {
+        let mut session =
+            GpuEvalSession::new(self, topo, initial_positions, elements, part_ids, delta)?;
+        let cap = max_frames.clamp(2, 64);
+        let stride = (config.max_steps / (cap - 1)).max(1);
+        let source = match delta {
+            Some(d) => format!("GPU FIRE Relaxation ({})", d.metadata.name),
+            None => "GPU FIRE Relaxation (UFF)".to_string(),
+        };
+        let (res, trajectory) = session
+            .run_fire_gpu_resident_async(initial_positions, config, stride, &source, cancel)
+            .await;
+        Ok((res, trajectory))
+    }
+
+    /// Async GPU-accelerated BAOAB Langevin (or NVE) molecular dynamics using non-blocking WebGPU
+    /// `map_async` readbacks (`wasm32` and native) and optional cooperative cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_langevin_md_gpu_async(
+        &self,
+        topo: &ForceFieldTopology,
+        initial_positions: &[DVec3],
+        initial_velocities: Option<&[DVec3]>,
+        elements: &[Element],
+        part_ids: &[u16],
+        delta: Option<&TwoScaleDeltaPotential>,
+        cfg: &LangevinConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<LangevinResult, DeltaPotentialError> {
+        let session =
+            GpuEvalSession::new(self, topo, initial_positions, elements, part_ids, delta)?;
+        let source = match delta {
+            Some(d) => format!("GPU 300 K Langevin MD ({})", d.metadata.name),
+            None => "GPU 300 K Langevin MD (UFF)".to_string(),
+        };
+        let session_cell = std::cell::RefCell::new(session);
+        run_langevin_md_generic_async(
+            topo,
+            initial_positions,
+            initial_velocities,
+            cfg,
+            &source,
+            |pos| {
+                let pos_owned = pos.to_vec();
+                let session_ref = &session_cell;
+                async move {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(DeltaPotentialError::InvalidModel("Cancelled".to_string()));
+                    }
+                    let byte_size = session_ref.borrow_mut().submit_eval_pass(&pos_owned);
+                    let readback_buf = session_ref.borrow().readback_buf.clone();
+                    let mapped_ok = if byte_size > 0 {
+                        map_read_buffer_async(&self.device, &readback_buf, byte_size).await
+                    } else {
+                        false
+                    };
+                    let eval = session_ref
+                        .borrow()
+                        .finish_eval_readback(byte_size, mapped_ok);
+                    Ok(eval)
+                }
+            },
+        )
+        .await
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct GpuDeltaStageState {
     ace_rcut: f64,
     pair_rcut: Option<f64>,
@@ -1386,7 +1449,6 @@ struct GpuDeltaStageState {
     bg: wgpu::BindGroup,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct GpuEvalSession<'a> {
     solver: &'a GpuFireSolver,
     n: usize,
@@ -1416,7 +1478,6 @@ struct GpuEvalSession<'a> {
     last_cell_pos: Vec<DVec3>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<'a> GpuEvalSession<'a> {
     const VERLET_SKIN_A: f64 = 0.6;
     const REBUILD_THRESH_A: f64 = 0.28;
@@ -2021,6 +2082,7 @@ impl<'a> GpuEvalSession<'a> {
         (cell_buf, bg)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn evaluate(&mut self, positions: &[DVec3]) -> ForceEvaluation {
         let n = self.n.min(positions.len());
         if n == 0 {
@@ -2208,6 +2270,7 @@ impl<'a> GpuEvalSession<'a> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn readback_vec4_buffer(&self, src: &wgpu::Buffer) -> Vec<[f32; 4]> {
         let n = self.n;
         if n == 0 {
@@ -2243,6 +2306,7 @@ impl<'a> GpuEvalSession<'a> {
         out
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn evaluate_and_reduce_gpu(&self) -> (f64, f64, f64, f64, f64, f64) {
         let n = self.n;
         if n == 0 {
@@ -2308,6 +2372,7 @@ impl<'a> GpuEvalSession<'a> {
     /// Runs GPU-resident FIRE relaxation using the WGSL `fire_step` integrator and workgroup
     /// `fire_reduce` scalar readback (only 32 bytes per 128 atoms per step; zero per-step
     /// position uploads from CPU).
+    #[cfg(not(target_arch = "wasm32"))]
     fn run_fire_gpu_resident(
         &mut self,
         initial_positions: &[DVec3],
@@ -2382,7 +2447,7 @@ impl<'a> GpuEvalSession<'a> {
                 self.solver.queue.submit(Some(encoder.finish()));
 
                 cum_disp_bound += config.max_disp_angstrom;
-                let need_snapshot = step % record_stride == 0;
+                let need_snapshot = step.is_multiple_of(record_stride);
                 let mut snapshot_pos: Option<Vec<DVec3>> = None;
 
                 if cum_disp_bound >= Self::REBUILD_THRESH_A || need_snapshot {
@@ -2484,9 +2549,399 @@ impl<'a> GpuEvalSession<'a> {
         };
         (result, trajectory)
     }
+
+    fn submit_eval_pass(&mut self, positions: &[DVec3]) -> u64 {
+        let n = self.n.min(positions.len());
+        if n == 0 {
+            return 0;
+        }
+
+        let mut max_disp2 = 0.0_f64;
+        for (cur, prev) in positions[..n].iter().zip(self.last_cell_pos.iter()) {
+            max_disp2 = max_disp2.max((*cur - *prev).length_squared());
+        }
+        if max_disp2 > Self::REBUILD_THRESH_A * Self::REBUILD_THRESH_A {
+            self.rebuild_all_cells(&positions[..n]);
+        }
+
+        for (dst, src) in self.pos_staging[..n].iter_mut().zip(positions[..n].iter()) {
+            *dst = [src.x as f32, src.y as f32, src.z as f32, 0.0];
+        }
+        self.solver.queue.write_buffer(
+            &self.pos_buf,
+            0,
+            bytemuck::cast_slice(&self.pos_staging[..n]),
+        );
+
+        let mut encoder =
+            self.solver
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sess-eval-enc-async"),
+                });
+        self.encode_force_passes(&mut encoder);
+
+        let byte_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
+        encoder.copy_buffer_to_buffer(&self.force_buf, 0, &self.readback_buf, 0, byte_size);
+        self.solver.queue.submit(Some(encoder.finish()));
+        byte_size
+    }
+
+    fn finish_eval_readback(&self, byte_size: u64, mapped_ok: bool) -> ForceEvaluation {
+        let n = self.n;
+        if n == 0 || byte_size == 0 {
+            return ForceEvaluation {
+                forces: Vec::new(),
+                per_atom_strain_ev: Vec::new(),
+                per_atom_force_mag: Vec::new(),
+                energy: EnergyBreakdown::default(),
+            };
+        }
+
+        let mut forces = vec![DVec3::ZERO; n];
+        let mut per_atom_strain_ev = vec![0.0_f32; n];
+        let mut per_atom_force_mag = vec![0.0_f32; n];
+        let mut total_ev = 0.0_f64;
+        let mut max_f = 0.0_f64;
+        let mut sum_f2 = 0.0_f64;
+        let mut mobile = 0usize;
+
+        if mapped_ok {
+            let slice = self.readback_buf.slice(..byte_size);
+            if let Ok(mapped) = slice.get_mapped_range() {
+                let raw: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+                for i in 0..n {
+                    let v = raw[i];
+                    let e_i = f64::from(v[3]);
+                    total_ev += e_i;
+                    per_atom_strain_ev[i] = v[3].max(0.0);
+                    if self.frozen[i] {
+                        forces[i] = DVec3::ZERO;
+                        per_atom_force_mag[i] = 0.0;
+                    } else {
+                        let f = DVec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+                        let mag2 = f.length_squared();
+                        let mag = mag2.sqrt();
+                        forces[i] = f;
+                        per_atom_force_mag[i] = mag as f32;
+                        max_f = max_f.max(mag);
+                        sum_f2 += mag2;
+                        mobile += 1;
+                    }
+                }
+                drop(mapped);
+            }
+            self.readback_buf.unmap();
+        }
+
+        let rms_f = if mobile > 0 {
+            (sum_f2 / mobile as f64).sqrt()
+        } else {
+            0.0
+        };
+        ForceEvaluation {
+            forces,
+            per_atom_strain_ev,
+            per_atom_force_mag,
+            energy: EnergyBreakdown {
+                total_ev,
+                bond_ev: 0.0,
+                angle_ev: 0.0,
+                vdw_ev: 0.0,
+                max_force_ev_a: max_f,
+                rms_force_ev_a: rms_f,
+            },
+        }
+    }
+
+    async fn readback_vec4_buffer_async(&self, src: &wgpu::Buffer) -> Vec<[f32; 4]> {
+        let n = self.n;
+        if n == 0 {
+            return Vec::new();
+        }
+        let byte_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
+        let mut encoder =
+            self.solver
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sess-vec4-readback-enc-async"),
+                });
+        encoder.copy_buffer_to_buffer(src, 0, &self.readback_buf, 0, byte_size);
+        self.solver.queue.submit(Some(encoder.finish()));
+
+        if map_read_buffer_async(&self.solver.device, &self.readback_buf, byte_size).await {
+            let slice = self.readback_buf.slice(..byte_size);
+            let out = if let Ok(mapped) = slice.get_mapped_range() {
+                let raw: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+                let v = raw.to_vec();
+                drop(mapped);
+                v
+            } else {
+                vec![[0.0; 4]; n]
+            };
+            self.readback_buf.unmap();
+            out
+        } else {
+            vec![[0.0; 4]; n]
+        }
+    }
+
+    async fn evaluate_and_reduce_gpu_async(&self) -> (f64, f64, f64, f64, f64, f64) {
+        let n = self.n;
+        if n == 0 {
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let mut encoder =
+            self.solver
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sess-fire-eval-reduce-enc-async"),
+                });
+        self.encode_force_passes(&mut encoder);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sess-fire-reduce-pass-async"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.solver.reduce_pipeline);
+            pass.set_bind_group(0, &self.uff_bg, &[]);
+            dispatch_2d(&mut pass, n, 128);
+        }
+        let reduce_bytes = (self.reduce_wg_count * 2 * std::mem::size_of::<[f32; 4]>()) as u64;
+        encoder.copy_buffer_to_buffer(
+            &self.reduce_buf,
+            0,
+            &self.reduce_readback_buf,
+            0,
+            reduce_bytes,
+        );
+        self.solver.queue.submit(Some(encoder.finish()));
+
+        let mut sum_p = 0.0_f64;
+        let mut sum_v2 = 0.0_f64;
+        let mut sum_f2 = 0.0_f64;
+        let mut max_f = 0.0_f64;
+        let mut sum_e = 0.0_f64;
+        let mut mobile = 0.0_f64;
+
+        if map_read_buffer_async(&self.solver.device, &self.reduce_readback_buf, reduce_bytes).await
+        {
+            let slice = self.reduce_readback_buf.slice(..reduce_bytes);
+            if let Ok(mapped) = slice.get_mapped_range() {
+                let raw: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+                for pair in raw.as_chunks::<2>().0 {
+                    sum_p += f64::from(pair[0][0]);
+                    sum_v2 += f64::from(pair[0][1]);
+                    sum_f2 += f64::from(pair[0][2]);
+                    max_f = max_f.max(f64::from(pair[0][3]));
+                    sum_e += f64::from(pair[1][0]);
+                    mobile += f64::from(pair[1][1]);
+                }
+                drop(mapped);
+            }
+            self.reduce_readback_buf.unmap();
+        }
+        (sum_p, sum_v2, sum_f2, max_f, sum_e, mobile)
+    }
+
+    async fn run_fire_gpu_resident_async(
+        &mut self,
+        initial_positions: &[DVec3],
+        config: &FireConfig,
+        record_stride: usize,
+        source: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> (RelaxationResult, Trajectory) {
+        let n = self.n.min(initial_positions.len());
+        let (_p0, _v2_0, f2_0, max_f0, e0, mob0) = self.evaluate_and_reduce_gpu_async().await;
+        let initial_energy = EnergyBreakdown {
+            total_ev: e0,
+            bond_ev: 0.0,
+            angle_ev: 0.0,
+            vdw_ev: 0.0,
+            max_force_ev_a: max_f0,
+            rms_force_ev_a: if mob0 > 0.0 {
+                (f2_0 / mob0).sqrt()
+            } else {
+                0.0
+            },
+        };
+
+        let mut recorded: Vec<(u64, Option<f64>, Vec<DVec3>)> = vec![(
+            0,
+            Some(initial_energy.total_ev),
+            initial_positions[..n].to_vec(),
+        )];
+
+        let mut dt = config.dt_init;
+        let mut alpha = 0.1_f64;
+        let mut n_pos = 0usize;
+        let mut steps_taken = 0usize;
+        let mut last_max_f = max_f0;
+        let mut last_e = e0;
+        let mut last_rms_f = initial_energy.rms_force_ev_a;
+        let mut cum_disp_bound = 0.0_f64;
+
+        let mut next_fire_mix = 0.0_f32;
+        let mut next_reset_vel = 1.0_f32;
+
+        if last_max_f > config.force_tol_ev_a && config.max_steps > 0 {
+            for step in 1..=config.max_steps {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
+                steps_taken = step;
+                self.uff_uniforms.sim_params = [
+                    self.lj_cutoff as f32,
+                    dt as f32,
+                    alpha as f32,
+                    config.max_disp_angstrom as f32,
+                ];
+                self.uff_uniforms.fire_params = [next_fire_mix, next_reset_vel, 0.0, 0.0];
+                self.solver.queue.write_buffer(
+                    &self.u_buf,
+                    0,
+                    bytemuck::bytes_of(&self.uff_uniforms),
+                );
+
+                let mut encoder =
+                    self.solver
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("sess-fire-step-enc-async"),
+                        });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("sess-fire-step-pass-async"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.solver.step_pipeline);
+                    pass.set_bind_group(0, &self.uff_bg, &[]);
+                    dispatch_2d(&mut pass, n, 128);
+                }
+                self.solver.queue.submit(Some(encoder.finish()));
+
+                cum_disp_bound += config.max_disp_angstrom;
+                let need_snapshot = step.is_multiple_of(record_stride);
+                let mut snapshot_pos: Option<Vec<DVec3>> = None;
+
+                if cum_disp_bound >= Self::REBUILD_THRESH_A || need_snapshot {
+                    let raw_pos = self.readback_vec4_buffer_async(&self.pos_buf).await;
+                    let cur_pos: Vec<DVec3> = raw_pos
+                        .iter()
+                        .map(|p| DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
+                        .collect();
+                    let mut max_disp2 = 0.0_f64;
+                    for (cur, prev) in cur_pos.iter().zip(self.last_cell_pos.iter()) {
+                        max_disp2 = max_disp2.max((*cur - *prev).length_squared());
+                    }
+                    if max_disp2 > Self::REBUILD_THRESH_A * Self::REBUILD_THRESH_A {
+                        self.rebuild_all_cells(&cur_pos);
+                        cum_disp_bound = 0.0;
+                    } else {
+                        cum_disp_bound = max_disp2.sqrt();
+                    }
+                    if need_snapshot {
+                        snapshot_pos = Some(cur_pos);
+                    }
+                }
+
+                let (power, v2, f2, max_f, e_tot, mob) = self.evaluate_and_reduce_gpu_async().await;
+                last_max_f = max_f;
+                last_e = e_tot;
+                last_rms_f = if mob > 0.0 { (f2 / mob).sqrt() } else { 0.0 };
+
+                if let Some(pos_snap) = snapshot_pos {
+                    recorded.push((step as u64, Some(e_tot), pos_snap));
+                }
+                if max_f <= config.force_tol_ev_a {
+                    break;
+                }
+
+                if power > 0.0 && f2 > 1e-24 {
+                    n_pos += 1;
+                    if n_pos > 5 {
+                        dt = (dt * 1.1).min(config.dt_max);
+                        alpha *= 0.99;
+                    }
+                    next_fire_mix = (alpha * (v2 / f2).sqrt()) as f32;
+                    next_reset_vel = 0.0;
+                } else {
+                    n_pos = 0;
+                    dt = (dt * 0.5).max(config.dt_init * 0.1);
+                    alpha = 0.1;
+                    next_fire_mix = 0.0;
+                    next_reset_vel = 1.0;
+                }
+            }
+        }
+
+        let final_raw_pos = self.readback_vec4_buffer_async(&self.pos_buf).await;
+        let final_positions: Vec<DVec3> = final_raw_pos
+            .iter()
+            .map(|p| DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
+            .collect();
+        let final_raw_force = self.readback_vec4_buffer_async(&self.force_buf).await;
+        let mut per_atom_strain_ev = vec![0.0_f32; n];
+        let mut per_atom_force_mag = vec![0.0_f32; n];
+        for i in 0..n {
+            let v = final_raw_force[i];
+            per_atom_strain_ev[i] = v[3].max(0.0);
+            if !self.frozen[i] {
+                per_atom_force_mag[i] = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            }
+        }
+
+        if recorded.last().map(|f| f.0) != Some(steps_taken as u64) {
+            recorded.push((steps_taken as u64, Some(last_e), final_positions.clone()));
+        }
+
+        let trajectory =
+            Trajectory::from_frames(source.to_string(), recorded).unwrap_or_else(|_| Trajectory {
+                source: source.to_string(),
+                frames: Vec::new(),
+                per_atom_rms_jitter_angstrom: Vec::new(),
+                max_atom_jitter_angstrom: 0.0,
+                mean_atom_jitter_angstrom: 0.0,
+            });
+
+        let result = RelaxationResult {
+            positions: final_positions,
+            initial_energy,
+            final_energy: EnergyBreakdown {
+                total_ev: last_e,
+                bond_ev: 0.0,
+                angle_ev: 0.0,
+                vdw_ev: 0.0,
+                max_force_ev_a: last_max_f,
+                rms_force_ev_a: last_rms_f,
+            },
+            per_atom_strain_ev,
+            per_atom_force_mag,
+            steps_taken,
+            converged: last_max_f <= config.force_tol_ev_a,
+        };
+        (result, trajectory)
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+async fn map_read_buffer_async(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    byte_size: u64,
+) -> bool {
+    let slice = buffer.slice(..byte_size);
+    let (tx, rx) = futures_channel::oneshot::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    #[cfg(target_arch = "wasm32")]
+    let _ = device;
+    matches!(rx.await, Ok(Ok(())))
+}
+
 fn eval_species_mlp_zero_f64(mlp: &crate::delta_mlp::SpeciesMlp, d: usize, h: usize) -> f64 {
     let mut x0 = vec![0.0_f64; d];
     for (k, slot) in x0.iter_mut().enumerate() {
@@ -2515,7 +2970,6 @@ fn eval_species_mlp_zero_f64(mlp: &crate::delta_mlp::SpeciesMlp, d: usize, h: us
     e
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn make_buf(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2536,7 +2990,6 @@ fn make_buf(
     buf
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn dispatch_2d(pass: &mut wgpu::ComputePass<'_>, n: usize, wg_size: u32) {
     let total_wg = (n as u32).div_ceil(wg_size).max(1);
     const MAX_DIM: u32 = 32_768;
@@ -2545,7 +2998,6 @@ fn dispatch_2d(pass: &mut wgpu::ComputePass<'_>, n: usize, wg_size: u32) {
     pass.dispatch_workgroups(gx, gy, 1);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn build_uniform_cell_list(
     positions: &[DVec3],
     cell_size: f64,
@@ -3256,5 +3708,40 @@ mod tests {
             cpu_res.final_energy.total_ev
         );
         assert!(traj.frames.len() >= 2);
+
+        // Verify the non-blocking async WebGPU readback path matches sync GPU-resident FIRE.
+        let (async_res, async_traj) = block_on_simple(solver.relax_fire_gpu_recorded_async(
+            &topo, &positions, &elements, &part_ids, None, &cfg, 12, None,
+        ))
+        .expect("async GPU-resident FIRE relaxation");
+        let async_diff = (async_res.final_energy.total_ev - gpu_res.final_energy.total_ev).abs();
+        assert!(
+            async_diff < 1e-4,
+            "async GPU FIRE must match sync GPU FIRE (|ΔE|={async_diff:.3e} eV)"
+        );
+        assert_eq!(async_traj.frames.len(), traj.frames.len());
+
+        // Verify async GPU Langevin MD runs cleanly and matches sync GPU NVE/Langevin energy.
+        let md_cfg = LangevinConfig {
+            steps: 12,
+            dt_fs: 0.5,
+            temp_k: 300.0,
+            damp_fs: 25.0,
+            seed: 42,
+            max_frames: 6,
+            ..LangevinConfig::default()
+        };
+        let sync_md = solver
+            .run_langevin_md_gpu(&topo, &positions, None, &elements, &part_ids, None, &md_cfg)
+            .expect("sync GPU MD");
+        let async_md = block_on_simple(solver.run_langevin_md_gpu_async(
+            &topo, &positions, None, &elements, &part_ids, None, &md_cfg, None,
+        ))
+        .expect("async GPU MD");
+        assert_eq!(async_md.steps_taken, sync_md.steps_taken);
+        assert!(
+            (async_md.mean_potential_ev - sync_md.mean_potential_ev).abs() < 1e-3,
+            "async GPU MD potential drifted from sync GPU MD"
+        );
     }
 }

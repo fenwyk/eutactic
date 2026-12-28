@@ -508,8 +508,8 @@ mod tests {
             &BuildBudget::default(),
         )
         .expect("heteroatomic bearing build");
-        let delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
-            .expect("bundled ORB3-D3 delta");
+        let delta =
+            TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1().expect("bundled ORB3-D3 delta");
         let samples = 36usize;
         let pmf_ref = compute_mate_pmf_with_delta(&out.assembly, 0, samples, 0, &delta)
             .expect("pmf_with_delta")
@@ -526,7 +526,11 @@ mod tests {
                         cnt += 1;
                     }
                 }
-                if cnt > 0 { sum / cnt as f64 } else { DVec3::ZERO }
+                if cnt > 0 {
+                    sum / cnt as f64
+                } else {
+                    DVec3::ZERO
+                }
             })
             .collect();
         let movable = vec![true; num_parts];

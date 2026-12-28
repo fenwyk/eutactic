@@ -1456,8 +1456,7 @@ mod tests {
             None,
         );
 
-        let delta =
-            TwoScaleDeltaPotential::bundled_airebo_ch_v1().expect("bundled AIREBO delta");
+        let delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1().expect("bundled AIREBO delta");
         let topo = ForceFieldTopology::from_assembly(&gear_asm, &[]);
         let elements: Vec<Element> = gear_asm.atoms.iter().map(|a| a.element).collect();
         let part_ids: Vec<u16> = gear_asm.atoms.iter().map(|a| a.part_id).collect();
@@ -1545,42 +1544,44 @@ mod tests {
         // Interpolate the angle & H-H contact distance where:
         // (1) ΔU crosses +0.25 eV, AND
         // (2) repulsive torque τ = dU/dθ crosses 6.24 eV/rad (~1.0 nN·nm operating gear torque).
-        let crossing = |extract: fn(&(f64, f64, f64, f64, f64)) -> f64, thresh: f64| -> (f64, f64) {
-            for w in rows.windows(2) {
-                let y0 = extract(&w[0]);
-                let y1 = extract(&w[1]);
-                if y0 < thresh && y1 >= thresh {
-                    let frac = (thresh - y0) / (y1 - y0).max(1.0e-12);
-                    let deg = w[0].0 + frac * (w[1].0 - w[0].0);
-                    let hh = w[0].1 + frac * (w[1].1 - w[0].1);
-                    return (deg, hh);
-                }
-            }
-            (f64::NAN, f64::NAN)
-        };
-        let torque_crossing =
-            |extract: fn(&(f64, f64, f64, f64, f64)) -> f64, tau_thresh_ev_rad: f64| -> (f64, f64) {
-                let mut prev_t = f64::NEG_INFINITY;
-                let mut prev_deg = 0.0;
-                let mut prev_hh = 0.0;
+        let crossing =
+            |extract: fn(&(f64, f64, f64, f64, f64)) -> f64, thresh: f64| -> (f64, f64) {
                 for w in rows.windows(2) {
-                    let dtheta_rad = (w[1].0 - w[0].0).to_radians();
-                    let tau = (extract(&w[1]) - extract(&w[0])) / dtheta_rad;
-                    let mid_deg = 0.5 * (w[0].0 + w[1].0);
-                    let mid_hh = 0.5 * (w[0].1 + w[1].1);
-                    if prev_t < tau_thresh_ev_rad && tau >= tau_thresh_ev_rad && prev_t.is_finite() {
-                        let frac = (tau_thresh_ev_rad - prev_t) / (tau - prev_t).max(1.0e-12);
-                        return (
-                            prev_deg + frac * (mid_deg - prev_deg),
-                            prev_hh + frac * (mid_hh - prev_hh),
-                        );
+                    let y0 = extract(&w[0]);
+                    let y1 = extract(&w[1]);
+                    if y0 < thresh && y1 >= thresh {
+                        let frac = (thresh - y0) / (y1 - y0).max(1.0e-12);
+                        let deg = w[0].0 + frac * (w[1].0 - w[0].0);
+                        let hh = w[0].1 + frac * (w[1].1 - w[0].1);
+                        return (deg, hh);
                     }
-                    prev_t = tau;
-                    prev_deg = mid_deg;
-                    prev_hh = mid_hh;
                 }
                 (f64::NAN, f64::NAN)
             };
+        let torque_crossing = |extract: fn(&(f64, f64, f64, f64, f64)) -> f64,
+                               tau_thresh_ev_rad: f64|
+         -> (f64, f64) {
+            let mut prev_t = f64::NEG_INFINITY;
+            let mut prev_deg = 0.0;
+            let mut prev_hh = 0.0;
+            for w in rows.windows(2) {
+                let dtheta_rad = (w[1].0 - w[0].0).to_radians();
+                let tau = (extract(&w[1]) - extract(&w[0])) / dtheta_rad;
+                let mid_deg = 0.5 * (w[0].0 + w[1].0);
+                let mid_hh = 0.5 * (w[0].1 + w[1].1);
+                if prev_t < tau_thresh_ev_rad && tau >= tau_thresh_ev_rad && prev_t.is_finite() {
+                    let frac = (tau_thresh_ev_rad - prev_t) / (tau - prev_t).max(1.0e-12);
+                    return (
+                        prev_deg + frac * (mid_deg - prev_deg),
+                        prev_hh + frac * (mid_hh - prev_hh),
+                    );
+                }
+                prev_t = tau;
+                prev_deg = mid_deg;
+                prev_hh = mid_hh;
+            }
+            (f64::NAN, f64::NAN)
+        };
 
         let (deg_ac, hh_ac) = crossing(|r| r.2, 0.25);
         let (deg_full, hh_full) = crossing(|r| r.3, 0.25);

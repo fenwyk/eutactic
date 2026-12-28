@@ -2364,30 +2364,16 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .variant(ButtonVariant::Ghost)
                         .icon(icons::FOLDER_OPEN)
                         .on_click(clone!([state, ui], move || {
-                            match platform_io::open_delta_weights_file() {
-                                Ok(Some((name, bytes))) => {
-                                    let res =
-                                        state.borrow_mut().load_custom_delta_bytes(name, &bytes);
-                                    match res {
-                                        Ok(summary) => {
-                                            ui.force_model_select
-                                                .selected_signal()
-                                                .set(Some(ForceModelKind::CustomDelta.index()));
-                                            let _ = ui
-                                                .toasts
-                                                .success(format!("Loaded Δ-NN weights: {summary}"));
-                                            ui.bump_scene();
-                                        }
-                                        Err(err) => {
-                                            let _ = ui.toasts.error(err);
-                                        }
-                                    }
+                            let state = Rc::clone(&state);
+                            let ui = ui.clone();
+                            platform_io::open_delta_weights_file(move |result| match result {
+                                Ok((name, bytes)) => {
+                                    ui.apply_custom_delta_bytes(name, &bytes, &state);
                                 }
-                                Ok(None) => {}
                                 Err(err) => {
                                     let _ = ui.toasts.error(err);
                                 }
-                            }
+                            });
                         }))
                         .build(),
                 ])

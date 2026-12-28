@@ -1979,8 +1979,11 @@ impl AtomicRenderer {
             });
         }
         let byte_offset = (self.fluid_tail_offset as usize * std::mem::size_of::<GpuAtom>()) as u64;
-        self.queue
-            .write_buffer(&self.atom_buf, byte_offset, bytemuck::cast_slice(&gpu_fluid));
+        self.queue.write_buffer(
+            &self.atom_buf,
+            byte_offset,
+            bytemuck::cast_slice(&gpu_fluid),
+        );
         self.fluid_site_count = u32::try_from(count).unwrap_or(0);
         self.upload_rev = self.upload_rev.wrapping_add(1);
         self.last_render_key = None;

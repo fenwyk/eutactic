@@ -31,6 +31,7 @@ pub mod sweep_panel;
 pub mod theme;
 pub mod traj_panel;
 pub mod viewport_hud;
+pub mod wasm_worker;
 pub mod worker;
 pub mod workspace;
 
@@ -439,8 +440,13 @@ pub fn run() {
                     let ui_render = ui_clone.clone();
                     ctx.on_pre_render(move |_device, _queue| {
                         #[cfg(target_arch = "wasm32")]
-                        if let Some(tour_stop) = take_web_pending_tour() {
-                            apply_web_tour(tour_stop, &st_render, &ui_render);
+                        {
+                            if let Some(tour_stop) = take_web_pending_tour() {
+                                apply_web_tour(tour_stop, &st_render, &ui_render);
+                            }
+                            for (name, bytes) in take_web_pending_drops() {
+                                ui_render.handle_dropped_file(&name, &bytes, &st_render);
+                            }
                         }
                         let (cmd, scene_changed, sync_hud, toast_msg, open_traj) = {
                             let mut st = st_render.borrow_mut();
@@ -679,6 +685,44 @@ fn take_web_pending_tour() -> Option<WebTourStop> {
     }
     let _ = js_sys::Reflect::set(&window, &key_js, &wasm_bindgen::JsValue::NULL);
     parse_web_tour_key(&key)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn take_web_pending_drops() -> Vec<(String, Vec<u8>)> {
+    use wasm_bindgen::JsCast;
+
+    let Some(window) = web_sys::window() else {
+        return Vec::new();
+    };
+    let key_js = wasm_bindgen::JsValue::from_str("__eutactic_pending_drops");
+    let Ok(val) = js_sys::Reflect::get(&window, &key_js) else {
+        return Vec::new();
+    };
+    let Ok(arr) = val.dyn_into::<js_sys::Array>() else {
+        return Vec::new();
+    };
+    let len = arr.length();
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    let name_key = wasm_bindgen::JsValue::from_str("name");
+    let bytes_key = wasm_bindgen::JsValue::from_str("bytes");
+    for _ in 0..len {
+        let item = arr.shift();
+        let Ok(name_val) = js_sys::Reflect::get(&item, &name_key) else {
+            continue;
+        };
+        let Ok(bytes_val) = js_sys::Reflect::get(&item, &bytes_key) else {
+            continue;
+        };
+        let Some(name) = name_val.as_string() else {
+            continue;
+        };
+        let bytes = js_sys::Uint8Array::new(&bytes_val).to_vec();
+        out.push((name, bytes));
+    }
+    out
 }
 
 #[cfg(any(target_arch = "wasm32", test))]

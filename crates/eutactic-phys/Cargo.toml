@@ -14,11 +14,12 @@ workspace = true
 default = ["bundled-airebo", "bundled-dft-hetero"]
 bundled-airebo = []
 bundled-dft-hetero = []
-gpu = ["dep:wgpu", "dep:bytemuck"]
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:futures-channel"]
 
 [dependencies]
 bytemuck = { workspace = true, optional = true }
 eutactic-core = { version = "0.1.0", path = "../eutactic-core" }
+futures-channel = { version = "0.3", optional = true }
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
