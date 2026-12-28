@@ -781,7 +781,6 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                     right_badges.push(
                         label(cmd.shortcut)
                             .caption()
-                            .monospace()
                             .secondary()
                             .build()
                             .no_shrink(),

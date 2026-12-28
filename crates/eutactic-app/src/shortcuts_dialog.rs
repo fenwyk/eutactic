@@ -1,12 +1,11 @@
 //! Keyboard Shortcuts directory modal (`Help → Keyboard Shortcuts…`, `⌘/`, or `?`).
 
-use lumina::{AlignItems, JustifyContent, Key, Modifier, Radius, Shortcut, Space, View, clone};
+use lumina::{AlignItems, FontWeight, Key, Modifier, Radius, Shortcut, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::Modal;
 use lumina_ui::theme::ThemeContext;
-use lumina_ui::widgets::{ControlSize, dialog_shell, icon, scroll_view, with_control_size};
+use lumina_ui::widgets::{ControlSize, dialog_shell, scroll_view, with_control_size};
 
-use crate::icons;
 use crate::state::WorkbenchUi;
 
 /// Builds the Keyboard Shortcuts directory modal when `ui.shortcuts_open` is `true`.
@@ -166,145 +165,31 @@ fn shortcut_group(heading: &str, rows: &[(&str, &str)]) -> View {
 }
 
 fn shortcut_row(action: &str, binding: &str) -> View {
-    let keycaps = shortcut_binding_keycaps(binding);
+    let tc = ThemeContext::current_theme().colors().clone();
+    let badge = View::new()
+        .with_style(move |s| {
+            s.padding_vh(Space::Px(2.0), Space::Px(8.0))
+                .background(tc.surface_elevated)
+                .border(1.0, tc.border)
+                .corner_radius(Radius::Sm)
+                .flex_shrink(0.0)
+        })
+        .child(
+            label(binding)
+                .caption()
+                .weight(FontWeight::Medium)
+                .build(),
+        );
 
     hstack([
         label(action)
             .caption()
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-        keycaps,
+        badge,
     ])
     .gap(Space::Sm)
     .align(AlignItems::Center)
     .build()
     .fill_width()
-}
-
-/// Splits a shortcut display string (including `"  or  "` alternatives and macOS modifier symbols)
-/// into cleanly aligned, uniform-height vector/sans-serif keycap pills.
-fn shortcut_binding_keycaps(binding: &str) -> View {
-    let alternatives: Vec<&str> = binding.split("  or  ").collect();
-    let mut items: Vec<View> = Vec::new();
-    for (alt_idx, alt) in alternatives.iter().enumerate() {
-        if alt_idx > 0 {
-            items.push(label("or").caption().secondary().build().no_shrink());
-        }
-        let tokens = tokenize_chord(alt.trim());
-        let mut chord_views: Vec<View> = Vec::with_capacity(tokens.len());
-        for tok in tokens {
-            chord_views.push(render_keycap(tok));
-        }
-        items.push(
-            hstack(chord_views)
-                .gap(Space::Px(3.0))
-                .align(AlignItems::Center)
-                .build()
-                .no_shrink(),
-        );
-    }
-    hstack(items)
-        .gap(Space::Xs)
-        .align(AlignItems::Center)
-        .build()
-        .no_shrink()
-}
-
-enum KeycapToken {
-    Command,
-    Shift,
-    Text(String),
-}
-
-fn tokenize_chord(chord: &str) -> Vec<KeycapToken> {
-    if chord.contains(" + ") {
-        return chord
-            .split(" + ")
-            .map(|part| match part.trim() {
-                "Shift" => KeycapToken::Shift,
-                "Cmd" | "⌘" => KeycapToken::Command,
-                other => KeycapToken::Text(other.to_string()),
-            })
-            .collect();
-    }
-    // Handle macOS symbol chords (`⇧⌘I`, `⌘K`, `⌘⏎`, `⌘,`, `⌘/`) and Windows/Linux (`Ctrl+Shift+I`).
-    if chord.contains('+') && chord.len() > 1 {
-        return chord
-            .split('+')
-            .map(|part| match part.trim() {
-                "Shift" => KeycapToken::Shift,
-                "Cmd" | "Meta" => KeycapToken::Command,
-                other => KeycapToken::Text(other.to_string()),
-            })
-            .collect();
-    }
-    let mut out = Vec::new();
-    let mut rest = String::new();
-    for ch in chord.chars() {
-        match ch {
-            '⌘' => {
-                if !rest.is_empty() {
-                    out.push(KeycapToken::Text(std::mem::take(&mut rest)));
-                }
-                out.push(KeycapToken::Command);
-            }
-            '⇧' => {
-                if !rest.is_empty() {
-                    out.push(KeycapToken::Text(std::mem::take(&mut rest)));
-                }
-                out.push(KeycapToken::Shift);
-            }
-            '⌥' => {
-                if !rest.is_empty() {
-                    out.push(KeycapToken::Text(std::mem::take(&mut rest)));
-                }
-                out.push(KeycapToken::Text("Opt".to_string()));
-            }
-            '⌃' => {
-                if !rest.is_empty() {
-                    out.push(KeycapToken::Text(std::mem::take(&mut rest)));
-                }
-                out.push(KeycapToken::Text("Ctrl".to_string()));
-            }
-            '↩' | '⏎' | '↵' => {
-                if !rest.is_empty() {
-                    out.push(KeycapToken::Text(std::mem::take(&mut rest)));
-                }
-                out.push(KeycapToken::Text("Enter".to_string()));
-            }
-            _ => rest.push(ch),
-        }
-    }
-    if !rest.is_empty() {
-        out.push(KeycapToken::Text(rest));
-    }
-    out
-}
-
-fn render_keycap(tok: KeycapToken) -> View {
-    let tc = ThemeContext::current_theme().colors().clone();
-    let fg = tc.text;
-    let inner = match tok {
-        KeycapToken::Command => icon(icons::COMMAND_KEY).size(11.0).color(fg).build(),
-        KeycapToken::Shift => icon(icons::SHIFT_KEY).size(11.0).color(fg).build(),
-        KeycapToken::Text(txt) => label(txt).caption().build(),
-    };
-    hstack([inner])
-        .align(AlignItems::Center)
-        .justify(JustifyContent::Center)
-        .build()
-        .with_style(move |s| {
-            s.min_width(21.0)
-                .height(20.0)
-                .background(tc.surface_elevated)
-                .border(1.0, tc.border)
-                .corner_radius(Radius::Sm)
-                .padding_edges(
-                    Space::Px(0.0),
-                    Space::Px(5.5),
-                    Space::Px(0.0),
-                    Space::Px(5.5),
-                )
-                .flex_shrink(0.0)
-        })
 }
