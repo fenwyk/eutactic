@@ -2345,6 +2345,7 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     let mut dt_fs_override: Option<f64> = None;
     let mut temp_override: Option<f64> = None;
     let mut physics_override: Option<eutactic_phys::MachinePhysicsMode> = None;
+    let mut free_6dof = false;
     let mut drive_scale: f64 = 1.0;
     let mut check_envelope = false;
     let mut envelope_samples: usize = 16;
@@ -2437,6 +2438,10 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                     }
                 }
                 i += 2;
+            }
+            "--free-6dof" => {
+                free_6dof = true;
+                i += 1;
             }
             "--check-envelope" => {
                 check_envelope = true;
@@ -2547,6 +2552,9 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     }
     if let Some(mode) = physics_override {
         spec.physics_mode = mode;
+    }
+    if free_6dof {
+        spec = spec.promote_to_free_6dof();
     }
 
     let mut sim = match MultibodySimulation::new(&built.assembly, spec) {
@@ -2678,7 +2686,18 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
             println!("Stewart Tip:  3D thermal jitter = {stew_pm:.2} pm");
         }
         for j in &tel.joints {
-            if j.is_rotational {
+            if j.is_free_6dof {
+                println!(
+                    "  [J{}] {:<26} {:>7.2} deg · {:>6.2} GHz · runout {:>5.1} pm · axial {:>+6.1} pm · tilt {:>4.2}°",
+                    j.joint_index,
+                    j.name,
+                    j.position_si.to_degrees(),
+                    j.speed_ghz,
+                    j.radial_runout_pm.unwrap_or(0.0),
+                    j.axial_play_pm.unwrap_or(0.0),
+                    j.shaft_tilt_deg.unwrap_or(0.0),
+                );
+            } else if j.is_rotational {
                 println!(
                     "  [J{}] {:<26} {:>7.2} deg · {:>6.2} GHz · jitter {:.2} pm",
                     j.joint_index,

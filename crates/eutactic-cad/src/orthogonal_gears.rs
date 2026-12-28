@@ -1697,4 +1697,126 @@ mod tests {
             (deg_ac - deg_full).abs()
         );
     }
+
+    #[test]
+    fn orthogonal_gears_free_6dof_runs_bearing_only_and_walks_off_without_endcap() {
+        let params = OrthogonalGearsParams::default();
+        let out = build_orthogonal_gears(params, &BuildBudget::default()).expect("orthogonal");
+        let d = params.dims();
+        let spec_6dof = orthogonal_gears_machine_spec(params).promote_to_free_6dof();
+        assert!(spec_6dof.has_free_6dof());
+        assert_eq!(
+            spec_6dof.joints.len(),
+            2,
+            "promoted 6-DOF orthogonal gears should have ONLY 2 FreeRigidBody joints (zero GearMesh springs)"
+        );
+
+        // 1. Positive test: Both gears completely unconstrained in 6-DOF (zero axis rails, zero
+        //    GearMesh springs) — held solely by their (12,12) CNT axles & (111) hex endcaps!
+        let mut sim = MultibodySimulation::new(&out.assembly, spec_6dof.clone()).expect("6dof sim");
+        sim.step_n(3_000).expect("6dof step");
+        let tel = sim.telemetry();
+        let j0 = &tel.joints[0];
+        let j1 = &tel.joints[1];
+        let top_deg = j0.position_si.to_degrees();
+        let front_deg = j1.position_si.to_degrees();
+        let r0_pm = j0.radial_runout_pm.expect("r0");
+        let z0_pm = j0.axial_play_pm.expect("z0");
+        let t0_deg = j0.shaft_tilt_deg.expect("t0");
+        let r1_pm = j1.radial_runout_pm.expect("r1");
+        let z1_pm = j1.axial_play_pm.expect("z1");
+        let t1_deg = j1.shaft_tilt_deg.expect("t1");
+        eprintln!(
+            "6-DOF Orthogonal Gears (intact endcaps, 45 ps, 1stLaw={:.2e}):\n  Top Gear  : {top_deg:.1}° ({:.2} GHz) | runout={r0_pm:.1} pm, axial={z0_pm:+.1} pm, tilt={t0_deg:.2}°\n  Front Gear: {front_deg:.1}° ({:.2} GHz) | runout={r1_pm:.1} pm, axial={z1_pm:+.1} pm, tilt={t1_deg:.2}°",
+            tel.first_law_residual, j0.speed_ghz, j1.speed_ghz
+        );
+
+        assert!(
+            tel.first_law_residual < 1.0e-3,
+            "6-DOF orthogonal gears First-Law residual too large: {:.3e}",
+            tel.first_law_residual
+        );
+        assert!(
+            top_deg > 45.0 && front_deg > 35.0,
+            "6-DOF Top Gear must drive Front Gear via real tooth contact (top={top_deg:.1}°, front={front_deg:.1}°)"
+        );
+        let ratio = front_deg / top_deg.max(1.0);
+        assert!(
+            (0.75..=1.15).contains(&ratio),
+            "6-DOF Top->Front ratio (including initial backlash) should track ~1:1, got {ratio:.3} ({top_deg:.1}° -> {front_deg:.1}°)"
+        );
+        assert!(
+            r0_pm < 350.0 && r1_pm < 350.0,
+            "CNT journal axles must radially center both free 6-DOF gears (r0={r0_pm:.1} pm, r1={r1_pm:.1} pm)"
+        );
+        assert!(
+            z0_pm.abs() < 450.0 && z1_pm.abs() < 450.0,
+            "hex endcaps must axially retain both free 6-DOF gears (z0={z0_pm:+.1} pm, z1={z1_pm:+.1} pm)"
+        );
+        assert!(
+            t0_deg < 20.0 && t1_deg < 20.0,
+            "CNT + endcap bearings must limit shaft tilt within geometric clearance (t0={t0_deg:.2}°, t1={t1_deg:.2}°)"
+        );
+
+        // 2. Negative test: Apply an identical +Z axial tooth-impact impulse (`250 m/s`) to Top Gear
+        //    on (a) the intact assembly (with covalent front hex endcap) vs (b) the uncapped assembly
+        //    (Part 2 front hex endcap at `z > pitch_radius + 10.0` removed). The intact hex endcap
+        //    must physically catch and retain Top Gear on its CNT axle (`axial < 900 pm`), while
+        //    removing the endcap lets Top Gear fly completely off the shaft (`axial > 1800 pm`)!
+        let mut shock_spec = spec_6dof;
+        if let Some(eutactic_phys::MachineJointSpec::FreeRigidBody { vel_init_m_s, .. }) =
+            shock_spec.joints.get_mut(0)
+        {
+            *vel_init_m_s = [0.0, 0.0, 250.0];
+        }
+        let mut sim_intact_shock =
+            MultibodySimulation::new(&out.assembly, shock_spec.clone()).expect("intact shock");
+        sim_intact_shock.step_n(2_000).expect("intact shock step");
+        let z0_retained_pm = sim_intact_shock.telemetry().joints[0]
+            .axial_play_pm
+            .expect("z0 retained");
+
+        let mut uncapped_asm = out.assembly.clone();
+        let mut old_to_new = vec![None; uncapped_asm.atoms.len()];
+        let mut kept_atoms = Vec::with_capacity(uncapped_asm.atoms.len());
+        let cut_top_cap_z = d.pitch_radius + 10.0;
+        for (i, a) in uncapped_asm.atoms.iter().enumerate() {
+            if a.part_id == 2 && a.pos[2] > cut_top_cap_z {
+                continue;
+            }
+            old_to_new[i] = Some(kept_atoms.len());
+            kept_atoms.push(a.clone());
+        }
+        for a in &mut kept_atoms {
+            let remapped: Vec<InlineBond> = a
+                .bonds
+                .iter()
+                .filter_map(|b| {
+                    old_to_new[b.target()]
+                        .and_then(|t| u32::try_from(t).ok())
+                        .and_then(|t| InlineBond::new(t, b.order()))
+                })
+                .collect();
+            a.bonds.clear();
+            for b in remapped {
+                a.bonds.push(b);
+            }
+        }
+        uncapped_asm.atoms = kept_atoms;
+
+        let mut sim_uncapped =
+            MultibodySimulation::new(&uncapped_asm, shock_spec).expect("uncapped");
+        sim_uncapped.step_n(2_000).expect("uncapped step");
+        let tel_u = sim_uncapped.telemetry();
+        let z0_uncapped_pm = tel_u.joints[0].axial_play_pm.expect("z0 uncapped");
+        let r0_uncapped_pm = tel_u.joints[0].radial_runout_pm.expect("r0 uncapped");
+        let t0_uncapped_deg = tel_u.joints[0].shaft_tilt_deg.expect("t0 uncapped");
+        eprintln!(
+            "6-DOF Endcap Retention vs Removal (30 ps, +250 m/s axial shock): intact axial={z0_retained_pm:+.1} pm vs uncapped axial={z0_uncapped_pm:+.1} pm (runout={r0_uncapped_pm:.1} pm, tilt={t0_uncapped_deg:.2}°)"
+        );
+        assert!(
+            z0_retained_pm.abs() < 900.0 && z0_uncapped_pm > 1_800.0,
+            "intact front hex endcap must retain Top Gear (<900 pm) while removing it lets Top Gear walk off (>1800 pm): intact={z0_retained_pm:+.1} pm, uncapped={z0_uncapped_pm:+.1} pm"
+        );
+    }
 }

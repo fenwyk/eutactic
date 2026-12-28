@@ -3236,7 +3236,8 @@ pub fn recipe_delete_part(recipe: &mut AssemblyRecipe, part_idx: usize) -> Resul
                 RecipeMachineJoint::RevoluteBearing { id, part, .. }
                 | RecipeMachineJoint::PrismaticSlide { id, part, .. }
                 | RecipeMachineJoint::HelicalScrew { id, part, .. }
-                | RecipeMachineJoint::CompliantFlexure { id, part, .. } => {
+                | RecipeMachineJoint::CompliantFlexure { id, part, .. }
+                | RecipeMachineJoint::FreeRigidBody { id, part, .. } => {
                     if *part == removed.id {
                         removed_joint_ids.push(id.clone());
                         true

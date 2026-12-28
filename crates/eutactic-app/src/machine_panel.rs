@@ -191,17 +191,23 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
-        let check_env_btn = button("Check Motion Envelope")
-            .variant(ButtonVariant::Secondary)
-            .icon(icons::SHIELD_CHECK)
-            .disabled(!has_dofs || is_busy)
-            .on_click(clone!([state, ui], move || {
-                state.borrow_mut().request_swept_drc_machine();
-                ui.bump_scene();
-            }))
-            .build()
-            .key("machine-check-envelope-btn")
-            .no_shrink();
+        let check_env_btn = Tooltip::new(
+            "Sweep all machine degrees of freedom and check the dynamic motion envelope for atomic clashes",
+        )
+        .trigger(
+            button("Envelope")
+                .variant(ButtonVariant::Secondary)
+                .icon(icons::SHIELD_CHECK)
+                .disabled(!has_dofs || is_busy)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().request_swept_drc_machine();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("machine-check-envelope-btn")
+                .no_shrink(),
+        )
+        .build();
 
         let temp_sel = select_with_state(TEMP_OPTIONS, &ui.machine_temp_select)
             .in_toolbar()
@@ -243,6 +249,30 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
         .build();
 
+        let is_free_6dof = telemetry.as_ref().is_some_and(|t| t.has_free_6dof);
+        let free_6dof_btn = Tooltip::new(if is_free_6dof {
+            "Unconstrained 6-DOF quaternion BAOAB active: parts are restrained purely by real atomic bearings & end-caps (showing radial runout, axial play & shaft tilt). Click to return to 1-DOF rails."
+        } else {
+            "Promote all rotary/linear parts to unconstrained 6-DOF rigid bodies held solely by real atomic bearings & thrust caps (exposing wobble, tilt, walk-off & jamming)."
+        })
+        .trigger(
+            button("Free 6-DOF")
+                .variant(if is_free_6dof {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .disabled(!has_dofs)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().toggle_machine_free_6dof();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("machine-free-6dof-btn")
+                .no_shrink(),
+        )
+        .build();
+
         let drive_sel = select_with_state(DRIVE_OPTIONS, &ui.machine_drive_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
@@ -258,21 +288,27 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
-        let sync_recipe_btn = button("Sync to Recipe")
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::FILE_CODE)
-            .disabled(!has_dofs || is_busy)
-            .on_click(clone!([state, ui], move || {
-                ui.sync_machine_to_recipe(&state);
-            }))
-            .build()
-            .key("machine-sync-recipe-btn")
-            .no_shrink();
+        let sync_recipe_btn = Tooltip::new(
+            "Write the current simulation drive, temperature, and physics mode back to the recipe",
+        )
+        .trigger(
+            button("Sync")
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::FILE_CODE)
+                .disabled(!has_dofs || is_busy)
+                .on_click(clone!([state, ui], move || {
+                    ui.sync_machine_to_recipe(&state);
+                }))
+                .build()
+                .key("machine-sync-recipe-btn")
+                .no_shrink(),
+        )
+        .build();
 
         let load_planetary = button(if is_planetary_full {
             "Planetary (111k)"
         } else {
-            "Planetary Example"
+            "Planetary"
         })
         .variant(ButtonVariant::Ghost)
         .icon(icons::MACHINE)
@@ -288,29 +324,34 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .build()
         .no_shrink();
 
-        let toggle_100k = button("111k Full Scale")
-            .variant(if is_planetary_full {
-                ButtonVariant::Primary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .on_click(clone!([state, ui], move || {
-                let mut st = state.borrow_mut();
-                st.active_recipe = None;
-                st.active_recipe_path = None;
-                st.params = PresetParams::PlanetaryReducer(PlanetaryReducerParams::full_scale());
-                st.request_rebuild(true);
-                drop(st);
-                if let Some(idx) = PresetKind::ALL
-                    .iter()
-                    .position(|&k| k == PresetKind::PlanetaryReducer)
-                {
-                    ui.preset_select.selected_signal().set(Some(idx));
-                }
-                ui.bump_scene();
-            }))
-            .build()
-            .no_shrink();
+        let toggle_100k = Tooltip::new("Load the full-scale 111k-atom planetary gear reducer")
+            .trigger(
+                button("111k")
+                    .variant(if is_planetary_full {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .on_click(clone!([state, ui], move || {
+                        let mut st = state.borrow_mut();
+                        st.active_recipe = None;
+                        st.active_recipe_path = None;
+                        st.params =
+                            PresetParams::PlanetaryReducer(PlanetaryReducerParams::full_scale());
+                        st.request_rebuild(true);
+                        drop(st);
+                        if let Some(idx) = PresetKind::ALL
+                            .iter()
+                            .position(|&k| k == PresetKind::PlanetaryReducer)
+                        {
+                            ui.preset_select.selected_signal().set(Some(idx));
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .no_shrink(),
+            )
+            .build();
 
         let load_ortho = button("90° Gears")
             .variant(ButtonVariant::Ghost)
@@ -344,9 +385,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .build();
 
         let load_workstation = button(if is_workstation_full {
-            "20 nm Workstation"
+            "20 nm Stewart"
         } else {
-            "Stewart Example"
+            "Stewart"
         })
         .variant(ButtonVariant::Ghost)
         .on_click(clone!([state, ui], move || {
@@ -373,6 +414,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             reset_btn,
             check_env_btn,
             physics_btn,
+            free_6dof_btn,
             sync_recipe_btn,
             temp_sel,
             drive_sel,
@@ -569,7 +611,16 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             for (row_idx, j) in tel.joints.iter().take(4).enumerate() {
                 let is_sel = row_idx == selected_joint_idx;
                 let is_driven = joint_driven_flags.get(row_idx).copied().unwrap_or(false);
-                let val_str = if j.is_rotational {
+                let val_str = if j.is_free_6dof {
+                    format!(
+                        "{:>5.1}° · {:.1} GHz · r {:>3.0}pm · z {:>+4.0}pm · {:>3.1}°",
+                        j.position_si.to_degrees(),
+                        j.speed_ghz,
+                        j.radial_runout_pm.unwrap_or(0.0),
+                        j.axial_play_pm.unwrap_or(0.0),
+                        j.shaft_tilt_deg.unwrap_or(0.0),
+                    )
+                } else if j.is_rotational {
                     format!(
                         "{:>6.1}° · {:>5.2} GHz",
                         j.position_si.to_degrees(),

@@ -898,6 +898,36 @@ pub enum RecipeMachineJoint {
         /// Quadratic wall stiffness (`N·m/rad` or `N/m`).
         wall_stiffness_si: ScalarExpr,
     },
+    /// Unconstrained 6-DOF free rigid body (quaternion BAOAB, restrained purely by atomic contacts).
+    FreeRigidBody {
+        /// Unique slug identifier referenced by `[[machine.drives]]`.
+        id: String,
+        /// Plain-language body name.
+        name: String,
+        /// Target part `id` slug from `[[parts]]`.
+        part: String,
+        /// Nominal reference origin (`Å`) for radial runout & axial play telemetry.
+        #[serde(default)]
+        reference_origin: Option<Vec3Expr>,
+        /// Nominal reference spin/drive axis (default `[0, 0, 1]`).
+        #[serde(default)]
+        reference_axis: Option<Vec3Expr>,
+        /// Translational Langevin phonon drag (`N·s/m`, default `1.0e-12`).
+        #[serde(default)]
+        drag_linear_ns_m: Option<ScalarExpr>,
+        /// Rotational Langevin phonon drag (`N·m·s/rad`, default `1.5e-30`).
+        #[serde(default)]
+        drag_rotational_nms_rad: Option<ScalarExpr>,
+        /// Initial COM offset from rest pose (`Å`).
+        #[serde(default)]
+        pos_init_a: Option<Vec3Expr>,
+        /// Initial linear velocity (`m/s`).
+        #[serde(default)]
+        vel_init_m_s: Option<Vec3Expr>,
+        /// Initial world angular velocity (`rad/s`).
+        #[serde(default)]
+        omega_init_rad_s: Option<Vec3Expr>,
+    },
 }
 
 /// Declarative external drive inside `[[machine.drives]]`.
@@ -2289,7 +2319,8 @@ pub fn compile_recipe_machine(
             RecipeMachineJoint::RevoluteBearing { id, .. }
             | RecipeMachineJoint::PrismaticSlide { id, .. }
             | RecipeMachineJoint::HelicalScrew { id, .. }
-            | RecipeMachineJoint::CompliantFlexure { id, .. } => Some(id.as_str()),
+            | RecipeMachineJoint::CompliantFlexure { id, .. }
+            | RecipeMachineJoint::FreeRigidBody { id, .. } => Some(id.as_str()),
             RecipeMachineJoint::GearMesh { .. } | RecipeMachineJoint::HardStop { .. } => None,
         };
         if let Some(slug) = id_opt
@@ -2513,6 +2544,49 @@ pub fn compile_recipe_machine(
                 max_q: max_q.eval(&params)?,
                 wall_stiffness_si: wall_stiffness_si.eval(&params)?,
                 cubic_wall_si: 0.0,
+            },
+            RecipeMachineJoint::FreeRigidBody {
+                name,
+                part,
+                reference_origin,
+                reference_axis,
+                drag_linear_ns_m,
+                drag_rotational_nms_rad,
+                pos_init_a,
+                vel_init_m_s,
+                omega_init_rad_s,
+                ..
+            } => eutactic_phys::MachineJointSpec::FreeRigidBody {
+                name: name.clone(),
+                part_id: lookup_part(part)?,
+                reference_origin_a: match reference_origin {
+                    Some(v) => eval_vec3(v, &params)?.to_array(),
+                    None => [0.0, 0.0, 0.0],
+                },
+                reference_axis: match reference_axis {
+                    Some(v) => eval_vec3(v, &params)?.normalize_or(DVec3::Z).to_array(),
+                    None => [0.0, 0.0, 1.0],
+                },
+                drag_linear_ns_m: match drag_linear_ns_m {
+                    Some(e) => e.eval(&params)?,
+                    None => 1.0e-12,
+                },
+                drag_rotational_nms_rad: match drag_rotational_nms_rad {
+                    Some(e) => e.eval(&params)?,
+                    None => 1.5e-30,
+                },
+                pos_init_a: match pos_init_a {
+                    Some(v) => eval_vec3(v, &params)?.to_array(),
+                    None => [0.0, 0.0, 0.0],
+                },
+                vel_init_m_s: match vel_init_m_s {
+                    Some(v) => eval_vec3(v, &params)?.to_array(),
+                    None => [0.0, 0.0, 0.0],
+                },
+                omega_init_rad_s: match omega_init_rad_s {
+                    Some(v) => eval_vec3(v, &params)?.to_array(),
+                    None => [0.0, 0.0, 0.0],
+                },
             },
         };
         compiled_joints.push(cj);
@@ -2803,6 +2877,28 @@ pub fn recipe_machine_from_spec(
                     });
                 }
             }
+            eutactic_phys::MachineJointSpec::FreeRigidBody {
+                name,
+                part_id,
+                reference_origin_a,
+                reference_axis,
+                drag_linear_ns_m,
+                drag_rotational_nms_rad,
+                pos_init_a,
+                vel_init_m_s,
+                omega_init_rad_s,
+            } => joints.push(RecipeMachineJoint::FreeRigidBody {
+                id,
+                name: name.clone(),
+                part: part_slug(*part_id),
+                reference_origin: Some(lit_vec3(*reference_origin_a)),
+                reference_axis: Some(lit_vec3(*reference_axis)),
+                drag_linear_ns_m: Some(ScalarExpr::Literal(*drag_linear_ns_m)),
+                drag_rotational_nms_rad: Some(ScalarExpr::Literal(*drag_rotational_nms_rad)),
+                pos_init_a: Some(lit_vec3(*pos_init_a)),
+                vel_init_m_s: Some(lit_vec3(*vel_init_m_s)),
+                omega_init_rad_s: Some(lit_vec3(*omega_init_rad_s)),
+            }),
             eutactic_phys::MachineJointSpec::StewartStrut { .. } => {
                 // Stewart hexapod strut linkages are bound by the parametric workstation preset.
             }

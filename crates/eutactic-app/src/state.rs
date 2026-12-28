@@ -338,6 +338,8 @@ pub struct WorkbenchState {
     pub machine_sim: Option<eutactic_phys::MultibodySimulation>,
     /// Whether live M11 multibody dynamics are actively stepping each render frame.
     pub machine_playing: bool,
+    /// When `true`, promotes primary 1-DOF joints into unconstrained 6-DOF `FreeRigidBody`s.
+    pub machine_free_6dof: bool,
     /// When `true`, automatically initializes and starts `machine_sim` as soon as the pending build lands (used by `?tour=simulate`).
     pub pending_auto_play_machine: bool,
     /// Number of BAOAB substeps integrated per display frame during live M11 playback.
@@ -650,6 +652,7 @@ impl WorkbenchState {
             mechanosynth_history: Vec::new(),
             machine_sim: None,
             machine_playing: false,
+            machine_free_6dof: false,
             pending_auto_play_machine: false,
             machine_substeps_per_frame: 40,
             machine_telemetry: None,
@@ -4458,7 +4461,7 @@ impl WorkbenchState {
     /// Initializes (or re-initializes) the M11 coupled BAOAB multibody simulator for the active
     /// assembly, using `[machine]` from the active recipe if present or the calibrated preset spec.
     pub fn init_machine_sim(&mut self) {
-        let spec = if let Some(ref recipe) = self.active_recipe {
+        let mut spec = if let Some(ref recipe) = self.active_recipe {
             match eutactic_cad::compile_recipe_machine_for_assembly(recipe, &self.assembly) {
                 Ok(Some(s)) => s,
                 Ok(None) => eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly),
@@ -4470,6 +4473,9 @@ impl WorkbenchState {
         } else {
             eutactic_cad::default_machine_spec_for_preset(&self.params, &self.assembly)
         };
+        if self.machine_free_6dof {
+            spec = spec.promote_to_free_6dof();
+        }
         let custom_delta = (self.force_model == ForceModelKind::CustomDelta)
             .then_some(self.custom_delta.as_deref())
             .flatten();
@@ -4568,9 +4574,36 @@ impl WorkbenchState {
         }
         if let Some(ref mut sim) = self.machine_sim {
             let next = sim.physics_mode().toggle();
+            if next == eutactic_phys::MachinePhysicsMode::IdealizedKinematic && self.machine_free_6dof
+            {
+                self.machine_free_6dof = false;
+                self.init_machine_sim();
+                if let Some(ref mut sim2) = self.machine_sim {
+                    sim2.set_physics_mode(next);
+                    self.machine_telemetry = Some(sim2.telemetry());
+                }
+                return;
+            }
             sim.set_physics_mode(next);
             self.machine_telemetry = Some(sim.telemetry());
         }
+    }
+
+    /// Toggles unconstrained 6-DOF `FreeRigidBody` quaternion BAOAB mode (bearing-only atomic
+    /// restraint with zero invisible 1-DOF axis rails).
+    pub fn toggle_machine_free_6dof(&mut self) {
+        self.machine_free_6dof = !self.machine_free_6dof;
+        self.machine_playing = false;
+        self.init_machine_sim();
+        self.pending_toast = Some((
+            false,
+            if self.machine_free_6dof {
+                "Unconstrained 6-DOF active — parts are held solely by atomic bearing & end-cap contacts."
+                    .to_string()
+            } else {
+                "Switched back to 1-DOF axis-guided Atomic Contact.".to_string()
+            },
+        ));
     }
 
     /// Updates the global external drive torque / speed multiplier on the M11 simulator.
