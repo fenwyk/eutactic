@@ -87,6 +87,8 @@ pub enum CommandId {
     OpenDesignSweep,
     /// Toggle the interactive Guided Nanomachine Build Playbook HUD.
     ToggleGuidedPlaybook,
+    /// Carve the secondary crystal part out of the selected crystal part via CSG `Subtract` (`A − B`).
+    SubtractCrystalPart,
     /// Save the current 3D orbit camera as this recipe's default `[camera]` hero view.
     SetRecipeHeroCamera,
     /// Open Keyboard Shortcuts directory (`?`).
@@ -361,6 +363,14 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         keywords: "sweep optimize trade space chart curve bore clearance parameter",
     },
     PaletteCommand {
+        id: CommandId::SubtractCrystalPart,
+        title: "Boolean Cut / Subtract Part (A − B)",
+        subtitle: "Carve another crystal part out of the selected part to make cutaway windows or notches",
+        category: "Parts",
+        shortcut: "",
+        keywords: "cut subtract boolean carve pocket cutaway window notch csg",
+    },
+    PaletteCommand {
         id: CommandId::SetRecipeHeroCamera,
         title: "Set Recipe Hero Camera View",
         subtitle: "Save current 3D orbit angle into [camera] so the recipe opens on this view",
@@ -575,6 +585,29 @@ pub fn execute_palette_command(
         }
         CommandId::ToggleGuidedPlaybook => {
             ui.playbook_open.set(!ui.playbook_open.get_untracked());
+        }
+        CommandId::SubtractCrystalPart => {
+            let pid = selected_part_idx(state);
+            let other_idx = {
+                let st = state.borrow();
+                st.active_recipe.as_ref().and_then(|rec| {
+                    rec.parts.iter().enumerate().find_map(|(i, p)| {
+                        (i != pid
+                            && matches!(p.geometry, eutactic_cad::RecipeGeometry::Crystal { .. }))
+                        .then_some(i)
+                    })
+                })
+            };
+            if let Some(cut_idx) = other_idx {
+                let res = state
+                    .borrow_mut()
+                    .visual_subtract_crystal_parts(pid, cut_idx);
+                report_visual_result(res, state, ui);
+            } else {
+                let _ = ui.toasts.error(
+                    "Add a second crystal part (e.g. Structural Block) to carve out of the selected part.",
+                );
+            }
         }
         CommandId::SetRecipeHeroCamera => {
             let res = state.borrow_mut().capture_hero_camera_to_recipe();

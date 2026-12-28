@@ -9,8 +9,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{PlanetaryReducerParams, PresetKind, PresetParams, StewartWorkstationParams};
+use eutactic_phys::JointDriveKind;
 use lumina::{AlignItems, Overflow, Role, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     BadgeVariant, ButtonVariant, ControlSize, badge, button, interactive_surface, scroll_view,
@@ -31,9 +33,13 @@ const DRIVE_OPTIONS: &[&str] = &[
 struct SelectedJointSetup {
     spec_joint_idx: usize,
     name: String,
+    is_rotational: bool,
     is_driven: bool,
+    drive_kind: Option<JointDriveKind>,
+    harmonic_freq_ghz: Option<f64>,
     drive_target: Option<(f64, &'static str)>,
     pmf_mev: Option<f64>,
+    hard_stop: Option<(f64, f64)>,
     has_mate: bool,
 }
 
@@ -105,9 +111,13 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 sel_setup = Some(SelectedJointSetup {
                     spec_joint_idx: spec_j_idx,
                     name: jt.name.clone(),
+                    is_rotational: jt.is_rotational,
                     is_driven: sim.is_joint_driven(spec_j_idx),
+                    drive_kind: sim.joint_drive_kind(spec_j_idx),
+                    harmonic_freq_ghz: sim.joint_harmonic_freq_ghz(spec_j_idx),
                     drive_target: sim.joint_drive_target_si(spec_j_idx),
                     pmf_mev: sim.joint_pmf_amplitude_mev(spec_j_idx),
+                    hard_stop: sim.joint_hard_stop_bounds(spec_j_idx),
                     has_mate,
                 });
             }
@@ -552,9 +562,13 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             if let Some(ref setup) = selected_joint_setup {
                 let spec_j_idx = setup.spec_joint_idx;
                 let j_name = &setup.name;
+                let is_rot = setup.is_rotational;
                 let is_driven = setup.is_driven;
+                let drive_kind = setup.drive_kind;
+                let harmonic_freq_ghz = setup.harmonic_freq_ghz;
                 let drive_target = setup.drive_target;
                 let pmf_opt = setup.pmf_mev;
+                let hard_stop = setup.hard_stop;
                 let has_mate = setup.has_mate;
                 let setup_strip = with_control_size(ControlSize::Small, || {
                     let mut items: Vec<View> = Vec::new();
@@ -690,6 +704,162 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         .fill_width()
                 });
                 joint_children.push(setup_strip);
+
+                // Row 2: Drive waveform selector (Servo / Torque / Harmonic GHz) + Steric Hard Stop
+                let waveform_strip = with_control_size(ControlSize::Small, || {
+                    let mut w_items: Vec<View> = Vec::new();
+                    let mode_lbl = match drive_kind {
+                        Some(k) => format!("Mode: {}", k.label()),
+                        None => "Mode: Off".to_string(),
+                    };
+                    let mode_btn = Tooltip::new(
+                        "Cycle external drive waveform: Velocity Servo (constant speed) → Constant Torque → Harmonic Oscillator (reciprocating GHz stroke)",
+                    )
+                    .trigger(
+                        button(mode_lbl)
+                            .variant(if drive_kind.is_some() {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    let _ = sim.cycle_joint_drive_kind(spec_j_idx);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                    st.gpu_dirty = true;
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("machine-joint-drive-mode-btn")
+                            .no_shrink(),
+                    )
+                    .build();
+                    w_items.push(mode_btn);
+
+                    if let Some(freq_ghz) = harmonic_freq_ghz {
+                        let f_down = button("−")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    let next = (freq_ghz - 2.0).max(1.0);
+                                    sim.set_joint_harmonic_freq_ghz(spec_j_idx, next);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("machine-joint-freq-down")
+                            .no_shrink();
+                        let f_up = button("+")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    sim.set_joint_harmonic_freq_ghz(spec_j_idx, freq_ghz + 2.0);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("machine-joint-freq-up")
+                            .no_shrink();
+                        w_items.push(f_down);
+                        w_items.push(
+                            label(format!("{freq_ghz:.1} GHz"))
+                                .caption()
+                                .secondary()
+                                .monospace()
+                                .tabular_nums()
+                                .build()
+                                .no_shrink(),
+                        );
+                        w_items.push(f_up);
+                    }
+
+                    let stop_lbl = match hard_stop {
+                        Some((lo, hi)) => {
+                            let half = 0.5 * (hi - lo);
+                            if is_rot {
+                                format!("Stop ±{:.0}°", half.to_degrees())
+                            } else {
+                                format!("Stop ±{:.2} nm", half * 1.0e9)
+                            }
+                        }
+                        None => "Hard Stop: Off".to_string(),
+                    };
+                    let stop_btn = Tooltip::new(
+                        "Toggle a conservative steric travel stop bounding this joint's stroke (persisted via Sync to Recipe)",
+                    )
+                    .trigger(
+                        button(stop_lbl)
+                            .variant(if hard_stop.is_some() {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    sim.toggle_joint_hard_stop(spec_j_idx);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("machine-joint-hardstop-toggle")
+                            .no_shrink(),
+                    )
+                    .build();
+                    w_items.push(stop_btn);
+
+                    if hard_stop.is_some() {
+                        let s_tight = button("−")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    sim.scale_joint_hard_stop_span(spec_j_idx, 0.75);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("machine-joint-hardstop-tighten")
+                            .no_shrink();
+                        let s_wide = button("+")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(ref mut sim) = st.machine_sim {
+                                    sim.scale_joint_hard_stop_span(spec_j_idx, 1.35);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("machine-joint-hardstop-widen")
+                            .no_shrink();
+                        w_items.push(s_tight);
+                        w_items.push(s_wide);
+                    }
+
+                    hstack(w_items)
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .key("machine-joint-waveform-bar")
+                        .fill_width()
+                });
+                joint_children.push(waveform_strip);
             }
         }
     }

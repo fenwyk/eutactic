@@ -53,8 +53,8 @@ pub use recipe_builder::{
     recipe_link_concentric_clearance, recipe_remove_csg_feature, recipe_remove_mate,
     recipe_remove_passivation_region, recipe_remove_substitution, recipe_rotate_part,
     recipe_scale_assembly, recipe_set_part_miller_align, recipe_set_part_polar_array,
-    recipe_set_part_transform, recipe_translate_part, recipe_update_part_geometry,
-    recipe_update_part_material, recipe_weld_crystal_parts,
+    recipe_set_part_transform, recipe_subtract_crystal_parts, recipe_translate_part,
+    recipe_update_part_geometry, recipe_update_part_material, recipe_weld_crystal_parts,
 };
 pub use recipe_expr::{ExprError, ScalarExpr, Vec3Expr, eval_expr_str, eval_locals, eval_vec3};
 pub use report::{

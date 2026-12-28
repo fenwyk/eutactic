@@ -467,6 +467,39 @@ impl MachineJointSpec {
     }
 }
 
+/// Closed static classification of external drive waveforms on a primary joint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JointDriveKind {
+    /// Proportional velocity servo tracking target angular/linear speed.
+    VelocityServo,
+    /// Constant applied torque (`N·m`) or force (`N`).
+    ConstantTorque,
+    /// Sinusoidal harmonic excitation (`A · sin(2π f t)`).
+    HarmonicOscillator,
+}
+
+impl JointDriveKind {
+    /// Short plain-language UI label for the drive mode button.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VelocityServo => "Servo",
+            Self::ConstantTorque => "Torque",
+            Self::HarmonicOscillator => "Harmonic",
+        }
+    }
+
+    /// Next waveform in the UI cycling order (`Servo -> Torque -> Harmonic -> Servo`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::VelocityServo => Self::ConstantTorque,
+            Self::ConstantTorque => Self::HarmonicOscillator,
+            Self::HarmonicOscillator => Self::VelocityServo,
+        }
+    }
+}
+
 /// Closed static specification of external mechanical drives acting on machine joints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1372,6 +1405,270 @@ impl MultibodySimulation {
         }
         if changed {
             self.evaluate_forces();
+        }
+        changed
+    }
+
+    /// Returns the active drive waveform kind on `joint_index`, if driven.
+    #[must_use]
+    pub fn joint_drive_kind(&self, joint_index: usize) -> Option<JointDriveKind> {
+        let drive = self
+            .spec
+            .drives
+            .iter()
+            .find(|d| d.target_joint() == joint_index)?;
+        Some(match drive {
+            MachineDriveSpec::VelocityServo { .. } => JointDriveKind::VelocityServo,
+            MachineDriveSpec::ConstantTorque { .. } => JointDriveKind::ConstantTorque,
+            MachineDriveSpec::HarmonicOscillator { .. } => JointDriveKind::HarmonicOscillator,
+        })
+    }
+
+    /// Returns the harmonic drive frequency in `GHz` if `joint_index` is driven harmonically.
+    #[must_use]
+    pub fn joint_harmonic_freq_ghz(&self, joint_index: usize) -> Option<f64> {
+        self.spec.drives.iter().find_map(|d| match d {
+            MachineDriveSpec::HarmonicOscillator {
+                target_joint,
+                frequency_hz,
+                ..
+            } if *target_joint == joint_index => Some(frequency_hz * 1.0e-9),
+            _ => None,
+        })
+    }
+
+    /// Switches (or enables) the drive waveform on `joint_index` to `kind` with sensible
+    /// nanomechanical defaults, preserving live simulation state.
+    pub fn set_joint_drive_kind(&mut self, joint_index: usize, kind: JointDriveKind) -> bool {
+        let Some(Some(_)) = self.joint_to_dof.get(joint_index) else {
+            return false;
+        };
+        let Some(joint) = self.spec.joints.get(joint_index) else {
+            return false;
+        };
+        let j_name = joint.name().to_string();
+        let is_rot = joint.is_rotational();
+        let new_drive = match kind {
+            JointDriveKind::VelocityServo => MachineDriveSpec::VelocityServo {
+                name: format!("{j_name} Servo"),
+                target_joint: joint_index,
+                target_vel_si: if is_rot { 6.0e8 } else { 2.0 },
+                kp_si: if is_rot { 3.0e-27 } else { 5.0e-12 },
+                max_effort_si: if is_rot { 2.0e-18 } else { 5.0e-10 },
+            },
+            JointDriveKind::ConstantTorque => MachineDriveSpec::ConstantTorque {
+                name: format!("{j_name} Drive"),
+                target_joint: joint_index,
+                effort_si: if is_rot { 5.0e-19 } else { 1.5e-10 },
+            },
+            JointDriveKind::HarmonicOscillator => MachineDriveSpec::HarmonicOscillator {
+                name: format!("{j_name} Harmonic"),
+                target_joint: joint_index,
+                amplitude_si: if is_rot { 6.5e-19 } else { 2.0e-10 },
+                frequency_hz: 1.0e10,
+                phase_rad: 0.0,
+            },
+        };
+        if let Some(slot) = self
+            .spec
+            .drives
+            .iter_mut()
+            .find(|d| d.target_joint() == joint_index)
+        {
+            *slot = new_drive;
+        } else {
+            self.spec.drives.push(new_drive);
+        }
+        self.evaluate_forces();
+        true
+    }
+
+    /// Cycles the active drive waveform on `joint_index` (`Servo -> Torque -> Harmonic -> Servo`).
+    pub fn cycle_joint_drive_kind(&mut self, joint_index: usize) -> Option<JointDriveKind> {
+        let next = self
+            .joint_drive_kind(joint_index)
+            .map_or(JointDriveKind::HarmonicOscillator, JointDriveKind::next);
+        self.set_joint_drive_kind(joint_index, next).then_some(next)
+    }
+
+    /// Sets the harmonic drive frequency (`GHz`, clamped to `0.5..=200.0 GHz`) on `joint_index`.
+    pub fn set_joint_harmonic_freq_ghz(&mut self, joint_index: usize, freq_ghz: f64) -> bool {
+        if !freq_ghz.is_finite() {
+            return false;
+        }
+        let clamped_hz = freq_ghz.clamp(0.5, 200.0) * 1.0e9;
+        let mut changed = false;
+        for drive in &mut self.spec.drives {
+            if let MachineDriveSpec::HarmonicOscillator {
+                target_joint,
+                frequency_hz,
+                ..
+            } = drive
+                && *target_joint == joint_index
+            {
+                *frequency_hz = clamped_hz;
+                changed = true;
+            }
+        }
+        if changed {
+            self.evaluate_forces();
+        }
+        changed
+    }
+
+    /// Returns `(min_q, max_q)` for any active [`MachineJointSpec::HardStop`] on `joint_index`.
+    #[must_use]
+    pub fn joint_hard_stop_bounds(&self, joint_index: usize) -> Option<(f64, f64)> {
+        self.spec.joints.iter().find_map(|j| match j {
+            MachineJointSpec::HardStop {
+                target_joint,
+                min_q,
+                max_q,
+                ..
+            } if *target_joint == joint_index => Some((*min_q, *max_q)),
+            _ => None,
+        })
+    }
+
+    /// Toggles a conservative steric [`MachineJointSpec::HardStop`] on `joint_index`, shifting
+    /// `initial_mech_j` by any instantaneous potential change to preserve First-Law accounting.
+    pub fn toggle_joint_hard_stop(&mut self, joint_index: usize) -> bool {
+        let Some(Some(_)) = self.joint_to_dof.get(joint_index) else {
+            return false;
+        };
+        let old_u = self.potential_j;
+        if let Some(rm_idx) = self.spec.joints.iter().position(|j| {
+            matches!(
+                j,
+                MachineJointSpec::HardStop { target_joint, .. } if *target_joint == joint_index
+            )
+        }) {
+            self.spec.joints.remove(rm_idx);
+            self.joint_to_dof.remove(rm_idx);
+            // Remap any joint/drive references after `rm_idx` so indices stay exact.
+            for dof in &mut self.dofs {
+                if dof.joint_index > rm_idx {
+                    dof.joint_index -= 1;
+                }
+            }
+            for j in &mut self.spec.joints {
+                match j {
+                    MachineJointSpec::RevoluteBearing { parent_joint, .. }
+                    | MachineJointSpec::PrismaticSlide { parent_joint, .. }
+                    | MachineJointSpec::HelicalScrew { parent_joint, .. }
+                    | MachineJointSpec::CompliantFlexure { parent_joint, .. } => {
+                        if let Some(p) = parent_joint
+                            && *p > rm_idx
+                        {
+                            *p -= 1;
+                        }
+                    }
+                    MachineJointSpec::GearMesh {
+                        driving_joint,
+                        driven_joint,
+                        carrier_joint,
+                        ..
+                    } => {
+                        if let Some(dj) = driving_joint
+                            && *dj > rm_idx
+                        {
+                            *dj -= 1;
+                        }
+                        if *driven_joint > rm_idx {
+                            *driven_joint -= 1;
+                        }
+                        if let Some(cj) = carrier_joint
+                            && *cj > rm_idx
+                        {
+                            *cj -= 1;
+                        }
+                    }
+                    MachineJointSpec::HardStop { target_joint, .. } => {
+                        if *target_joint > rm_idx {
+                            *target_joint -= 1;
+                        }
+                    }
+                    MachineJointSpec::StewartStrut { .. } => {}
+                }
+            }
+            for d in &mut self.spec.drives {
+                let tj = match d {
+                    MachineDriveSpec::ConstantTorque { target_joint, .. }
+                    | MachineDriveSpec::VelocityServo { target_joint, .. }
+                    | MachineDriveSpec::HarmonicOscillator { target_joint, .. } => target_joint,
+                };
+                if *tj > rm_idx {
+                    *tj -= 1;
+                }
+            }
+            self.evaluate_forces();
+            self.initial_mech_j += self.potential_j - old_u;
+            return false;
+        }
+
+        let Some(joint) = self.spec.joints.get(joint_index) else {
+            return false;
+        };
+        let is_rot = joint.is_rotational();
+        let stop_name = format!("{} Travel Stop", joint.name());
+        let (min_q, max_q, wall_stiffness_si) = if is_rot {
+            (-2.094_395_102_393_195_3, 2.094_395_102_393_195_3, 5.0e-17)
+        } else {
+            (-5.0e-10, 5.0e-10, 80.0)
+        };
+        self.spec.joints.push(MachineJointSpec::HardStop {
+            name: stop_name,
+            target_joint: joint_index,
+            min_q,
+            max_q,
+            wall_stiffness_si,
+            cubic_wall_si: 0.0,
+        });
+        self.joint_to_dof.push(None);
+        self.evaluate_forces();
+        self.initial_mech_j += self.potential_j - old_u;
+        true
+    }
+
+    /// Scales the travel span of any active [`MachineJointSpec::HardStop`] on `joint_index` by
+    /// `factor` around its midpoint while keeping First-Law energy accounting exact.
+    pub fn scale_joint_hard_stop_span(&mut self, joint_index: usize, factor: f64) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let is_rot = self
+            .spec
+            .joints
+            .get(joint_index)
+            .map(MachineJointSpec::is_rotational)
+            .unwrap_or(true);
+        let old_u = self.potential_j;
+        let mut changed = false;
+        for j in &mut self.spec.joints {
+            if let MachineJointSpec::HardStop {
+                target_joint,
+                min_q,
+                max_q,
+                ..
+            } = j
+                && *target_joint == joint_index
+            {
+                let mid = 0.5 * (*min_q + *max_q);
+                let half = (0.5 * (*max_q - *min_q)).max(if is_rot { 0.05 } else { 5.0e-11 });
+                let (lo_lim, hi_lim) = if is_rot {
+                    (0.087_266, 12.566_370)
+                } else {
+                    (5.0e-11, 1.0e-8)
+                };
+                let next_half = (half * factor).clamp(lo_lim, hi_lim);
+                *min_q = mid - next_half;
+                *max_q = mid + next_half;
+                changed = true;
+            }
+        }
+        if changed {
+            self.evaluate_forces();
+            self.initial_mech_j += self.potential_j - old_u;
         }
         changed
     }
@@ -2580,6 +2877,28 @@ mod tests {
         assert!(
             sim.telemetry().first_law_residual < 1e-3,
             "post-scrub rollout broke First-Law residual: {:.3e}",
+            sim.telemetry().first_law_residual
+        );
+
+        // Exercise interactive drive waveform cycling, harmonic frequency tuning, and hard-stop toggle.
+        assert_eq!(
+            sim.cycle_joint_drive_kind(0),
+            Some(JointDriveKind::HarmonicOscillator)
+        );
+        assert!(sim.set_joint_harmonic_freq_ghz(0, 15.0));
+        let freq = sim.joint_harmonic_freq_ghz(0).expect("harmonic freq");
+        assert!((freq - 15.0).abs() < 1.0e-9, "unexpected freq {freq}");
+        assert!(sim.toggle_joint_hard_stop(0));
+        let (lo0, hi0) = sim.joint_hard_stop_bounds(0).expect("hard stop active");
+        assert!(hi0 > lo0);
+        assert!(sim.scale_joint_hard_stop_span(0, 0.5));
+        let (lo1, hi1) = sim.joint_hard_stop_bounds(0).expect("scaled hard stop");
+        assert!((hi1 - lo1) < (hi0 - lo0));
+        assert!(!sim.toggle_joint_hard_stop(0));
+        assert!(sim.joint_hard_stop_bounds(0).is_none());
+        assert!(
+            sim.telemetry().first_law_residual < 1e-3,
+            "interactive drive/stop edits broke First-Law residual: {:.3e}",
             sim.telemetry().first_law_residual
         );
     }

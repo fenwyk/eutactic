@@ -3145,4 +3145,82 @@ mod headless_tests {
             );
         }
     }
+
+    #[test]
+    fn visual_cut_boolean_and_sim_drive_waveform_controls_layout() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // 1. Add a second crystal part so both Weld and Cut (A - B) render in Surface Chemistry.
+        {
+            let mut st = state.borrow_mut();
+            let _ = st.create_new_machine(
+                eutactic_cad::NewMachineTemplate::BlankDiamondBlock,
+                Some("Cut Test"),
+            );
+            let _ = st.visual_add_part(eutactic_cad::VisualPartTemplate::DiamondCylinder);
+            st.selected_part = Some(0);
+        }
+        ui.sec_chemistry_open.set(true);
+        let vp1 = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root1 = build_workbench_shell(&state, &ui, vp1);
+        let mut tree1 = ViewTree::new(root1).expect("cut tree");
+        tree1.compute_layout(1360.0, 840.0).expect("cut layout");
+        for key in ["chem-weld-parts-btn", "chem-cut-parts-btn"] {
+            let b = tree1
+                .find_view_by_key(key)
+                .and_then(|id| tree1.get_bounds(id))
+                .unwrap_or_else(|| panic!("widget '{key}' must have layout"));
+            assert!(
+                b.width >= 40.0 && b.height >= 18.0,
+                "{key} collapsed: {b:?}"
+            );
+        }
+
+        // 2. Switch to Simulate, cycle drive mode to Harmonic + enable Hard Stop, verify layout.
+        {
+            let mut st = state.borrow_mut();
+            let _ = st.create_new_machine(
+                eutactic_cad::NewMachineTemplate::RotaryBearing,
+                Some("Sim Drive Test"),
+            );
+            st.active_mode = WorkbenchMode::Simulate;
+            st.init_machine_sim();
+            if let Some(ref mut sim) = st.machine_sim {
+                let _ =
+                    sim.set_joint_drive_kind(0, eutactic_phys::JointDriveKind::HarmonicOscillator);
+                let _ = sim.toggle_joint_hard_stop(0);
+                st.machine_telemetry = Some(sim.telemetry());
+            }
+        }
+        ui.workbench_mode.set(WorkbenchMode::Simulate);
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(7);
+        let vp2 = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root2 = build_workbench_shell(&state, &ui, vp2);
+        let mut tree2 = ViewTree::new(root2).expect("sim tree");
+        tree2.compute_layout(1360.0, 840.0).expect("sim layout");
+        for key in [
+            "machine-joint-waveform-bar",
+            "machine-joint-drive-mode-btn",
+            "machine-joint-freq-down",
+            "machine-joint-freq-up",
+            "machine-joint-hardstop-toggle",
+            "machine-joint-hardstop-tighten",
+            "machine-joint-hardstop-widen",
+        ] {
+            let b = tree2
+                .find_view_by_key(key)
+                .and_then(|id| tree2.get_bounds(id))
+                .unwrap_or_else(|| panic!("simulate widget '{key}' must have layout"));
+            assert!(
+                b.width >= 16.0 && b.height >= 18.0,
+                "{key} collapsed: {b:?}"
+            );
+        }
+    }
 }

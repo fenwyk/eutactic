@@ -394,7 +394,7 @@ pub fn build_chemistry_weld_and_links_section(
     if !other_crystal_parts.is_empty() {
         rows.push(divider().build());
         rows.push(
-            label("COVALENT WELD (SMOOTH UNION)")
+            label("COVALENT WELD & BOOLEAN CUT")
                 .caption()
                 .secondary()
                 .build(),
@@ -431,17 +431,25 @@ pub fn build_chemistry_weld_and_links_section(
                     .secondary()
                     .build()
                     .no_shrink(),
-                Tooltip::new("SmoothUnion fillet radius in Å (0 = hard union)")
+                Tooltip::new("SmoothUnion fillet radius in Å for Weld (0 = hard union)")
                     .trigger(
                         number_input(&ui.chem_weld_fillet)
                             .key("chem-weld-fillet")
                             .range(0.0, 8.0)
                             .step(0.5)
                             .build()
-                            .with_style(|s| s.width(74.0).flex_shrink(0.0)),
+                            .with_style(|s| s.width(80.0).flex_shrink(0.0)),
                     )
                     .build()
                     .no_shrink(),
+            ])
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+        rows.push(
+            hstack([
                 Tooltip::new(
                     "Covalently fuse two overlapping crystals into one continuous lattice with a smooth filleted joint (undoable via CSG Feature Stack).",
                 )
@@ -477,6 +485,43 @@ pub fn build_chemistry_weld_and_links_section(
                         }))
                         .build()
                         .key("chem-weld-parts-btn"),
+                )
+                .build()
+                .with_style(|s| s.flex(1.0).min_width(0.0)),
+                Tooltip::new(
+                    "Boolean Subtract (A − B): carve the chosen crystal part out of the selected part to create off-center cutaway windows, pockets, or valve notches (removable in CSG Feature Stack).",
+                )
+                .trigger(
+                    button("Cut (A − B)")
+                        .variant(ButtonVariant::Secondary)
+                        .icon(icons::SLICE)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui, weld_indices], move || {
+                            let w_sel = ui
+                                .chem_weld_part_select
+                                .selected_signal()
+                                .get_untracked()
+                                .unwrap_or(0);
+                            let Some(&cut_idx) = weld_indices.get(w_sel) else {
+                                return;
+                            };
+                            let res = state
+                                .borrow_mut()
+                                .visual_subtract_crystal_parts(part_idx, cut_idx);
+                            match res {
+                                Ok((desc, toml)) => {
+                                    ui.sync_recipe_editor_text(&toml);
+                                    ui.sync_selected_part_inputs(&state.borrow());
+                                    let _ = ui.toasts.success(desc);
+                                }
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
+                            }
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("chem-cut-parts-btn"),
                 )
                 .build()
                 .with_style(|s| s.flex(1.0).min_width(0.0)),

@@ -72,9 +72,9 @@ pub use motif_cache::{
     execute_cam_plan_with_cache,
 };
 pub use multibody::{
-    ANGSTROM_TO_M, EV_TO_J, FS_TO_S, JointTelemetry, MEV_TO_J, MachineDriveSpec, MachineJointSpec,
-    MachineSpec, MultibodyError, MultibodySimulation, MultibodyTelemetry, NN_NM_TO_NM, PartInertia,
-    StewartWorkstationBinding, compute_part_inertias, rigid_to_mat4_f32,
+    ANGSTROM_TO_M, EV_TO_J, FS_TO_S, JointDriveKind, JointTelemetry, MEV_TO_J, MachineDriveSpec,
+    MachineJointSpec, MachineSpec, MultibodyError, MultibodySimulation, MultibodyTelemetry,
+    NN_NM_TO_NM, PartInertia, StewartWorkstationBinding, compute_part_inertias, rigid_to_mat4_f32,
 };
 pub use reactive::{
     BoundarySpringCalibration, EV_PER_A_TO_NN, NM_PER_RAD_TO_EV_PER_RAD2, NPM_TO_EV_PER_A2,

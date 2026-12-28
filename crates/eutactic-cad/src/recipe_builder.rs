@@ -2382,6 +2382,86 @@ pub fn recipe_weld_crystal_parts(
     ))
 }
 
+/// Carves `cutter_part_idx` out of `target_part_idx` via analytic CSG `Subtract` (`A − B`),
+/// enabling arbitrary off-center cutaway windows, pockets, and valve notches directly from the UI
+/// (undoable and removable via the CSG Feature Stack).
+pub fn recipe_subtract_crystal_parts(
+    recipe: &mut AssemblyRecipe,
+    target_part_idx: usize,
+    cutter_part_idx: usize,
+) -> Result<String, String> {
+    if target_part_idx == cutter_part_idx {
+        return Err("Choose a different crystal part to use as the boolean cutter.".to_string());
+    }
+    if target_part_idx >= recipe.parts.len() || cutter_part_idx >= recipe.parts.len() {
+        return Err("Selected part index is out of range.".to_string());
+    }
+    let env = recipe.resolved_env().unwrap_or_default();
+    let cutter_vol_world = match &recipe.parts[cutter_part_idx].geometry {
+        RecipeGeometry::Crystal {
+            volume,
+            translation,
+            rotation_deg,
+            ..
+        } => {
+            if matches!(volume.as_ref(), RecipeVolume::Transform { .. }) {
+                (**volume).clone()
+            } else if translation.is_some() || rotation_deg.is_some() {
+                RecipeVolume::Transform {
+                    inner: volume.clone(),
+                    translation: translation.clone(),
+                    rotation_deg: rotation_deg.clone(),
+                }
+            } else {
+                (**volume).clone()
+            }
+        }
+        _ => {
+            return Err(
+                "Boolean Cut (A − B) requires two crystal parts (diamond, silicon, or SiC)."
+                    .to_string(),
+            );
+        }
+    };
+    let tgt_center = part_world_center(&recipe.parts[target_part_idx], &env);
+    let cut_name = recipe.parts[cutter_part_idx].name.clone();
+    let tgt_name = recipe.parts[target_part_idx].name.clone();
+
+    let RecipeGeometry::Crystal { ref mut volume, .. } = recipe.parts[target_part_idx].geometry
+    else {
+        return Err(
+            "Boolean Cut (A − B) requires two crystal parts (diamond, silicon, or SiC)."
+                .to_string(),
+        );
+    };
+
+    let (target_slot, rel_cutter) = match volume.as_mut() {
+        RecipeVolume::Transform { inner, .. } => {
+            let rel = if tgt_center.length_squared() > 1.0e-8 {
+                RecipeVolume::Transform {
+                    inner: Box::new(cutter_vol_world),
+                    translation: Some(lit_vec3((-tgt_center).to_array())),
+                    rotation_deg: None,
+                }
+            } else {
+                cutter_vol_world
+            };
+            (inner.as_mut(), rel)
+        }
+        other => (other, cutter_vol_world),
+    };
+    let base = target_slot.clone();
+    *target_slot = RecipeVolume::Subtract {
+        base: Box::new(base),
+        cut: Box::new(rel_cutter),
+    };
+
+    let _ = recipe_delete_part(recipe, cutter_part_idx)?;
+    Ok(format!(
+        "Carved '{cut_name}' out of '{tgt_name}' (boolean subtract)"
+    ))
+}
+
 fn passivant_bond_protrusion_a(kind: RecipePassivantKind) -> f64 {
     match kind {
         RecipePassivantKind::Bare => 0.0,
@@ -3670,6 +3750,37 @@ mod tests {
             0,
             "covalently welded crystal must have 0 DRC errors: {:?}",
             weld_out.drc.findings.iter().take(5).collect::<Vec<_>>()
+        );
+
+        // 3. Boolean Cut (A − B): carve an off-center cylinder pocket out of a diamond block.
+        let mut cut_rec = build_new_machine_recipe(NewMachineTemplate::BlankDiamondBlock, None);
+        let base_atoms = build_recipe(&cut_rec, &BuildBudget::default())
+            .expect("build base block")
+            .assembly
+            .atoms
+            .len();
+        recipe_add_part(
+            &mut cut_rec,
+            VisualPartTemplate::DiamondCylinder,
+            [6.0, 0.0, 0.0],
+        );
+        assert_eq!(cut_rec.parts.len(), 2);
+        recipe_subtract_crystal_parts(&mut cut_rec, 0, 1).expect("subtract cutter part");
+        assert_eq!(cut_rec.parts.len(), 1);
+        let cut_snap = recipe_inspect_part(&cut_rec, 0).expect("inspect carved part");
+        assert_eq!(cut_snap.csg_features.len(), 1);
+        let cut_out = build_recipe(&cut_rec, &BuildBudget::default()).expect("build carved block");
+        assert!(
+            cut_out.assembly.atoms.len() < base_atoms,
+            "boolean cut must carve atoms out of target block ({} < {})",
+            cut_out.assembly.atoms.len(),
+            base_atoms
+        );
+        assert_eq!(
+            cut_out.drc.error_count,
+            0,
+            "boolean carved crystal must have 0 DRC errors: {:?}",
+            cut_out.drc.findings.iter().take(5).collect::<Vec<_>>()
         );
     }
 }

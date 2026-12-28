@@ -22,8 +22,8 @@ use eutactic_cad::{
     recipe_link_concentric_clearance, recipe_remove_csg_feature, recipe_remove_mate,
     recipe_remove_passivation_region, recipe_remove_substitution, recipe_rotate_part,
     recipe_scale_assembly, recipe_set_part_miller_align, recipe_set_part_polar_array,
-    recipe_set_part_transform, recipe_translate_part, recipe_update_part_geometry,
-    recipe_update_part_material, recipe_weld_crystal_parts,
+    recipe_set_part_transform, recipe_subtract_crystal_parts, recipe_translate_part,
+    recipe_update_part_geometry, recipe_update_part_material, recipe_weld_crystal_parts,
 };
 use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
@@ -2100,6 +2100,26 @@ impl WorkbenchState {
             recipe_weld_crystal_parts(rec, target_part_idx, source_part_idx, fillet_radius_a)?;
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
         let new_sel = if source_part_idx < target_part_idx {
+            target_part_idx.saturating_sub(1)
+        } else {
+            target_part_idx
+        };
+        self.selected_part = u16::try_from(new_sel).ok();
+        self.request_rebuild_preserving_undo(false);
+        Ok((desc, toml))
+    }
+
+    /// Carves `cutter_part_idx` out of `target_part_idx` via analytic CSG `Subtract` (`A − B`).
+    pub fn visual_subtract_crystal_parts(
+        &mut self,
+        target_part_idx: usize,
+        cutter_part_idx: usize,
+    ) -> Result<(String, String), String> {
+        self.push_undo_snapshot();
+        let rec = self.ensure_editable_recipe_mut();
+        let desc = recipe_subtract_crystal_parts(rec, target_part_idx, cutter_part_idx)?;
+        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        let new_sel = if cutter_part_idx < target_part_idx {
             target_part_idx.saturating_sub(1)
         } else {
             target_part_idx
