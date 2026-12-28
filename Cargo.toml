@@ -27,8 +27,8 @@ panic = "deny"
 [workspace.dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
 glam = { version = "0.30.9", features = ["serde"] }
-lumina = { package = "lumina-engine", version = "0.3.3", default-features = false, features = ["text", "webgpu"] }
-lumina-ui = "0.3.2"
+lumina = { package = "lumina-engine", version = "0.3.5", default-features = false, features = ["text", "webgpu"] }
+lumina-ui = "0.3.5"
 rayon = "1.12"
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive"] }
