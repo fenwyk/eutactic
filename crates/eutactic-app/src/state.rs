@@ -4245,9 +4245,26 @@ impl WorkbenchState {
             if self.machine_sim.is_none() {
                 self.init_machine_sim();
             }
-            let substeps = self.machine_substeps_per_frame.clamp(1, 200);
+            let max_steps = self.machine_substeps_per_frame.clamp(1, 200);
             if let Some(ref mut sim) = self.machine_sim {
-                if let Err(err) = sim.step_n(substeps) {
+                // Step in small chunks within a 6.0 ms per-frame wall-clock budget so even
+                // 100k+-atom live AtomicContact assemblies stay locked at smooth 60 fps.
+                let frame_start = Instant::now();
+                let chunk = 4usize;
+                let mut done = 0usize;
+                let mut step_err = None;
+                while done < max_steps {
+                    let take = chunk.min(max_steps - done);
+                    if let Err(err) = sim.step_n(take) {
+                        step_err = Some(err);
+                        break;
+                    }
+                    done += take;
+                    if frame_start.elapsed().as_secs_f64() >= 0.006 {
+                        break;
+                    }
+                }
+                if let Some(err) = step_err {
                     self.machine_playing = false;
                     self.pending_toast = Some((true, err.to_string()));
                     state_changed = true;

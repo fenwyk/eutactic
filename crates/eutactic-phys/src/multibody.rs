@@ -2856,28 +2856,28 @@ impl MultibodySimulation {
                     max_m,
                     ..
                 } => {
-                    if !atomic_mode {
-                        if *pmf_amplitude_mev > 0.0 && *pmf_period_a > 0.0 {
-                            let a_j = *pmf_amplitude_mev * MEV_TO_J;
-                            let k_wave = TAU / (*pmf_period_a * ANGSTROM_TO_M);
-                            u_total += 0.5 * a_j * (1.0 - (k_wave * q).cos());
-                            self.f_cons[d_idx] -= 0.5 * a_j * k_wave * (k_wave * q).sin();
-                        }
-                        let k_wall = 400.0; // N/m conservative end stop
-                        if let Some(lo) = min_m
-                            && q < *lo
-                        {
-                            let pen = *lo - q;
-                            u_total += 0.5 * k_wall * pen * pen;
-                            self.f_cons[d_idx] += k_wall * pen;
-                        }
-                        if let Some(hi) = max_m
-                            && q > *hi
-                        {
-                            let pen = q - *hi;
-                            u_total += 0.5 * k_wall * pen * pen;
-                            self.f_cons[d_idx] -= k_wall * pen;
-                        }
+                    if !atomic_mode && *pmf_amplitude_mev > 0.0 && *pmf_period_a > 0.0 {
+                        let a_j = *pmf_amplitude_mev * MEV_TO_J;
+                        let k_wave = TAU / (*pmf_period_a * ANGSTROM_TO_M);
+                        u_total += 0.5 * a_j * (1.0 - (k_wave * q).cos());
+                        self.f_cons[d_idx] -= 0.5 * a_j * k_wave * (k_wave * q).sin();
+                    }
+                    // Actuator stage travel limits (`[min_m, max_m]`) stay active in both modes;
+                    // free-sliding rods omit them (`None`) so real atomic stops govern motion.
+                    let k_wall = 400.0; // N/m conservative stage travel stop
+                    if let Some(lo) = min_m
+                        && q < *lo
+                    {
+                        let pen = *lo - q;
+                        u_total += 0.5 * k_wall * pen * pen;
+                        self.f_cons[d_idx] += k_wall * pen;
+                    }
+                    if let Some(hi) = max_m
+                        && q > *hi
+                    {
+                        let pen = q - *hi;
+                        u_total += 0.5 * k_wall * pen * pen;
+                        self.f_cons[d_idx] -= k_wall * pen;
                     }
                 }
                 MachineJointSpec::StewartStrut {

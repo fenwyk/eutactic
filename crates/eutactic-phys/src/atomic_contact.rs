@@ -273,37 +273,20 @@ impl AtomicContactEngine {
         movable_parts: &[bool],
         enable_contact_damping: bool,
     ) -> Self {
-        let n_atoms = assembly.atoms.len();
-        let mut is_under4 = vec![false; n_atoms];
-        for (i, atom) in assembly.atoms.iter().enumerate() {
-            if atom.bonds.len() < 4 {
-                is_under4[i] = true;
-            }
-        }
-        let mut keep_surface = is_under4.clone();
-        for (i, atom) in assembly.atoms.iter().enumerate() {
-            if keep_surface[i] {
-                continue;
-            }
-            for b in &atom.bonds {
-                let nb = b.target();
-                if nb < n_atoms && is_under4[nb] {
-                    keep_surface[i] = true;
-                    break;
-                }
-            }
-        }
-
+        // Keep exposed outermost surface shell atoms (`bonds.len() < 4`: every H/F/Cl/O/N
+        // passivant, every sp² CNT/graphene carbon, and any bare/unbonded atom). Buried
+        // 4-coordinated interior sp³ atoms sit >= 1.1 Å behind the passivant shell and only
+        // inflate Verlet pair counts ~4× without changing repulsive Pauli contact.
         let mut part_atoms: Vec<Vec<SurfaceAtom>> = vec![Vec::new(); num_parts];
         let mut part_masses_kg: Vec<f64> = vec![0.0; num_parts];
-        for (i, atom) in assembly.atoms.iter().enumerate() {
+        for atom in &assembly.atoms {
             let pid = usize::from(atom.part_id);
             if pid >= num_parts {
                 continue;
             }
             let m_kg = atom.element.mass_amu() * crate::steric_bridge::AMU_TO_KG;
             part_masses_kg[pid] += m_kg;
-            if !keep_surface[i] {
+            if atom.bonds.len() >= 4 {
                 continue;
             }
             let (sigma_a, epsilon_ev) = lj_params_for_element(atom.element);

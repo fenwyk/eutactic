@@ -1062,46 +1062,53 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     }
 
     if let Some(first_mesh) = mesh_audits.first() {
+        let is_atomic = telemetry
+            .as_ref()
+            .is_some_and(|t| t.physics_mode == eutactic_phys::MachinePhysicsMode::AtomicContact);
         let mut row_items: Vec<View> = Vec::new();
         match first_mesh.status {
             GearMeshContactStatus::Calibrated => {
-                let half_bl_deg = 0.5 * first_mesh.configured_backlash_rad.to_degrees();
-                row_items.push(
-                    badge(format!(
-                        "Tooth Contact ±{half_bl_deg:.1}° ({})",
-                        unit.format_angstrom(first_mesh.contact_dist_a)
-                    ))
-                    .variant(BadgeVariant::Success)
-                    .build()
-                    .no_shrink(),
-                );
+                if !is_atomic {
+                    let half_bl_deg = 0.5 * first_mesh.configured_backlash_rad.to_degrees();
+                    row_items.push(
+                        badge(format!(
+                            "Tooth Contact ±{half_bl_deg:.1}° ({})",
+                            unit.format_angstrom(first_mesh.contact_dist_a)
+                        ))
+                        .variant(BadgeVariant::Success)
+                        .build()
+                        .no_shrink(),
+                    );
+                }
             }
             GearMeshContactStatus::PhantomGap {
                 premature_deg,
                 gap_a,
             } => {
-                row_items.push(
-                    badge(format!(
-                        "Phantom Gap {premature_deg:.1}° early ({})",
-                        unit.format_angstrom(gap_a)
-                    ))
-                    .variant(BadgeVariant::Warning)
-                    .build()
-                    .no_shrink(),
-                );
-                row_items.push(
-                    with_control_size(ControlSize::Small, || {
-                        button("Auto-Fit Contact")
-                            .variant(ButtonVariant::Secondary)
-                            .on_click(clone!([state, ui], move || {
-                                state.borrow_mut().calibrate_machine_gear_meshes();
-                                ui.bump_scene();
-                            }))
-                            .build()
-                    })
-                    .key("machine-calibrate-contact-btn")
-                    .no_shrink(),
-                );
+                if !is_atomic {
+                    row_items.push(
+                        badge(format!(
+                            "Phantom Gap {premature_deg:.1}° early ({})",
+                            unit.format_angstrom(gap_a)
+                        ))
+                        .variant(BadgeVariant::Warning)
+                        .build()
+                        .no_shrink(),
+                    );
+                    row_items.push(
+                        with_control_size(ControlSize::Small, || {
+                            button("Auto-Fit Contact")
+                                .variant(ButtonVariant::Secondary)
+                                .on_click(clone!([state, ui], move || {
+                                    state.borrow_mut().calibrate_machine_gear_meshes();
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                        })
+                        .key("machine-calibrate-contact-btn")
+                        .no_shrink(),
+                    );
+                }
             }
             GearMeshContactStatus::OverlapAtZero { min_dist_a } => {
                 row_items.push(
@@ -1126,14 +1133,16 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 );
             }
         }
-        gpu_card_children.push(
-            hstack(row_items)
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .key("machine-mesh-contact-row")
-                .fill_width(),
-        );
+        if !row_items.is_empty() {
+            gpu_card_children.push(
+                hstack(row_items)
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .key("machine-mesh-contact-row")
+                    .fill_width(),
+            );
+        }
     }
 
     if let Some(ref env) = swept_drc {

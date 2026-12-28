@@ -34,7 +34,7 @@ impl Default for PlanetaryReducerParams {
     fn default() -> Self {
         Self {
             full_scale_100k: false,
-            sun_teeth: 12,
+            sun_teeth: 9,
             passivant: Passivant::Hydrogen,
         }
     }
@@ -46,33 +46,48 @@ impl PlanetaryReducerParams {
     pub const fn full_scale() -> Self {
         Self {
             full_scale_100k: true,
-            sun_teeth: 12,
+            sun_teeth: 9,
             passivant: Passivant::Hydrogen,
         }
     }
 
-    /// Computes consistent radial and axial geometry parameters (Ångströms).
+    /// Computes physically consistent Willis pitch circles (`orbit_r = 2·R_p`, `R_ring = 3·R_p`)
+    /// and constant atomic H–H clearances (`~3.1 Å` flank, `~3.0 Å` radial root) at both
+    /// interactive (`~25k`) and full-scale (`>= 100k`) sizes so gears never jam under real
+    /// pairwise `AtomicContact` dynamics.
     #[must_use]
     fn dims(&self) -> PlanetaryDims {
-        let xy: f64 = if self.full_scale_100k { 1.80 } else { 1.0 };
-        let z: f64 = if self.full_scale_100k { 1.92 } else { 1.0 };
-        let tooth_depth = 3.2 * xy;
-        let vdw_gap_cc: f64 = 5.4; // guarantees >= 3.0 Å H–H clearance after 1.09 Å C–H passivation
-        let bore_r = 7.4 * xy;
-        let sun_root = 13.0 * xy;
-        let sun_tip = sun_root + tooth_depth;
+        // Enforce the exact 3-planet epicyclic assembly condition `(Z_sun + 3·Z_sun) / 3 ∈ ℤ`
+        // (`Z_sun ∈ {9, 12, 15}`) so all 3 planets at 0°/120°/240° share identical tooth phasing.
+        let z_sun = (((self.sun_teeth.clamp(9, 15) + 1) / 3) * 3).clamp(9, 15);
+        let xy: f64 = if self.full_scale_100k { 1.62 } else { 1.0 };
+        let z: f64 = if self.full_scale_100k { 1.85 } else { 1.0 };
+        let vdw_gap_cc: f64 = 5.2; // >= 3.0 Å H–H clearance after 2 × 1.09 Å C–H passivation
+        // Pitch radius scales with tooth count so circumferential pitch stays >= 15.3 Å/tooth.
+        let r_pitch = 22.0 * (f64::from(z_sun) / 9.0) * xy;
+        let circ_pitch = TAU * r_pitch / f64::from(z_sun);
+        // Reserve >= 3.1 Å H–H clearance on both flanks at rest (`w_H + w_H + 2·3.1 <= circ_pitch`).
+        let target_h_tooth_w = (0.5 * circ_pitch - 3.1).max(3.6);
+        let tooth_half_w = (0.5 * (target_h_tooth_w - 2.18)).clamp(1.15, 3.6);
+        let addendum = (0.34 * target_h_tooth_w).clamp(2.1, 3.8);
+        let dedendum = addendum + vdw_gap_cc;
+
+        let sun_root = r_pitch - dedendum;
+        let sun_tip = r_pitch + addendum;
         let planet_root = sun_root;
         let planet_tip = sun_tip;
-        let orbit_r = sun_tip + planet_root + vdw_gap_cc;
-        let ring_inner_tip = orbit_r + planet_root + vdw_gap_cc;
-        let ring_inner_root = orbit_r + planet_tip + vdw_gap_cc;
-        let ring_outer = ring_inner_root + 8.5 * xy;
-        let half_z = 5.2 * z;
+        let orbit_r = 2.0 * r_pitch;
+        let r_pitch_ring = 3.0 * r_pitch;
+        let ring_inner_tip = r_pitch_ring - addendum;
+        let ring_inner_root = r_pitch_ring + dedendum;
+        let ring_outer = ring_inner_root + 6.8 * xy;
+        let bore_r = (sun_root - 5.2 * xy).max(7.6);
+        let half_z = 4.3 * z;
         let carrier_top_z = -half_z - vdw_gap_cc;
-        let carrier_bot_z = carrier_top_z - 5.2 * z;
-        let pin_r = (bore_r - vdw_gap_cc).max(2.2);
+        let carrier_bot_z = carrier_top_z - 4.3 * z;
+        let pin_r = (bore_r - 5.8).max(2.4);
         PlanetaryDims {
-            sun_teeth: self.sun_teeth.clamp(8, 16),
+            sun_teeth: z_sun,
             bore_r,
             sun_root,
             sun_tip,
@@ -86,7 +101,7 @@ impl PlanetaryReducerParams {
             carrier_top_z,
             carrier_bot_z,
             pin_r,
-            tooth_half_w: 1.45 * xy,
+            tooth_half_w,
         }
     }
 }
@@ -127,14 +142,24 @@ pub fn build_planetary_reducer(
         ..PassivationOptions::default()
     };
 
+    // Smooth rounded-tip capsule teeth eliminate square AABB corner snagging under real atomic contact.
     let make_external_gear = |center: DVec3, r_root: f64, r_tip: f64, phase: f64| -> VolumeExpr {
         let mut body = VolumeExpr::tube(center, DVec3::Z, d.bore_r, r_root, d.half_z);
+        let tip_cap_r = d.tooth_half_w * 0.96;
+        let tip_cyl_x = (r_tip - tip_cap_r).max(r_root + 0.4);
         for k in 0..z_sun {
             let theta = phase + TAU * f64::from(k) / f64::from(z_sun);
-            let tooth_local = VolumeExpr::aabb(
-                DVec3::new(r_root - 1.2, -d.tooth_half_w, -d.half_z),
-                DVec3::new(r_tip, d.tooth_half_w, d.half_z),
+            let shank = VolumeExpr::aabb(
+                DVec3::new(r_root - 1.2, -tip_cap_r, -d.half_z),
+                DVec3::new(tip_cyl_x, tip_cap_r, d.half_z),
             );
+            let tip_round = VolumeExpr::cylinder(
+                DVec3::new(tip_cyl_x, 0.0, 0.0),
+                DVec3::Z,
+                tip_cap_r,
+                d.half_z,
+            );
+            let tooth_local = shank.union(tip_round);
             body = body.union(VolumeExpr::Transform {
                 inner: Box::new(tooth_local),
                 translation: center,
@@ -144,7 +169,10 @@ pub fn build_planetary_reducer(
         body
     };
 
-    // Part 0: Stationary Outer Ring Gear Housing (frozen) with internal teeth.
+    // Part 0: Stationary Outer Ring Gear Housing (frozen) with rounded internal teeth.
+    // For odd `Z_sun` (e.g. 9T, 15T), a planet valley facing `-X` puts a planet tooth at `+X`,
+    // so the ring needs a valley at `0°/120°/240°` (`ring_phase = PI / Z_ring`); for even `Z_sun`
+    // (12T), both inward and outward planet angles are valleys so `ring_phase = 0.0`.
     let mut ring_vol = VolumeExpr::tube(
         DVec3::ZERO,
         DVec3::Z,
@@ -152,13 +180,26 @@ pub fn build_planetary_reducer(
         d.ring_outer,
         d.half_z,
     );
-    let ring_phase = 0.0;
+    let ring_phase = if z_sun % 2 == 1 {
+        PI / f64::from(z_ring)
+    } else {
+        0.0
+    };
+    let ring_cap_r = d.tooth_half_w * 0.90;
+    let ring_tip_cyl_x = (d.ring_inner_tip + ring_cap_r).min(d.ring_inner_root - 0.4);
     for k in 0..z_ring {
         let theta = ring_phase + TAU * f64::from(k) / f64::from(z_ring);
-        let tooth_local = VolumeExpr::aabb(
-            DVec3::new(d.ring_inner_tip, -d.tooth_half_w * 0.92, -d.half_z),
-            DVec3::new(d.ring_inner_root + 1.2, d.tooth_half_w * 0.92, d.half_z),
+        let shank = VolumeExpr::aabb(
+            DVec3::new(ring_tip_cyl_x, -ring_cap_r, -d.half_z),
+            DVec3::new(d.ring_inner_root + 1.2, ring_cap_r, d.half_z),
         );
+        let tip_round = VolumeExpr::cylinder(
+            DVec3::new(ring_tip_cyl_x, 0.0, 0.0),
+            DVec3::Z,
+            ring_cap_r,
+            d.half_z,
+        );
+        let tooth_local = shank.union(tip_round);
         ring_vol = ring_vol.union(VolumeExpr::Transform {
             inner: Box::new(tooth_local),
             translation: DVec3::ZERO,
@@ -169,19 +210,15 @@ pub fn build_planetary_reducer(
     // Part 1: Central Sun Gear.
     let sun_vol = make_external_gear(DVec3::ZERO, d.sun_root, d.sun_tip, 0.0);
 
-    // Parts 2, 3, 4: Three 120°-spaced Planet Gears interleaved cleanly between Sun & Ring.
-    let planet_phase = PI / f64::from(z_sun);
-    let mut planet_vols = Vec::with_capacity(3);
-    for idx in 0..3 {
-        let ang = TAU * (idx as f64) / 3.0;
-        let center = DVec3::new(d.orbit_r * ang.cos(), d.orbit_r * ang.sin(), 0.0);
-        planet_vols.push(make_external_gear(
-            center,
-            d.planet_root,
-            d.planet_tip,
-            ang + planet_phase,
-        ));
-    }
+    // Parts 2, 3, 4: Canonical local Planet Gear cloned with exact `C_3` rotational symmetry
+    // (`0°`, `120°`, `240°`) so all three planets are atom-for-atom identical (zero cubic-lattice
+    // phase asymmetry between Planet 1 vs Planets 2 and 3!).
+    let planet_phase = if z_sun % 2 == 1 {
+        0.0
+    } else {
+        PI / f64::from(z_sun)
+    };
+    let planet_local_vol = make_external_gear(DVec3::ZERO, d.planet_root, d.planet_tip, planet_phase);
 
     // Part 5: Rotating Output Carrier Plate + 3 coaxial planet axle pins.
     let carrier_z_mid = 0.5 * (d.carrier_top_z + d.carrier_bot_z);
@@ -189,8 +226,8 @@ pub fn build_planetary_reducer(
     let mut carrier_vol = VolumeExpr::tube(
         DVec3::new(0.0, 0.0, carrier_z_mid),
         DVec3::Z,
-        (d.orbit_r - 8.0).max(d.bore_r + 4.0),
-        d.orbit_r + 7.0,
+        (d.orbit_r - 7.5).max(d.bore_r + 4.0),
+        d.orbit_r + 6.5,
         carrier_hz,
     );
     let pin_z_mid = 0.5 * (d.half_z + d.carrier_bot_z);
@@ -207,32 +244,14 @@ pub fn build_planetary_reducer(
     }
 
     let mut total_stats = eutactic_core::PassivationStats::default();
-    let specs: Vec<(u16, String, bool, VolumeExpr)> = vec![
-        (0, format!("Fixed Ring Housing ({z_ring}T)"), true, ring_vol),
-        (1, format!("Sun Input Gear ({z_sun}T)"), false, sun_vol),
-        (
-            2,
-            format!("Planet Gear 1 ({z_sun}T)"),
-            false,
-            planet_vols[0].clone(),
-        ),
-        (
-            3,
-            format!("Planet Gear 2 ({z_sun}T)"),
-            false,
-            planet_vols[1].clone(),
-        ),
-        (
-            4,
-            format!("Planet Gear 3 ({z_sun}T)"),
-            false,
-            planet_vols[2].clone(),
-        ),
-        (5, "Output Carrier Plate".to_string(), false, carrier_vol),
-    ];
-
-    for (pid, name, frozen, vol) in specs {
-        let mut atoms = materialize_crystal(&frame, &vol, pid, asm.next_stable_id, budget)?;
+    let build_and_append_crystal = |asm: &mut Assembly,
+                                    total_stats: &mut eutactic_core::PassivationStats,
+                                    pid: u16,
+                                    name: String,
+                                    frozen: bool,
+                                    vol: &VolumeExpr|
+     -> Result<(), MaterializeError> {
+        let mut atoms = materialize_crystal(&frame, vol, pid, asm.next_stable_id, budget)?;
         asm.next_stable_id = asm
             .next_stable_id
             .wrapping_add(u32::try_from(atoms.len()).unwrap_or(0));
@@ -250,7 +269,6 @@ pub fn build_planetary_reducer(
         total_stats.passivants_added += st.passivants_added;
         total_stats.concave_bridges_inserted += st.concave_bridges_inserted;
         append_remapped_part(&mut asm.atoms, atoms);
-
         asm.parts.push(PartMeta {
             id: pid,
             name,
@@ -258,7 +276,81 @@ pub fn build_planetary_reducer(
             visible: true,
             frozen,
         });
+        Ok(())
+    };
+
+    build_and_append_crystal(
+        &mut asm,
+        &mut total_stats,
+        0,
+        format!("Fixed Ring Housing ({z_ring}T)"),
+        true,
+        &ring_vol,
+    )?;
+    build_and_append_crystal(
+        &mut asm,
+        &mut total_stats,
+        1,
+        format!("Sun Input Gear ({z_sun}T)"),
+        false,
+        &sun_vol,
+    )?;
+
+    // Build ONE canonical planet gear and clone it with exact 120° rotations to parts 2, 3, 4.
+    let mut planet_template =
+        materialize_crystal(&frame, &planet_local_vol, 2, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(planet_template.len()).unwrap_or(0));
+    prune_undercoordinated_stubs(&mut planet_template, 2, 2);
+    infer_part_bonds(&mut planet_template, 2);
+    let p_st = passivate_part(
+        &mut planet_template,
+        2,
+        &opts,
+        &mut asm.next_stable_id,
+        budget,
+    )?;
+    total_stats.passivants_added += p_st.passivants_added * 3;
+    total_stats.concave_bridges_inserted += p_st.concave_bridges_inserted * 3;
+
+    for idx in 0..3u16 {
+        let pid = 2 + idx;
+        let ang = TAU * f64::from(idx) / 3.0;
+        let rot = DQuat::from_rotation_z(ang);
+        let center = DVec3::new(d.orbit_r * ang.cos(), d.orbit_r * ang.sin(), 0.0);
+        let mut cloned: Vec<Atom> = planet_template
+            .iter()
+            .map(|a| {
+                let mut ca = a.clone();
+                ca.part_id = pid;
+                let rp = rot * DVec3::from_array(a.pos) + center;
+                ca.pos = rp.to_array();
+                if idx > 0 {
+                    ca.stable_id = asm.next_stable_id;
+                    asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
+                }
+                ca
+            })
+            .collect();
+        append_remapped_part(&mut asm.atoms, std::mem::take(&mut cloned));
+        asm.parts.push(PartMeta {
+            id: pid,
+            name: format!("Planet Gear {} ({z_sun}T)", idx + 1),
+            material_summary: format!("Cubic diamond ({})", p.passivant.display_name()),
+            visible: true,
+            frozen: false,
+        });
     }
+
+    build_and_append_crystal(
+        &mut asm,
+        &mut total_stats,
+        5,
+        "Output Carrier Plate".to_string(),
+        false,
+        &carrier_vol,
+    )?;
 
     asm.mates.push(KinematicMate::Revolute {
         name: "Sun input shaft".to_string(),
