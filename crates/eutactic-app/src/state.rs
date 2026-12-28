@@ -46,20 +46,22 @@ use eutactic_phys::{
     solve_stewart_mechanics,
 };
 use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
-use lumina::{ColorScheme, PreferenceOverrides, Signal};
+use lumina::Signal;
 use lumina_ui::widgets::{
-    CodeEditorState, NumberInputState, ScrollController, SelectState, TextFieldState, ToastHost,
+    CodeEditorState, ColorSwatchState, NumberInputState, ScrollController, SelectState,
+    TextFieldState, ToastHost,
 };
 use serde::{Deserialize, Serialize};
 use web_time::{Duration, Instant};
 
-use crate::preferences::{MateGizmoMode, UserPreferences};
+use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
     ApproachConeOverlay, AtomicRenderer, ChemistryZoneOverlay, ClosestPairOverlay,
     JointDriveOverlay, RenderStyle, SceneDiagnostics, TransformGizmoAxis, TransformGizmoMode,
     TransformGizmoOverlay, ViewportLens, ViewportSettings,
 };
+use crate::theme::{DEFAULT_ACCENT_COLOR, format_hex_color, parse_hex_color};
 use crate::worker::{BuildWorker, DesignSweepReport, WorkerPayload};
 
 /// Top-level studio workflow mode surfaced in the toolbar mode switcher.
@@ -986,17 +988,16 @@ impl WorkbenchState {
     pub fn apply_preferences(&mut self, prefs: UserPreferences, save: bool) {
         let prefs = prefs.sanitized();
         let force_changed = self.force_model != prefs.default_force_model;
-        self.preferences = prefs;
         self.length_unit = prefs.length_unit;
-        self.view.is_dark = prefs.dark_mode;
         self.view.render_style = prefs.default_render_style;
         self.view.cut_housing_only = prefs.cut_housing_only;
         self.view.hide_hydrogens = prefs.hide_hydrogens;
         self.view.show_cutaway_frame = prefs.show_cutaway_frame;
         self.mate_gizmo_until = None;
         self.view.show_mate_gizmo = prefs.mate_gizmo_mode == MateGizmoMode::Always;
+        self.preferences = prefs;
         if force_changed {
-            self.force_model = prefs.default_force_model;
+            self.force_model = self.preferences.default_force_model;
             self.recompute_active_forces();
         }
         self.gpu_dirty = true;
@@ -5469,8 +5470,20 @@ pub struct WorkbenchUiInner {
     pub prefs_open: Signal<bool>,
     /// Keyboard Shortcuts directory modal open state.
     pub shortcuts_open: Signal<bool>,
+    /// Preferences dialog theme family dropdown state.
+    pub prefs_theme_select: SelectState,
+    /// Preferences dialog custom theme file path (or session filename on web).
+    pub prefs_custom_theme_path: Signal<String>,
+    /// Optional in-memory custom theme `(filename_or_path, raw_text)` loaded via file picker.
+    pub prefs_custom_theme_source: Signal<Option<(String, String)>>,
+    /// Plain-language inline error when a custom theme file fails to load.
+    pub prefs_theme_error: Signal<Option<String>>,
     /// Preferences dialog dark appearance draft toggle.
     pub prefs_dark_toggle: Signal<bool>,
+    /// Preferences dialog custom accent color toggle.
+    pub prefs_accent_enabled: Signal<bool>,
+    /// Preferences dialog custom accent color swatch state.
+    pub prefs_accent_swatch: ColorSwatchState,
     /// Preferences dialog length unit dropdown state.
     pub prefs_unit_select: SelectState,
     /// Preferences dialog default render style dropdown state.
@@ -5743,6 +5756,11 @@ impl WorkbenchUi {
         let hetero = eutactic_cad::HeteroatomicBearingParams::default();
         let draft = ExportDraft::default();
         let unit_idx = usize::from(prefs.length_unit == LengthUnit::Angstroms);
+        let seed_accent = prefs
+            .accent_color
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(DEFAULT_ACCENT_COLOR);
         let recipe_editor =
             CodeEditorState::new(eutactic_cad::RecipeTemplate::SleeveBearing.toml_source());
         install_toml_highlighter(&recipe_editor);
@@ -5758,7 +5776,15 @@ impl WorkbenchUi {
             export_open: Signal::new(false),
             prefs_open: Signal::new(false),
             shortcuts_open: Signal::new(false),
+            prefs_theme_select: SelectState::new(Some(prefs.theme.to_index())),
+            prefs_custom_theme_path: Signal::new(
+                prefs.theme.custom_file_path().unwrap_or("").to_owned(),
+            ),
+            prefs_custom_theme_source: Signal::new(None),
+            prefs_theme_error: Signal::new(None),
             prefs_dark_toggle: Signal::new(prefs.dark_mode),
+            prefs_accent_enabled: Signal::new(prefs.accent_color.is_some()),
+            prefs_accent_swatch: ColorSwatchState::new(seed_accent),
             prefs_unit_select: SelectState::new(Some(unit_idx)),
             prefs_style_select: SelectState::new(Some(prefs.default_render_style as usize)),
             prefs_force_select: SelectState::new(Some(prefs.default_force_model.index())),
@@ -6070,18 +6096,36 @@ impl WorkbenchUi {
         self.part_polar_count.sync(snap.polar_repeat_count as f32);
     }
 
+    /// Applies the selected theme, polarity, and optional accent color to `lumina-ui`'s
+    /// global [`ThemeContext`](lumina_ui::theme::ThemeContext) and updates 3D viewport settings.
+    pub fn apply_theme_preferences(
+        &self,
+        prefs: &UserPreferences,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        let accent = prefs.accent_color.as_deref().and_then(parse_hex_color);
+        let custom_source = self.prefs_custom_theme_source.get_untracked();
+        let custom_ref = custom_source
+            .as_ref()
+            .map(|(name, src)| (name.as_str(), src.as_str()));
+        let applied = crate::theme::apply_theme(&prefs.theme, prefs.dark_mode, accent, custom_ref);
+        self.dark_mode.set(applied.is_dark);
+        self.prefs_theme_error.set(applied.error);
+        let mut st = state.borrow_mut();
+        st.view.is_dark = applied.is_dark;
+        st.view.clear_color = applied.clear_color;
+        st.view.selection_accent = applied.selection_accent;
+        st.gpu_dirty = true;
+    }
+
     /// Syncs all workbench UI controls from a [`UserPreferences`] snapshot.
-    pub fn sync_from_preferences(&self, prefs: UserPreferences) {
-        let prefs = prefs.sanitized();
-        self.dark_mode.set(prefs.dark_mode);
-        lumina_ui::set_preference_overrides(PreferenceOverrides {
-            color_scheme: Some(if prefs.dark_mode {
-                ColorScheme::Dark
-            } else {
-                ColorScheme::Light
-            }),
-            ..Default::default()
-        });
+    pub fn sync_from_preferences(
+        &self,
+        prefs: &UserPreferences,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        let prefs = prefs.clone().sanitized();
+        self.apply_theme_preferences(&prefs, state);
         self.style_select
             .selected_signal()
             .set(Some(prefs.default_render_style as usize));
@@ -6091,14 +6135,26 @@ impl WorkbenchUi {
         self.show_cutaway_frame_toggle.set(prefs.show_cutaway_frame);
         self.hide_h_toggle.set(prefs.hide_hydrogens);
         self.cut_housing_toggle.set(prefs.cut_housing_only);
-        self.sync_prefs_draft_controls(prefs);
+        self.sync_prefs_draft_controls(&prefs);
     }
 
     /// Syncs the Preferences modal's draft controls from `prefs`.
-    pub fn sync_prefs_draft_controls(&self, prefs: UserPreferences) {
-        let prefs = prefs.sanitized();
+    pub fn sync_prefs_draft_controls(&self, prefs: &UserPreferences) {
+        let prefs = prefs.clone().sanitized();
         let unit_idx = usize::from(prefs.length_unit == LengthUnit::Angstroms);
+        self.prefs_theme_select
+            .selected_signal()
+            .set(Some(prefs.theme.to_index()));
+        self.prefs_custom_theme_path
+            .set(prefs.theme.custom_file_path().unwrap_or("").to_owned());
         self.prefs_dark_toggle.set(prefs.dark_mode);
+        self.prefs_accent_enabled.set(prefs.accent_color.is_some());
+        let seed_accent = prefs
+            .accent_color
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(DEFAULT_ACCENT_COLOR);
+        self.prefs_accent_swatch.seed(seed_accent);
         self.prefs_unit_select.selected_signal().set(Some(unit_idx));
         self.prefs_style_select
             .selected_signal()
@@ -6117,6 +6173,18 @@ impl WorkbenchUi {
     /// Reads the current draft [`UserPreferences`] from the Preferences modal controls.
     #[must_use]
     pub fn draft_preferences(&self) -> UserPreferences {
+        let theme_idx = self
+            .prefs_theme_select
+            .selected_signal()
+            .get_untracked()
+            .unwrap_or(0);
+        let custom_path = self.prefs_custom_theme_path.get_untracked();
+        let theme = ThemeChoice::from_index(theme_idx, &custom_path);
+        let accent_color = if self.prefs_accent_enabled.get_untracked() {
+            Some(format_hex_color(self.prefs_accent_swatch.color()))
+        } else {
+            None
+        };
         let unit = match self
             .prefs_unit_select
             .selected_signal()
@@ -6145,6 +6213,8 @@ impl WorkbenchUi {
                 .unwrap_or(1),
         );
         UserPreferences {
+            theme,
+            accent_color,
             dark_mode: self.prefs_dark_toggle.get_untracked(),
             length_unit: unit,
             default_render_style: render_style,
@@ -6157,6 +6227,60 @@ impl WorkbenchUi {
         .sanitized()
     }
 
+    /// Live-previews the current Preferences modal theme/accent draft without persisting.
+    pub fn preview_preferences_draft(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let draft = self.draft_preferences();
+        self.apply_theme_preferences(&draft, state);
+        self.bump_hud();
+    }
+
+    /// Opens a file picker to load a custom `.theme.toml` or `.theme.json` file and live-previews it.
+    pub fn browse_custom_theme_file(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let ui = self.clone();
+        let st = Rc::clone(state);
+        crate::platform_io::open_theme_file(move |result| match result {
+            Ok((path_or_name, content)) => {
+                ui.prefs_custom_theme_path.set(path_or_name.clone());
+                ui.prefs_custom_theme_source
+                    .set(Some((path_or_name, content)));
+                ui.prefs_theme_select
+                    .selected_signal()
+                    .set(Some(ThemeChoice::CUSTOM_FILE_INDEX));
+                ui.preview_preferences_draft(&st);
+            }
+            Err(err) => {
+                ui.prefs_theme_error.set(Some(err));
+            }
+        });
+    }
+
+    /// Exports the currently active theme as a `.theme.toml` or `.theme.json` starter file.
+    pub fn export_current_theme(&self) {
+        let toml = match crate::theme::export_active_theme_text(false) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = self.toasts.error(err);
+                return;
+            }
+        };
+        let json = match crate::theme::export_active_theme_text(true) {
+            Ok(j) => j,
+            Err(err) => {
+                let _ = self.toasts.error(err);
+                return;
+            }
+        };
+        match crate::platform_io::save_theme_file("eutactic.theme.toml", &toml, &json) {
+            Ok(Some(name)) => {
+                let _ = self.toasts.success(format!("Exported theme to {name}."));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+    }
+
     /// Opens the Preferences modal, capturing a snapshot for Cancel/Escape revert.
     pub fn open_preferences_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
         if self.export_open.get_untracked() {
@@ -6165,20 +6289,23 @@ impl WorkbenchUi {
         self.shortcuts_open.set(false);
         let current = {
             let mut st = state.borrow_mut();
-            let snap = st.preferences;
-            st.prefs_snapshot = Some(snap);
+            let snap = st.preferences.clone();
+            st.prefs_snapshot = Some(snap.clone());
             snap
         };
-        self.sync_prefs_draft_controls(current);
+        self.sync_prefs_draft_controls(&current);
         self.prefs_open.set(true);
     }
 
-    /// Cancels the Preferences modal and restores the pre-open draft controls.
+    /// Cancels the Preferences modal and restores the pre-open draft controls and theme.
     pub fn cancel_preferences_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        if let Some(snap) = state.borrow_mut().prefs_snapshot.take() {
-            self.sync_prefs_draft_controls(snap);
+        let snap = state.borrow_mut().prefs_snapshot.take();
+        if let Some(snap) = snap {
+            self.sync_prefs_draft_controls(&snap);
+            self.apply_theme_preferences(&snap, state);
         }
         self.prefs_open.set(false);
+        self.bump_hud();
     }
 
     /// Commits the Preferences draft to live state and persists to disk.
@@ -6187,17 +6314,20 @@ impl WorkbenchUi {
         {
             let mut st = state.borrow_mut();
             st.prefs_snapshot = None;
-            st.apply_preferences(next, true);
+            st.apply_preferences(next.clone(), true);
         }
-        self.sync_from_preferences(next);
+        self.sync_from_preferences(&next, state);
         self.prefs_open.set(false);
         let _ = self.toasts.success("Preferences saved.");
         self.bump_scene();
     }
 
-    /// Resets the Preferences modal draft controls to factory defaults (still reversible with Cancel).
-    pub fn reset_preferences_draft(&self) {
-        self.sync_prefs_draft_controls(UserPreferences::default());
+    /// Resets the Preferences modal draft controls to factory defaults and live-previews (reversible with Cancel).
+    pub fn reset_preferences_draft(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        self.prefs_custom_theme_source.set(None);
+        self.prefs_theme_error.set(None);
+        self.sync_prefs_draft_controls(&UserPreferences::default());
+        self.preview_preferences_draft(state);
     }
 
     /// Opens or toggles the Keyboard Shortcuts directory modal.
@@ -6225,28 +6355,27 @@ impl WorkbenchUi {
         self.hud_rev.update(|v| *v = v.wrapping_add(1));
     }
 
-    /// Sets dark/light appearance, updates `lumina-ui` preference overrides, and persists.
+    /// Sets dark/light appearance, updates `lumina-ui` theme context, and persists.
     pub fn set_dark_mode(&self, enabled: bool, state: &Rc<RefCell<WorkbenchState>>) {
-        self.dark_mode.set(enabled);
-        lumina_ui::set_preference_overrides(PreferenceOverrides {
-            color_scheme: Some(if enabled {
-                ColorScheme::Dark
-            } else {
-                ColorScheme::Light
-            }),
-            ..Default::default()
-        });
-        {
+        let next_prefs = {
             let mut st = state.borrow_mut();
-            st.view.is_dark = enabled;
             st.preferences.dark_mode = enabled;
             st.save_preferences_if_enabled();
-        }
+            st.preferences.clone()
+        };
+        self.apply_theme_preferences(&next_prefs, state);
         self.bump_scene();
     }
 
-    /// Toggles dark/light appearance and updates `lumina-ui` preference overrides.
+    /// Toggles dark/light appearance and updates `lumina-ui` theme context.
     pub fn toggle_theme(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let supports_dark = state.borrow().preferences.theme.supports_dark_mode();
+        if !supports_dark {
+            let _ = self.toasts.info(
+                "The active theme has a fixed appearance — switch to a light/dark theme in Preferences to toggle.",
+            );
+            return;
+        }
         let next = !self.dark_mode.get_untracked();
         self.set_dark_mode(next, state);
     }

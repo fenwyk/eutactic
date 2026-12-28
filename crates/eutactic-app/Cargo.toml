@@ -25,6 +25,7 @@ lumina.workspace = true
 lumina-ui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 web-time.workspace = true
 wgpu.workspace = true
 
@@ -43,7 +44,12 @@ web-sys = { version = "0.3", features = [
     "Document",
     "Element",
     "Event",
+    "File",
+    "FileList",
+    "FileReader",
     "HtmlAnchorElement",
+    "HtmlElement",
+    "HtmlInputElement",
     "Location",
     "Url",
     "Window",

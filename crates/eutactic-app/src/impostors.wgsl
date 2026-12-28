@@ -16,6 +16,8 @@ struct Uniforms {
     // x = style (0=SpaceFilling, 1=BallAndStick, 2=CovalentLattice), y = is_dark,
     // z = cut_housing_only (1.0 = exempt mobile parts from cutaway), w = bond_radius
     params: vec4<f32>,
+    // xyz = active theme selection highlight accent (sRGB 0..1), w = 1.0
+    selection_accent: vec4<f32>,
 }
 
 struct GpuAtom {
@@ -189,8 +191,7 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
     // Unified Lattice Optical Teal selection rim, DRC alert glow, bearing clearance glow,
     // or live reactive bond event marker.
     if (in.state > 0.5 && in.state < 1.5) {
-        let sel_teal = select(vec3<f32>(0.04, 0.45, 0.51), vec3<f32>(0.22, 0.78, 0.83), u.params.y > 0.5);
-        col = mix(col, sel_teal, clamp(rim * 0.9 + 0.16, 0.0, 1.0));
+        col = mix(col, u.selection_accent.rgb, clamp(rim * 0.9 + 0.16, 0.0, 1.0));
     } else if (in.state >= 1.5 && in.state < 2.5) {
         col = mix(col, vec3<f32>(0.96, 0.24, 0.18), clamp(rim * 0.85 + 0.20, 0.0, 1.0));
     } else if (in.state >= 2.5 && in.state < 3.5) {

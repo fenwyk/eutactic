@@ -38,25 +38,22 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use lumina::{
-    ColorScheme, ForeignTextureId, Key, Modifier, PreferenceOverrides, Shortcut, Signal,
-    StandardCommand, clone,
-};
+use lumina::{ForeignTextureId, Key, Modifier, Shortcut, Signal, StandardCommand, clone};
 use web_time::Instant;
 
 use crate::preferences::UserPreferences;
 use crate::renderer::AtomicRenderer;
 use crate::state::{WorkbenchState, WorkbenchUi};
-use crate::theme::LatticeTheme;
 use crate::workspace::{build_3d_viewport, build_workbench_shell};
 
 /// Launches the `eutactic` interactive 3D atomic CAD workbench.
 pub fn run() {
     let prefs = UserPreferences::load();
     let state = Rc::new(RefCell::new(WorkbenchState::new_with_preferences(
-        prefs, true,
+        prefs.clone(),
+        true,
     )));
-    let ui = WorkbenchUi::new_with_preferences(prefs);
+    let ui = WorkbenchUi::new_with_preferences(prefs.clone());
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(delta_spec) = parse_startup_delta_arg() {
@@ -253,16 +250,9 @@ pub fn run() {
 
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
 
-    // Unified Lattice visual identity (Light, Dark, and WCAG AAA High Contrast).
-    LatticeTheme::install_context();
-    lumina_ui::set_preference_overrides(PreferenceOverrides {
-        color_scheme: Some(if prefs.dark_mode {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        }),
-        ..Default::default()
-    });
+    // Install the user's preferred theme (Lattice default, lumina-ui built-in, or custom file)
+    // and sync 3D viewport polarity, backdrop clear color, and selection rim accent.
+    ui.apply_theme_preferences(&prefs, &state);
 
     let app_result = lumina_ui::app("eutactic — Atomic CAD & Nanomechanics Workbench")
         .size(1360, 840)

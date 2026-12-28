@@ -1,19 +1,22 @@
-//! Preferences modal built with `lumina-ui`'s `dialog_shell` and cancel-safe snapshots.
+//! Preferences modal built with `lumina-ui`'s `dialog_shell`, live theme/accent
+//! preview, and cancel-safe snapshots.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lumina::{AlignItems, Space, View, clone};
+use lumina::{AlignItems, Color, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::Modal;
+use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, button, dialog_shell, scroll_view, select_with_state, toggle,
-    with_control_size,
+    ButtonVariant, ControlSize, button, color_swatch, dialog_shell, scroll_view, select_with_state,
+    toggle, with_control_size,
 };
 
-use crate::preferences::{MateGizmoMode, UserPreferences};
+use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences};
 use crate::renderer::RenderStyle;
 use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi};
+use crate::theme::format_hex_color;
 
 const UNIT_OPTIONS: &[&str] = &["Nanometers (nm)", "Ångströms (Å)"];
 
@@ -56,21 +59,188 @@ pub fn build_preferences_modal(
 /// Builds the inner `dialog_shell` view for the Preferences modal (exposed for headless tests).
 pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let storage_hint = UserPreferences::storage_location_hint();
+    let theme_idx = ui.prefs_theme_select.selected_signal().get().unwrap_or(0);
+    let custom_path = ui.prefs_custom_theme_path.get();
+    let active_choice = ThemeChoice::from_index(theme_idx, &custom_path);
+    let is_custom_file = matches!(active_choice, ThemeChoice::CustomFile(_));
+    let supports_dark = active_choice.supports_dark_mode();
+    let accent_on = ui.prefs_accent_enabled.get();
+    let accent_hex = format_hex_color(ui.prefs_accent_swatch.hsv.get().to_color());
+    let theme_error = ui.prefs_theme_error.get();
+    let tc = ThemeContext::current_theme().colors().clone();
 
     let body = with_control_size(ControlSize::Small, || {
-        let appearance_rows = vstack([
-            section_heading("APPEARANCE & UNITS"),
-            toggle_row("Dark appearance", &ui.prefs_dark_toggle),
-            select_row(
-                "Display units",
-                UNIT_OPTIONS,
-                &ui.prefs_unit_select,
-                "prefs-unit-select",
-            ),
-        ])
-        .gap(Space::Sm)
-        .build()
-        .fill_width();
+        let mut theme_items: Vec<View> = vec![
+            section_heading("APPEARANCE & THEME"),
+            hstack([
+                label("Theme")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                select_with_state(ThemeChoice::SELECTOR_LABELS, &ui.prefs_theme_select)
+                    .on_change(clone!([state, ui], move |_, _| {
+                        ui.preview_preferences_draft(&state);
+                    }))
+                    .build()
+                    .with_style(|s| s.width(230.0))
+                    .key("prefs-theme-select"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        ];
+
+        if is_custom_file {
+            let file_label = if custom_path.trim().is_empty() {
+                "No theme file selected".to_owned()
+            } else {
+                short_display_path(&custom_path)
+            };
+            theme_items.push(
+                hstack([
+                    label("Theme file")
+                        .body()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    label(file_label)
+                        .caption()
+                        .monospace()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.max_width(148.0)),
+                    button("Browse…")
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(clone!([state, ui], move || {
+                            ui.browse_custom_theme_file(&state);
+                        }))
+                        .build()
+                        .key("prefs-browse-theme-btn"),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+            if let Some(err) = theme_error {
+                theme_items.push(label(err).caption().color(tc.error).wrap().build());
+            } else {
+                theme_items.push(
+                    label("Load any Lumina TOML or JSON theme file to restyle the workbench.")
+                        .caption()
+                        .secondary()
+                        .wrap()
+                        .build(),
+                );
+            }
+        } else if let Some(err) = theme_error {
+            theme_items.push(label(err).caption().color(tc.error).wrap().build());
+        }
+
+        if supports_dark {
+            theme_items.push(
+                hstack([
+                    label("Dark appearance")
+                        .body()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    toggle(&ui.prefs_dark_toggle, "")
+                        .on_change(clone!([state, ui], move |_| {
+                            ui.preview_preferences_draft(&state);
+                        }))
+                        .build()
+                        .key("prefs-dark-toggle"),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+        } else {
+            theme_items.push(
+                label("This theme uses a fixed color polarity.")
+                    .caption()
+                    .secondary()
+                    .build(),
+            );
+        }
+
+        theme_items.push(
+            hstack([
+                label("Custom accent color")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                toggle(&ui.prefs_accent_enabled, "")
+                    .on_change(clone!([state, ui], move |_| {
+                        ui.preview_preferences_draft(&state);
+                    }))
+                    .build()
+                    .key("prefs-accent-toggle"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
+        if accent_on {
+            theme_items.push(
+                hstack([
+                    label("Accent color")
+                        .body()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    color_swatch(&ui.prefs_accent_swatch)
+                        .show_alpha(false)
+                        .label("Accent Color")
+                        .key("prefs-accent-swatch")
+                        .on_change(clone!([state, ui], move |_c: Color| {
+                            ui.preview_preferences_draft(&state);
+                        }))
+                        .build(),
+                    label(accent_hex)
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .secondary()
+                        .build(),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+        }
+
+        theme_items.push(
+            hstack([
+                label("Starter theme template")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                button("Export Current Theme…")
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(clone!([ui], move || {
+                        ui.export_current_theme();
+                    }))
+                    .build()
+                    .key("prefs-export-theme-btn"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
+        theme_items.push(select_row(
+            "Display units",
+            UNIT_OPTIONS,
+            &ui.prefs_unit_select,
+            "prefs-unit-select",
+        ));
+
+        let appearance_rows = vstack(theme_items).gap(Space::Sm).build().fill_width();
 
         let viewport_rows = vstack([
             section_heading("VIEWPORT & GIZMOS"),
@@ -138,16 +308,16 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
 
     let reset_btn = button("Reset Defaults")
         .variant(ButtonVariant::Ghost)
-        .on_click(clone!([ui], move || {
-            ui.reset_preferences_draft();
+        .on_click(clone!([state, ui], move || {
+            ui.reset_preferences_draft(&state);
         }))
         .build()
         .key("prefs-reset-btn");
 
     dialog_shell("Preferences", body)
-        .subtitle("Configure default appearance, 3D gizmos, units, and physics behavior.")
+        .subtitle("Configure theme, accent color, 3D gizmos, units, and physics behavior.")
         .body_padding(Space::Md)
-        .size(560.0, 544.0)
+        .size(560.0, 568.0)
         .footer_leading(reset_btn)
         .cancel_label("Cancel")
         .confirm_label("Save")
@@ -158,6 +328,13 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             ui.save_preferences_dialog(&state);
         }))
         .build()
+}
+
+fn short_display_path(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| path.to_owned(), str::to_owned)
 }
 
 fn section_heading(text: &str) -> View {

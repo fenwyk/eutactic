@@ -61,11 +61,120 @@ impl MateGizmoMode {
     }
 }
 
+/// Selected UI theme family persisted in user preferences.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeChoice {
+    /// Unified Lattice optical-bench theme (Light, Dark, and High Contrast).
+    #[default]
+    Lattice,
+    /// One of `lumina-ui`'s built-in theme families or canonical theme slugs.
+    Builtin(String),
+    /// External `.theme.toml` or `.theme.json` file loaded from disk.
+    CustomFile(String),
+}
+
+impl ThemeChoice {
+    /// Built-in theme families offered in the Preferences Theme dropdown:
+    /// `(canonical_id, display_label, supports_dark_mode)`.
+    pub const BUILTIN_PRESETS: &'static [(&'static str, &'static str, bool)] = &[
+        ("frosted_obsidian", "Frosted & Obsidian", true),
+        ("glass", "Measured Glass", true),
+        ("win11", "Windows 11", true),
+        ("breeze", "Breeze", true),
+        ("adwaita", "Adwaita", true),
+        ("high_contrast", "High Contrast", true),
+        ("ember", "Ember", false),
+        ("solstice", "Solstice", false),
+        ("aqua", "Aqua", false),
+        ("aqua_graphite", "Aqua Graphite", false),
+        ("vista", "Vista", false),
+        ("default", "Lumina Default", false),
+    ];
+
+    /// Dropdown labels in exact index order (index `0` = Lattice, last = Custom Theme File).
+    pub const SELECTOR_LABELS: &'static [&'static str] = &[
+        "Lattice (Default)",
+        "Frosted & Obsidian",
+        "Measured Glass",
+        "Windows 11",
+        "Breeze",
+        "Adwaita",
+        "High Contrast",
+        "Ember",
+        "Solstice",
+        "Aqua",
+        "Aqua Graphite",
+        "Vista",
+        "Lumina Default",
+        "Custom Theme File",
+    ];
+
+    /// Dropdown index corresponding to [`ThemeChoice::CustomFile`].
+    pub const CUSTOM_FILE_INDEX: usize = Self::BUILTIN_PRESETS.len() + 1;
+
+    /// Returns `true` when this theme family provides paired light and dark variants.
+    #[must_use]
+    pub fn supports_dark_mode(&self) -> bool {
+        match self {
+            Self::Lattice => true,
+            Self::Builtin(id) => {
+                let norm = id.trim().to_ascii_lowercase();
+                matches!(
+                    norm.as_str(),
+                    "frosted_obsidian" | "glass" | "win11" | "breeze" | "adwaita" | "high_contrast"
+                )
+            }
+            Self::CustomFile(_) => false,
+        }
+    }
+
+    /// Returns the dropdown index corresponding to this choice.
+    #[must_use]
+    pub fn to_index(&self) -> usize {
+        match self {
+            Self::Lattice => 0,
+            Self::Builtin(id) => Self::BUILTIN_PRESETS
+                .iter()
+                .position(|&(slug, _, _)| slug.eq_ignore_ascii_case(id.trim()))
+                .map_or(0, |i| i + 1),
+            Self::CustomFile(_) => Self::CUSTOM_FILE_INDEX,
+        }
+    }
+
+    /// Reconstructs a [`ThemeChoice`] from a dropdown index and custom file path.
+    #[must_use]
+    pub fn from_index(idx: usize, custom_path: &str) -> Self {
+        if idx == 0 {
+            Self::Lattice
+        } else if idx == Self::CUSTOM_FILE_INDEX {
+            Self::CustomFile(custom_path.trim().to_owned())
+        } else if let Some(&(slug, _, _)) = Self::BUILTIN_PRESETS.get(idx - 1) {
+            Self::Builtin(slug.to_owned())
+        } else {
+            Self::Lattice
+        }
+    }
+
+    /// Returns the custom theme file path when [`Self::CustomFile`] is active.
+    #[must_use]
+    pub fn custom_file_path(&self) -> Option<&str> {
+        match self {
+            Self::CustomFile(path) => Some(path.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// User-configurable workbench defaults persisted across sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPreferences {
-    /// Dark (`true`) vs. light (`false`) appearance.
+    /// Selected UI theme family (Lattice, a `lumina-ui` built-in, or a custom theme file).
+    pub theme: ThemeChoice,
+    /// Optional custom accent color override as an uppercase `#RRGGBB` hex string (`None` = theme default).
+    pub accent_color: Option<String>,
+    /// Dark (`true`) vs. light (`false`) appearance for light/dark theme families.
     pub dark_mode: bool,
     /// Preferred length unit (`nm` or `Å`).
     pub length_unit: LengthUnit,
@@ -86,6 +195,8 @@ pub struct UserPreferences {
 impl Default for UserPreferences {
     fn default() -> Self {
         Self {
+            theme: ThemeChoice::Lattice,
+            accent_color: None,
             dark_mode: true,
             length_unit: LengthUnit::Nanometers,
             default_render_style: RenderStyle::SpaceFilling,
@@ -99,9 +210,26 @@ impl Default for UserPreferences {
 }
 
 impl UserPreferences {
-    /// Sanitizes any non-persistable variants (such as an ephemeral custom weight file).
+    /// Sanitizes any non-persistable variants and canonicalizes theme/accent values.
     #[must_use]
-    pub const fn sanitized(mut self) -> Self {
+    pub fn sanitized(mut self) -> Self {
+        self.theme = match self.theme {
+            ThemeChoice::Lattice => ThemeChoice::Lattice,
+            ThemeChoice::Builtin(slug) => {
+                let trimmed = slug.trim();
+                if trimmed.is_empty() {
+                    ThemeChoice::Lattice
+                } else {
+                    ThemeChoice::Builtin(trimmed.to_owned())
+                }
+            }
+            ThemeChoice::CustomFile(path) => ThemeChoice::CustomFile(path.trim().to_owned()),
+        };
+        self.accent_color = self
+            .accent_color
+            .as_deref()
+            .and_then(crate::theme::parse_hex_color)
+            .map(crate::theme::format_hex_color);
         if matches!(self.default_force_model, ForceModelKind::CustomDelta) {
             self.default_force_model = ForceModelKind::UffBaseline;
         }
@@ -118,7 +246,7 @@ impl UserPreferences {
 
     /// Serializes preferences as pretty JSON.
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(&self.sanitized())
+        serde_json::to_string_pretty(&self.clone().sanitized())
     }
 
     /// Loads persisted preferences from disk (returns defaults if absent or unreadable).
@@ -235,6 +363,8 @@ mod tests {
     #[test]
     fn preferences_round_trip_and_sanitize_custom_delta() {
         let prefs = UserPreferences {
+            theme: ThemeChoice::Builtin("glass".to_owned()),
+            accent_color: Some("#8b5cf6".to_owned()),
             dark_mode: false,
             length_unit: LengthUnit::Angstroms,
             default_render_style: RenderStyle::BallAndStick,
@@ -246,6 +376,8 @@ mod tests {
         };
         let json = prefs.to_json_pretty().expect("serialize");
         let parsed = UserPreferences::from_json_str(&json);
+        assert_eq!(parsed.theme, ThemeChoice::Builtin("glass".to_owned()));
+        assert_eq!(parsed.accent_color.as_deref(), Some("#8B5CF6"));
         assert!(!parsed.dark_mode);
         assert_eq!(parsed.length_unit, LengthUnit::Angstroms);
         assert_eq!(parsed.default_render_style, RenderStyle::BallAndStick);
@@ -258,12 +390,27 @@ mod tests {
 
     #[test]
     fn preferences_missing_fields_and_invalid_json_use_defaults() {
-        let partial = UserPreferences::from_json_str(r#"{"dark_mode": false}"#);
+        let partial =
+            UserPreferences::from_json_str(r#"{"dark_mode": false, "accent_color": "invalid"}"#);
+        assert_eq!(partial.theme, ThemeChoice::Lattice);
+        assert!(partial.accent_color.is_none());
         assert!(!partial.dark_mode);
         assert_eq!(partial.mate_gizmo_mode, MateGizmoMode::WhileScrubbing);
         assert!(partial.show_cutaway_frame);
 
         let broken = UserPreferences::from_json_str("{not valid json");
         assert_eq!(broken, UserPreferences::default());
+    }
+
+    #[test]
+    fn theme_choice_index_round_trips_all_entries() {
+        for idx in 0..ThemeChoice::SELECTOR_LABELS.len() {
+            let choice = ThemeChoice::from_index(idx, "/tmp/custom.theme.toml");
+            assert_eq!(choice.to_index(), idx);
+        }
+        assert!(ThemeChoice::Lattice.supports_dark_mode());
+        assert!(ThemeChoice::Builtin("win11".to_owned()).supports_dark_mode());
+        assert!(!ThemeChoice::Builtin("ember".to_owned()).supports_dark_mode());
+        assert!(!ThemeChoice::CustomFile("/tmp/a.toml".to_owned()).supports_dark_mode());
     }
 }

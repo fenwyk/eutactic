@@ -312,6 +312,10 @@ pub struct ViewportSettings {
     pub hide_hydrogens: bool,
     /// Dark vs. light viewport backdrop.
     pub is_dark: bool,
+    /// Optional theme-derived linear clear color overriding the default Lattice optical bench.
+    pub clear_color: Option<wgpu::Color>,
+    /// Active theme sRGB `[r, g, b]` selection rim highlight color for 3D atoms.
+    pub selection_accent: [f32; 3],
     /// Whether covalent bond cylinders are drawn (automatically disabled in Space-Filling or >150k atoms).
     pub show_bonds: bool,
     /// Active kinematic mate index highlighted by the 3D axis gizmo overlay.
@@ -342,6 +346,8 @@ impl Default for ViewportSettings {
             cut_housing_only: false,
             hide_hydrogens: false,
             is_dark: true,
+            clear_color: None,
+            selection_accent: [0.22, 0.78, 0.83],
             show_bonds: true,
             active_mate_idx: 0,
             show_mate_gizmo: false,
@@ -364,6 +370,7 @@ struct Uniforms {
     clip_max: [f32; 4],
     light_dir: [f32; 4],
     params: [f32; 4],
+    selection_accent: [f32; 4],
 }
 
 #[repr(C)]
@@ -1969,12 +1976,21 @@ impl AtomicRenderer {
                 if settings.cut_housing_only { 1.0 } else { 0.0 },
                 0.14,
             ],
+            selection_accent: [
+                settings.selection_accent[0],
+                settings.selection_accent[1],
+                settings.selection_accent[2],
+                1.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        // Calibrated Lattice optical-bench backdrop (`#0B0F14` dark, `#ECF1F6` light).
-        let clear_color = crate::theme::LatticeViewportPalette::clear_color(settings.is_dark);
+        // Calibrated Lattice optical-bench backdrop (`#0B0F14` dark, `#ECF1F6` light),
+        // or derived stage color for custom / built-in lumina-ui themes.
+        let clear_color = settings
+            .clear_color
+            .unwrap_or_else(|| crate::theme::LatticeViewportPalette::clear_color(settings.is_dark));
 
         let mut encoder = self
             .device

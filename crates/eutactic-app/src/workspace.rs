@@ -1865,10 +1865,14 @@ mod headless_tests {
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let ui = WorkbenchUi::new();
         ui.open_preferences_dialog(&state);
+        ui.prefs_theme_select
+            .selected_signal()
+            .set(Some(crate::preferences::ThemeChoice::CUSTOM_FILE_INDEX));
+        ui.prefs_accent_enabled.set(true);
 
         let shell = crate::prefs_dialog::build_preferences_shell(&state, &ui);
         let mut tree = ViewTree::new(shell).expect("prefs dialog tree");
-        tree.compute_layout(560.0, 544.0)
+        tree.compute_layout(560.0, 568.0)
             .expect("prefs dialog layout");
 
         let body = tree
@@ -1876,6 +1880,14 @@ mod headless_tests {
             .and_then(|id| tree.get_bounds(id))
             .expect("prefs dialog body must have layout");
         assert!(body.height >= 240.0, "prefs dialog body crushed: {body:?}");
+        assert!(
+            tree.find_view_by_key("prefs-accent-swatch").is_some(),
+            "prefs-accent-swatch must render when custom accent is enabled"
+        );
+        assert!(
+            tree.find_view_by_key("prefs-browse-theme-btn").is_some(),
+            "prefs-browse-theme-btn must render when Custom Theme File is selected"
+        );
         let reset_btn = tree
             .find_view_by_key("prefs-reset-btn")
             .and_then(|id| tree.get_bounds(id))
@@ -1889,6 +1901,7 @@ mod headless_tests {
             .and_then(|id| tree.get_bounds(id))
             .expect("prefs dialog footer must exist");
         assert!(footer.height >= 36.0, "prefs footer collapsed: {footer:?}");
+        ui.cancel_preferences_dialog(&state);
     }
 
     #[test]
