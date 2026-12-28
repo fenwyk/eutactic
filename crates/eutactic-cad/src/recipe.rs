@@ -746,6 +746,59 @@ pub struct RecipeMachine {
     /// elasticity (`ModalPartBasis`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modal_elastic_parts: Vec<String>,
+    /// Optional explicit 6-DOF working-fluid / feedstock molecular zones (`[[machine.fluid_zones]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fluid_zones: Vec<RecipeFluidZone>,
+}
+
+/// Declarative explicit 6-DOF working-fluid / feedstock zone inside `[[machine.fluid_zones]]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeFluidZone {
+    /// Plain-language chamber/zone name (e.g. `"Compression Chamber (Ne)"`).
+    pub name: String,
+    /// Molecular species (`"ne"`, `"ar"`, `"h2"`, `"ch4"`, `"h2o"`, `"c2h2"`, `"c2h4"`).
+    pub species: String,
+    /// Number of molecules to pack (`0` = derive from `target_pressure_mpa` via `PV=NkT`).
+    #[serde(default)]
+    pub molecule_count: usize,
+    /// Optional target initial pressure (`MPa`) when `molecule_count == 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pressure_mpa: Option<ScalarExpr>,
+    /// Cavity shape (`"box"` or `"cylinder"`).
+    pub shape: String,
+    /// Box minimum corner (`Å`) for `shape = "box"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<Vec3Expr>,
+    /// Box maximum corner (`Å`) for `shape = "box"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<Vec3Expr>,
+    /// Cylinder center (`Å`) for `shape = "cylinder"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<Vec3Expr>,
+    /// Cylinder axis direction for `shape = "cylinder"` (default `[0, 0, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<Vec3Expr>,
+    /// Cylinder radius (`Å`) for `shape = "cylinder"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<ScalarExpr>,
+    /// Cylinder half-length (`Å`) for `shape = "cylinder"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_length: Option<ScalarExpr>,
+    /// Initial gas temperature (`K`, default inherits `[machine].temperature_k` or `300.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_k: Option<ScalarExpr>,
+    /// Optional exhaust/flow sensing port plane origin (`Å`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_origin: Option<Vec3Expr>,
+    /// Optional exhaust/flow sensing port plane outward normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_normal: Option<Vec3Expr>,
+    /// Optional transverse aperture radius (`Å`) for the port plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_aperture_radius: Option<ScalarExpr>,
+    /// Optional smooth containment walls along the declared volume boundary (default `false`).
+    #[serde(default)]
+    pub enforce_volume_walls: bool,
 }
 
 const fn default_machine_temp_k() -> f64 {
@@ -2643,6 +2696,93 @@ pub fn compile_recipe_machine(
         compiled_drives.push(cd);
     }
 
+    let mut compiled_fluid_zones = Vec::with_capacity(m.fluid_zones.len());
+    for (z_idx, fz) in m.fluid_zones.iter().enumerate() {
+        let species = eutactic_phys::FluidSpecies::from_name(&fz.species).ok_or_else(|| {
+            RecipeError::Validation(format!(
+                "fluid_zones[{z_idx}] unknown species '{}' (expected ne, ar, h2, ch4, h2o, c2h2, c2h4)",
+                fz.species
+            ))
+        })?;
+        let volume = match fz.shape.trim().to_ascii_lowercase().as_str() {
+            "box" | "aabb" => {
+                let min_v = match fz.min.as_ref() {
+                    Some(v) => eval_vec3(v, &params)?.to_array(),
+                    None => [-10.0, -10.0, -10.0],
+                };
+                let max_v = match fz.max.as_ref() {
+                    Some(v) => eval_vec3(v, &params)?.to_array(),
+                    None => [10.0, 10.0, 10.0],
+                };
+                eutactic_phys::FluidVolumeSpec::Box {
+                    min_a: min_v,
+                    max_a: max_v,
+                }
+            }
+            "cylinder" | "tube" => {
+                let center_v = match fz.center.as_ref() {
+                    Some(v) => eval_vec3(v, &params)?.to_array(),
+                    None => [0.0, 0.0, 0.0],
+                };
+                let axis_v = match fz.axis.as_ref() {
+                    Some(v) => eval_vec3(v, &params)?.normalize_or(DVec3::Z).to_array(),
+                    None => [0.0, 0.0, 1.0],
+                };
+                let r = match fz.radius.as_ref() {
+                    Some(e) => e.eval(&params)?,
+                    None => 10.0,
+                };
+                let hl = match fz.half_length.as_ref() {
+                    Some(e) => e.eval(&params)?,
+                    None => 8.0,
+                };
+                eutactic_phys::FluidVolumeSpec::Cylinder {
+                    center_a: center_v,
+                    axis: axis_v,
+                    radius_a: r,
+                    half_length_a: hl,
+                }
+            }
+            other => {
+                return Err(RecipeError::Validation(format!(
+                    "fluid_zones[{z_idx}] unknown shape '{other}' (expected 'box' or 'cylinder')"
+                )));
+            }
+        };
+        let port_plane = if let (Some(po), Some(pn)) = (fz.port_origin.as_ref(), fz.port_normal.as_ref()) {
+            let aperture = match fz.port_aperture_radius.as_ref() {
+                Some(e) => Some(e.eval(&params)?),
+                None => None,
+            };
+            Some(eutactic_phys::FluidPortPlane {
+                origin_a: eval_vec3(po, &params)?.to_array(),
+                normal: eval_vec3(pn, &params)?.normalize_or(DVec3::Z).to_array(),
+                aperture_radius_a: aperture,
+            })
+        } else {
+            None
+        };
+        let temp_k = match fz.temperature_k.as_ref() {
+            Some(e) => e.eval(&params)?,
+            None => if m.temperature_k > 0.0 { m.temperature_k } else { 300.0 },
+        };
+        let target_p = match fz.target_pressure_mpa.as_ref() {
+            Some(e) => Some(e.eval(&params)?),
+            None => None,
+        };
+        compiled_fluid_zones.push(eutactic_phys::FluidZoneSpec {
+            name: fz.name.clone(),
+            species,
+            molecule_count: fz.molecule_count,
+            target_pressure_mpa: target_p,
+            volume,
+            temperature_k: temp_k,
+            port_plane,
+            enforce_volume_walls: fz.enforce_volume_walls,
+            seed: 0xF101_D000_0000_0042_u64.wrapping_add(z_idx as u64 * 17),
+        });
+    }
+
     Ok(Some(eutactic_phys::MachineSpec {
         name: recipe.name.clone(),
         physics_mode: eutactic_phys::MachinePhysicsMode::AtomicContact,
@@ -2653,6 +2793,7 @@ pub fn compile_recipe_machine(
         drives: compiled_drives,
         stewart_binding: None,
         modal_parts: Vec::new(),
+        fluid_zones: compiled_fluid_zones,
     }))
 }
 
@@ -3021,6 +3162,58 @@ pub fn recipe_machine_from_spec(
         .iter()
         .map(|mp| part_slug(mp.part_id))
         .collect();
+    let fluid_zones = spec
+        .fluid_zones
+        .iter()
+        .map(|fz| {
+            let (shape, min, max, center, axis, radius, half_length) = match fz.volume {
+                eutactic_phys::FluidVolumeSpec::Box { min_a, max_a } => (
+                    "box".to_string(),
+                    Some(lit_vec3(min_a)),
+                    Some(lit_vec3(max_a)),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                eutactic_phys::FluidVolumeSpec::Cylinder {
+                    center_a,
+                    axis,
+                    radius_a,
+                    half_length_a,
+                } => (
+                    "cylinder".to_string(),
+                    None,
+                    None,
+                    Some(lit_vec3(center_a)),
+                    Some(lit_vec3(axis)),
+                    Some(ScalarExpr::Literal(radius_a)),
+                    Some(ScalarExpr::Literal(half_length_a)),
+                ),
+            };
+            RecipeFluidZone {
+                name: fz.name.clone(),
+                species: fz.species.slug().to_string(),
+                molecule_count: fz.molecule_count,
+                target_pressure_mpa: fz.target_pressure_mpa.map(ScalarExpr::Literal),
+                shape,
+                min,
+                max,
+                center,
+                axis,
+                radius,
+                half_length,
+                temperature_k: Some(ScalarExpr::Literal(fz.temperature_k)),
+                port_origin: fz.port_plane.map(|p| lit_vec3(p.origin_a)),
+                port_normal: fz.port_plane.map(|p| lit_vec3(p.normal)),
+                port_aperture_radius: fz
+                    .port_plane
+                    .and_then(|p| p.aperture_radius_a)
+                    .map(ScalarExpr::Literal),
+                enforce_volume_walls: fz.enforce_volume_walls,
+            }
+        })
+        .collect();
 
     RecipeMachine {
         temperature_k: spec.temperature_k,
@@ -3028,6 +3221,7 @@ pub fn recipe_machine_from_spec(
         joints,
         drives,
         modal_elastic_parts,
+        fluid_zones,
     }
 }
 
@@ -3959,5 +4153,124 @@ volume = { op = "cylinder", center = [0.0, 0.0, 4.0], axis = [0.0, 0.0, 1.0], ra
         let reparsed =
             AssemblyRecipe::parse_str(&rt_toml, Some(RecipeFormat::Toml)).expect("reparse");
         assert_eq!(reparsed.camera, recipe.camera);
+    }
+
+    #[test]
+    fn molecular_pump_compresses_fluid_and_physically_lifts_passive_check_valve() {
+        let toml = include_str!("../../../examples/recipes/molecular_pump.eutactic.toml");
+        let recipe = AssemblyRecipe::parse_str(toml, Some(RecipeFormat::Toml)).expect("parse");
+        let out = build_recipe(&recipe, &BuildBudget::default()).expect("build");
+        assert_eq!(
+            out.drc.error_count, 0,
+            "molecular_pump DRC must be clean: {:?}",
+            out.drc.findings
+        );
+        let spec = compile_recipe_machine(&recipe)
+            .expect("compile machine")
+            .expect("has machine section");
+        assert_eq!(spec.fluid_zones.len(), 1);
+        assert_eq!(spec.fluid_zones[0].molecule_count, 64);
+
+        // Verify bidirectional TOML round-trip preserves [[machine.fluid_zones]].
+        let mut synced = recipe.clone();
+        synced.machine = Some(recipe_machine_from_spec(Some(&recipe), &spec));
+        let toml_out = synced.to_toml_string().expect("serialize synced recipe");
+        let reparsed = AssemblyRecipe::parse_str(&toml_out, Some(RecipeFormat::Toml))
+            .expect("reparse synced recipe");
+        let recompiled = compile_recipe_machine(&reparsed)
+            .expect("recompile machine")
+            .expect("has machine");
+        assert_eq!(recompiled.fluid_zones.len(), 1);
+        assert_eq!(recompiled.fluid_zones[0].molecule_count, 64);
+
+        // Run wet compression stroke with 48 explicit 6-DOF Ne molecules.
+        let mut sim =
+            eutactic_phys::MultibodySimulation::new(&out.assembly, spec.clone()).expect("sim");
+        let mut peak_pressure_mpa = 0.0_f64;
+        let mut min_valve_a = f64::INFINITY;
+        let mut max_valve_lift_a = f64::NEG_INFINITY;
+        let mut max_piston_a = 0.0_f64;
+        let t0 = std::time::Instant::now();
+        let total_steps = 3_000usize;
+        for _ in 0..(total_steps / 25) {
+            sim.step_n(25).expect("step");
+            let tel = sim.telemetry();
+            peak_pressure_mpa = peak_pressure_mpa.max(tel.fluid_pressure_mpa);
+            let q_piston_a = sim.joint_position(0).unwrap_or(0.0) * 1.0e10;
+            let q_valve_a = sim.joint_position(1).unwrap_or(0.0) * 1.0e10;
+            max_piston_a = max_piston_a.max(q_piston_a);
+            min_valve_a = min_valve_a.min(q_valve_a);
+            max_valve_lift_a = max_valve_lift_a.max(q_valve_a);
+        }
+        let us_per_step = t0.elapsed().as_secs_f64() * 1.0e6 / (total_steps as f64);
+        let tel = sim.telemetry();
+        let sites = sim.fluid_site_spheres();
+        let (mut z_min, mut z_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut above_13 = 0usize;
+        let mut below_neg12 = 0usize;
+        for s in &sites {
+            z_min = z_min.min(s.pos_a[2]);
+            z_max = z_max.max(s.pos_a[2]);
+            if s.pos_a[2] > 13.5 {
+                above_13 += 1;
+            }
+            if s.pos_a[2] < -12.0 {
+                below_neg12 += 1;
+            }
+        }
+        eprintln!(
+            "[Phase 4 Pump] Ne={}: piston={max_piston_a:.2} Å, peak_P={peak_pressure_mpa:.1} MPa, \
+             valve=[{min_valve_a:.2}, {max_valve_lift_a:.2}] Å (end={:.2} Å), \
+             Ne_z=[{z_min:.1}, {z_max:.1}] (>13.5:{above_13}, <-12:{below_neg12}), \
+             ejected={}, throughput={:.1} mol/ns, first_law={:.2e}, {us_per_step:.1} µs/step",
+            tel.fluid_molecule_count,
+            sim.joint_position(1).unwrap_or(0.0) * 1.0e10,
+            tel.fluid_ejected_count,
+            tel.fluid_throughput_mol_per_ns,
+            tel.first_law_residual
+        );
+
+        assert_eq!(tel.fluid_molecule_count, 64);
+        assert!(
+            max_piston_a > 6.0,
+            "piston should compress into chamber, got {max_piston_a:.2} Å"
+        );
+        assert!(
+            peak_pressure_mpa > 15.0,
+            "compressed gas must generate real MPa chamber pressure, got {peak_pressure_mpa:.2} MPa"
+        );
+        assert!(
+            max_valve_lift_a > 1.0,
+            "passive check-valve must physically lift > 1.0 Å purely from gas impacts, got {max_valve_lift_a:.3} Å"
+        );
+        assert!(
+            tel.fluid_ejected_count > 0 && tel.fluid_throughput_mol_per_ns > 0.0,
+            "gas molecules must physically eject past the exhaust port (ejected={}, throughput={:.2})",
+            tel.fluid_ejected_count,
+            tel.fluid_throughput_mol_per_ns
+        );
+        assert!(
+            tel.first_law_residual < 1.0e-3,
+            "coupled fluid-solid First-Law residual must stay < 1e-3, got {:.3e}",
+            tel.first_law_residual
+        );
+
+        // Negative control: 0 working-fluid molecules with identical piston drive.
+        // The passive check-valve must remain seated (zero spurious actuation!).
+        let mut dry_spec = spec;
+        dry_spec.fluid_zones.clear();
+        let mut dry_sim =
+            eutactic_phys::MultibodySimulation::new(&out.assembly, dry_spec).expect("dry sim");
+        let mut max_dry_valve_lift_a = 0.0_f64;
+        for _ in 0..(total_steps / 20) {
+            dry_sim.step_n(20).expect("dry step");
+            let q_valve_a = dry_sim.joint_position(1).unwrap_or(0.0) * 1.0e10;
+            max_dry_valve_lift_a = max_dry_valve_lift_a.max(q_valve_a);
+        }
+        eprintln!("[Phase 4 Pump Dry Control] max_valve_lift={max_dry_valve_lift_a:.4} Å");
+        assert!(
+            max_dry_valve_lift_a < 0.25,
+            "without working fluid, passive check-valve must remain seated (< 0.25 Å thermal jitter), got {max_dry_valve_lift_a:.3} Å"
+        );
     }
 }

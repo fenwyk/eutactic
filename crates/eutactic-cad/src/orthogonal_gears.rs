@@ -964,6 +964,7 @@ pub fn orthogonal_gears_machine_spec(p: OrthogonalGearsParams) -> MachineSpec {
         drives,
         stewart_binding: None,
         modal_parts: Vec::new(),
+        fluid_zones: Vec::new(),
     }
 }
 

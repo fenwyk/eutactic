@@ -361,6 +361,8 @@ pub struct WorkbenchState {
     pub machine_selected_joint_idx: usize,
     /// Latest per-part `Mat4` GPU transforms emitted by `machine_sim`.
     pub machine_part_transforms: Vec<[[f32; 4]; 4]>,
+    /// Live world-space explicit working-fluid interaction spheres emitted by `machine_sim`.
+    pub machine_fluid_sites: Vec<eutactic_phys::FluidSiteRender>,
     /// Lightweight GPU-only dirty flag for pushing `machine_part_transforms` without rewriting `atom_buf`.
     pub machine_transforms_dirty: bool,
     /// Selected Additive Nanofactory target (`ActiveAssembly` or built-in showcase preset).
@@ -670,6 +672,7 @@ impl WorkbenchState {
             active_mode: WorkbenchMode::Design,
             machine_selected_joint_idx: 0,
             machine_part_transforms: Vec::new(),
+            machine_fluid_sites: Vec::new(),
             machine_transforms_dirty: false,
             factory_target: FactoryTarget::ActiveAssembly,
             factory_preflight: None,
@@ -1867,6 +1870,7 @@ impl WorkbenchState {
         self.active_mate_idx = 0;
         self.view.active_mate_idx = 0;
         self.machine_sim = None;
+        self.machine_fluid_sites.clear();
         self.machine_playing = false;
         self.request_rebuild(true);
         Ok((name, toml))
@@ -3688,6 +3692,7 @@ impl WorkbenchState {
                     self.machine_sim = None;
                     self.machine_telemetry = None;
                     self.machine_part_transforms.clear();
+                    self.machine_fluid_sites.clear();
                     self.machine_transforms_dirty = false;
                     self.factory_playing = false;
                     self.factory_scene_mounted = false;
@@ -4084,6 +4089,7 @@ impl WorkbenchState {
                     self.factory_playing = false;
                     self.machine_playing = false;
                     self.machine_sim = None;
+                    self.machine_fluid_sites.clear();
                     self.traj_playing = false;
                     self.trajectory = None;
                     self.last_build_ms = res.elapsed_ms;
@@ -4351,6 +4357,7 @@ impl WorkbenchState {
                     state_changed = true;
                 } else {
                     self.machine_part_transforms = sim.compute_part_transforms_f32();
+                    self.machine_fluid_sites = sim.fluid_site_spheres();
                     self.machine_telemetry = Some(sim.telemetry());
                     self.machine_transforms_dirty = true;
                 }
@@ -4523,6 +4530,7 @@ impl WorkbenchState {
             }
             if self.machine_transforms_dirty && !self.machine_part_transforms.is_empty() {
                 r.update_part_transforms(&self.machine_part_transforms);
+                r.patch_fluid_sites(&self.machine_fluid_sites, self.view);
                 self.machine_transforms_dirty = false;
             }
             r.render_if_dirty(self.view)
@@ -4601,6 +4609,7 @@ impl WorkbenchState {
                 }
                 self.machine_mesh_audits = sim.audit_gear_meshes(&self.assembly);
                 self.machine_part_transforms = sim.compute_part_transforms_f32();
+                self.machine_fluid_sites = sim.fluid_site_spheres();
                 self.machine_telemetry = Some(sim.telemetry());
                 self.machine_sim = Some(sim);
                 self.machine_transforms_dirty = true;
@@ -4639,6 +4648,7 @@ impl WorkbenchState {
             match sim.step_n(n_steps) {
                 Ok(()) => {
                     self.machine_part_transforms = sim.compute_part_transforms_f32();
+                    self.machine_fluid_sites = sim.fluid_site_spheres();
                     self.machine_telemetry = Some(sim.telemetry());
                     self.machine_transforms_dirty = true;
                 }
@@ -4656,6 +4666,7 @@ impl WorkbenchState {
         if let Some(ref mut sim) = self.machine_sim {
             sim.reset();
             self.machine_part_transforms = sim.compute_part_transforms_f32();
+            self.machine_fluid_sites = sim.fluid_site_spheres();
             self.machine_telemetry = Some(sim.telemetry());
             self.machine_transforms_dirty = true;
         } else {
@@ -5224,6 +5235,7 @@ impl WorkbenchState {
         self.machine_sim = None;
         self.machine_telemetry = None;
         self.machine_part_transforms.clear();
+        self.machine_fluid_sites.clear();
         self.machine_transforms_dirty = false;
         self.drc = run_drc(&self.assembly, &DrcConfig::default());
         self.swept_drc = None;

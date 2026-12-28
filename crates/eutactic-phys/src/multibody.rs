@@ -29,6 +29,7 @@ use crate::atomic_contact::{
     AtomicContactEngine, AtomicContactPotentialKind, PartSpatialState,
 };
 use crate::delta_mlp::TwoScaleDeltaPotential;
+use crate::fluid::{FluidEngine, FluidSiteRender, FluidTelemetry, FluidZoneSpec};
 use crate::steric_bridge::AMU_TO_KG;
 use crate::stewart_ik::{BOLTZMANN_J_PER_K, StewartGeometry, StewartPose, solve_stewart_mechanics};
 use crate::stiffness::{
@@ -791,6 +792,9 @@ pub struct MachineSpec {
     /// Optional reduced-order covalent elastic modal bases attached to deformable sub-parts.
     #[serde(default)]
     pub modal_parts: Vec<ModalPartBasis>,
+    /// Optional explicit 6-DOF working-fluid & feedstock molecular zones (`Ne`, `CH4`, `H2O`, `C2H2`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fluid_zones: Vec<FluidZoneSpec>,
 }
 
 const fn default_temp_k() -> f64 {
@@ -949,6 +953,7 @@ impl MachineSpec {
             drives,
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
         let _ = spec.calibrate_gear_meshes(assembly);
         spec
@@ -1151,7 +1156,14 @@ impl MachineSpec {
             drives: new_drives,
             stewart_binding: self.stewart_binding.clone(),
             modal_parts: self.modal_parts.clone(),
+            fluid_zones: self.fluid_zones.clone(),
         }
+    }
+
+    /// Returns `true` when at least one explicit working-fluid zone is declared.
+    #[must_use]
+    pub fn has_fluid_zones(&self) -> bool {
+        !self.fluid_zones.is_empty()
     }
 
     /// Returns `true` when at least one part carries covalent modal elasticity (`modal_parts`).
@@ -2299,6 +2311,18 @@ pub struct MultibodyTelemetry {
     /// Number of `CompliantFlexure` joints still using unverified hand-typed stiffness constants.
     #[serde(default)]
     pub unverified_flexure_count: usize,
+    /// Number of active explicit working-fluid / feedstock molecules (`0` if dry machine).
+    #[serde(default)]
+    pub fluid_molecule_count: usize,
+    /// Smoothed live working-fluid chamber virial pressure (`MPa`).
+    #[serde(default)]
+    pub fluid_pressure_mpa: f64,
+    /// Exhaust port molecular throughput (`molecules / ns`).
+    #[serde(default)]
+    pub fluid_throughput_mol_per_ns: f64,
+    /// Net working-fluid molecules transported across declared exhaust ports.
+    #[serde(default)]
+    pub fluid_ejected_count: i64,
     /// Resolved inter-part pair potential active inside `AtomicContactEngine`
     /// (`AireboChDelta`, `Orb3D3HeteroDelta`, `CustomDelta`, or `UffWolf`).
     pub contact_potential_kind: AtomicContactPotentialKind,
@@ -2316,69 +2340,98 @@ impl MultibodyTelemetry {
     /// Explicit plain-language physics fidelity tier badge string per the `eutactic` Trust Contract.
     #[must_use]
     pub const fn fidelity_tier_label(&self) -> &'static str {
+        let has_fluid = self.fluid_molecule_count > 0;
+        let has_extra = self.has_modal_elasticity || has_fluid;
         match self.physics_mode {
             MachinePhysicsMode::IdealizedKinematic => "Idealized Kinematic",
             MachinePhysicsMode::AtomicContact => match (
                 self.has_free_6dof,
+                has_extra,
                 self.has_modal_elasticity,
+                has_fluid,
                 self.contact_potential_kind,
             ) {
-                (true, true, AtomicContactPotentialKind::AireboChDelta) => {
+                (true, true, true, true, AtomicContactPotentialKind::AireboChDelta) => {
+                    "Atomic Contact (6-DOF + Modal/Fluid · AIREBO Δ-NN)"
+                }
+                (true, true, true, true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                    "Atomic Contact (6-DOF + Modal/Fluid · ORB3-D3 Δ-NN)"
+                }
+                (true, true, true, true, AtomicContactPotentialKind::CustomDelta) => {
+                    "Atomic Contact (6-DOF + Modal/Fluid · Custom Δ-NN)"
+                }
+                (true, true, true, true, _) => "Atomic Contact (6-DOF + Modal/Fluid · UFF+Wolf)",
+                (true, true, false, true, AtomicContactPotentialKind::AireboChDelta) => {
+                    "Atomic Contact (6-DOF + Fluid · AIREBO Δ-NN)"
+                }
+                (true, true, false, true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                    "Atomic Contact (6-DOF + Fluid · ORB3-D3 Δ-NN)"
+                }
+                (true, true, false, true, AtomicContactPotentialKind::CustomDelta) => {
+                    "Atomic Contact (6-DOF + Fluid · Custom Δ-NN)"
+                }
+                (true, true, false, true, _) => "Atomic Contact (6-DOF + Fluid · UFF+Wolf)",
+                (false, true, false, true, AtomicContactPotentialKind::AireboChDelta) => {
+                    "Atomic Contact (1-DOF + Fluid · AIREBO Δ-NN)"
+                }
+                (false, true, false, true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                    "Atomic Contact (1-DOF + Fluid · ORB3-D3 Δ-NN)"
+                }
+                (false, true, false, true, AtomicContactPotentialKind::CustomDelta) => {
+                    "Atomic Contact (1-DOF + Fluid · Custom Δ-NN)"
+                }
+                (false, true, false, true, _) => "Atomic Contact (1-DOF + Fluid · UFF+Wolf)",
+                (false, true, true, true, AtomicContactPotentialKind::AireboChDelta) => {
+                    "Atomic Contact (1-DOF + Modal/Fluid · AIREBO Δ-NN)"
+                }
+                (false, true, true, true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                    "Atomic Contact (1-DOF + Modal/Fluid · ORB3-D3 Δ-NN)"
+                }
+                (false, true, true, true, AtomicContactPotentialKind::CustomDelta) => {
+                    "Atomic Contact (1-DOF + Modal/Fluid · Custom Δ-NN)"
+                }
+                (false, true, true, true, _) => "Atomic Contact (1-DOF + Modal/Fluid · UFF+Wolf)",
+                (true, true, true, false, AtomicContactPotentialKind::AireboChDelta) => {
                     "Atomic Contact (6-DOF + Modal · AIREBO Δ-NN)"
                 }
-                (true, true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                (true, true, true, false, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
                     "Atomic Contact (6-DOF + Modal · ORB3-D3 Δ-NN)"
                 }
-                (true, true, AtomicContactPotentialKind::CustomDelta) => {
+                (true, true, true, false, AtomicContactPotentialKind::CustomDelta) => {
                     "Atomic Contact (6-DOF + Modal · Custom Δ-NN)"
                 }
-                (
-                    true,
-                    true,
-                    AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta,
-                ) => "Atomic Contact (6-DOF + Modal · UFF+Wolf)",
-                (false, true, AtomicContactPotentialKind::AireboChDelta) => {
+                (true, true, true, false, _) => "Atomic Contact (6-DOF + Modal · UFF+Wolf)",
+                (false, true, true, false, AtomicContactPotentialKind::AireboChDelta) => {
                     "Atomic Contact (1-DOF + Modal · AIREBO Δ-NN)"
                 }
-                (false, true, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                (false, true, true, false, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
                     "Atomic Contact (1-DOF + Modal · ORB3-D3 Δ-NN)"
                 }
-                (false, true, AtomicContactPotentialKind::CustomDelta) => {
+                (false, true, true, false, AtomicContactPotentialKind::CustomDelta) => {
                     "Atomic Contact (1-DOF + Modal · Custom Δ-NN)"
                 }
-                (
-                    false,
-                    true,
-                    AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta,
-                ) => "Atomic Contact (1-DOF + Modal · UFF+Wolf)",
-                (true, false, AtomicContactPotentialKind::AireboChDelta) => {
+                (false, true, true, false, _) => "Atomic Contact (1-DOF + Modal · UFF+Wolf)",
+                (true, false, _, _, AtomicContactPotentialKind::AireboChDelta) => {
                     "Atomic Contact (Free 6-DOF · AIREBO Δ-NN)"
                 }
-                (true, false, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                (true, false, _, _, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
                     "Atomic Contact (Free 6-DOF · ORB3-D3 Δ-NN)"
                 }
-                (true, false, AtomicContactPotentialKind::CustomDelta) => {
+                (true, false, _, _, AtomicContactPotentialKind::CustomDelta) => {
                     "Atomic Contact (Free 6-DOF · Custom Δ-NN)"
                 }
-                (
-                    true,
-                    false,
-                    AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta,
-                ) => "Atomic Contact (Free 6-DOF · UFF+Wolf)",
-                (false, false, AtomicContactPotentialKind::AireboChDelta) => {
+                (true, false, _, _, _) => "Atomic Contact (Free 6-DOF · UFF+Wolf)",
+                (false, false, _, _, AtomicContactPotentialKind::AireboChDelta) => {
                     "Atomic Contact (1-DOF · AIREBO Δ-NN)"
                 }
-                (false, false, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
+                (false, false, _, _, AtomicContactPotentialKind::Orb3D3HeteroDelta) => {
                     "Atomic Contact (1-DOF · ORB3-D3 Δ-NN)"
                 }
-                (false, false, AtomicContactPotentialKind::CustomDelta) => {
+                (false, false, _, _, AtomicContactPotentialKind::CustomDelta) => {
                     "Atomic Contact (1-DOF · Custom Δ-NN)"
                 }
-                (
-                    false,
-                    false,
-                    AtomicContactPotentialKind::UffWolf | AtomicContactPotentialKind::AutoDelta,
-                ) => "Atomic Contact (1-DOF · UFF+Wolf)",
+                (false, false, _, _, _) => "Atomic Contact (1-DOF · UFF+Wolf)",
+                (_, true, false, false, _) => "Atomic Contact (1-DOF · UFF+Wolf)",
             },
         }
     }
@@ -2831,6 +2884,8 @@ pub struct MultibodySimulation {
     stewart_tip_jitter_pm: Option<f64>,
     /// Precomputed real-time surface-atom contact engine for `MachinePhysicsMode::AtomicContact`.
     atomic_contact: AtomicContactEngine,
+    /// Explicit 6-DOF working-fluid & feedstock molecule engine (empty/zero-cost for dry machines).
+    fluid: FluidEngine,
     /// Precomputed ancestor DOF chains (`[root_dof, ..., leaf_dof]`) for every part `0..num_parts`.
     part_chain: Vec<Vec<usize>>,
     /// Reusable per-part world spatial states (zero per-step allocations).
@@ -3177,6 +3232,8 @@ impl MultibodySimulation {
                 atomic_contact.attach_modal_basis(basis);
             }
         }
+        let fluid =
+            FluidEngine::from_assembly(assembly, num_parts, &movable_parts, &spec.fluid_zones);
         let n_joints = spec.joints.len();
 
         let mut sim = Self {
@@ -3211,6 +3268,7 @@ impl MultibodySimulation {
             stewart_pose: StewartPose::default(),
             stewart_tip_jitter_pm,
             atomic_contact,
+            fluid,
             part_chain,
             part_states: vec![PartSpatialState::default(); num_parts],
             joint_parent_tf: vec![RigidTransform::IDENTITY; n_joints],
@@ -3262,6 +3320,7 @@ impl MultibodySimulation {
             self.atomic_contact
                 .set_part_modal_amplitudes_m(usize::from(mp.part_id), &mp.u_m[..mp.n_modes]);
         }
+        self.fluid.reset();
         self.forces_dirty = false;
         self.drive_work_j = 0.0;
         self.bath_heat_j = 0.0;
@@ -3771,7 +3830,20 @@ impl MultibodySimulation {
         for mp in &self.modal_parts {
             ke += mp.kinetic_energy_j();
         }
+        ke += self.fluid.kinetic_energy_j();
         ke
+    }
+
+    /// Returns live GPU-renderable world-space spheres for every working-fluid molecule site.
+    #[must_use]
+    pub fn fluid_site_spheres(&self) -> Vec<FluidSiteRender> {
+        self.fluid.render_sites()
+    }
+
+    /// Returns live fluid pressure, gas temperature, and exhaust port throughput telemetry.
+    #[must_use]
+    pub fn fluid_telemetry(&self) -> FluidTelemetry {
+        self.fluid.telemetry()
     }
 
     /// Returns the instantaneous modal amplitude `u_m` (`m`) for `part_id` and `mode_index`.
@@ -4219,6 +4291,36 @@ impl MultibodySimulation {
                     .atomic_contact
                     .modal_short_forces_n(usize::from(mp.part_id));
             }
+            if self.fluid.is_active() {
+                let (u_fluid_j, f_wrenches) = self.fluid.evaluate_forces(&self.part_states);
+                u_total += u_fluid_j;
+                for pid in 0..self.num_parts {
+                    let w = f_wrenches[pid];
+                    if w.force_cons_n == DVec3::ZERO && w.torque_cons_nm == DVec3::ZERO {
+                        continue;
+                    }
+                    if let Some(fb_idx) = self.part_to_free[pid] {
+                        self.free_bodies[fb_idx].f_short_n += w.force_cons_n;
+                        self.free_bodies[fb_idx].tau_short_nm += w.torque_cons_nm;
+                        continue;
+                    }
+                    let chain = &self.part_chain[pid];
+                    if chain.is_empty() {
+                        continue;
+                    }
+                    let world_com_a = self.part_states[pid].world_com_a;
+                    for &d in chain {
+                        let j_idx = self.dofs[d].joint_index;
+                        let (u_lin, u_ang) = joint_unit_velocity(
+                            &self.spec.joints[j_idx],
+                            self.joint_parent_tf[j_idx],
+                            world_com_a,
+                        );
+                        self.f_cons[d] +=
+                            u_lin.dot(w.force_cons_n) + u_ang.dot(w.torque_cons_nm);
+                    }
+                }
+            }
             if eval_long {
                 self.f_long.fill(0.0);
                 for fb in &mut self.free_bodies {
@@ -4487,22 +4589,26 @@ impl MultibodySimulation {
         let is_atomic = self.spec.physics_mode == MachinePhysicsMode::AtomicContact;
         let has_free = !self.free_bodies.is_empty();
         let has_modal = !self.modal_parts.is_empty();
+        let has_fluid = is_atomic && self.fluid.is_active();
         let enable_modal_damping = self.spec.temperature_k > 0.0
             || self.dofs.iter().any(|d| d.drag_si > 0.0)
             || self
                 .free_bodies
                 .iter()
                 .any(|fb| fb.drag_lin_ns_m > 0.0 || fb.drag_rot_nms_rad > 0.0);
-        // Free 6-DOF + light-mass covalent modal oscillators have higher Pauli impact frequencies
-        // (~sqrt(M_part / M_modal)), so tighten inner micro-substeps & outer r-RESPA macro-steps.
-        let max_sub_fs = match (has_free, has_modal) {
-            (true, true) => 3.0,
+        // Free 6-DOF, covalent modal oscillators, and light 6-DOF gas molecules have faster Pauli
+        // impact frequencies than 1-DOF rigid rails, so cap inner micro-substeps accordingly.
+        let mut max_sub_fs: f64 = match (has_free, has_modal) {
+            (_, true) => 3.0,
             (true, false) => 5.0,
-            (false, true) => 5.0,
             (false, false) => 7.5,
         };
+        if has_fluid {
+            let fluid_cap = if self.fluid.has_polyatomic() { 1.25 } else { 2.0 };
+            max_sub_fs = max_sub_fs.min(fluid_cap);
+        }
         let substeps = if is_atomic && self.spec.dt_fs > max_sub_fs {
-            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 10.0) as usize
+            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 20.0) as usize
         } else {
             1
         };
@@ -4512,8 +4618,10 @@ impl MultibodySimulation {
         let n_dof = self.dofs.len();
 
         let max_macro_steps = if is_atomic {
-            if has_free && has_modal {
+            if has_modal {
                 1
+            } else if has_fluid {
+                (20.0 / self.spec.dt_fs).floor().clamp(1.0, 5.0) as usize
             } else if has_free {
                 (30.0 / self.spec.dt_fs).floor().clamp(1.0, 2.0) as usize
             } else if self.spec.dt_fs >= 10.0 {
@@ -4585,8 +4693,11 @@ impl MultibodySimulation {
                         mp.p_u[m] += half_dt * mp.q_short_n[m];
                     }
                 }
+                if has_fluid {
+                    self.fluid.kick_b(half_dt);
+                }
 
-                // A (dt_sub / 2): coordinate half-drift (+ 5-step DLM free rotation + exact symplectic harmonic modal drift)
+                // A (dt_sub / 2): coordinate half-drift (+ DLM free rotation + harmonic modal + 6-DOF fluid)
                 for i in 0..n_dof {
                     self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
                 }
@@ -4595,6 +4706,9 @@ impl MultibodySimulation {
                 }
                 for mp in &mut self.modal_parts {
                     mp.drift_harmonic_a(half_dt);
+                }
+                if has_fluid {
+                    self.fluid.drift_a(half_dt);
                 }
 
                 // O (dt_sub): exact Ornstein-Uhlenbeck Langevin thermostat with exact ΔQ_bath accounting
@@ -4684,7 +4798,11 @@ impl MultibodySimulation {
                     }
                 }
 
-                // A (dt_sub / 2): second coordinate half-drift (+ 5-step DLM free rotation + exact symplectic harmonic modal drift)
+                if has_fluid && self.spec.temperature_k > 0.0 {
+                    self.bath_heat_j += self.fluid.thermostat_o(dt_sub_s, self.spec.temperature_k);
+                }
+
+                // A (dt_sub / 2): second coordinate half-drift (+ DLM free rotation + harmonic modal + 6-DOF fluid)
                 for i in 0..n_dof {
                     self.q[i] += half_dt * (self.p[i] / self.dofs[i].inertia_si);
                 }
@@ -4693,6 +4811,9 @@ impl MultibodySimulation {
                 }
                 for mp in &mut self.modal_parts {
                     mp.drift_harmonic_a(half_dt);
+                }
+                if has_fluid {
+                    self.fluid.drift_a(half_dt);
                 }
 
                 self.time_s += dt_sub_s;
@@ -4756,6 +4877,16 @@ impl MultibodySimulation {
                                 mp.part_id, self.step_count
                             )));
                         }
+                    }
+                }
+                if has_fluid {
+                    self.fluid.kick_b(half_dt);
+                    self.fluid.record_step_telemetry(dt_sub_s);
+                    if !self.fluid.all_finite() {
+                        return Err(MultibodyError::Numerical(format!(
+                            "Non-finite working-fluid molecule state at step {}",
+                            self.step_count
+                        )));
                     }
                 }
             }
@@ -4997,7 +5128,7 @@ impl MultibodySimulation {
 
         let n_dof = self.dofs.len();
         let n_modal_dofs: usize = self.modal_parts.iter().map(|mp| mp.n_modes).sum();
-        let total_dofs = n_dof + 6 * self.free_bodies.len() + n_modal_dofs;
+        let total_dofs = n_dof + 6 * self.free_bodies.len() + n_modal_dofs + self.fluid.total_dofs();
         let inst_temp_k = if total_dofs > 0 {
             (2.0 * ke_j) / ((total_dofs as f64) * BOLTZMANN_J_PER_K)
         } else {
@@ -5101,6 +5232,7 @@ impl MultibodySimulation {
             .map(ModalRuntime::potential_energy_j)
             .sum::<f64>()
             / EV_TO_J;
+        let fluid_tel = self.fluid.telemetry();
 
         MultibodyTelemetry {
             step_count: self.step_count,
@@ -5123,6 +5255,10 @@ impl MultibodySimulation {
             modal_strain_ev,
             calibrated_flexure_count: self.spec.calibrated_flexure_count(),
             unverified_flexure_count: self.spec.unverified_flexure_count(),
+            fluid_molecule_count: fluid_tel.molecule_count,
+            fluid_pressure_mpa: fluid_tel.pressure_mpa,
+            fluid_throughput_mol_per_ns: fluid_tel.throughput_mol_per_ns,
+            fluid_ejected_count: fluid_tel.net_ejected_molecules,
             contact_potential_kind: self.atomic_contact.resolved_potential_kind(),
             active_contact_pairs: contact_tel.active_repulsive_pairs,
             min_contact_dist_a: contact_tel.min_contact_dist_a,
@@ -5463,6 +5599,7 @@ mod tests {
             drives,
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         }
     }
 
@@ -5549,6 +5686,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -5628,6 +5766,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         sim.step_n(4_000).expect("bounce");
@@ -5691,6 +5830,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         assert!(!sim.is_joint_driven(0));
@@ -5766,6 +5906,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         sim.step_n(100).expect("initial rollout");
@@ -5917,6 +6058,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
 
         let before = audit_gear_mesh_contacts(&asm, &spec);
@@ -6041,6 +6183,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -6145,6 +6288,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -6246,6 +6390,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -6334,6 +6479,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -6404,6 +6550,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: Vec::new(),
+            fluid_zones: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         sim.step_n(500).expect("burn-in");
@@ -6492,6 +6639,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: vec![basis],
+            fluid_zones: Vec::new(),
         };
 
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
@@ -6557,6 +6705,7 @@ mod tests {
             drives: Vec::new(),
             stewart_binding: None,
             modal_parts: vec![basis],
+            fluid_zones: Vec::new(),
         };
         let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
         sim.step_n(1_000).expect("burn-in");

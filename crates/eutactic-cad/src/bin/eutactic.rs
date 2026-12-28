@@ -2736,6 +2736,15 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                 tel.calibrated_flexure_count, tel.unverified_flexure_count
             );
         }
+        if tel.fluid_molecule_count > 0 {
+            println!(
+                "Fluid Gas:    {} molecules · P = {:.1} MPa · throughput = {:.1} mol/ns ({} ejected)",
+                tel.fluid_molecule_count,
+                tel.fluid_pressure_mpa,
+                tel.fluid_throughput_mol_per_ns,
+                tel.fluid_ejected_count
+            );
+        }
         for j in &tel.joints {
             if j.is_free_6dof {
                 println!(

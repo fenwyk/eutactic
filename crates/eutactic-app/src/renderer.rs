@@ -488,6 +488,12 @@ pub struct AtomicRenderer {
     factory_prev_wp_len: usize,
     /// Number of static workstation atoms in `cached_positions`/`cached_radii` for picking.
     factory_base_atom_count: usize,
+    /// Start index in `atom_buf` of the live working-fluid site tail (Phase 4).
+    fluid_tail_offset: u32,
+    /// Pre-allocated tail capacity in `atom_buf` for live fluid sites.
+    fluid_tail_cap: usize,
+    /// Number of active live fluid interaction spheres currently uploaded.
+    fluid_site_count: u32,
     upload_rev: u64,
     last_render_key: Option<RenderStateKey>,
 }
@@ -702,6 +708,9 @@ impl AtomicRenderer {
             factory_wp_slot_cap: 0,
             factory_prev_wp_len: 0,
             factory_base_atom_count: 0,
+            fluid_tail_offset: 0,
+            fluid_tail_cap: 0,
+            fluid_site_count: 0,
             upload_rev: 0,
             last_render_key: None,
         }
@@ -998,9 +1007,13 @@ impl AtomicRenderer {
         surface_atoms.extend_from_slice(&interior_atoms);
         let gpu_atoms = surface_atoms;
 
+        // Reserve a tail block after solid atoms so live 6-DOF fluid molecules patch in `< 10 µs`
+        // without rebuilding solid geometry or recomputing cavity AO.
+        const FLUID_SITE_TAIL_CAP: usize = 2_048;
+        let needed_atom_cap = gpu_atoms.len() + FLUID_SITE_TAIL_CAP;
         let mut rebind = false;
-        if n > self.atom_capacity {
-            self.atom_capacity = n.next_power_of_two().max(16_384);
+        if needed_atom_cap > self.atom_capacity {
+            self.atom_capacity = needed_atom_cap.next_power_of_two().max(16_384);
             self.atom_buf = create_storage_buf(
                 &self.device,
                 "eutactic-atoms",
@@ -1015,6 +1028,9 @@ impl AtomicRenderer {
         }
         self.surface_atom_count = u32::try_from(surface_count).unwrap_or(0);
         self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
+        self.fluid_tail_offset = self.atom_count;
+        self.fluid_tail_cap = self.atom_capacity.saturating_sub(gpu_atoms.len());
+        self.fluid_site_count = 0;
         self.upload_rev = self.upload_rev.wrapping_add(1);
         self.last_render_key = None;
 
@@ -1796,6 +1812,7 @@ impl AtomicRenderer {
         self.surface_atom_count =
             u32::try_from(static_surface_len + workpiece.atoms.len()).unwrap_or(0);
         self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
+        self.fluid_site_count = 0;
         self.bond_count = 0;
 
         let needed_parts = usize::from(workpiece_part_id) + 1;
@@ -1926,6 +1943,49 @@ impl AtomicRenderer {
         self.last_render_key = None;
     }
 
+    /// Patches live explicit 6-DOF working-fluid interaction spheres into the reserved tail of
+    /// `atom_buf` (`< 10 µs`, zero solid-scene rebuild and zero AO recomputation).
+    pub fn patch_fluid_sites(
+        &mut self,
+        sites: &[eutactic_phys::FluidSiteRender],
+        settings: ViewportSettings,
+    ) {
+        if sites.is_empty() || self.fluid_tail_cap == 0 {
+            if self.fluid_site_count != 0 {
+                self.fluid_site_count = 0;
+                self.upload_rev = self.upload_rev.wrapping_add(1);
+                self.last_render_key = None;
+            }
+            return;
+        }
+        let count = sites.len().min(self.fluid_tail_cap);
+        let radius_scale = match settings.render_style {
+            RenderStyle::SpaceFilling => 1.0_f32,
+            RenderStyle::BallAndStick => 0.72_f32,
+            RenderStyle::CovalentLattice => 0.55_f32,
+        };
+        let mut gpu_fluid = Vec::with_capacity(count);
+        for s in sites.iter().take(count) {
+            gpu_fluid.push(GpuAtom {
+                pos_radius: [
+                    s.pos_a[0],
+                    s.pos_a[1],
+                    s.pos_a[2],
+                    (s.radius_a * radius_scale).max(0.25),
+                ],
+                color_ao: [s.color_rgb[0], s.color_rgb[1], s.color_rgb[2], 1.0],
+                // Exempt from housing-only cutaway (`1`) so slicing the chamber reveals live gas!
+                flags: [0, 1, 0, WORLD_OVERLAY_PART],
+            });
+        }
+        let byte_offset = (self.fluid_tail_offset as usize * std::mem::size_of::<GpuAtom>()) as u64;
+        self.queue
+            .write_buffer(&self.atom_buf, byte_offset, bytemuck::cast_slice(&gpu_fluid));
+        self.fluid_site_count = u32::try_from(count).unwrap_or(0);
+        self.upload_rev = self.upload_rev.wrapping_add(1);
+        self.last_render_key = None;
+    }
+
     /// Encodes one 3D impostor frame only when camera, viewport size, scene upload, or
     /// shading/cutaway settings changed since the previous frame (`0 ms` GPU when static).
     pub fn render_if_dirty(&mut self, settings: ViewportSettings) -> Option<wgpu::CommandBuffer> {
@@ -2036,9 +2096,15 @@ impl AtomicRenderer {
             } else {
                 self.atom_count
             };
-            if draw_atom_count > 0 {
+            if draw_atom_count > 0 || self.fluid_site_count > 0 {
                 pass.set_pipeline(&self.atom_pipeline);
-                pass.draw(0..6, 0..draw_atom_count);
+                if draw_atom_count > 0 {
+                    pass.draw(0..6, 0..draw_atom_count);
+                }
+                if self.fluid_site_count > 0 {
+                    let start = self.fluid_tail_offset;
+                    pass.draw(0..6, start..(start + self.fluid_site_count));
+                }
             }
         }
 

@@ -1171,6 +1171,22 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                     .fill_width(),
             );
         }
+        if tel.fluid_molecule_count > 0 {
+            gpu_card_children.push(
+                label(format!(
+                    "Working fluid: {} mol · {:.1} MPa · {:.0} mol/ns ({} ejected)",
+                    tel.fluid_molecule_count,
+                    tel.fluid_pressure_mpa,
+                    tel.fluid_throughput_mol_per_ns,
+                    tel.fluid_ejected_count,
+                ))
+                .caption()
+                .secondary()
+                .monospace()
+                .tabular_nums()
+                .build(),
+            );
+        }
         match tel.physics_mode {
             eutactic_phys::MachinePhysicsMode::AtomicContact => {
                 let tier = tel.fidelity_tier_label();

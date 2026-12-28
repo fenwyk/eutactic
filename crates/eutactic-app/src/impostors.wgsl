@@ -68,8 +68,11 @@ fn vs_atom(
     );
     let corner = corners[vid];
     let atom = atoms[iid];
-    let part_m = part_transforms[atom.flags.w];
-    let world_pos = (part_m * vec4<f32>(atom.pos_radius.xyz, 1.0)).xyz;
+    var world_pos = atom.pos_radius.xyz;
+    if (atom.flags.w != 0xFFFFFFFFu) {
+        let part_m = part_transforms[atom.flags.w];
+        world_pos = (part_m * vec4<f32>(atom.pos_radius.xyz, 1.0)).xyz;
+    }
     let r = atom.pos_radius.w;
     let exempt = (u.params.z > 0.5) && (atom.flags.y != 0u);
     let is_space_fill = u.params.x < 0.5;

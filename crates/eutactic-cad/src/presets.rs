@@ -476,6 +476,7 @@ pub fn default_machine_spec_for_preset(
                 }],
                 stewart_binding: None,
                 modal_parts: Vec::new(),
+                fluid_zones: Vec::new(),
             };
             let delta = eutactic_phys::select_bundled_delta_for_assembly(assembly);
             let cfg = eutactic_phys::FlexureProbeConfig {

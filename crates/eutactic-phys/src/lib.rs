@@ -6,6 +6,7 @@ pub mod delta_mlp;
 pub mod dynamics;
 pub mod extxyz;
 pub mod fire;
+pub mod fluid;
 pub mod forcefield;
 #[cfg(feature = "gpu")]
 pub mod gpu_fire;
@@ -47,6 +48,10 @@ pub use fire::{
     compute_mate_pmf, compute_mate_pmf_with_delta, evaluate_forces, relax_fire_cpu,
     relax_fire_cpu_recorded, relax_fire_cpu_recorded_with_delta, relax_fire_cpu_with_delta,
     shifted_force_lj,
+};
+pub use fluid::{
+    FLUID_CUTOFF_A, FluidEngine, FluidPortPlane, FluidSiteRender, FluidSpecies, FluidTelemetry,
+    FluidVolumeSpec, FluidZoneSpec,
 };
 pub use forcefield::{
     AngleRole, AngleTerm, BondTerm, CsrAngleEntry, CsrBondEntry, DihedralTerm, ForceFieldTopology,

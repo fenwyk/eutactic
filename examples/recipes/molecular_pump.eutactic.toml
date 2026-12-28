@@ -1,0 +1,180 @@
+# Explicit 6-DOF Molecular Piston Pump & Passive Check-Valve (Phase 4)
+#
+# Drives ONLY the diamondoid piston along +Z. Explicit 6-DOF Neon working-fluid molecules
+# packed in the compression chamber physically compress under the piston, spike chamber virial
+# pressure (MPa), bombard the passive fluorinated check-valve disc from below to lift it open,
+# and eject out past the top exhaust port — with ZERO scripted pressure drives!
+schema_version = 1
+name = "Molecular Piston Pump & Passive Check-Valve"
+description = "Diamondoid piston pump compressing 64 explicit 6-DOF Ne molecules to physically lift a passive check-valve purely via real molecular impacts"
+
+[camera]
+yaw_deg = 32.0
+pitch_deg = 22.0
+distance = 62.0
+target = [0.0, 0.0, 4.0]
+
+[params.bore_radius]
+value = 12.5
+min = 10.5
+max = 16.0
+step = 0.5
+unit = "Å"
+label = "Chamber bore radius"
+
+[params.piston_radius]
+value = 8.4
+min = 6.5
+max = 11.0
+step = 0.2
+unit = "Å"
+label = "Piston radius"
+
+# Part 0: Frozen gas-tight diamondoid pump cylinder housing + top exhaust orifice flange
+[[parts]]
+id = "pump_housing"
+name = "Diamondoid Pump Chamber"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+frozen = true
+
+[parts.volume]
+op = "union"
+items = [
+  # Cylindrical barrel wall (`z = -16 .. +11`, inner bore `12.5 Å`, outer `16.1 Å`)
+  { op = "tube", center = [0.0, 0.0, -2.5], axis = [0.0, 0.0, 1.0], inner_radius = "bore_radius", outer_radius = "bore_radius + 3.6", half_length = 13.5 },
+  # Top exhaust valve seat flange with central `8.0 Å` exhaust orifice (`z = +8.5 .. +12.0`)
+  { op = "tube", center = [0.0, 0.0, 10.25], axis = [0.0, 0.0, 1.0], inner_radius = 8.0, outer_radius = "bore_radius + 3.6", half_length = 1.75 },
+]
+
+[parts.passivation]
+default = "hydrogen"
+concave_policy = "fill_carbon"
+
+# Part 1: Driven diamondoid compression piston (`z = -15.0 .. -9.0`, gas-tight `3.0 Å` H-H seal)
+[[parts]]
+id = "piston"
+name = "Compression Piston"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+
+[parts.volume]
+op = "cylinder"
+center = [0.0, 0.0, -12.0]
+axis = [0.0, 0.0, 1.0]
+radius = "piston_radius"
+half_length = 3.0
+
+[parts.passivation]
+default = "hydrogen"
+concave_policy = "fill_carbon"
+
+# Part 2: Passive Si-doped check-valve wafer seated over the `8.0 Å` top exhaust orifice
+# Narrow `0.8 Å` knife-edge overlap + matched H-passivation minimizes vdW stiction while keeping a
+# gas-tight `~2.5 Å` H–H seal against `Ne` (`σ = 2.78 Å`) until chamber pressure cracks it open.
+[[parts]]
+id = "check_valve"
+name = "Passive Check-Valve Plug"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+
+[parts.volume]
+op = "cylinder"
+center = [0.0, 0.0, 18.0]
+axis = [0.0, 0.0, 1.0]
+radius = 8.8
+half_length = 1.5
+
+[[parts.substitutions]]
+from = "C"
+to = "Si"
+volume = { op = "cylinder", center = [0.0, 0.0, 18.0], axis = [0.0, 0.0, 1.0], radius = 5.5, half_length = 2.0 }
+
+[parts.passivation]
+default = "hydrogen"
+concave_policy = "fill_carbon"
+
+[[mates]]
+kind = "prismatic"
+id = "piston_stroke"
+name = "Piston compression stroke (Z)"
+part = "piston"
+axis_dir = [0.0, 0.0, 1.0]
+min_angstrom = -2.0
+max_angstrom = 16.0
+
+[[mates]]
+kind = "prismatic"
+id = "valve_lift"
+name = "Check-valve lift (Z)"
+part = "check_valve"
+axis_dir = [0.0, 0.0, 1.0]
+min_angstrom = 0.0
+max_angstrom = 10.0
+
+[machine]
+temperature_k = 300.0
+dt_fs = 4.0
+
+[[machine.joints]]
+kind = "prismatic_slide"
+id = "piston_slide"
+name = "Compression Piston (Z)"
+part = "piston"
+axis_dir = [0.0, 0.0, 1.0]
+pmf_amplitude_mev = 4.0
+drag_coeff_ns_m = 4.0e-14
+
+# Passive spring-loaded check-valve: ZERO external drive — lifts ONLY from real gas impacts!
+# Compliant Si-tether cracking stiffness (`0.30 N/m`) opens above ~120 MPa across the 8.0 Å orifice.
+[[machine.joints]]
+kind = "compliant_flexure"
+id = "valve_flexure"
+name = "Passive Check-Valve (Z)"
+part = "check_valve"
+axis_origin = [0.0, 0.0, 18.0]
+axis_dir = [0.0, 0.0, 1.0]
+is_rotational = false
+stiffness_si = 0.30
+cubic_stiffness_si = 4.0e17
+drag_coeff_si = 1.5e-14
+
+[[machine.joints]]
+kind = "hard_stop"
+name = "Piston Stroke Travel Stop"
+target = "piston_slide"
+min_q = -2.0e-10
+max_q = 16.0e-10
+wall_stiffness_si = 60.0
+
+[[machine.joints]]
+kind = "hard_stop"
+name = "Check-Valve Seat Stop"
+target = "valve_flexure"
+min_q = 0.0
+max_q = 10.0e-10
+wall_stiffness_si = 40.0
+
+# Drive ONLY the piston upward into the compression chamber!
+[[machine.drives]]
+kind = "velocity_servo"
+name = "Piston Compression Drive"
+target = "piston_slide"
+target_vel_si = 220.0
+kp_si = 8.0e-11
+max_effort_si = 2.4e-8
+
+# Explicit 6-DOF working fluid: 64 Neon molecules packed inside the compression chamber
+[[machine.fluid_zones]]
+name = "Compression Chamber (Ne)"
+species = "ne"
+molecule_count = 64
+shape = "cylinder"
+center = [0.0, 0.0, 0.5]
+axis = [0.0, 0.0, 1.0]
+radius = 9.5
+half_length = 7.5
+temperature_k = 300.0
+port_origin = [0.0, 0.0, 13.5]
+port_normal = [0.0, 0.0, 1.0]
+port_aperture_radius = 12.0
