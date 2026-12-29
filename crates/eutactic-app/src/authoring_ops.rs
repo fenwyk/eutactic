@@ -35,7 +35,12 @@ impl WorkbenchState {
         {
             return None;
         }
-        self.authoring.build_ghost_overlay(&self.assembly)
+        let camera_eye = self
+            .renderer
+            .as_ref()
+            .map_or(Vec3::new(0.0, 0.0, 20.0), |r| r.camera.eye());
+        self.authoring
+            .build_ghost_overlay(&self.assembly, camera_eye)
     }
 
     /// Returns the live 3D Box / Cylinder / Sphere wireframe overlay when `ShapeFill (B)` is active.

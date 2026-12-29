@@ -23,7 +23,7 @@ use lumina_ui::widgets::{
 use crate::icons;
 use crate::preferences::WorkspaceProfile;
 use crate::renderer::{
-    FreehandGhostOverlay, ShapeFillHandle, ShapeFillOverlay, TransformGizmoMode,
+    FreehandAtomAnchor, FreehandGhostOverlay, ShapeFillHandle, ShapeFillOverlay, TransformGizmoMode,
 };
 use crate::state::{WorkbenchState, WorkbenchUi, format_count};
 
@@ -178,17 +178,35 @@ impl FreehandAuthorState {
 
     /// Builds the 3D ghost atom/bond overlay for `TransformGizmoMode::Draw`.
     #[must_use]
-    pub fn build_ghost_overlay(&self, assembly: &Assembly) -> Option<FreehandGhostOverlay> {
+    pub fn build_ghost_overlay(
+        &self,
+        assembly: &Assembly,
+        camera_eye: Vec3,
+    ) -> Option<FreehandGhostOverlay> {
         let mut overlay = FreehandGhostOverlay::default();
         let posed = assembly.posed_positions();
         if self.draw_erase_mode {
             if let Some(hov_idx) = self.hovered_atom
                 && let (Some(&p), Some(atom)) = (posed.get(hov_idx), assembly.atoms.get(hov_idx))
             {
-                overlay.erase_target = Some((
-                    Vec3::new(p.x as f32, p.y as f32, p.z as f32),
-                    atom.element.display_radius_angstrom(),
-                ));
+                let center = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+                let mut outward = Vec3::ZERO;
+                for bond in &atom.bonds {
+                    if let Some(&nb_p) = posed.get(bond.target()) {
+                        let nb = Vec3::new(nb_p.x as f32, nb_p.y as f32, nb_p.z as f32);
+                        outward += (center - nb).normalize_or_zero();
+                    }
+                }
+                let outward_dir = if outward.length_squared() > 1.0e-4 {
+                    outward.normalize()
+                } else {
+                    (camera_eye - center).normalize_or(Vec3::Z)
+                };
+                overlay.erase_target = Some(FreehandAtomAnchor {
+                    center,
+                    element: atom.element,
+                    outward_dir,
+                });
                 return Some(overlay);
             }
             return None;
@@ -215,9 +233,21 @@ impl FreehandAuthorState {
         if let Some(site) = self.hovered_ghost_site {
             let p_ghost = Vec3::new(site.pos.x as f32, site.pos.y as f32, site.pos.z as f32);
             overlay.ghost_atoms.push((p_ghost, self.draw_element, true));
+            let mut outward_dir = Vec3::Z;
             if let Some(&host_p) = posed.get(site.host_idx) {
                 let p_host = Vec3::new(host_p.x as f32, host_p.y as f32, host_p.z as f32);
                 overlay.ghost_bonds.push((p_host, p_ghost, true));
+                outward_dir = (p_ghost - p_host).normalize_or(Vec3::Z);
+            }
+            let anchor_idx = site.replace_terminal.unwrap_or(site.host_idx);
+            if let (Some(&ap), Some(anchor_atom)) =
+                (posed.get(anchor_idx), assembly.atoms.get(anchor_idx))
+            {
+                overlay.hovered_anchor = Some(FreehandAtomAnchor {
+                    center: Vec3::new(ap.x as f32, ap.y as f32, ap.z as f32),
+                    element: anchor_atom.element,
+                    outward_dir,
+                });
             }
             return Some(overlay);
         }

@@ -270,6 +270,19 @@ pub struct ChemistryZoneOverlay {
     pub is_outer: bool,
 }
 
+/// Curved-surface anchor of the atom currently hovered by Freehand Draw (`A`), enabling
+/// render-style-aware analytical reticles that hug the exact rendered sphere surface in
+/// `SpaceFilling`, `BallAndStick`, and `CovalentLattice` modes without sinking into vdW domes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreehandAtomAnchor {
+    /// World-space center of the hovered atom (`Å`).
+    pub center: Vec3,
+    /// Element of the hovered atom (sets exact rendered vdW / display radius).
+    pub element: Element,
+    /// Unit outward surface/bond direction pointing away from bonded neighbors.
+    pub outward_dir: Vec3,
+}
+
 /// Live 3D ghost preview for the Freehand Atom & Bond Draw tool (`A`).
 #[derive(Debug, Clone, Default)]
 pub struct FreehandGhostOverlay {
@@ -277,8 +290,10 @@ pub struct FreehandGhostOverlay {
     pub ghost_atoms: Vec<(Vec3, Element, bool)>,
     /// Candidate ghost bond struts: `(from_world, to_world, is_primary_target)`.
     pub ghost_bonds: Vec<(Vec3, Vec3, bool)>,
-    /// Optional hovered atom target `(world_pos, radius)` highlighted in crimson when Erase mode is active.
-    pub erase_target: Option<(Vec3, f32)>,
+    /// Curved-surface anchor of the atom being grown or substituted (used to hug vdW spheres).
+    pub hovered_anchor: Option<FreehandAtomAnchor>,
+    /// Optional hovered atom anchor highlighted with a crimson target reticle when Erase mode is active.
+    pub erase_target: Option<FreehandAtomAnchor>,
 }
 
 /// Interactive drag handle on the 3D Box / Cylinder / Sphere reference wireframe.
@@ -1430,10 +1445,19 @@ impl AtomicRenderer {
         // and never pollute `cached_positions` atom indices.
         if let Some(ghost) = diag.freehand_ghost {
             for &(pos, elem, is_primary) in &ghost.ghost_atoms {
-                let rad = if is_primary {
-                    (elem.display_radius_angstrom() * 0.92).max(0.42)
+                let (vis_pos, rad) = if is_primary {
+                    if settings.render_style == RenderStyle::SpaceFilling
+                        && let Some(anchor) = ghost.hovered_anchor
+                    {
+                        let r_hov = rendered_atom_radius(anchor.element, settings.render_style);
+                        let axis = anchor.outward_dir.normalize_or(Vec3::Z);
+                        let bead_r = (elem.display_radius_angstrom() * 0.95).clamp(0.38, 0.62);
+                        (anchor.center + axis * (r_hov + bead_r + 0.22), bead_r)
+                    } else {
+                        (pos, (elem.display_radius_angstrom() * 0.92).max(0.42))
+                    }
                 } else {
-                    0.34
+                    (pos, 0.34)
                 };
                 let cpk = elem.cpk_rgb();
                 let rgb = if is_primary {
@@ -1446,7 +1470,7 @@ impl AtomicRenderer {
                     [0.24, 0.78, 0.86]
                 };
                 surface_atoms.push(GpuAtom {
-                    pos_radius: [pos.x, pos.y, pos.z, rad],
+                    pos_radius: [vis_pos.x, vis_pos.y, vis_pos.z, rad],
                     color_ao: [rgb[0], rgb[1], rgb[2], 1.0],
                     flags: [if is_primary { 1 } else { 7 }, 1, 0, WORLD_OVERLAY_PART],
                 });
@@ -1851,7 +1875,12 @@ impl AtomicRenderer {
 
         // Render live 3D Freehand Draw analytical ghost bond capsules & snap-target halo rings.
         if let Some(ghost) = diag.freehand_ghost {
-            append_freehand_ghost_overlays(&mut gpu_bonds, &mut gizmo_arcs, ghost);
+            append_freehand_ghost_overlays(
+                &mut gpu_bonds,
+                &mut gizmo_arcs,
+                ghost,
+                settings.render_style,
+            );
         }
 
         // Render live 3D analytical Box / Cylinder / Sphere crystal-fill wireframe & handle collars.
@@ -3919,56 +3948,144 @@ fn append_transform_gizmo_overlays(
     }
 }
 
+/// Returns the exact world-space rendered sphere radius (`Å`) of `elem` under `style`.
+#[inline]
+fn rendered_atom_radius(elem: Element, style: RenderStyle) -> f32 {
+    match style {
+        RenderStyle::SpaceFilling => elem.vdw_radius_angstrom() as f32,
+        RenderStyle::BallAndStick => elem.display_radius_angstrom(),
+        RenderStyle::CovalentLattice => 0.21,
+    }
+}
+
 /// Appends exact analytical 3D capsule struts and machined torus-arc snap halo rings for the
 /// live Freehand Atom & Bond Draw ghost preview (`WORLD_OVERLAY_PART`).
+///
+/// In [`RenderStyle::SpaceFilling`], target reticles are placed on a constant-radius spherical
+/// latitude ring (`R_surf = R_vdw + 0.90 * tube_r`) hugging the exposed curved dome of the hovered
+/// atom so they never sink into large vdW spheres or get buried by neighboring atoms.
 fn append_freehand_ghost_overlays(
     gpu_bonds: &mut Vec<GpuBond>,
     gizmo_arcs: &mut Vec<GpuGizmoArc>,
     ghost: &FreehandGhostOverlay,
+    render_style: RenderStyle,
 ) {
-    for &(p0, p1, is_primary) in &ghost.ghost_bonds {
-        let col = if is_primary {
-            [0.24, 0.92, 0.96, 1.0]
-        } else {
-            [0.24, 0.74, 0.84, 1.0]
-        };
-        let rad = if is_primary { 0.145 } else { 0.095 };
-        let brightness = if is_primary { 1.0 } else { 0.86 };
-        push_overlay_capsule(gpu_bonds, p0, p1, rad, col, brightness);
-    }
-
     let reticle_col = [0.26, 0.94, 0.98, 1.0];
-    for &(pos, elem, is_primary) in &ghost.ghost_atoms {
-        if !is_primary {
-            continue;
-        }
-        // Orient the snap reticle perpendicular to the primary ghost bond when attached to an
-        // existing valence site, or horizontal on the working plane for free-space placement.
-        let mut axis = Vec3::Z;
-        for &(p0, p1, _) in &ghost.ghost_bonds {
-            if (p1 - pos).length_squared() < 1e-4 {
-                axis = (p1 - p0).normalize_or(Vec3::Z);
-                break;
-            }
-            if (p0 - pos).length_squared() < 1e-4 {
-                axis = (p0 - p1).normalize_or(Vec3::Z);
-                break;
-            }
-        }
+
+    if render_style == RenderStyle::SpaceFilling
+        && let Some(anchor) = ghost.hovered_anchor
+    {
+        let r_hov = rendered_atom_radius(anchor.element, render_style);
+        let axis = anchor.outward_dir.normalize_or(Vec3::Z);
         let ref_v = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
         let u = axis.cross(ref_v).normalize_or(Vec3::Y);
-        let sphere_r = (elem.display_radius_angstrom() * 0.92).max(0.42);
-        let ring_r = sphere_r + 0.24;
-        push_gizmo_ring(gizmo_arcs, pos, axis, u, ring_r, 0.055, reticle_col, 1.0);
+
+        // Exact spherical-dome crown collar: every point on the torus centerline lies at constant
+        // distance `r_surf = r_hov + 0.90 * tube_r` from `anchor.center`, hugging the curved vdW
+        // surface cleanly at polar latitude θ = 36° above adjacent vdW neighbors.
+        let tube_r = (r_hov * 0.055).clamp(0.055, 0.095);
+        let r_surf = r_hov + tube_r * 0.90;
+        let theta = 36.0_f32.to_radians();
+        let crown_center = anchor.center + axis * (r_surf * theta.cos());
+        let crown_major_r = r_surf * theta.sin();
+        push_gizmo_ring(
+            gizmo_arcs,
+            crown_center,
+            axis,
+            u,
+            crown_major_r,
+            tube_r,
+            reticle_col,
+            1.0,
+        );
+
+        // Connect the curved dome pole outward to the floating ghost preview bead.
+        if let Some(&(_, elem, _)) = ghost.ghost_atoms.iter().find(|&&(_, _, p)| p) {
+            let bead_r = (elem.display_radius_angstrom() * 0.95).clamp(0.38, 0.62);
+            let stalk_start = anchor.center + axis * (r_hov - 0.06);
+            let stalk_end = anchor.center + axis * (r_hov + bead_r + 0.22);
+            push_overlay_capsule(
+                gpu_bonds,
+                stalk_start,
+                stalk_end,
+                0.115,
+                [0.24, 0.92, 0.96, 1.0],
+                1.0,
+            );
+        }
+    } else {
+        for &(p0, p1, is_primary) in &ghost.ghost_bonds {
+            let col = if is_primary {
+                [0.24, 0.92, 0.96, 1.0]
+            } else {
+                [0.24, 0.74, 0.84, 1.0]
+            };
+            let rad = if is_primary { 0.145 } else { 0.095 };
+            let brightness = if is_primary { 1.0 } else { 0.86 };
+            push_overlay_capsule(gpu_bonds, p0, p1, rad, col, brightness);
+        }
+
+        for &(pos, elem, is_primary) in &ghost.ghost_atoms {
+            if !is_primary {
+                continue;
+            }
+            // Orient the snap reticle perpendicular to the primary ghost bond when attached to an
+            // existing valence site, or horizontal on the working plane for free-space placement.
+            let mut axis = Vec3::Z;
+            for &(p0, p1, _) in &ghost.ghost_bonds {
+                if (p1 - pos).length_squared() < 1e-4 {
+                    axis = (p1 - p0).normalize_or(Vec3::Z);
+                    break;
+                }
+                if (p0 - pos).length_squared() < 1e-4 {
+                    axis = (p0 - p1).normalize_or(Vec3::Z);
+                    break;
+                }
+            }
+            let ref_v = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            let u = axis.cross(ref_v).normalize_or(Vec3::Y);
+            let sphere_r = (elem.display_radius_angstrom() * 0.92).max(0.42);
+            let ring_r = sphere_r + 0.24;
+            push_gizmo_ring(gizmo_arcs, pos, axis, u, ring_r, 0.055, reticle_col, 1.0);
+        }
     }
 
-    if let Some((pos, atom_r)) = ghost.erase_target {
+    if let Some(anchor) = ghost.erase_target {
         let crimson = [0.98, 0.28, 0.24, 1.0];
-        let ring_r = atom_r.max(0.42) + 0.26;
-        for (ring_axis, ring_ref) in [(Vec3::Z, Vec3::X), (Vec3::X, Vec3::Y)] {
-            push_gizmo_ring(
-                gizmo_arcs, pos, ring_axis, ring_ref, ring_r, 0.065, crimson, 1.0,
-            );
+        let atom_r = rendered_atom_radius(anchor.element, render_style);
+        if render_style == RenderStyle::SpaceFilling {
+            let axis = anchor.outward_dir.normalize_or(Vec3::Z);
+            let ref_v = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            let u = axis.cross(ref_v).normalize_or(Vec3::Y);
+            let tube_r = (atom_r * 0.062).clamp(0.06, 0.105);
+            let r_surf = atom_r + tube_r * 0.95;
+            for (deg, t_scale) in [(44.0_f32, 1.0_f32), (18.0_f32, 0.85_f32)] {
+                let th = deg.to_radians();
+                push_gizmo_ring(
+                    gizmo_arcs,
+                    anchor.center + axis * (r_surf * th.cos()),
+                    axis,
+                    u,
+                    r_surf * th.sin(),
+                    tube_r * t_scale,
+                    crimson,
+                    1.0,
+                );
+            }
+        } else {
+            let ring_r = atom_r.max(0.42) + 0.26;
+            for (ring_axis, ring_ref) in [(Vec3::Z, Vec3::X), (Vec3::X, Vec3::Y)] {
+                push_gizmo_ring(
+                    gizmo_arcs,
+                    anchor.center,
+                    ring_axis,
+                    ring_ref,
+                    ring_r,
+                    0.065,
+                    crimson,
+                    1.0,
+                );
+            }
         }
     }
 }
@@ -4717,6 +4834,60 @@ mod tests {
         validator
             .validate(&module)
             .expect("impostors.wgsl failed naga validation");
+    }
+
+    #[test]
+    fn space_filling_freehand_reticle_hugs_curved_vdw_surface_without_sinking() {
+        let anchor_center = Vec3::new(1.0, 2.0, 3.0);
+        let outward = Vec3::new(1.0, 1.0, 1.0).normalize();
+        let h_vdw = Element::H.vdw_radius_angstrom() as f32;
+        let ghost = FreehandGhostOverlay {
+            ghost_atoms: vec![(anchor_center + outward * 0.45, Element::C, true)],
+            ghost_bonds: vec![(
+                anchor_center - outward * 1.09,
+                anchor_center + outward * 0.45,
+                true,
+            )],
+            hovered_anchor: Some(FreehandAtomAnchor {
+                center: anchor_center,
+                element: Element::H,
+                outward_dir: outward,
+            }),
+            erase_target: Some(FreehandAtomAnchor {
+                center: anchor_center,
+                element: Element::H,
+                outward_dir: outward,
+            }),
+        };
+        let mut bonds = Vec::new();
+        let mut arcs = Vec::new();
+        append_freehand_ghost_overlays(&mut bonds, &mut arcs, &ghost, RenderStyle::SpaceFilling);
+        assert_eq!(
+            arcs.len(),
+            3,
+            "expected 1 Draw crown ring + 2 Erase dome rings"
+        );
+        assert!(
+            bonds.iter().all(|b| b.part_ids[3] == BOND_SHAPE_CAPSULE),
+            "every freehand ghost strut must be an analytical capsule"
+        );
+        for arc in &arcs {
+            let c = Vec3::new(
+                arc.center_major_r[0],
+                arc.center_major_r[1],
+                arc.center_major_r[2],
+            );
+            let major_r = arc.center_major_r[3];
+            let minor_r = arc.axis_minor_r[3];
+            let axial_offset = (c - anchor_center).length();
+            // Every point on the torus centerline has exact radial distance sqrt(h^2 + R^2) from
+            // `anchor_center`; it must hug the curved vdW surface cleanly without sinking inside.
+            let surf_dist = axial_offset.hypot(major_r);
+            assert!(
+                surf_dist >= h_vdw + minor_r * 0.80 && surf_dist <= h_vdw + minor_r * 1.25,
+                "ring radial distance {surf_dist:.4} Å did not hug H vdW surface {h_vdw:.2} Å (tube {minor_r:.4} Å)"
+            );
+        }
     }
 
     #[test]
