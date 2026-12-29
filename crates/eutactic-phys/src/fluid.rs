@@ -1,12 +1,13 @@
 //! Explicit 6-DOF working fluid & feedstock molecule simulator (`FluidEngine`).
 //!
-//! Models small working-fluid and mechanosynthetic feedstock molecules (`Ne`, `Ar`, `H2`, `CH4`,
-//! `H2O`, `C2H2`, `C2H4`) as symplectic 3-DOF / 5-DOF / 6-DOF rigid bodies packed into cavity
-//! volumes (`[[machine.fluid_zones]]`) with Maxwell–Boltzmann velocities, interacting with both
-//! each other and all solid machine surface atoms via `C¹`-smooth shifted-force Lennard-Jones 12-6
-//! (plus Wolf/DSF electrostatics for polar `H2O`), with exact Newton's 3rd Law reaction wrenches
-//! applied back onto solid parts (pistons, rotors, passive check-valves) and live Clausius virial
-//! wall pressure (`MPa`) & port throughput (`molecules/ns`) telemetry.
+//! Models small working-fluid, atmospheric gas-separation, and mechanosynthetic feedstock molecules
+//! (`Ne`, `Ar`, `H2`, `N2`, `O2`, `CO2`, `CH4`, `H2O`, `C2H2`, `C2H4`) as symplectic
+//! 3-DOF / 5-DOF / 6-DOF rigid bodies packed into cavity volumes (`[[machine.fluid_zones]]`) with
+//! Maxwell–Boltzmann velocities, interacting with both each other and all solid machine surface
+//! atoms via `C¹`-smooth shifted-force Lennard-Jones 12-6 (plus Wolf/DSF electrostatics for polar
+//! `H2O` and quadrupolar `CO2`), with exact Newton's 3rd Law reaction wrenches applied back onto
+//! solid parts (pistons, rotors, passive check-valves) and live Clausius virial wall pressure
+//! (`MPa`) & port throughput (`molecules/ns`) telemetry.
 
 use eutactic_core::{Assembly, RigidTransform};
 use glam::{DQuat, DVec3};
@@ -43,6 +44,15 @@ pub enum FluidSpecies {
     Ar,
     /// Diatomic Hydrogen (`H₂`, `2.016 amu`, `r_HH = 0.741 Å`).
     H2,
+    /// Diatomic Nitrogen (`N₂`, `28.013 amu`, `r_NN = 1.098 Å`, TraPPE-LJ).
+    #[serde(alias = "N2")]
+    N2,
+    /// Diatomic Oxygen (`O₂`, `31.998 amu`, `r_OO = 1.208 Å`, TraPPE-LJ).
+    #[serde(alias = "O2")]
+    O2,
+    /// Linear Carbon Dioxide (`CO₂`, `44.009 amu`, `r_CO = 1.160 Å`, TraPPE 3-site quadrupole).
+    #[serde(alias = "CO2")]
+    Co2,
     /// Tetrahedral Methane (`CH₄`, `16.04 amu`, `r_CH = 1.09 Å`).
     #[serde(alias = "CH4")]
     Ch4,
@@ -58,13 +68,16 @@ pub enum FluidSpecies {
 }
 
 impl FluidSpecies {
-    /// Parses a species name (case-insensitive: `"ne"`, `"Ar"`, `"H2"`, `"CH4"`, `"H2O"`, `"C2H2"`, `"C2H4"`).
+    /// Parses a species name (case-insensitive: `"ne"`, `"Ar"`, `"H2"`, `"N2"`, `"O2"`, `"CO2"`, `"CH4"`, `"H2O"`, `"C2H2"`, `"C2H4"`).
     #[must_use]
     pub fn from_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ne" | "neon" => Some(Self::Ne),
             "ar" | "argon" => Some(Self::Ar),
             "h2" | "hydrogen" => Some(Self::H2),
+            "n2" | "nitrogen" => Some(Self::N2),
+            "o2" | "oxygen" => Some(Self::O2),
+            "co2" | "carbon_dioxide" | "carbon-dioxide" => Some(Self::Co2),
             "ch4" | "methane" => Some(Self::Ch4),
             "h2o" | "water" => Some(Self::H2o),
             "c2h2" | "acetylene" => Some(Self::C2h2),
@@ -80,6 +93,9 @@ impl FluidSpecies {
             Self::Ne => "Ne",
             Self::Ar => "Ar",
             Self::H2 => "H₂",
+            Self::N2 => "N₂",
+            Self::O2 => "O₂",
+            Self::Co2 => "CO₂",
             Self::Ch4 => "CH₄",
             Self::H2o => "H₂O",
             Self::C2h2 => "C₂H₂",
@@ -94,6 +110,9 @@ impl FluidSpecies {
             Self::Ne => "ne",
             Self::Ar => "ar",
             Self::H2 => "h2",
+            Self::N2 => "n2",
+            Self::O2 => "o2",
+            Self::Co2 => "co2",
             Self::Ch4 => "ch4",
             Self::H2o => "h2o",
             Self::C2h2 => "c2h2",
@@ -108,6 +127,9 @@ impl FluidSpecies {
             Self::Ne => 1.55,
             Self::Ar => 1.85,
             Self::H2 => 1.45,
+            Self::N2 => 2.05,
+            Self::O2 => 2.00,
+            Self::Co2 => 2.45,
             Self::Ch4 => 2.05,
             Self::H2o => 1.75,
             Self::C2h2 => 2.25,
@@ -123,6 +145,9 @@ impl FluidSpecies {
             Self::Ne => &SITES_NE,
             Self::Ar => &SITES_AR,
             Self::H2 => &SITES_H2,
+            Self::N2 => &SITES_N2,
+            Self::O2 => &SITES_O2,
+            Self::Co2 => &SITES_CO2,
             Self::Ch4 => &SITES_CH4,
             Self::H2o => &SITES_H2O,
             Self::C2h2 => &SITES_C2H2,
@@ -180,6 +205,82 @@ const SITES_H2: [FluidSiteTemplate; 2] = [
         charge_e: 0.0,
         vis_radius_a: 1.05,
         rgb: [0.88, 0.95, 1.0],
+    },
+];
+
+// Diatomic Nitrogen N≡N (`r_NN = 1.098 Å`, TraPPE-LJ `σ = 3.31 Å`, `ε/k_B = 36.0 K`, along X).
+const SITES_N2: [FluidSiteTemplate; 2] = [
+    FluidSiteTemplate {
+        local_a: [-0.549, 0.0, 0.0],
+        mass_amu: 14.0067,
+        sigma_a: 3.31,
+        eps_ev: 0.003_102_24,
+        charge_e: 0.0,
+        vis_radius_a: 1.32,
+        rgb: [0.26, 0.50, 0.94],
+    },
+    FluidSiteTemplate {
+        local_a: [0.549, 0.0, 0.0],
+        mass_amu: 14.0067,
+        sigma_a: 3.31,
+        eps_ev: 0.003_102_24,
+        charge_e: 0.0,
+        vis_radius_a: 1.32,
+        rgb: [0.26, 0.50, 0.94],
+    },
+];
+
+// Diatomic Oxygen O=O (`r_OO = 1.208 Å`, TraPPE-LJ `σ = 3.02 Å`, `ε/k_B = 49.0 K`, along X).
+const SITES_O2: [FluidSiteTemplate; 2] = [
+    FluidSiteTemplate {
+        local_a: [-0.604, 0.0, 0.0],
+        mass_amu: 15.999,
+        sigma_a: 3.02,
+        eps_ev: 0.004_222_49,
+        charge_e: 0.0,
+        vis_radius_a: 1.28,
+        rgb: [0.95, 0.34, 0.28],
+    },
+    FluidSiteTemplate {
+        local_a: [0.604, 0.0, 0.0],
+        mass_amu: 15.999,
+        sigma_a: 3.02,
+        eps_ev: 0.004_222_49,
+        charge_e: 0.0,
+        vis_radius_a: 1.28,
+        rgb: [0.95, 0.34, 0.28],
+    },
+];
+
+// Linear Carbon Dioxide O=C=O (`r_CO = 1.160 Å`, TraPPE-CO2 Potoff & Siepmann 2001:
+// `C: σ = 2.80 Å, ε/k_B = 27.0 K, q = +0.70 e`; `O: σ = 3.05 Å, ε/k_B = 79.0 K, q = -0.35 e`, along X).
+const SITES_CO2: [FluidSiteTemplate; 3] = [
+    FluidSiteTemplate {
+        local_a: [0.0, 0.0, 0.0],
+        mass_amu: 12.011,
+        sigma_a: 2.80,
+        eps_ev: 0.002_326_68,
+        charge_e: 0.70,
+        vis_radius_a: 1.35,
+        rgb: [0.28, 0.32, 0.38],
+    },
+    FluidSiteTemplate {
+        local_a: [-1.160, 0.0, 0.0],
+        mass_amu: 15.999,
+        sigma_a: 3.05,
+        eps_ev: 0.006_807_69,
+        charge_e: -0.35,
+        vis_radius_a: 1.30,
+        rgb: [0.92, 0.24, 0.22],
+    },
+    FluidSiteTemplate {
+        local_a: [1.160, 0.0, 0.0],
+        mass_amu: 15.999,
+        sigma_a: 3.05,
+        eps_ev: 0.006_807_69,
+        charge_e: -0.35,
+        vis_radius_a: 1.30,
+        rgb: [0.92, 0.24, 0.22],
     },
 ];
 
@@ -1054,10 +1155,15 @@ impl FluidEngine {
             .collect();
 
         let mut molecules = Vec::new();
+        let mut all_placed: Vec<(DVec3, f64)> = Vec::new();
         let mut total_vol_m3 = 0.0_f64;
 
         for (z_idx, zone) in zones.iter().enumerate() {
-            total_vol_m3 += zone.volume.volume_m3();
+            // Avoid double-counting chamber volume when multiple species share one volume (gas mixture).
+            let duplicate_volume = zones[..z_idx].iter().any(|prev| prev.volume == zone.volume);
+            if !duplicate_volume {
+                total_vol_m3 += zone.volume.volume_m3();
+            }
             let mut rng = FluidRng::new(zone.seed.wrapping_add(z_idx as u64 * 0x9E37_79B9));
             let target_n = if zone.molecule_count > 0 {
                 zone.molecule_count.min(512)
@@ -1074,8 +1180,6 @@ impl FluidEngine {
             let r_pack = zone.species.packing_radius_a();
             let wall_clear = (r_pack + 1.45).max(2.65);
             let wall_clear2 = wall_clear * wall_clear;
-            let mol_clear = (2.0 * r_pack * 0.92).max(2.60);
-            let mol_clear2 = mol_clear * mol_clear;
             let (bmin, bmax) = zone.volume.aabb_a();
             let span = (bmax - bmin).max(DVec3::splat(0.5));
             let wall_margin = if zone.enforce_volume_walls { 1.4 } else { 0.4 };
@@ -1107,9 +1211,10 @@ impl FluidEngine {
                 candidates.swap(k, j);
             }
 
-            let is_clear = |p: DVec3, placed: &[DVec3]| -> bool {
-                for &q in placed {
-                    if p.distance_squared(q) < mol_clear2 {
+            let is_clear = |p: DVec3, placed_all: &[(DVec3, f64)]| -> bool {
+                for &(q, rq) in placed_all {
+                    let min_d = ((r_pack + rq) * 0.92).max(2.60);
+                    if p.distance_squared(q) < min_d * min_d {
                         return false;
                     }
                 }
@@ -1125,8 +1230,9 @@ impl FluidEngine {
                 if placed.len() >= target_n {
                     break;
                 }
-                if is_clear(p, &placed) {
+                if is_clear(p, &all_placed) {
                     placed.push(p);
+                    all_placed.push((p, r_pack));
                 }
             }
             // Extra random rejection attempts if lattice packing left remaining capacity.
@@ -1140,8 +1246,9 @@ impl FluidEngine {
                         rng.next_uniform() * span.y,
                         rng.next_uniform() * span.z,
                     );
-                if zone.volume.contains_with_margin(p, wall_margin) && is_clear(p, &placed) {
+                if zone.volume.contains_with_margin(p, wall_margin) && is_clear(p, &all_placed) {
                     placed.push(p);
+                    all_placed.push((p, r_pack));
                 }
             }
 
@@ -1910,6 +2017,121 @@ mod tests {
             assert!(
                 rel_wall_err < 0.10,
                 "{}: wall-collision pressure {:.2} MPa vs ideal {:.2} MPa (err {:.1}%)",
+                species.formula(),
+                tel.mean_wall_pressure_mpa,
+                p_ideal_mpa,
+                rel_wall_err * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn atmospheric_co2_n2_o2_species_conserve_5dof_nve_and_match_eos() {
+        for (raw, expected) in [
+            ("CO2", FluidSpecies::Co2),
+            ("carbon_dioxide", FluidSpecies::Co2),
+            ("N2", FluidSpecies::N2),
+            ("nitrogen", FluidSpecies::N2),
+            ("O2", FluidSpecies::O2),
+            ("oxygen", FluidSpecies::O2),
+        ] {
+            assert_eq!(FluidSpecies::from_name(raw), Some(expected));
+            assert_eq!(FluidSpecies::from_name(expected.slug()), Some(expected));
+        }
+
+        // Verify exact neutrality and nonzero quadrupole charges on CO2.
+        let co2_q_sum: f64 = FluidSpecies::Co2
+            .site_template()
+            .iter()
+            .map(|s| s.charge_e)
+            .sum();
+        assert!(
+            co2_q_sum.abs() < 1.0e-12,
+            "CO2 must be electrically neutral"
+        );
+        assert!(
+            FluidSpecies::Co2
+                .site_template()
+                .iter()
+                .any(|s| s.charge_e.abs() > 0.5),
+            "CO2 must carry explicit quadrupole partial charges"
+        );
+
+        let asm = Assembly::new("air_cavity");
+        // Larger 36 × 36 × 36 Å cavity (`V = 46.656 nm³`) with 48 linear molecules at 300 K
+        // (`P_ideal ≈ 4.26 MPa`, low enough for clean ideal-gas comparison even with CO2 quadrupole).
+        for species in [FluidSpecies::Co2, FluidSpecies::N2, FluidSpecies::O2] {
+            let zone = FluidZoneSpec {
+                name: format!("300 K {} Cavity", species.formula()),
+                species,
+                molecule_count: 48,
+                target_pressure_mpa: None,
+                volume: FluidVolumeSpec::Box {
+                    min_a: [-18.0, -18.0, -18.0],
+                    max_a: [18.0, 18.0, 18.0],
+                },
+                temperature_k: 300.0,
+                port_plane: None,
+                enforce_volume_walls: true,
+                seed: 2027,
+            };
+            let mut eng = FluidEngine::from_assembly(&asm, 1, &[false], &[zone]);
+            assert_eq!(eng.molecule_count(), 48);
+            assert!(
+                eng.molecules.iter().all(|m| m.dof_count == 5),
+                "{} is linear and must have exactly 5 active DOFs",
+                species.formula()
+            );
+
+            let states = [PartSpatialState::default()];
+            let dt_s = 1.0e-15;
+            let e0 = eng.kinetic_energy_j() + eng.potential_energy_j();
+            let mut max_rel_drift = 0.0_f64;
+
+            for step in 0..8_000 {
+                eng.kick_b(0.5 * dt_s);
+                eng.drift_a(dt_s);
+                let _ = eng.evaluate_forces(&states);
+                eng.kick_b(0.5 * dt_s);
+                if step >= 1_000 {
+                    eng.record_step_telemetry(dt_s);
+                }
+                let e_now = eng.kinetic_energy_j() + eng.potential_energy_j();
+                let rel = (e_now - e0).abs() / e0.abs().max(1.0e-22);
+                max_rel_drift = max_rel_drift.max(rel);
+            }
+
+            let tel = eng.telemetry();
+            let p_ideal_mpa =
+                (48.0 * BOLTZMANN_J_PER_K * tel.gas_temp_k / (46.656 * 1.0e-27)) * 1.0e-6;
+            let rel_virial_err = (tel.mean_virial_pressure_mpa - p_ideal_mpa).abs() / p_ideal_mpa;
+            let rel_wall_err = (tel.mean_wall_pressure_mpa - p_ideal_mpa).abs() / p_ideal_mpa;
+            eprintln!(
+                "Fluid {} (48 mol, 5-DOF 300 K NVE): drift={max_rel_drift:.2e} | P_virial={:.2} MPa, P_wall={:.2} MPa vs P_ideal={:.2} MPa (err {:.1}% / {:.1}%)",
+                species.formula(),
+                tel.mean_virial_pressure_mpa,
+                tel.mean_wall_pressure_mpa,
+                p_ideal_mpa,
+                rel_virial_err * 100.0,
+                rel_wall_err * 100.0
+            );
+            assert!(
+                max_rel_drift < 1.0e-4,
+                "{}: 5-DOF NVE energy drift must be < 1e-4, got {:.3e}",
+                species.formula(),
+                max_rel_drift
+            );
+            assert!(
+                rel_virial_err < 0.15,
+                "{}: virial pressure {:.2} MPa vs ideal {:.2} MPa (err {:.1}%)",
+                species.formula(),
+                tel.mean_virial_pressure_mpa,
+                p_ideal_mpa,
+                rel_virial_err * 100.0
+            );
+            assert!(
+                rel_wall_err < 0.15,
+                "{}: wall pressure {:.2} MPa vs ideal {:.2} MPa (err {:.1}%)",
                 species.formula(),
                 tel.mean_wall_pressure_mpa,
                 p_ideal_mpa,

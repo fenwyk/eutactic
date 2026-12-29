@@ -993,7 +993,7 @@ mod tests {
             eval_case(kind.cli_slug(), &built.assembly, spec);
         }
 
-        let recipes: [(&str, &str); 6] = [
+        let recipes: [(&str, &str); 7] = [
             (
                 "rec:sleeve_bearing",
                 include_str!("../../../examples/recipes/sleeve_bearing.eutactic.toml"),
@@ -1017,6 +1017,10 @@ mod tests {
             (
                 "rec:molecular_pump",
                 include_str!("../../../examples/recipes/molecular_pump.eutactic.toml"),
+            ),
+            (
+                "rec:co2_cam_filter",
+                include_str!("../../../examples/recipes/co2_cam_filter.eutactic.toml"),
             ),
         ];
         for (name, toml) in recipes {

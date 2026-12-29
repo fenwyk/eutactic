@@ -1253,8 +1253,13 @@ impl MachineSpec {
                     old_to_new[old_idx] = Some(new_joints.len());
                     let mut cloned = joint.clone();
                     if let MachineJointSpec::CompliantFlexure { parent_joint, .. } = &mut cloned {
-                        *parent_joint =
-                            parent_joint.and_then(|pj| old_to_new.get(pj).and_then(|o| *o));
+                        *parent_joint = parent_joint
+                            .and_then(|pj| old_to_new.get(pj).and_then(|o| *o))
+                            .filter(|&new_pj| {
+                                new_joints
+                                    .get(new_pj)
+                                    .is_some_and(|j| j.is_primary_dof() && !j.is_free_6dof())
+                            });
                     }
                     new_joints.push(cloned);
                 }

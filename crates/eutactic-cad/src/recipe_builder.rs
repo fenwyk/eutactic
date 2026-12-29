@@ -678,6 +678,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                             regions: Vec::new(),
                         }),
                         substitutions: Vec::new(),
+                        freeze_elements: Vec::new(),
                         freeze_regions: Vec::new(),
                         active_site_regions: Vec::new(),
                         repeat: None,
@@ -710,6 +711,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                             regions: Vec::new(),
                         }),
                         substitutions: Vec::new(),
+                        freeze_elements: Vec::new(),
                         freeze_regions: Vec::new(),
                         active_site_regions: Vec::new(),
                         repeat: None,
@@ -800,6 +802,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                             regions: Vec::new(),
                         }),
                         substitutions: Vec::new(),
+                        freeze_elements: Vec::new(),
                         freeze_regions: Vec::new(),
                         active_site_regions: Vec::new(),
                         repeat: None,
@@ -829,6 +832,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                             regions: Vec::new(),
                         }),
                         substitutions: Vec::new(),
+                        freeze_elements: Vec::new(),
                         freeze_regions: Vec::new(),
                         active_site_regions: Vec::new(),
                         repeat: None,
@@ -918,6 +922,7 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                         regions: Vec::new(),
                     }),
                     substitutions: Vec::new(),
+                    freeze_elements: Vec::new(),
                     freeze_regions: Vec::new(),
                     active_site_regions: Vec::new(),
                     repeat: None,
@@ -1359,6 +1364,7 @@ pub fn recipe_add_part_with_reference(
             regions: Vec::new(),
         }),
         substitutions: Vec::new(),
+        freeze_elements: Vec::new(),
         freeze_regions: Vec::new(),
         active_site_regions: Vec::new(),
         repeat,
@@ -2888,8 +2894,8 @@ pub fn recipe_scale_assembly(
         for sub in &mut part.substitutions {
             scale_volume_literals(&mut sub.volume, s);
         }
-        for vol in &mut part.freeze_regions {
-            scale_volume_literals(vol, s);
+        for reg in &mut part.freeze_regions {
+            scale_volume_literals(&mut reg.volume, s);
         }
         for vol in &mut part.active_site_regions {
             scale_volume_literals(vol, s);
@@ -2951,6 +2957,7 @@ pub fn recipe_add_imported_part_with_content(
         },
         passivation: None,
         substitutions: Vec::new(),
+        freeze_elements: Vec::new(),
         freeze_regions: Vec::new(),
         active_site_regions: Vec::new(),
         repeat: None,

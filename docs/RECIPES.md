@@ -32,6 +32,7 @@ Ready-to-edit examples live in `examples/recipes/`:
 - `examples/recipes/planetary_gearbox.eutactic.toml` — Interlocking 8-tooth diamondoid spur gear pair driving `-1:1` purely under `AtomicContact` BAOAB dynamics.
 - `examples/recipes/orthogonal_gears.eutactic.toml` — 90° orthogonal FIRE-relaxed exact `C_8` spoked diamondoid ring gears (`kind = "spoked_ring_gear"`) on `(12,12)` CNT axles covalently welded (`weld_to`) into flush `(111)` hexagonal endcaps, supporting `1-DOF`, `Free 6-DOF`, `Modal`, and full-atomistic tooth-contact MD (`eutactic md --recipe examples/recipes/orthogonal_gears.eutactic.toml --drive-mates`).
 - `examples/recipes/molecular_pump.eutactic.toml` — 3-part diamondoid piston compressor packing `64` explicit 6-DOF Neon (`Ne`) molecules (`[[machine.fluid_zones]]`) that physically compress to `292 MPa`, lift an un-driven passive Si-doped check-valve `+10.45 Å`, and eject out the exhaust throat (`3,583 mol/ns`).
+- `examples/recipes/co2_cam_filter.eutactic.toml` — 4-part tilted-annular-cam CO₂ filter nanomachine (`7,247` atoms, `0.267 nm` clearance) combining carbon-only element-selective freezing (`freeze_elements = ["C"]`), a `14°` tilted fluorinated cam ring, a parented reciprocating cam-follower piston (`parent = "rotor_spin"`) riding inside a gas-tight sealed compression barrel (`4.2 Å` C-to-C seal, `0` blow-by), and an explicit 5-DOF `16 CO₂ + 16 N₂` gas mixture compressed to `106.3 MPa` (`14` ejected straight through the polar fluorinated throat, `5.03e-7` First-Law residual).
 
 ---
 
@@ -94,7 +95,7 @@ Each part declares `id` (unique slug referenced by mates), `name` (plain-languag
   - `kind = "linear"`: `{ count, step, separate_parts? }`
 - **Covalent part welding (`weld_to = "<part_id>"`):** covalently grafts a `kind = "cnt"` or `kind = "crystal"` part directly onto a host part under one shared `part_id` before passivation—automatically inferring cross-interface covalent bonds (such as `C(sp²)–C(sp³)` CNT-to-diamond heterojunctions) with zero air gap.
 - **Heteroatomic substitutions (`[[parts.substitutions]]`):** `{ volume, from?, to, only_bond_count? }` applied prior to passivation so valence and passivants adapt automatically.
-- **Boundary & active-site regions:** `[[parts.freeze_regions]]` (`AtomFlags::FROZEN`) and `[[parts.active_site_regions]]` (`AtomFlags::ACTIVE_SITE`).
+- **Boundary & active-site regions:** `freeze_elements = ["C"]` (optional part-level element filter when `frozen = true`—for example locking only the carbon skeleton while keeping surface hydrogens thermally mobile in full-atom MD), `[[parts.freeze_regions]]` (`AtomFlags::FROZEN`, accepting an optional `elements = ["C", ...]` filter alongside any analytic volume), and `[[parts.active_site_regions]]` (`AtomFlags::ACTIVE_SITE`).
 - **Passivation (`[parts.passivation]`):** `default = "hydrogen" | "fluorine" | "chlorine" | "bare"`, `reconstruct_100_dimers`, `concave_policy = "fill_carbon" | "fill_oxygen" | "fill_nitrogen" | "flag_only"`, and ordered `[[parts.passivation.regions]]` overrides.
 
 ### 3. Kinematic Mates (`[[mates]]`) & Coupled Gear Ratios
@@ -120,7 +121,7 @@ Optionally declare live coupled BAOAB multibody dynamics directly in a recipe (s
   - `helical_screw { id, name, part, parent?, axis_origin, axis_dir, pitch_a_per_rev, pmf_amplitude_mev?, pmf_harmonics?, drag_coeff_nms_rad? }`
   - `free_rigid_body { id, name, part, drive_axis_origin?, drive_axis_dir?, drag_lin_ns_m?, drag_rot_nms_rad? }` — full unconstrained 6-DOF rigid body (DLM quaternion BAOAB) held solely by atomic bearing/endcap contacts; you can also promote any 1-DOF recipe at runtime via `--free-6dof` or the **`Free 6-DOF`** toolbar toggle.
   - `gear_mesh { name, driving?, driven, carrier?, ratio, tooth_stiffness_nm_rad?, backlash_rad?, mesh_damping_nms_rad? }` — used only in `IdealizedKinematic` mode (`AtomicContact` resolves tooth-on-tooth contact directly from real surface atoms); omitting `backlash_rad` auto-derives the physical vdW flank-contact profile from atomic coordinates.
-  - `compliant_flexure { id, name, part, axis_origin, axis_dir, is_rotational?, stiffness_si?, cubic_stiffness_si?, drag_coeff_si? }` — omitting `stiffness_si` (or passing `--calibrate-compliance` / clicking **Calibrate**) runs a 4-point symmetric FIRE probe under `AIREBO` / `ORB3-D3` Δ-NN to derive exact linear `k₂`, cubic `k₄`, and phonon drag with zero magic numbers.
+  - `compliant_flexure { id, name, part, parent?, axis_origin, axis_dir, is_rotational?, stiffness_si?, cubic_stiffness_si?, drag_coeff_si? }` — omitting `stiffness_si` (or passing `--calibrate-compliance` / clicking **Calibrate**) runs a 4-point symmetric FIRE probe under `AIREBO` / `ORB3-D3` Δ-NN to derive exact linear `k₂`, cubic `k₄`, and phonon drag with zero magic numbers.
   - `hard_stop { name, target, min_q, max_q, wall_stiffness_si }`
 - **`[[machine.drives]]` (`kind`):**
   - `constant_torque { name, target, effort_si }`
@@ -131,7 +132,7 @@ Optionally declare live coupled BAOAB multibody dynamics directly in a recipe (s
   ```toml
   [[machine.fluid_zones]]
   name = "Compression Chamber (Ne)"
-  species = "ne"                # ne | ar | h2 | ch4 | h2o | c2h2 | c2h4
+  species = "ne"                # ne | ar | h2 | n2 | o2 | co2 | ch4 | h2o | c2h2 | c2h4
   molecule_count = 64           # or omit / set 0 and pass target_pressure_mpa
   # target_pressure_mpa = 25.0
   shape = "cylinder"            # cylinder | box

@@ -212,9 +212,15 @@ pub struct RecipePart {
     /// Optional region-scoped heteroatomic element substitutions applied before passivation.
     #[serde(default)]
     pub substitutions: Vec<RecipeSubstitution>,
-    /// Optional regions whose atoms are pinned with `AtomFlags::FROZEN`.
+    /// Optional element filter when `frozen = true` (empty = freeze all atoms in the part;
+    /// e.g. `freeze_elements = ["C"]` locks only carbon atoms while keeping surface H atoms mobile
+    /// during full-atomistic MD).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub freeze_elements: Vec<Element>,
+    /// Optional regions whose atoms are pinned with `AtomFlags::FROZEN` (optionally filtered by
+    /// chemical `elements`).
     #[serde(default)]
-    pub freeze_regions: Vec<RecipeVolume>,
+    pub freeze_regions: Vec<RecipeFreezeRegion>,
     /// Optional regions whose exposed surface atoms are marked `AtomFlags::ACTIVE_SITE` (kept bare).
     #[serde(default)]
     pub active_site_regions: Vec<RecipeVolume>,
@@ -618,6 +624,22 @@ const fn default_passivant() -> RecipePassivantKind {
     RecipePassivantKind::Hydrogen
 }
 
+/// Region-scoped atom freeze rule (`AtomFlags::FROZEN`), optionally filtered by element.
+///
+/// Backward-compatible with bare [`RecipeVolume`] tables (`op = "aabb"`, `op = "cylinder"`, etc.):
+/// omit `elements` to freeze all atoms (including passivants bonded to frozen hosts) inside the
+/// volume, or set e.g. `elements = ["C"]` to lock only the carbon skeleton while allowing surface
+/// hydrogens to vibrate thermally during full-atomistic MD.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeFreezeRegion {
+    /// Volume selecting atoms to freeze.
+    #[serde(flatten)]
+    pub volume: RecipeVolume,
+    /// Optional element filter (empty = freeze all elements + passivants on frozen hosts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<Element>,
+}
+
 /// Region-scoped substitutional heteroatomic doping rule applied prior to passivation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecipeSubstitution {
@@ -929,6 +951,9 @@ pub enum RecipeMachineJoint {
         name: String,
         /// Target part `id` slug.
         part: String,
+        /// Optional parent joint `id` slug.
+        #[serde(default)]
+        parent: Option<String>,
         /// Flexure axis origin (`Å`).
         axis_origin: Vec3Expr,
         /// Flexure axis direction.
@@ -2026,11 +2051,15 @@ pub fn build_recipe(
             }
         }
 
-        // Apply freeze regions (or freeze entire part if `part.frozen && freeze_regions.is_empty()`).
+        // Apply unconditional freeze regions (or whole-part `frozen = true` without `freeze_elements`)
+        // before passivation so legacy behavior and passivant propagation stay bit-for-bit identical.
         if !part.freeze_regions.is_empty() {
             for f_spec in &part.freeze_regions {
+                if !f_spec.elements.is_empty() {
+                    continue;
+                }
                 let vol = wrap_local_vol(build_volume(
-                    f_spec,
+                    &f_spec.volume,
                     &params,
                     active_crystal_frame.as_ref(),
                 )?);
@@ -2040,7 +2069,7 @@ pub fn build_recipe(
                     }
                 }
             }
-        } else if part.frozen {
+        } else if part.frozen && part.freeze_elements.is_empty() {
             for atom in &mut part_atoms {
                 atom.flags = atom.flags.with(AtomFlags::FROZEN);
             }
@@ -2096,14 +2125,15 @@ pub fn build_recipe(
             );
             for (a, p) in tmp_asm.atoms.iter_mut().zip(relaxed.positions.iter()) {
                 a.pos = p.to_array();
-                if part.frozen && part.freeze_regions.is_empty() {
+                if part.frozen && part.freeze_regions.is_empty() && part.freeze_elements.is_empty()
+                {
                     a.flags = a.flags.with(AtomFlags::FROZEN);
                 }
             }
             part_atoms = tmp_asm.atoms;
         }
 
-        // Propagate FROZEN flag to passivants bonded exclusively to frozen hosts.
+        // Propagate FROZEN flag to passivants bonded exclusively to unconditionally frozen hosts.
         let mut frozen_flags = vec![false; part_atoms.len()];
         for (i, a) in part_atoms.iter().enumerate() {
             frozen_flags[i] = a.flags.contains(AtomFlags::FROZEN);
@@ -2116,6 +2146,33 @@ pub fn build_recipe(
                     .all(|b| frozen_flags.get(b.target()).copied().unwrap_or(false))
             {
                 a.flags = a.flags.with(AtomFlags::FROZEN);
+            }
+        }
+
+        // Apply element-selective freeze rules AFTER passivant propagation so e.g.
+        // `freeze_elements = ["C"]` or `[[parts.freeze_regions]] elements = ["C"]` locks only the
+        // listed elements while leaving unmentioned surface passivants thermally mobile in MD.
+        if !part.freeze_regions.is_empty() {
+            for f_spec in &part.freeze_regions {
+                if f_spec.elements.is_empty() {
+                    continue;
+                }
+                let vol = wrap_local_vol(build_volume(
+                    &f_spec.volume,
+                    &params,
+                    active_crystal_frame.as_ref(),
+                )?);
+                for atom in &mut part_atoms {
+                    if vol.contains(atom.position()) && f_spec.elements.contains(&atom.element) {
+                        atom.flags = atom.flags.with(AtomFlags::FROZEN);
+                    }
+                }
+            }
+        } else if part.frozen && !part.freeze_elements.is_empty() {
+            for atom in &mut part_atoms {
+                if part.freeze_elements.contains(&atom.element) {
+                    atom.flags = atom.flags.with(AtomFlags::FROZEN);
+                }
             }
         }
 
@@ -2568,6 +2625,7 @@ pub fn compile_recipe_machine(
             RecipeMachineJoint::CompliantFlexure {
                 name,
                 part,
+                parent,
                 axis_origin,
                 axis_dir,
                 is_rotational,
@@ -2578,7 +2636,10 @@ pub fn compile_recipe_machine(
             } => eutactic_phys::MachineJointSpec::CompliantFlexure {
                 name: name.clone(),
                 part_id: lookup_part(part)?,
-                parent_joint: None,
+                parent_joint: match parent {
+                    Some(p) => Some(lookup_joint(p)?),
+                    None => None,
+                },
                 axis_origin_a: eval_vec3(axis_origin, &params)?.to_array(),
                 axis_dir: eval_vec3(axis_dir, &params)?
                     .normalize_or(DVec3::Z)
@@ -2708,7 +2769,7 @@ pub fn compile_recipe_machine(
     for (z_idx, fz) in m.fluid_zones.iter().enumerate() {
         let species = eutactic_phys::FluidSpecies::from_name(&fz.species).ok_or_else(|| {
             RecipeError::Validation(format!(
-                "fluid_zones[{z_idx}] unknown species '{}' (expected ne, ar, h2, ch4, h2o, c2h2, c2h4)",
+                "fluid_zones[{z_idx}] unknown species '{}' (expected ne, ar, h2, n2, o2, co2, ch4, h2o, c2h2, c2h4)",
                 fz.species
             ))
         })?;
@@ -3068,6 +3129,7 @@ pub fn recipe_machine_from_spec(
             eutactic_phys::MachineJointSpec::CompliantFlexure {
                 name,
                 part_id,
+                parent_joint,
                 axis_origin_a,
                 axis_dir,
                 is_rotational,
@@ -3079,6 +3141,7 @@ pub fn recipe_machine_from_spec(
                 id,
                 name: name.clone(),
                 part: part_slug(*part_id),
+                parent: parent_joint.and_then(|p| joint_slugs.get(p).cloned()),
                 axis_origin: lit_vec3(*axis_origin_a),
                 axis_dir: lit_vec3(*axis_dir),
                 is_rotational: *is_rotational,
@@ -4339,5 +4402,322 @@ end
         );
         assert!(built.assembly.atoms.len() > 10);
         assert!(!id.is_empty());
+    }
+
+    #[test]
+    fn element_selective_freezing_locks_carbons_while_keeping_hydrogens_mobile() {
+        let toml = r#"
+schema_version = 1
+name = "Element-Selective Freeze Test"
+
+[[parts]]
+id = "carbon_locked_plate"
+name = "Carbon-Locked Plate"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+frozen = true
+freeze_elements = ["C"]
+volume = { op = "cylinder", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = 5.0, half_length = 2.0 }
+
+[[parts]]
+id = "region_filtered_block"
+name = "Region-Filtered Block"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+volume = { op = "aabb", min = [10.0, -4.0, -2.0], max = [18.0, 4.0, 2.0] }
+
+[[parts.freeze_regions]]
+op = "aabb"
+min = [10.0, -4.0, -2.0]
+max = [14.0, 4.0, 2.0]
+elements = ["C"]
+
+[[parts]]
+id = "legacy_region_block"
+name = "Legacy Unfiltered Region"
+kind = "crystal"
+motif = { type = "cubic_diamond" }
+volume = { op = "aabb", min = [-18.0, -4.0, -2.0], max = [-10.0, 4.0, 2.0] }
+
+[[parts.freeze_regions]]
+op = "aabb"
+min = [-18.0, -4.0, -2.0]
+max = [-14.0, 4.0, 2.0]
+"#;
+        let recipe = AssemblyRecipe::parse_str(toml, Some(RecipeFormat::Toml))
+            .expect("parse element-selective freeze recipe");
+        // Verify TOML round-trip preserves `freeze_elements` and flattened `freeze_regions.elements`.
+        let serialized = recipe.to_toml_string().expect("serialize recipe");
+        let reparsed = AssemblyRecipe::parse_str(&serialized, Some(RecipeFormat::Toml))
+            .expect("reparse serialized recipe");
+        assert_eq!(recipe, reparsed);
+
+        let built = build_recipe(&reparsed, &BuildBudget::default()).expect("build recipe");
+        let asm = &built.assembly;
+
+        // Part 0: `frozen = true` + `freeze_elements = ["C"]` -> PartMeta frozen, ALL C frozen, ALL H mobile.
+        assert!(asm.parts[0].frozen);
+        let p0_c: Vec<_> = asm
+            .atoms
+            .iter()
+            .filter(|a| a.part_id == 0 && a.element == Element::C)
+            .collect();
+        let p0_h: Vec<_> = asm
+            .atoms
+            .iter()
+            .filter(|a| a.part_id == 0 && a.element == Element::H)
+            .collect();
+        assert!(!p0_c.is_empty() && !p0_h.is_empty());
+        assert!(
+            p0_c.iter().all(|a| a.flags.contains(AtomFlags::FROZEN)),
+            "all part 0 C must be frozen"
+        );
+        assert!(
+            p0_h.iter().all(|a| !a.flags.contains(AtomFlags::FROZEN)),
+            "all part 0 H must stay mobile"
+        );
+
+        // Part 1: `freeze_regions` with `elements = ["C"]` -> C inside [10..14, -4..4, -2..2] frozen,
+        // C outside x>14 mobile, ALL H mobile.
+        let in_freeze_box = |a: &Atom| {
+            a.pos[0] >= 10.0 && a.pos[0] <= 14.0 && a.pos[1].abs() <= 4.0 && a.pos[2].abs() <= 2.0
+        };
+        let p1_c_in = asm
+            .atoms
+            .iter()
+            .filter(|a| a.part_id == 1 && a.element == Element::C && in_freeze_box(a))
+            .count();
+        let p1_c_in_frozen = asm
+            .atoms
+            .iter()
+            .filter(|a| {
+                a.part_id == 1
+                    && a.element == Element::C
+                    && in_freeze_box(a)
+                    && a.flags.contains(AtomFlags::FROZEN)
+            })
+            .count();
+        let p1_c_out_frozen = asm
+            .atoms
+            .iter()
+            .filter(|a| {
+                a.part_id == 1
+                    && a.element == Element::C
+                    && a.pos[0] > 14.0
+                    && a.flags.contains(AtomFlags::FROZEN)
+            })
+            .count();
+        let p1_h_frozen = asm
+            .atoms
+            .iter()
+            .filter(|a| {
+                a.part_id == 1 && a.element == Element::H && a.flags.contains(AtomFlags::FROZEN)
+            })
+            .count();
+        assert!(p1_c_in > 0 && p1_c_in == p1_c_in_frozen);
+        assert_eq!(p1_c_out_frozen, 0);
+        assert_eq!(p1_h_frozen, 0);
+
+        // Part 2: legacy bare `freeze_regions` (no `elements`) -> propagates FROZEN to bonded H passivants.
+        let p2_h_frozen = asm
+            .atoms
+            .iter()
+            .filter(|a| {
+                a.part_id == 2 && a.element == Element::H && a.flags.contains(AtomFlags::FROZEN)
+            })
+            .count();
+        assert!(
+            p2_h_frozen > 0,
+            "legacy unfiltered freeze_regions must still freeze passivant H on frozen C hosts"
+        );
+    }
+
+    #[test]
+    fn co2_cam_filter_reciprocates_follower_via_tilted_cam_contact_and_compresses_co2_n2_mixture() {
+        let toml = include_str!("../../../examples/recipes/co2_cam_filter.eutactic.toml");
+        let recipe =
+            AssemblyRecipe::parse_str(toml, Some(RecipeFormat::Toml)).expect("parse co2 cam");
+        let out = build_recipe(&recipe, &BuildBudget::default()).expect("build co2 cam");
+        assert_eq!(
+            out.drc.error_count, 0,
+            "co2_cam_filter static DRC must be clean: {:?}",
+            out.drc.findings
+        );
+
+        // Verify element-selective carbon locking on backstop_plate (0) and tilted_cam_ring (1).
+        for pid in [0u16, 1u16] {
+            assert!(out.assembly.parts[usize::from(pid)].frozen);
+            let c_atoms: Vec<_> = out
+                .assembly
+                .atoms
+                .iter()
+                .filter(|a| a.part_id == pid && a.element == Element::C)
+                .collect();
+            let h_atoms: Vec<_> = out
+                .assembly
+                .atoms
+                .iter()
+                .filter(|a| a.part_id == pid && a.element == Element::H)
+                .collect();
+            assert!(!c_atoms.is_empty() && !h_atoms.is_empty());
+            assert!(c_atoms.iter().all(|a| a.flags.contains(AtomFlags::FROZEN)));
+            assert!(h_atoms.iter().all(|a| !a.flags.contains(AtomFlags::FROZEN)));
+        }
+
+        let spec = compile_recipe_machine(&recipe)
+            .expect("compile co2 cam machine")
+            .expect("has machine");
+        assert_eq!(spec.fluid_zones.len(), 2);
+        assert_eq!(
+            spec.fluid_zones[0].species,
+            eutactic_phys::FluidSpecies::Co2
+        );
+        assert_eq!(spec.fluid_zones[1].species, eutactic_phys::FluidSpecies::N2);
+
+        // Verify TOML round-trip preserves `parent` on `CompliantFlexure`, `freeze_elements`, and fluid zones.
+        let mut synced = recipe.clone();
+        synced.machine = Some(recipe_machine_from_spec(Some(&recipe), &spec));
+        let serialized = synced.to_toml_string().expect("serialize co2 cam");
+        let reparsed =
+            AssemblyRecipe::parse_str(&serialized, Some(RecipeFormat::Toml)).expect("reparse");
+        let recompiled = compile_recipe_machine(&reparsed)
+            .expect("recompile")
+            .expect("has machine");
+        assert_eq!(recompiled.fluid_zones.len(), 2);
+        assert_eq!(recompiled.joints[1].parent_joint(), Some(0));
+
+        // Run a full >360° revolution in real AtomicContact + 32 explicit 5-DOF CO2 + N2 molecules.
+        let mut sim =
+            eutactic_phys::MultibodySimulation::new(&out.assembly, spec).expect("co2 cam sim");
+        let mut max_lift_a = f64::NEG_INFINITY;
+        let mut min_lift_after_peak_a = f64::INFINITY;
+        let mut saw_peak = false;
+        let mut peak_pressure_mpa = 0.0_f64;
+        let total_steps = 7_500usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..(total_steps / 25) {
+            sim.step_n(25).expect("step");
+            let tel = sim.telemetry();
+            peak_pressure_mpa = peak_pressure_mpa.max(tel.fluid_pressure_mpa);
+            let theta_deg = sim.joint_position(0).unwrap_or(0.0).to_degrees();
+            let q_lift_a = sim.joint_position(1).unwrap_or(0.0) * 1.0e10;
+            max_lift_a = max_lift_a.max(q_lift_a);
+            if theta_deg > 180.0 && max_lift_a > 3.0 {
+                saw_peak = true;
+            }
+            if saw_peak {
+                min_lift_after_peak_a = min_lift_after_peak_a.min(q_lift_a);
+            }
+        }
+        let us_per_step = t0.elapsed().as_secs_f64() * 1.0e6 / (total_steps as f64);
+        let tel = sim.telemetry();
+        let final_deg = sim.joint_position(0).unwrap_or(0.0).to_degrees();
+        let return_drop_a = max_lift_a - min_lift_after_peak_a;
+        eprintln!(
+            "[CO2 Cam Filter] atoms={}, mols={}, rot={final_deg:.1}°, max_lift={max_lift_a:.2} Å, \
+             return_drop={return_drop_a:.2} Å, peak_P={peak_pressure_mpa:.1} MPa, \
+             ejected={}, first_law={:.2e}, {us_per_step:.1} µs/step",
+            out.assembly.atoms.len(),
+            tel.fluid_molecule_count,
+            tel.fluid_ejected_count,
+            tel.first_law_residual
+        );
+
+        assert_eq!(tel.fluid_molecule_count, 32);
+        assert!(
+            final_deg > 300.0,
+            "rotor barrel should complete nearly a full revolution, got {final_deg:.1}°"
+        );
+        assert!(
+            max_lift_a > 3.5,
+            "tilted cam must physically lift follower > 3.5 Å via atomic contact, got {max_lift_a:.2} Å"
+        );
+        assert!(
+            saw_peak && return_drop_a > 2.0,
+            "follower must reciprocate back down on the low side of the cam (drop {return_drop_a:.2} Å)"
+        );
+        assert!(
+            peak_pressure_mpa > 40.0,
+            "sealed CO2+N2 chamber must compress to > 40 MPa, got {peak_pressure_mpa:.2} MPa"
+        );
+        assert!(
+            tel.fluid_ejected_count >= 3,
+            "sealed compression must eject >= 3 gas molecules straight through the top polar throat, got {}",
+            tel.fluid_ejected_count
+        );
+        // Verify zero piston blow-by (no molecule slips downward past the gas-tight piston into the cam zone).
+        let blowby_sites: Vec<_> = sim
+            .fluid_site_spheres()
+            .into_iter()
+            .filter(|s| {
+                let r_xy = f64::from(s.pos_a[0]).hypot(f64::from(s.pos_a[1]));
+                s.pos_a[2] < 22.0 && r_xy < 16.0
+            })
+            .map(|s| s.pos_a)
+            .collect();
+        assert!(
+            blowby_sites.is_empty(),
+            "sealed barrel and 4.2 Å C-to-C piston seal must have zero downward blow-by, found: {blowby_sites:?}"
+        );
+        assert!(
+            tel.first_law_residual < 1.0e-3,
+            "First-Law energy residual must stay < 1e-3, got {:.3e}",
+            tel.first_law_residual
+        );
+
+        // Negative control: zero cam tilt (`cam_tilt_deg = 0.0`) must NOT lift the follower.
+        let mut flat_recipe = recipe.clone();
+        if let Some(p) = flat_recipe.params.get_mut("cam_tilt_deg") {
+            p.value = 0.0;
+        }
+        let flat_out = build_recipe(&flat_recipe, &BuildBudget::default()).expect("build flat cam");
+        let flat_spec = compile_recipe_machine(&flat_recipe)
+            .expect("compile flat")
+            .expect("has machine");
+        let mut flat_sim = eutactic_phys::MultibodySimulation::new(&flat_out.assembly, flat_spec)
+            .expect("flat sim");
+        let mut flat_max_lift_a = f64::NEG_INFINITY;
+        for _ in 0..(4_000 / 25) {
+            flat_sim.step_n(25).expect("flat step");
+            flat_max_lift_a =
+                flat_max_lift_a.max(flat_sim.joint_position(1).unwrap_or(0.0) * 1.0e10);
+        }
+        assert!(
+            flat_max_lift_a < 1.5,
+            "flat (0° tilt) negative control must not undergo cam lift, got {flat_max_lift_a:.2} Å"
+        );
+
+        // Short full-atom 300 K MD check: locked C atoms on cam/backstop stay stationary while H vibrates!
+        let topo = eutactic_phys::ForceFieldTopology::from_assembly(&out.assembly, &[]);
+        let init_pos = out.assembly.posed_positions();
+        let md_cfg = eutactic_phys::LangevinConfig {
+            temp_k: 300.0,
+            dt_fs: 0.5,
+            damp_fs: 80.0,
+            steps: 40,
+            max_frames: 4,
+            ..eutactic_phys::LangevinConfig::default()
+        };
+        let md_res = eutactic_phys::run_langevin_md_cpu(&topo, &init_pos, None, &md_cfg);
+        let mut max_c_disp = 0.0_f64;
+        let mut max_h_disp = 0.0_f64;
+        for (i, atom) in out.assembly.atoms.iter().enumerate() {
+            if atom.part_id <= 1 {
+                let d = (md_res.positions[i] - init_pos[i]).length();
+                if atom.element == Element::C {
+                    max_c_disp = max_c_disp.max(d);
+                } else if atom.element == Element::H {
+                    max_h_disp = max_h_disp.max(d);
+                }
+            }
+        }
+        assert!(
+            max_c_disp < 1.0e-12,
+            "carbon-locked backstop/cam C atoms must stay fixed in full-atom MD, got {max_c_disp:.3e} Å"
+        );
+        assert!(
+            max_h_disp > 0.01,
+            "surface H atoms on carbon-locked backstop/cam must vibrate thermally in full-atom MD, got {max_h_disp:.4} Å"
+        );
     }
 }
