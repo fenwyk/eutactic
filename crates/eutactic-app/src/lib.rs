@@ -8,6 +8,7 @@ pub mod dfm_panel;
 pub mod drc_panel;
 pub mod export_dialog;
 pub mod factory_panel;
+pub mod headless_capture;
 pub mod icons;
 pub mod inspector;
 pub mod machine_panel;
@@ -15,6 +16,7 @@ pub mod mechanosynth_panel;
 pub mod menu;
 pub mod new_machine_dialog;
 pub mod part_properties_panel;
+pub mod pathtracer;
 pub mod platform_io;
 pub mod playbook_hud;
 pub mod pmf_panel;
@@ -27,6 +29,7 @@ pub mod renderer;
 pub mod roundtrip_dialog;
 pub mod shortcuts_dialog;
 pub mod state;
+pub mod studio_dialog;
 pub mod sweep_panel;
 pub mod theme;
 pub mod traj_panel;
@@ -47,8 +50,18 @@ use crate::renderer::AtomicRenderer;
 use crate::state::{WorkbenchState, WorkbenchUi};
 use crate::workspace::{build_3d_viewport, build_workbench_shell};
 
-/// Launches the `eutactic` interactive 3D atomic CAD workbench.
+/// Launches the `eutactic` interactive 3D atomic CAD workbench (or runs headless GPU
+/// `--render-still` / `--render-turntable` capture when requested on CLI).
 pub fn run() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(res) = headless_capture::maybe_run_headless_cli_capture() {
+        if let Err(err) = res {
+            eprintln!("eutactic-app capture error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let prefs = UserPreferences::load();
     let state = Rc::new(RefCell::new(WorkbenchState::new_with_preferences(
         prefs.clone(),
@@ -383,6 +396,10 @@ pub fn run() {
                 }
                 if ui.export_open.get_untracked() {
                     ui.cancel_export_dialog(&state);
+                    return;
+                }
+                if ui.studio_open.get_untracked() {
+                    ui.studio_open.set(false);
                     return;
                 }
                 if ui.prefs_open.get_untracked() {

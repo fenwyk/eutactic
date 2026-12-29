@@ -784,6 +784,84 @@ pub fn save_theme_file(
     Ok(Some(default_name.to_owned()))
 }
 
+/// Saves a rendered PNG image on desktop or downloads it as a Blob on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_png_file(default_name: &str, png_bytes: &[u8]) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Save Studio Still (.png)")
+        .set_file_name(default_name)
+        .add_filter("PNG Image", &["png"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, png_bytes).map_err(|e| format!("Could not write PNG: {e}"))?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Downloads a rendered PNG image via a browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_png_file(default_name: &str, png_bytes: &[u8]) -> Result<Option<String>, String> {
+    download_bytes(default_name, png_bytes, "image/png")?;
+    Ok(Some(default_name.to_owned()))
+}
+
+/// Saves a rendered lossless Animated PNG (`.apng` / `.png`) on desktop or downloads it on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_apng_file(default_name: &str, apng_bytes: &[u8]) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Save Animated PNG (.apng)")
+        .set_file_name(default_name)
+        .add_filter("Animated PNG", &["apng", "png"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, apng_bytes).map_err(|e| format!("Could not write APNG: {e}"))?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Downloads a rendered lossless Animated PNG via a browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_apng_file(default_name: &str, apng_bytes: &[u8]) -> Result<Option<String>, String> {
+    download_bytes(default_name, apng_bytes, "image/apng")?;
+    Ok(Some(default_name.to_owned()))
+}
+
+/// Picks an output directory for deterministic PNG frame sequences + lossless APNG capture.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_capture_folder(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
+}
+
+/// Triggers a browser download of binary bytes with `mime_type` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+fn download_bytes(filename: &str, bytes: &[u8], mime_type: &str) -> Result<(), String> {
+    use wasm_bindgen::JsCast;
+    let window = web_sys::window().ok_or("Browser window unavailable")?;
+    let document = window.document().ok_or("Browser document unavailable")?;
+    let uint8 = js_sys::Uint8Array::from(bytes);
+    let arr = js_sys::Array::new();
+    arr.push(&uint8.buffer());
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type(mime_type);
+    let blob = web_sys::Blob::new_with_buffer_source_sequence_and_options(&arr, &opts)
+        .map_err(|_| "Could not create binary download Blob")?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob)
+        .map_err(|_| "Could not create object URL")?;
+    let el = document
+        .create_element("a")
+        .map_err(|_| "Could not create anchor")?;
+    let anchor: web_sys::HtmlAnchorElement = el
+        .dyn_into()
+        .map_err(|_| "Unexpected anchor element type")?;
+    anchor.set_href(&url);
+    anchor.set_download(filename);
+    anchor.click();
+    let _ = web_sys::Url::revoke_object_url(&url);
+    Ok(())
+}
+
 #[cfg(target_arch = "wasm32")]
 fn download_text(filename: &str, content: &str) -> Result<(), String> {
     use wasm_bindgen::JsCast;

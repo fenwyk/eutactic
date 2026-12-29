@@ -92,6 +92,7 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
                 ("Compare relaxed LAMMPS/SAMSON file", &sc_compare_rel),
                 ("Export engineering review package", &sc_review_pkg),
                 ("Export deck or topology", &sc_export),
+                ("Studio still & turntable capture", "F9"),
                 ("Open preferences", &sc_prefs),
                 ("Keyboard shortcuts directory", &format!("{sc_help}  or  ?")),
             ],

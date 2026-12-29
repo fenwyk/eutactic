@@ -27,6 +27,7 @@ pub fn build_app_menu_bar(
     let caliper_on = ui.caliper_mode.get();
     let _scene_rev = ui.scene_rev.get();
     let _export_open = ui.export_open.get();
+    let _studio_open = ui.studio_open.get();
     let _prefs_open = ui.prefs_open.get();
     let _shortcuts_open = ui.shortcuts_open.get();
 
@@ -41,6 +42,7 @@ pub fn build_app_menu_bar(
         overlay_clearance,
         overlay_drives,
         overlay_reactive,
+        studio_shadows,
         has_selection,
         is_busy,
         has_mate,
@@ -62,6 +64,7 @@ pub fn build_app_menu_bar(
             st.view.overlay_bearing_clearance,
             st.view.overlay_joint_drives,
             st.view.overlay_reactive_events,
+            st.view.studio_shadows,
             has_sel,
             st.worker.is_busy(),
             st.clamped_mate_index().is_some(),
@@ -158,6 +161,12 @@ pub fn build_app_menu_bar(
                 ))
                 .action(clone!([state, ui], move || {
                     ui.export_engineering_package_via_dialog(&state);
+                }))
+                .into(),
+            menu_item("Studio Still & Turntable…")
+                .shortcut(Shortcut::key_only(Key::F9))
+                .action(clone!([state, ui], move || {
+                    ui.open_studio_capture_dialog(&state);
                 }))
                 .into(),
             menu_item("Export…")
@@ -288,6 +297,16 @@ pub fn build_app_menu_bar(
             menu_separator(),
             menu_item("Render Style").submenu(style_entries).into(),
             menu_item("Color Lens").submenu(lens_entries).into(),
+            menu_item("Studio Shadows (PCF)")
+                .checked(studio_shadows)
+                .action(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    st.view.studio_shadows = !st.view.studio_shadows;
+                    st.gpu_dirty = true;
+                    drop(st);
+                    ui.bump_scene();
+                }))
+                .into(),
             menu_item("Physics Overlays")
                 .submenu(vec![
                     menu_item("Bearing Clearance Glow")

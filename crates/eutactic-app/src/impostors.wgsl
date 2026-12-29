@@ -4,8 +4,12 @@
 
 struct Uniforms {
     view: mat4x4<f32>,
+    inv_view: mat4x4<f32>,
     proj: mat4x4<f32>,
     view_proj: mat4x4<f32>,
+    light_view: mat4x4<f32>,
+    light_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     // xyz = clip_min, w = cutaway_active (1.0 when any X/Y/Z slice < 1.0)
     clip_min: vec4<f32>,
@@ -18,6 +22,9 @@ struct Uniforms {
     params: vec4<f32>,
     // xyz = active theme selection highlight accent (sRGB 0..1), w = 1.0
     selection_accent: vec4<f32>,
+    // x = studio_shadows (1.0 = PCF directional shadows + studio hemisphere fill),
+    // y = shadow_depth_bias, z = shadow_texel_size (1/2048), w = studio_hemi_strength
+    studio_params: vec4<f32>,
 }
 
 struct GpuAtom {
@@ -42,6 +49,35 @@ struct GpuBond {
 @group(0) @binding(1) var<storage, read> atoms: array<GpuAtom>;
 @group(0) @binding(2) var<storage, read> bonds: array<GpuBond>;
 @group(0) @binding(3) var<storage, read> part_transforms: array<mat4x4<f32>>;
+
+@group(1) @binding(0) var shadow_map: texture_depth_2d;
+@group(1) @binding(1) var shadow_sampler: sampler_comparison;
+
+fn sample_studio_shadow(world_pos: vec3<f32>, n_world: vec3<f32>) -> f32 {
+    if (u.studio_params.x < 0.5) {
+        return 1.0;
+    }
+    let biased = world_pos + n_world * 0.16;
+    let ls = u.light_view_proj * vec4<f32>(biased, 1.0);
+    let uv = vec2<f32>(ls.x * 0.5 + 0.5, 0.5 - ls.y * 0.5);
+    let ref_d = ls.z - u.studio_params.y;
+    if (uv.x < 0.002 || uv.x > 0.998 || uv.y < 0.002 || uv.y > 0.998 || ref_d <= 0.0 || ref_d >= 1.0) {
+        return 1.0;
+    }
+    let tx = u.studio_params.z;
+    var vis = 0.0;
+    // 9-tap soft PCF kernel using uniform-control-flow-safe `textureSampleCompareLevel`.
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-tx, -tx), ref_d);
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(0.0, -tx), ref_d);
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(tx, -tx), ref_d);
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-tx, 0.0), ref_d);
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv, ref_d);
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(tx, 0.0), ref_d);
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-tx, tx), ref_d);
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(0.0, tx), ref_d);
+    vis += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(tx, tx), ref_d);
+    return vis * (1.0 / 9.0);
+}
 
 struct AtomVsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -188,8 +224,25 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
     let rim = pow(1.0 - max(dot(n_view, view_dir), 0.0), 2.2);
 
     let base_amb = select(0.34, 0.24, u.params.y > 0.5);
-    let shade = base_amb * ao + (0.64 * ndl_key + 0.24 * ndl_fill) * mix(0.42, 1.0, ao);
-    var col = in.base_color * shade + vec3<f32>(spec);
+    var col: vec3<f32>;
+    if (u.studio_params.x > 0.5) {
+        let world_hit = (u.inv_view * vec4<f32>(hit_view, 1.0)).xyz;
+        let n_world = normalize((u.inv_view * vec4<f32>(n_view, 0.0)).xyz);
+        let shadow_vis = sample_studio_shadow(world_hit, n_world);
+        let hemi_t = clamp(n_world.z * 0.5 + 0.5, 0.0, 1.0);
+        let sky_tint = select(vec3<f32>(0.96, 0.98, 1.02), vec3<f32>(0.88, 0.95, 1.06), u.params.y > 0.5);
+        let bench_tint = select(vec3<f32>(0.78, 0.75, 0.72), vec3<f32>(0.40, 0.36, 0.34), u.params.y > 0.5);
+        let hemi = mix(bench_tint, sky_tint, hemi_t);
+        let key_term = 0.76 * ndl_key * mix(0.22, 1.0, shadow_vis);
+        let fill_term = 0.22 * ndl_fill;
+        let studio_light = (base_amb * 0.95 * ao * hemi)
+            + (key_term + fill_term) * mix(0.45, 1.0, ao) * vec3<f32>(1.02, 1.00, 0.97);
+        let studio_spec = spec * mix(0.20, 1.25, shadow_vis);
+        col = in.base_color * studio_light + vec3<f32>(studio_spec);
+    } else {
+        let shade = base_amb * ao + (0.64 * ndl_key + 0.24 * ndl_fill) * mix(0.42, 1.0, ao);
+        col = in.base_color * shade + vec3<f32>(spec);
+    }
 
     // Unified Lattice Optical Teal selection rim, DRC alert glow, bearing clearance glow,
     // or live reactive bond event marker.
@@ -455,9 +508,139 @@ fn fs_bond(in: BondVsOut) -> FragOut {
     }
 
     let shade = sqrt(max(0.15, 1.0 - in.normal_u * in.normal_u));
-    let col = in.base_color * (0.38 + 0.62 * shade);
+    var col = in.base_color * (0.38 + 0.62 * shade);
+    if (u.studio_params.x > 0.5) {
+        let world_hit = (u.inv_view * vec4<f32>(in.view_ray, 1.0)).xyz;
+        let vis = sample_studio_shadow(world_hit, vec3<f32>(0.0, 0.0, 1.0));
+        col *= mix(0.42, 1.05, vis);
+    }
     let clip_p = u.proj * vec4<f32>(in.view_ray, 1.0);
     out.color = vec4<f32>(col, 1.0);
     out.depth = clamp(clip_p.z / clip_p.w, 0.0, 1.0);
     return out;
+}
+
+// ============================================================================
+// Opt-in Studio Directional Depth Shadow Pass (exact analytical sphere depth)
+// ============================================================================
+
+struct AtomShadowVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_uv: vec2<f32>,
+    @location(1) light_center_z: f32,
+    @location(2) radius: f32,
+}
+
+@vertex
+fn vs_atom_shadow(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> AtomShadowVsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    let corner = corners[vid];
+    let atom = atoms[iid];
+    var world_pos = atom.pos_radius.xyz;
+    if (atom.flags.w != 0xFFFFFFFFu) {
+        let part_m = part_transforms[atom.flags.w];
+        world_pos = (part_m * vec4<f32>(atom.pos_radius.xyz, 1.0)).xyz;
+    }
+    let r = atom.pos_radius.w;
+    let exempt = (u.params.z > 0.5) && (atom.flags.y != 0u);
+    let is_space_fill = u.params.x < 0.5;
+    let cutaway_active = u.clip_min.w > 0.5;
+
+    var out: AtomShadowVsOut;
+    let clipped = cutaway_active && !exempt && (
+        world_pos.x < u.clip_min.x || world_pos.x > u.clip_max.x
+        || world_pos.y < u.clip_min.y || world_pos.y > u.clip_max.y
+        || world_pos.z < u.clip_min.z || world_pos.z > u.clip_max.z
+    );
+    let interior_culled = is_space_fill
+        && (atom.flags.x == 0u)
+        && (atom.flags.z != 0u)
+        && (exempt || !cutaway_active || (
+            world_pos.x < u.clip_max.x - 4.0
+            && world_pos.y < u.clip_max.y - 4.0
+            && world_pos.z < u.clip_max.z - 4.0
+        ));
+    if (r <= 0.0 || clipped || interior_culled) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.local_uv = vec2<f32>(0.0);
+        out.light_center_z = 0.0;
+        out.radius = 0.0;
+        return out;
+    }
+
+    let light_c = (u.light_view * vec4<f32>(world_pos, 1.0)).xyz;
+    let quad_r = r * 1.02;
+    let light_p = light_c + vec3<f32>(corner.x * quad_r, corner.y * quad_r, 0.0);
+    out.clip_pos = u.light_proj * vec4<f32>(light_p, 1.0);
+    out.local_uv = corner * 1.02;
+    out.light_center_z = light_c.z;
+    out.radius = r;
+    return out;
+}
+
+@fragment
+fn fs_atom_shadow(in: AtomShadowVsOut) -> @builtin(frag_depth) f32 {
+    let r2 = dot(in.local_uv, in.local_uv);
+    if (r2 > 1.0 || in.radius <= 0.0) {
+        discard;
+    }
+    let z_local = sqrt(max(0.0, 1.0 - r2));
+    let hit_z = in.light_center_z + z_local * in.radius;
+    let ndc_z = u.light_proj[2][2] * hit_z + u.light_proj[3][2];
+    return clamp(ndc_z, 0.0, 1.0);
+}
+
+@vertex
+fn vs_bond_shadow(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> @builtin(position) vec4<f32> {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, -1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0,  1.0),
+        vec2<f32>(0.0, -1.0),
+        vec2<f32>(1.0,  1.0),
+        vec2<f32>(0.0,  1.0),
+    );
+    let q = quad[vid];
+    let b = bonds[iid];
+    // Skip world-space overlays (gizmos, calipers, clearance beams) from casting shadows onto atoms.
+    if (b.part_ids.x == 0xFFFFFFFFu || b.part_ids.y == 0xFFFFFFFFu || b.part_ids.w == 1u) {
+        return vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
+    let pa = (part_transforms[b.part_ids.x] * vec4<f32>(b.a_pos.xyz, 1.0)).xyz;
+    let pb = (part_transforms[b.part_ids.y] * vec4<f32>(b.b_pos.xyz, 1.0)).xyz;
+    let mid = (pa + pb) * 0.5;
+    let radius = b.a_pos.w;
+    let exempt = (u.params.z > 0.5) && (b.color.w > 0.5);
+    let cutaway_active = u.clip_min.w > 0.5;
+    let clipped = cutaway_active && !exempt && (
+        mid.x < u.clip_min.x || mid.x > u.clip_max.x
+        || mid.y < u.clip_min.y || mid.y > u.clip_max.y
+        || mid.z < u.clip_min.z || mid.z > u.clip_max.z
+    );
+    if (radius <= 0.0 || clipped) {
+        return vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
+    let la = (u.light_view * vec4<f32>(pa, 1.0)).xyz;
+    let lb = (u.light_view * vec4<f32>(pb, 1.0)).xyz;
+    let axis = lb - la;
+    let side_2d = normalize(vec2<f32>(-axis.y, axis.x) + vec2<f32>(1e-5, 0.0));
+    let lp = mix(la, lb, q.x) + vec3<f32>(side_2d.x * q.y * radius, side_2d.y * q.y * radius, 0.0);
+    return u.light_proj * vec4<f32>(lp, 1.0);
+}
+
+@fragment
+fn fs_bond_shadow() {
 }

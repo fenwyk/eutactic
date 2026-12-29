@@ -333,6 +333,9 @@ pub struct ViewportSettings {
     pub overlay_joint_drives: bool,
     /// Live viewport overlay: highlight newly formed/broken covalent bonds during `Place` and `Factory`.
     pub overlay_reactive_events: bool,
+    /// Opt-in `Studio` lighting mode adding directional analytical PCF cast shadows + studio
+    /// hemisphere fill (zero extra draw calls when `false` in `Interactive` default).
+    pub studio_shadows: bool,
 }
 
 impl Default for ViewportSettings {
@@ -357,6 +360,7 @@ impl Default for ViewportSettings {
             overlay_bearing_clearance: false,
             overlay_joint_drives: true,
             overlay_reactive_events: true,
+            studio_shadows: false,
         }
     }
 }
@@ -365,14 +369,19 @@ impl Default for ViewportSettings {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view: [[f32; 4]; 4],
+    inv_view: [[f32; 4]; 4],
     proj: [[f32; 4]; 4],
     view_proj: [[f32; 4]; 4],
+    light_view: [[f32; 4]; 4],
+    light_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     clip_min: [f32; 4],
     clip_max: [f32; 4],
     light_dir: [f32; 4],
     params: [f32; 4],
     selection_accent: [f32; 4],
+    studio_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -393,6 +402,35 @@ struct GpuBond {
 }
 
 const WORLD_OVERLAY_PART: u32 = u32::MAX;
+const STUDIO_SHADOW_MAP_SIZE: u32 = 2048;
+
+fn compute_studio_light_matrices(
+    scene_bounds: Option<Aabb>,
+    world_light_dir: Vec3,
+) -> (glam::Mat4, glam::Mat4, glam::Mat4) {
+    let (center, radius) = match scene_bounds {
+        Some(bb) => {
+            let c = bb.center();
+            let half = bb.size() * 0.5;
+            let r = (half.length() as f32 + 6.0).max(12.0);
+            (Vec3::new(c.x as f32, c.y as f32, c.z as f32), r)
+        }
+        None => (Vec3::ZERO, 40.0),
+    };
+    let light_dir = world_light_dir.normalize_or(Vec3::Z);
+    let up = if light_dir.z.abs() > 0.92 {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let eye = center + light_dir * (radius * 2.2);
+    let light_view = glam::Mat4::look_at_rh(eye, center, up);
+    let extent = radius * 1.15;
+    let near = 0.5_f32;
+    let far = radius * 4.6;
+    let light_proj = glam::Mat4::orthographic_rh(-extent, extent, -extent, extent, near, far);
+    (light_view, light_proj, light_proj * light_view)
+}
 const IDENTITY_MAT4: [[f32; 4]; 4] = [
     [1.0, 0.0, 0.0, 0.0],
     [0.0, 1.0, 0.0, 0.0],
@@ -419,7 +457,8 @@ impl RenderStateKey {
     ) -> Self {
         let overlay_mask = u32::from(settings.overlay_bearing_clearance)
             | (u32::from(settings.overlay_joint_drives) << 1)
-            | (u32::from(settings.overlay_reactive_events) << 2);
+            | (u32::from(settings.overlay_reactive_events) << 2)
+            | (u32::from(settings.studio_shadows) << 3);
         Self {
             width,
             height,
@@ -471,8 +510,14 @@ pub struct AtomicRenderer {
     cached_part_ids: Vec<u16>,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    shadow_bind_group: wgpu::BindGroup,
     atom_pipeline: wgpu::RenderPipeline,
     bond_pipeline: wgpu::RenderPipeline,
+    atom_shadow_pipeline: wgpu::RenderPipeline,
+    bond_shadow_pipeline: wgpu::RenderPipeline,
+    #[cfg(not(target_arch = "wasm32"))]
+    pathtracer: Option<crate::pathtracer::StudioPathTracer>,
     /// Interactive orbit camera.
     pub camera: OrbitCamera,
     scene_bounds: Option<Aabb>,
@@ -569,11 +614,41 @@ impl AtomicRenderer {
             ],
         });
 
+        let shadow_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("eutactic-shadow-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                ],
+            });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("eutactic-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&shadow_bind_group_layout)],
             immediate_size: 0,
         });
+
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("eutactic-shadow-pl"),
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
 
         let atom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("eutactic-atom-impostor"),
@@ -639,6 +714,104 @@ impl AtomicRenderer {
             cache: None,
         });
 
+        let atom_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("eutactic-atom-shadow"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_atom_shadow"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_atom_shadow"),
+                targets: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let bond_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("eutactic-bond-shadow"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_bond_shadow"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_bond_shadow"),
+                targets: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("eutactic-studio-shadow-map"),
+            size: wgpu::Extent3d {
+                width: STUDIO_SHADOW_MAP_SIZE,
+                height: STUDIO_SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("eutactic-studio-shadow-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("eutactic-shadow-bg"),
+            layout: &shadow_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("eutactic-uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -701,8 +874,14 @@ impl AtomicRenderer {
             cached_part_ids: Vec::new(),
             bind_group_layout,
             bind_group,
+            shadow_view,
+            shadow_bind_group,
             atom_pipeline,
             bond_pipeline,
+            atom_shadow_pipeline,
+            bond_shadow_pipeline,
+            #[cfg(not(target_arch = "wasm32"))]
+            pathtracer: None,
             camera: OrbitCamera::default(),
             scene_bounds: None,
             cached_positions: Vec::new(),
@@ -2171,14 +2350,27 @@ impl AtomicRenderer {
         let (clip_min, clip_max) =
             compute_cutaway_clip_bounds(self.scene_bounds, settings, near_plane);
 
+        let (cam_right, cam_up, cam_forward) = self.camera.basis();
+        let world_light_dir = if settings.studio_shadows {
+            (cam_right * 0.48 + cam_up * 0.64 - cam_forward * 0.60).normalize_or(Vec3::Z)
+        } else {
+            Vec3::new(0.55, 0.45, 0.70).normalize_or(Vec3::Z)
+        };
         let light_dir_view = view
-            .transform_vector3(Vec3::new(0.55, 0.45, 0.70))
+            .transform_vector3(world_light_dir)
             .normalize_or(Vec3::Z);
+        let inv_view = view.inverse();
+        let (light_view, light_proj, light_vp) =
+            compute_studio_light_matrices(self.scene_bounds, world_light_dir);
 
         let uniforms = Uniforms {
             view: view.to_cols_array_2d(),
+            inv_view: inv_view.to_cols_array_2d(),
             proj: proj.to_cols_array_2d(),
             view_proj: vp.to_cols_array_2d(),
+            light_view: light_view.to_cols_array_2d(),
+            light_proj: light_proj.to_cols_array_2d(),
+            light_view_proj: light_vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
             clip_min,
             clip_max,
@@ -2193,6 +2385,12 @@ impl AtomicRenderer {
                 settings.selection_accent[0],
                 settings.selection_accent[1],
                 settings.selection_accent[2],
+                1.0,
+            ],
+            studio_params: [
+                if settings.studio_shadows { 1.0 } else { 0.0 },
+                0.0018,
+                1.0 / (STUDIO_SHADOW_MAP_SIZE as f32),
                 1.0,
             ],
         };
@@ -2210,6 +2408,49 @@ impl AtomicRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("eutactic-render-encoder"),
             });
+
+        let draw_atom_count = if settings.render_style == RenderStyle::SpaceFilling
+            && !cutaway_active
+            && self.surface_atom_count > 0
+        {
+            self.surface_atom_count
+        } else {
+            self.atom_count
+        };
+
+        // Opt-in Studio shadow pass (completely skipped in Interactive default: 0 extra draw calls).
+        if settings.studio_shadows {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("eutactic-studio-shadow-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            spass.set_bind_group(0, &self.bind_group, &[]);
+            if self.bond_count > 0 {
+                spass.set_pipeline(&self.bond_shadow_pipeline);
+                spass.draw(0..6, 0..self.bond_count);
+            }
+            if draw_atom_count > 0 || self.fluid_site_count > 0 {
+                spass.set_pipeline(&self.atom_shadow_pipeline);
+                if draw_atom_count > 0 {
+                    spass.draw(0..6, 0..draw_atom_count);
+                }
+                if self.fluid_site_count > 0 {
+                    let start = self.fluid_tail_offset;
+                    spass.draw(0..6, start..(start + self.fluid_site_count));
+                }
+            }
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2237,18 +2478,11 @@ impl AtomicRenderer {
             });
 
             pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, &self.shadow_bind_group, &[]);
             if self.bond_count > 0 {
                 pass.set_pipeline(&self.bond_pipeline);
                 pass.draw(0..6, 0..self.bond_count);
             }
-            let draw_atom_count = if settings.render_style == RenderStyle::SpaceFilling
-                && !cutaway_active
-                && self.surface_atom_count > 0
-            {
-                self.surface_atom_count
-            } else {
-                self.atom_count
-            };
             if draw_atom_count > 0 || self.fluid_site_count > 0 {
                 pass.set_pipeline(&self.atom_pipeline);
                 if draw_atom_count > 0 {
@@ -2264,18 +2498,213 @@ impl AtomicRenderer {
         encoder.finish()
     }
 
-    /// Renders a single offscreen frame (optionally from an overridden camera viewpoint) and reads
-    /// back the GPU color target as a spec-compliant RGBA8 PNG byte buffer for Engineering Review Packages.
+    /// Returns cloned `wgpu` device & queue handles for async browser WebGPU path-traced renders.
+    #[must_use]
+    pub fn device_queue(&self) -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
+        (Arc::clone(&self.device), Arc::clone(&self.queue))
+    }
+
+    /// Current offscreen viewport width and height in physical pixels.
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Builds a tightly bounded world-space 3D spatial grid snapshot of the active scene
+    /// (respecting live part transforms, cutaways, hidden parts, and render style) for the
+    /// progressive WGSL studio path tracer.
+    #[must_use]
+    pub fn build_pathtrace_scene(
+        &self,
+        settings: ViewportSettings,
+    ) -> crate::pathtracer::PathTraceScene {
+        let near_plane = (self.camera.distance * 0.01).clamp(0.1, 2.0);
+        let (cmin, cmax) = compute_cutaway_clip_bounds(self.scene_bounds, settings, near_plane);
+        let cutaway_active = cmin[3] > 0.5;
+        let is_space_fill = settings.render_style == RenderStyle::SpaceFilling;
+        let roughness = if is_space_fill { 0.30_f32 } else { 0.18_f32 };
+
+        let mut spheres = Vec::with_capacity(self.cached_gpu_atoms.len());
+        for atom in &self.cached_gpu_atoms {
+            let r = atom.pos_radius[3];
+            if r <= 0.0 {
+                continue;
+            }
+            let raw_p = Vec3::new(atom.pos_radius[0], atom.pos_radius[1], atom.pos_radius[2]);
+            let pid = atom.flags[3];
+            let world_p = if pid != WORLD_OVERLAY_PART
+                && let Some(cols) = self.cached_part_transforms.get(pid as usize)
+            {
+                glam::Mat4::from_cols_array_2d(cols).transform_point3(raw_p)
+            } else {
+                raw_p
+            };
+            let exempt = settings.cut_housing_only && atom.flags[1] != 0;
+            if cutaway_active
+                && !exempt
+                && (world_p.x < cmin[0]
+                    || world_p.x > cmax[0]
+                    || world_p.y < cmin[1]
+                    || world_p.y > cmax[1]
+                    || world_p.z < cmin[2]
+                    || world_p.z > cmax[2])
+            {
+                continue;
+            }
+            let is_interior = atom.flags[2] != 0;
+            if is_space_fill
+                && atom.flags[0] == 0
+                && is_interior
+                && (exempt
+                    || !cutaway_active
+                    || (world_p.x < cmax[0] - 4.0
+                        && world_p.y < cmax[1] - 4.0
+                        && world_p.z < cmax[2] - 4.0))
+            {
+                continue;
+            }
+            spheres.push(crate::pathtracer::RtSphere {
+                pos_r: [world_p.x, world_p.y, world_p.z, r],
+                color_rough: [
+                    crate::pathtracer::srgb_to_linear(atom.color_ao[0]),
+                    crate::pathtracer::srgb_to_linear(atom.color_ao[1]),
+                    crate::pathtracer::srgb_to_linear(atom.color_ao[2]),
+                    roughness,
+                ],
+            });
+        }
+
+        let mut bonds = Vec::new();
+        if !is_space_fill {
+            bonds.reserve(self.cached_bond_slots.len());
+            for (_, _, b) in &self.cached_bond_slots {
+                let r = b.a_pos[3];
+                if r <= 0.0 || b.part_ids[3] == 1 {
+                    continue;
+                }
+                let pa_raw = Vec3::new(b.a_pos[0], b.a_pos[1], b.a_pos[2]);
+                let pb_raw = Vec3::new(b.b_pos[0], b.b_pos[1], b.b_pos[2]);
+                let pa = if b.part_ids[0] != WORLD_OVERLAY_PART
+                    && let Some(cols) = self.cached_part_transforms.get(b.part_ids[0] as usize)
+                {
+                    glam::Mat4::from_cols_array_2d(cols).transform_point3(pa_raw)
+                } else {
+                    pa_raw
+                };
+                let pb = if b.part_ids[1] != WORLD_OVERLAY_PART
+                    && let Some(cols) = self.cached_part_transforms.get(b.part_ids[1] as usize)
+                {
+                    glam::Mat4::from_cols_array_2d(cols).transform_point3(pb_raw)
+                } else {
+                    pb_raw
+                };
+                let mid = (pa + pb) * 0.5;
+                let exempt = settings.cut_housing_only && b.color[3] > 0.5;
+                if cutaway_active
+                    && !exempt
+                    && (mid.x < cmin[0]
+                        || mid.x > cmax[0]
+                        || mid.y < cmin[1]
+                        || mid.y > cmax[1]
+                        || mid.z < cmin[2]
+                        || mid.z > cmax[2])
+                {
+                    continue;
+                }
+                bonds.push(crate::pathtracer::RtBond {
+                    a_r: [pa.x, pa.y, pa.z, r],
+                    b_pad: [pb.x, pb.y, pb.z, 0.0],
+                    color_rough: [
+                        crate::pathtracer::srgb_to_linear(b.color[0]),
+                        crate::pathtracer::srgb_to_linear(b.color[1]),
+                        crate::pathtracer::srgb_to_linear(b.color[2]),
+                        0.32,
+                    ],
+                });
+            }
+        }
+
+        crate::pathtracer::PathTraceScene::build(spheres, bonds)
+    }
+
+    /// Builds a [`crate::pathtracer::PathTraceConfig`] matching the active viewport theme backdrop.
+    #[must_use]
+    pub fn pathtrace_config_for(
+        settings: ViewportSettings,
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
+    ) -> crate::pathtracer::PathTraceConfig {
+        let clear = settings
+            .clear_color
+            .unwrap_or_else(|| crate::theme::LatticeViewportPalette::clear_color(settings.is_dark));
+        crate::pathtracer::PathTraceConfig {
+            width,
+            height,
+            samples_per_pixel,
+            samples_per_pass: 4,
+            max_bounces: 2,
+            is_dark: settings.is_dark,
+            backdrop_linear_rgb: [clear.r as f32, clear.g as f32, clear.b as f32],
+            floor_enabled: true,
+        }
+    }
+
+    /// Renders a progressive WGSL path-traced studio still on native desktop GPU, returning
+    /// `(width, height, rgba8_bytes)`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn capture_view_png(
+    pub fn render_studio_still_rgba(
         &mut self,
         settings: ViewportSettings,
         camera_override: Option<OrbitCamera>,
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let scene = self.build_pathtrace_scene(settings);
+        let cam = camera_override.unwrap_or(self.camera);
+        let cfg = Self::pathtrace_config_for(settings, width, height, samples_per_pixel);
+        let pt = self.pathtracer.get_or_insert_with(|| {
+            crate::pathtracer::StudioPathTracer::new(
+                Arc::clone(&self.device),
+                Arc::clone(&self.queue),
+            )
+        });
+        pt.render_still_rgba(&scene, cam, cfg)
+    }
+
+    /// Renders a progressive WGSL path-traced studio still on native desktop GPU and encodes it as PNG.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_studio_still_png(
+        &mut self,
+        settings: ViewportSettings,
+        camera_override: Option<OrbitCamera>,
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
     ) -> Result<Vec<u8>, String> {
+        let (w, h, rgba) = self.render_studio_still_rgba(
+            settings,
+            camera_override,
+            width,
+            height,
+            samples_per_pixel,
+        )?;
+        encode_rgba8_png(w, h, &rgba)
+    }
+
+    /// Renders a single offscreen frame (optionally from an overridden camera viewpoint) and reads
+    /// back raw RGBA8 pixels `(width, height, rgba)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_view_rgba(
+        &mut self,
+        settings: ViewportSettings,
+        camera_override: Option<OrbitCamera>,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
         let width = self.width;
         let height = self.height;
         if width == 0 || height == 0 {
-            return Err("Viewport has zero size; cannot capture PNG snapshot.".to_string());
+            return Err("Viewport has zero size; cannot capture snapshot.".to_string());
         }
 
         let saved_cam = self.camera;
@@ -2351,7 +2780,18 @@ impl AtomicRenderer {
         }
         drop(mapped);
         staging.unmap();
+        Ok((width, height, rgba))
+    }
 
+    /// Renders a single offscreen frame (optionally from an overridden camera viewpoint) and reads
+    /// back the GPU color target as a spec-compliant RGBA8 PNG byte buffer for Engineering Review Packages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_view_png(
+        &mut self,
+        settings: ViewportSettings,
+        camera_override: Option<OrbitCamera>,
+    ) -> Result<Vec<u8>, String> {
+        let (width, height, rgba) = self.capture_view_rgba(settings, camera_override)?;
         encode_rgba8_png(width, height, &rgba)
     }
 
@@ -3171,6 +3611,110 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>,
     Ok(out)
 }
 
+fn encode_rgba_zlib_stored(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Image dimensions overflow.".to_string())?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(format!(
+            "Invalid RGBA buffer length {} for {}x{} frame.",
+            rgba.len(),
+            width,
+            height
+        ));
+    }
+    let row_bytes = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0u8);
+        let start = y * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65_535);
+        let is_final = offset + chunk_len >= raw.len();
+        zlib.push(u8::from(is_final));
+        let len_u16 = u16::try_from(chunk_len).unwrap_or(u16::MAX);
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+    Ok(zlib)
+}
+
+/// Encodes a sequence of equal-sized RGBA8 frames into a lossless, browser- and macOS-native
+/// **Animated PNG (APNG)** (`IHDR` + `acTL` + `fcTL` + `IDAT`/`fdAT` + `IEND`, zero external
+/// dependencies, `unsafe_code = "forbid"`).
+pub fn encode_rgba8_apng(
+    width: u32,
+    height: u32,
+    frames_rgba: &[Vec<u8>],
+    fps: u16,
+) -> Result<Vec<u8>, String> {
+    if frames_rgba.is_empty() {
+        return Err("Cannot encode APNG with zero frames.".to_string());
+    }
+    if frames_rgba.len() == 1 {
+        return encode_rgba8_png(width, height, &frames_rgba[0]);
+    }
+    let num_frames = u32::try_from(frames_rgba.len()).unwrap_or(u32::MAX);
+    let delay_num: u16 = 1;
+    let delay_den: u16 = fps.clamp(1, 60);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    write_png_chunk(&mut out, *b"IHDR", &ihdr);
+
+    // acTL: num_frames, num_plays (0 = infinite loop)
+    let mut actl = [0u8; 8];
+    actl[0..4].copy_from_slice(&num_frames.to_be_bytes());
+    actl[4..8].copy_from_slice(&0u32.to_be_bytes());
+    write_png_chunk(&mut out, *b"acTL", &actl);
+
+    let mut seq_num: u32 = 0;
+    for (idx, frame) in frames_rgba.iter().enumerate() {
+        let zlib = encode_rgba_zlib_stored(width, height, frame)?;
+        let mut fctl = [0u8; 26];
+        fctl[0..4].copy_from_slice(&seq_num.to_be_bytes());
+        seq_num = seq_num.wrapping_add(1);
+        fctl[4..8].copy_from_slice(&width.to_be_bytes());
+        fctl[8..12].copy_from_slice(&height.to_be_bytes());
+        // x_offset = 0, y_offset = 0
+        fctl[20..22].copy_from_slice(&delay_num.to_be_bytes());
+        fctl[22..24].copy_from_slice(&delay_den.to_be_bytes());
+        fctl[24] = 0; // APNG_DISPOSE_OP_NONE
+        fctl[25] = 0; // APNG_BLEND_OP_SOURCE
+        write_png_chunk(&mut out, *b"fcTL", &fctl);
+
+        if idx == 0 {
+            write_png_chunk(&mut out, *b"IDAT", &zlib);
+        } else {
+            let mut fdat = Vec::with_capacity(4 + zlib.len());
+            fdat.extend_from_slice(&seq_num.to_be_bytes());
+            seq_num = seq_num.wrapping_add(1);
+            fdat.extend_from_slice(&zlib);
+            write_png_chunk(&mut out, *b"fdAT", &fdat);
+        }
+    }
+
+    write_png_chunk(&mut out, *b"IEND", &[]);
+    Ok(out)
+}
+
 fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());
@@ -3301,5 +3845,22 @@ mod tests {
         assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert!(png.ends_with(b"IEND\xae\x42\x60\x82"));
+    }
+
+    #[test]
+    fn apng_encoder_produces_valid_multiframe_stream() {
+        let f0 = vec![
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let f1 = vec![
+            0u8, 255, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255, 128, 128, 128, 255,
+        ];
+        let apng = encode_rgba8_apng(2, 2, &[f0, f1], 24).expect("encode 2-frame apng");
+        assert!(apng.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(apng.windows(4).any(|w| w == b"acTL"));
+        assert!(apng.windows(4).any(|w| w == b"fcTL"));
+        assert!(apng.windows(4).any(|w| w == b"IDAT"));
+        assert!(apng.windows(4).any(|w| w == b"fdAT"));
+        assert!(apng.ends_with(b"IEND\xae\x42\x60\x82"));
     }
 }

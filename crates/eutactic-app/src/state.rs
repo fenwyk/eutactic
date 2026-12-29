@@ -6672,6 +6672,18 @@ pub struct WorkbenchUiInner {
     pub recipe_editor_status: Signal<RecipeCompileStatus>,
     /// Export to LAMMPS modal open state.
     pub export_open: Signal<bool>,
+    /// Studio Still (`F9`) & Turntable Capture modal open state.
+    pub studio_open: Signal<bool>,
+    /// Studio Capture render engine selector (`0` = Path-Traced, `1` = Studio PCF Shadows, `2` = Interactive).
+    pub studio_mode_select: SelectState,
+    /// Studio Capture output resolution selector (`0` = Viewport 1×, `1` = HD, `2` = Full HD, `3` = 2×).
+    pub studio_res_select: SelectState,
+    /// Studio Path-Tracer samples per pixel (`8..=128`).
+    pub studio_spp_input: NumberInputState,
+    /// Turntable / Simulation clip frame count (`12..=120`).
+    pub studio_frames_input: NumberInputState,
+    /// Turntable / Simulation APNG playback rate (`10..=30` fps).
+    pub studio_fps_input: NumberInputState,
     /// Preferences modal open state.
     pub prefs_open: Signal<bool>,
     /// Keyboard Shortcuts directory modal open state.
@@ -6984,6 +6996,12 @@ impl WorkbenchUi {
             recipe_template_select: SelectState::new(Some(0)),
             recipe_editor_status: Signal::new(RecipeCompileStatus::Idle),
             export_open: Signal::new(false),
+            studio_open: Signal::new(false),
+            studio_mode_select: SelectState::new(Some(0)),
+            studio_res_select: SelectState::new(Some(1)),
+            studio_spp_input: NumberInputState::new(32.0),
+            studio_frames_input: NumberInputState::new(36.0),
+            studio_fps_input: NumberInputState::new(24.0),
             prefs_open: Signal::new(false),
             shortcuts_open: Signal::new(false),
             prefs_theme_select: SelectState::new(Some(prefs.theme.to_index())),
@@ -7150,10 +7168,27 @@ impl WorkbenchUi {
         self.cmd_palette_open.set(true);
     }
 
+    /// Opens the Studio Still (`F9`) & Turntable Capture modal.
+    pub fn open_studio_capture_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        self.part_context_menu.set(None);
+        if self.export_open.get_untracked() {
+            self.cancel_export_dialog(state);
+        }
+        if self.prefs_open.get_untracked() {
+            self.cancel_preferences_dialog(state);
+        }
+        self.shortcuts_open.set(false);
+        self.new_machine_open.set(false);
+        self.roundtrip_open.set(false);
+        self.cmd_palette_open.set(false);
+        self.studio_open.set(true);
+    }
+
     /// Returns `true` when any modal dialog is currently open.
     #[must_use]
     pub fn any_modal_open(&self) -> bool {
         self.export_open.get_untracked()
+            || self.studio_open.get_untracked()
             || self.prefs_open.get_untracked()
             || self.shortcuts_open.get_untracked()
             || self.new_machine_open.get_untracked()

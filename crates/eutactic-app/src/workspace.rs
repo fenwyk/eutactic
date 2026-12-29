@@ -32,6 +32,7 @@ use crate::renderer::{RenderStyle, ViewportLens};
 use crate::roundtrip_dialog::build_roundtrip_modal;
 use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
+use crate::studio_dialog::build_studio_capture_modal;
 use crate::viewport_hud::{build_viewport_lens_legend_hud, build_viewport_part_context_menu};
 
 const PRESET_LABELS: &[&str] = &[
@@ -190,6 +191,7 @@ pub fn build_workbench_shell(
     let modal = build_command_palette_modal(state, ui)
         .or_else(|| build_new_machine_modal(state, ui))
         .or_else(|| build_roundtrip_modal(state, ui))
+        .or_else(|| build_studio_capture_modal(state, ui))
         .or_else(|| build_export_modal(state, ui))
         .or_else(|| build_preferences_modal(state, ui))
         .or_else(|| build_shortcuts_modal(ui));
@@ -769,12 +771,13 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
     let theme = ThemeContext::current_theme();
     let tc = theme.colors().clone();
     let inset = theme.spacing().sm;
-    let (clr_on, drv_on, rxn_on) = {
+    let (clr_on, drv_on, rxn_on, studio_on) = {
         let st = state.borrow();
         (
             st.view.overlay_bearing_clearance,
             st.view.overlay_joint_drives,
             st.view.overlay_reactive_events,
+            st.view.studio_shadows,
         )
     };
 
@@ -854,20 +857,67 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         )
         .build();
 
-        hstack([clearance_btn, drives_btn, reactive_btn])
-            .gap(Space::Px(2.0))
-            .align(AlignItems::Center)
-            .padding(Space::Px(3.0))
-            .build()
-            .key("viewport-physics-overlays-chip")
-            .with_style(move |s| {
-                s.position(Position::Absolute)
-                    .top(inset)
-                    .right(inset)
-                    .background(tc.surface.with_alpha(0.90))
-                    .corner_radius(lumina::Radius::Sm)
-                    .border(1.0, tc.border)
-            })
+        let studio_btn = Tooltip::new(
+            "Studio Shadows: real-time 2048² analytical PCF cast shadows and studio hemisphere lighting (zero overhead when off)",
+        )
+        .trigger(
+            button("Studio")
+                .variant(if studio_on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::STUDIO_LIGHT)
+                .active(studio_on)
+                .on_click(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    st.view.studio_shadows = !st.view.studio_shadows;
+                    st.gpu_dirty = true;
+                    drop(st);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("viewport-overlay-studio")
+                .no_shrink(),
+        )
+        .build();
+
+        let capture_btn = Tooltip::new(
+            "Studio Still & Turntable Capture (F9): progressive WGSL path-traced stills, 360° turntables & simulation APNGs",
+        )
+        .trigger(
+            button("Still")
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::CAMERA)
+                .on_click(clone!([state, ui], move || {
+                    ui.open_studio_capture_dialog(&state);
+                }))
+                .build()
+                .key("viewport-overlay-capture")
+                .no_shrink(),
+        )
+        .build();
+
+        hstack([
+            clearance_btn,
+            drives_btn,
+            reactive_btn,
+            studio_btn,
+            capture_btn,
+        ])
+        .gap(Space::Px(2.0))
+        .align(AlignItems::Center)
+        .padding(Space::Px(3.0))
+        .build()
+        .key("viewport-physics-overlays-chip")
+        .with_style(move |s| {
+            s.position(Position::Absolute)
+                .top(inset)
+                .right(inset)
+                .background(tc.surface.with_alpha(0.90))
+                .corner_radius(lumina::Radius::Sm)
+                .border(1.0, tc.border)
+        })
     })
 }
 
@@ -3628,5 +3678,59 @@ mod headless_tests {
             .settle_selected_local_patch(&[sel])
             .expect("settle local patch");
         assert!(settle_msg.contains("Settled"));
+    }
+
+    #[test]
+    fn track3_studio_shadows_and_capture_modal_lay_out_cleanly() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        {
+            let mut st = state.borrow_mut();
+            st.view.studio_shadows = true;
+        }
+
+        // 1. Verify viewport top-right Studio & Still overlay chip controls lay out cleanly.
+        let vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, vp);
+        let mut tree = ViewTree::new(root).expect("track3 workbench tree");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("track3 workbench layout");
+        for key in ["viewport-overlay-studio", "viewport-overlay-capture"] {
+            let b = tree
+                .find_view_by_key(key)
+                .and_then(|id| tree.get_bounds(id))
+                .unwrap_or_else(|| panic!("Track 3 viewport widget '{key}' must have layout"));
+            assert!(
+                b.width >= 16.0 && b.height >= 16.0,
+                "Track 3 viewport widget '{key}' collapsed: {b:?}"
+            );
+        }
+
+        // 2. Verify Studio Still & Turntable Capture dialog shell lays out cleanly.
+        let shell = crate::studio_dialog::build_studio_capture_shell(&state, &ui);
+        let mut modal_tree = ViewTree::new(shell).expect("track3 modal tree");
+        modal_tree
+            .compute_layout(560.0, 440.0)
+            .expect("track3 modal layout");
+        for key in [
+            "studio-mode-select",
+            "studio-res-select",
+            "studio-spp-input",
+            "studio-frames-input",
+            "studio-fps-input",
+            "studio-turntable-btn",
+            "studio-sim-capture-btn",
+        ] {
+            let b = modal_tree
+                .find_view_by_key(key)
+                .and_then(|id| modal_tree.get_bounds(id))
+                .unwrap_or_else(|| panic!("Track 3 modal widget '{key}' must have layout"));
+            assert!(
+                b.width >= 16.0 && b.height >= 16.0,
+                "Track 3 modal widget '{key}' collapsed: {b:?}"
+            );
+        }
     }
 }

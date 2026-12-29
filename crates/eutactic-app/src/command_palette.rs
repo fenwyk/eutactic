@@ -91,6 +91,12 @@ pub enum CommandId {
     ToggleCutaways,
     /// Open the Export modal (`⌘E`).
     ExportModal,
+    /// Toggle real-time Studio PCF shadows and hemisphere lighting.
+    ToggleStudioShadows,
+    /// Open Studio Still (`F9`) & Deterministic Turntable / Simulation Capture modal.
+    OpenStudioCapture,
+    /// Render a progressive WGSL path-traced studio still immediately (`.png`).
+    QuickPathTracedStill,
     /// Open Compare Relaxed Structure (`⇧⌘L`).
     CompareRelaxed,
     /// Save unified `.eutactic` project bundle (`⌘S`).
@@ -401,6 +407,30 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         keywords: "export lammps samson mol2 pdb gromacs openmm reaxff mace mlip",
     },
     PaletteCommand {
+        id: CommandId::ToggleStudioShadows,
+        title: "Toggle Studio Shadows (Real-Time PCF)",
+        subtitle: "Enable 2048² analytical directional cast shadows and studio hemisphere fill",
+        category: "View",
+        shortcut: "",
+        keywords: "studio shadow lighting pcf realistic depth presentation render",
+    },
+    PaletteCommand {
+        id: CommandId::OpenStudioCapture,
+        title: "Studio Still & Turntable Capture…",
+        subtitle: "Render WGSL path-traced stills (F9), 360° turntables & simulation APNGs",
+        category: "Export",
+        shortcut: "F9",
+        keywords: "studio still pathtrace raytrace turntable video apng png capture render",
+    },
+    PaletteCommand {
+        id: CommandId::QuickPathTracedStill,
+        title: "Quick Render Path-Traced Studio Still (.png)",
+        subtitle: "Trace a 32-spp multi-bounce soft-shadow studio PNG of the current view",
+        category: "Export",
+        shortcut: "",
+        keywords: "pathtrace raytrace still png photo publication render quick",
+    },
+    PaletteCommand {
         id: CommandId::CompareRelaxed,
         title: "Compare Relaxed Structure (LAMMPS / SAMSON)…",
         subtitle: "Import relaxed .mol2/.pdb/.xyz/.lammpstrj and audit RMSD, bond diffs & DRC",
@@ -694,6 +724,19 @@ pub fn execute_palette_command(
                 .set(!ui.sec_cutaway_open.get_untracked());
         }
         CommandId::ExportModal => ui.open_export_dialog(state),
+        CommandId::ToggleStudioShadows => {
+            {
+                let mut st = state.borrow_mut();
+                st.view.studio_shadows = !st.view.studio_shadows;
+                st.gpu_dirty = true;
+            }
+            ui.bump_scene();
+        }
+        CommandId::OpenStudioCapture => ui.open_studio_capture_dialog(state),
+        CommandId::QuickPathTracedStill => {
+            ui.studio_mode_select.selected_signal().set(Some(0));
+            crate::studio_dialog::trigger_still_capture(state, ui);
+        }
         CommandId::CompareRelaxed => ui.compare_relaxed_structure_via_dialog(state),
         CommandId::SaveProject => ui.save_project_via_dialog(state),
         CommandId::SnapPartTo034Nm => {
