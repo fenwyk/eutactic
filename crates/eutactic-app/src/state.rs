@@ -14,8 +14,7 @@ use eutactic_cad::{
     ProjectBundle, ProjectEdits, ProjectViewState, ReactiveArmScale, ReactiveScenario,
     RecipeFormat, RecipeMotif, RecipePassivantKind, StewartWorkstationParams, VisualBooleanOp,
     VisualDopingPreset, VisualMateKind, VisualMateOptions, VisualPartTemplate, VisualSurfaceZone,
-    build_new_machine_recipe, build_preset, compile_recipe_machine,
-    compute_coaxial_auto_align_with_options, default_machine_spec_for_preset,
+    build_new_machine_recipe, build_preset, compute_coaxial_auto_align_with_options,
     preset_has_exact_recipe, preset_to_editable_recipe, recipe_add_imported_part_with_content,
     recipe_add_mate_with_options, recipe_add_part_with_reference, recipe_add_passivation_region,
     recipe_add_substitution, recipe_apply_boolean, recipe_delete_part, recipe_duplicate_part,
@@ -30,12 +29,13 @@ use eutactic_core::{
     Assembly, AtomFlags, AtomicCamPlan, AtomicEditOp, AtomicEditSummary, BondDiff, BuildBudget,
     CamPreflightReport, CamStepOp, CarvedSubbox, DEFAULT_DYNAMIC_BOND_SCALE, DfmBuildMode,
     DfmConfig, DfmReport, DrcConfig, DrcReport, DynamicBond, Element, ImportOptions, ImportSummary,
-    MechanosyntheticOp, MotifGraftOptions, NanomechMotif, PartMeta, PartPairClearance,
-    PassivationStats, SiteApproachCone, SweptDrcFinding, SweptDrcReport, TooltipKind, TooltipRack,
-    apply_atomic_edit, apply_cam_step, auto_align_assembly_to_build_plate, diff_dynamic_bonds,
-    evaluate_site_approach, extract_part_assembly, find_diamond_100_epitaxial_pairs,
-    graft_nanomech_motif, import_structure_str, infer_dynamic_bonds, preflight_cam_target,
-    resolve_dimer_partner, resolve_mechanosynthetic_target, run_atomic_dfm, run_drc,
+    KinematicMate, MateCoupling, MechanosyntheticOp, MotifGraftOptions, NanomechMotif, PartMeta,
+    PartPairClearance, PassivationStats, SiteApproachCone, SweptDrcFinding, SweptDrcReport,
+    TooltipKind, TooltipRack, apply_atomic_edit, apply_cam_step,
+    auto_align_assembly_to_build_plate, diff_dynamic_bonds, evaluate_site_approach,
+    extract_part_assembly, find_diamond_100_epitaxial_pairs, graft_nanomech_motif,
+    import_structure_str, infer_dynamic_bonds, preflight_cam_target, resolve_dimer_partner,
+    resolve_mechanosynthetic_target, run_atomic_dfm, run_drc,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, DisplacerStepReport, EnergyBreakdown, FactoryExecutionReport,
@@ -44,8 +44,8 @@ use eutactic_phys::{
     MechanosynthStrokeReport, MotifCache, PartStiffnessReport, PmfCurve, ReactiveBackendKind,
     ReactiveRunReport, RelaxedComparisonReport, StewartPose, StiffnessProbeConfig, Trajectory,
     TwoScaleDeltaPotential, apply_relaxed_positions, compare_relaxed_structure, evaluate_forces,
-    evaluate_forces_with_two_scale_delta, md_drives_from_assembly_mates, measure_part_rotation_deg,
-    settle_local_patch, solve_stewart_mechanics,
+    evaluate_forces_with_two_scale_delta, md_drives_from_assembly_mates_with_options,
+    measure_part_rotation_deg, settle_local_patch, solve_stewart_mechanics,
 };
 use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
 use lumina::Signal;
@@ -246,6 +246,10 @@ pub struct ExportDraft {
     pub include_part_groups: bool,
     /// Driven mate actuation steps (`0` = commented ready-to-enable drive block).
     pub actuation_steps: f32,
+    /// Rotation period (picoseconds per full revolution) for driven revolute/helical mates (`1000.0` = `1 GHz`).
+    pub actuation_period_ps: f32,
+    /// Also emit a binary CHARMM/NAMD `.dcd` trajectory dump alongside `dump.lammpstrj`.
+    pub dump_dcd: bool,
 }
 
 impl Default for ExportDraft {
@@ -256,6 +260,8 @@ impl Default for ExportDraft {
             steps: 2_000.0,
             include_part_groups: true,
             actuation_steps: 0.0,
+            actuation_period_ps: 50.0,
+            dump_dcd: false,
         }
     }
 }
@@ -281,6 +287,8 @@ impl ExportDraft {
             nve_steps: steps,
             include_part_groups: self.include_part_groups,
             actuation_steps,
+            actuation_period_ps: f64::from(self.actuation_period_ps.clamp(1.0, 100_000.0)),
+            dump_dcd: self.dump_dcd,
             ..LammpsExportOptions::default()
         }
     }
@@ -539,6 +547,10 @@ pub struct WorkbenchState {
     pub last_import_summary: Option<ImportSummary>,
     /// Original filename of the currently imported external structure (for toolbar & Inspector).
     pub last_import_filename: Option<String>,
+    /// `true` when the active assembly came from an imported file or a standalone `.eutactic`
+    /// snapshot with no recipe or built-in preset backing (prevents stale preset specs from
+    /// hijacking `Simulate` or direct authoring).
+    pub is_standalone_assembly: bool,
     /// Selected part index in the left assembly tree.
     pub selected_part: Option<u16>,
     /// Active display length unit (`nm` or `Å`).
@@ -774,6 +786,7 @@ impl WorkbenchState {
             active_mate_idx: 0,
             last_import_summary: None,
             last_import_filename: None,
+            is_standalone_assembly: false,
             selected_part: Some(0),
             length_unit: prefs.length_unit,
             renderer: None,
@@ -812,6 +825,15 @@ impl WorkbenchState {
         }
     }
 
+    /// Returns `true` when the active assembly is an imported external structure or a standalone
+    /// `.eutactic` assembly snapshot (not backed by a recipe or built-in preset).
+    #[must_use]
+    pub const fn is_imported_or_standalone(&self) -> bool {
+        self.is_standalone_assembly
+            || self.last_import_summary.is_some()
+            || self.last_import_filename.is_some()
+    }
+
     /// Exports the complete active workbench session into a portable `.eutactic` [`ProjectBundle`].
     #[must_use]
     pub fn export_project_bundle(&self, mode: WorkbenchMode) -> ProjectBundle {
@@ -819,13 +841,13 @@ impl WorkbenchState {
             .active_recipe
             .as_ref()
             .and_then(|r| r.to_toml_string().ok());
-        let preset_params = if self.active_recipe.is_none() && self.last_import_summary.is_none() {
+        let preset_params = if self.active_recipe.is_none() && !self.is_imported_or_standalone() {
             Some(self.params)
         } else {
             None
         };
         let has_direct_overrides = !self.undo_stack.is_empty()
-            || self.last_import_summary.is_some()
+            || self.is_imported_or_standalone()
             || self.is_relaxed
             || !self.mechanosynth_history.is_empty();
         let assembly_override = if has_direct_overrides {
@@ -889,6 +911,7 @@ impl WorkbenchState {
         self.recipe_error = None;
         self.last_import_summary = None;
         self.last_import_filename = None;
+        self.is_standalone_assembly = false;
 
         if let Some(ref toml_src) = bundle.recipe_toml {
             let rec = AssemblyRecipe::parse_str(toml_src, Some(RecipeFormat::Toml))
@@ -908,6 +931,8 @@ impl WorkbenchState {
         } else if let Some(asm_override) = bundle.edits.assembly_override {
             if let Some(p) = bundle.preset_params {
                 self.params = p;
+            } else {
+                self.is_standalone_assembly = true;
             }
             self.assembly = asm_override;
             self.drc = run_drc(&self.assembly, &DrcConfig::default());
@@ -1325,6 +1350,7 @@ impl WorkbenchState {
         self.traj_playing = false;
         self.last_import_summary = None;
         self.last_import_filename = None;
+        self.is_standalone_assembly = false;
         if !preserve_undo {
             self.undo_stack.clear();
             self.redo_stack.clear();
@@ -1362,6 +1388,7 @@ impl WorkbenchState {
         self.recipe_error = None;
         self.last_import_summary = None;
         self.last_import_filename = None;
+        self.is_standalone_assembly = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.active_mate_idx = 0;
@@ -1374,7 +1401,7 @@ impl WorkbenchState {
     /// Returns a filesystem-safe export slug matching the active imported file, recipe, or preset.
     #[must_use]
     pub fn active_export_slug(&self) -> String {
-        let raw = if self.last_import_summary.is_some() {
+        let raw = if self.is_imported_or_standalone() {
             self.last_import_filename
                 .as_deref()
                 .and_then(|f| std::path::Path::new(f).file_stem())
@@ -1562,6 +1589,12 @@ impl WorkbenchState {
         self.passivation = PassivationStats::default();
         self.last_import_summary = Some(summary.clone());
         self.last_import_filename = Some(filename.to_string());
+        self.is_standalone_assembly = true;
+        self.machine_sim = None;
+        self.machine_telemetry = None;
+        self.machine_playing = false;
+        self.machine_part_transforms.clear();
+        self.machine_fluid_sites.clear();
         self.factory_playing = false;
         self.factory_scene_mounted = false;
         self.selected_part = self.assembly.parts.first().map(|p| p.id);
@@ -1697,6 +1730,7 @@ impl WorkbenchState {
         self.recipe_error = None;
         self.last_import_summary = None;
         self.last_import_filename = None;
+        self.is_standalone_assembly = false;
         self.request_rebuild_preserving_undo(false);
         Ok((name, toml))
     }
@@ -1709,6 +1743,7 @@ impl WorkbenchState {
             self.recipe_error = None;
             self.last_import_summary = None;
             self.last_import_filename = None;
+            self.is_standalone_assembly = false;
         }
         // Safe: guaranteed `Some` immediately above.
         self.active_recipe
@@ -1902,9 +1937,7 @@ impl WorkbenchState {
     /// `preset_to_editable_recipe`).
     fn should_edit_assembly_directly(&self) -> bool {
         self.active_recipe.is_none()
-            && (self.last_import_summary.is_some()
-                || self.last_import_filename.is_some()
-                || !preset_has_exact_recipe(self.params.kind()))
+            && (self.is_imported_or_standalone() || !preset_has_exact_recipe(self.params.kind()))
     }
 
     /// Adds a visual CAD primitive part to the active recipe (or directly onto the live assembly
@@ -2211,6 +2244,36 @@ impl WorkbenchState {
     /// Removes kinematic mate `mate_idx` from the active recipe and rebuilds.
     pub fn visual_remove_mate(&mut self, mate_idx: usize) -> Result<(String, String), String> {
         self.push_undo_snapshot();
+        if self.should_edit_assembly_directly() {
+            if mate_idx >= self.assembly.mates.len() {
+                self.undo_stack.pop();
+                return Err(format!("Mate index {mate_idx} is out of range."));
+            }
+            let removed = self.assembly.mates.remove(mate_idx);
+            self.assembly.mate_couplings.retain_mut(|c| {
+                if c.driver_mate_idx == mate_idx || c.follower_mate_idx == mate_idx {
+                    return false;
+                }
+                if c.driver_mate_idx > mate_idx {
+                    c.driver_mate_idx -= 1;
+                }
+                if c.follower_mate_idx > mate_idx {
+                    c.follower_mate_idx -= 1;
+                }
+                true
+            });
+            self.active_mate_idx = 0;
+            self.view.active_mate_idx = 0;
+            self.machine_sim = None;
+            self.machine_telemetry = None;
+            self.machine_playing = false;
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
+            self.refresh_pose_and_drc();
+            if self.active_mode == WorkbenchMode::Simulate {
+                self.init_machine_sim();
+            }
+            return Ok((format!("Removed mate '{}'.", removed.name()), String::new()));
+        }
         let rec = self.ensure_editable_recipe_mut();
         let desc = recipe_remove_mate(rec, mate_idx)?;
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
@@ -2888,6 +2951,108 @@ impl WorkbenchState {
         } else {
             moving_centroid
         };
+        if self.should_edit_assembly_directly() {
+            let axis_dir = DVec3::from_array(options.axis_dir).normalize_or(DVec3::Z);
+            let moving_name = self.assembly.part_name(moving_part_id).to_string();
+            let stroke = options.stroke_limit_a.abs().clamp(0.5, 100.0);
+            let pitch = options.screw_pitch_a.abs().clamp(0.5, 50.0);
+            let (new_mate, desc) = match mate_kind {
+                VisualMateKind::RevoluteBearing => (
+                    KinematicMate::Revolute {
+                        name: format!("{moving_name} Revolute"),
+                        part_id: moving_part_id,
+                        axis_origin: axis_origin_a,
+                        axis_dir,
+                        angle_deg: 0.0,
+                        min_deg: -180.0,
+                        max_deg: 180.0,
+                    },
+                    format!(
+                        "Added revolute bearing mate on '{moving_name}' about ({:.2}, {:.2}, {:.2}) Å.",
+                        axis_origin_a.x, axis_origin_a.y, axis_origin_a.z
+                    ),
+                ),
+                VisualMateKind::PrismaticSlide => (
+                    KinematicMate::Prismatic {
+                        name: format!("{moving_name} Slide"),
+                        part_id: moving_part_id,
+                        axis_dir,
+                        offset_angstrom: 0.0,
+                        min_angstrom: -stroke,
+                        max_angstrom: stroke,
+                    },
+                    format!("Added prismatic slide mate (±{stroke:.1} Å) on '{moving_name}'."),
+                ),
+                VisualMateKind::HelicalScrew => (
+                    KinematicMate::Helical {
+                        name: format!("{moving_name} Helical"),
+                        part_id: moving_part_id,
+                        axis_origin: axis_origin_a,
+                        axis_dir,
+                        pitch_angstrom: pitch,
+                        turns: 0.0,
+                        min_turns: -1.0,
+                        max_turns: 1.0,
+                    },
+                    format!("Added helical screw mate ({pitch:.1} Å/rev) on '{moving_name}'."),
+                ),
+                VisualMateKind::GearMesh => (
+                    KinematicMate::Revolute {
+                        name: format!("{moving_name} Gear"),
+                        part_id: moving_part_id,
+                        axis_origin: axis_origin_a,
+                        axis_dir,
+                        angle_deg: 0.0,
+                        min_deg: -180.0,
+                        max_deg: 180.0,
+                    },
+                    format!("Added meshing gear mate on '{moving_name}'."),
+                ),
+            };
+            // Replace any existing mate targeting the same part so Simulate never duplicates DOFs.
+            let new_mate_idx = if let Some(existing_idx) = self
+                .assembly
+                .mates
+                .iter()
+                .position(|m| m.part_id() == moving_part_id)
+            {
+                self.assembly.mates[existing_idx] = new_mate;
+                existing_idx
+            } else {
+                self.assembly.mates.push(new_mate);
+                self.assembly.mates.len().saturating_sub(1)
+            };
+            if mate_kind == VisualMateKind::GearMesh
+                && let Some(ref_pid) = ref_part_id
+                && let Some(driver_idx) = self
+                    .assembly
+                    .mates
+                    .iter()
+                    .position(|m| m.part_id() == ref_pid)
+                && driver_idx != new_mate_idx
+            {
+                self.assembly
+                    .mate_couplings
+                    .retain(|c| c.follower_mate_idx != new_mate_idx);
+                self.assembly.mate_couplings.push(MateCoupling {
+                    driver_mate_idx: driver_idx,
+                    follower_mate_idx: new_mate_idx,
+                    ratio: options.gear_ratio,
+                });
+            }
+            self.active_mate_idx = new_mate_idx;
+            self.view.active_mate_idx = new_mate_idx;
+            self.view.show_mate_gizmo = true;
+            self.machine_sim = None;
+            self.machine_telemetry = None;
+            self.machine_playing = false;
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
+            self.refresh_pose_and_drc();
+            if self.active_mode == WorkbenchMode::Simulate {
+                self.init_machine_sim();
+            }
+            return Ok((desc, String::new()));
+        }
         let moving_idx = usize::from(moving_part_id);
         let ref_idx = ref_part_id.map(usize::from);
         let rec = self.ensure_editable_recipe_mut();
@@ -3972,9 +4137,20 @@ impl WorkbenchState {
                     eutactic_core::Element::C | eutactic_core::Element::H
                 )
             });
+        let elements: Vec<Element> = self.assembly.atoms.iter().map(|a| a.element).collect();
         let delta = self
             .selected_delta()
-            .or_else(|| is_ch_only.then(|| self.bundled_delta.clone()).flatten());
+            .filter(|d| d.check_elements_supported(&elements).is_ok())
+            .or_else(|| {
+                if is_ch_only {
+                    self.bundled_delta.clone()
+                } else {
+                    self.bundled_dft_delta
+                        .as_ref()
+                        .filter(|d| d.check_elements_supported(&elements).is_ok())
+                        .cloned()
+                }
+            });
         let gpu = self.gpu_solver.clone();
         // Auto-pre-position coupled gear assemblies just ~1.5° before real atomic Pauli flank
         // contact (`2.45 Å` H-H onset, zero magic numbers) so the trajectory shows the visible
@@ -3988,15 +4164,27 @@ impl WorkbenchState {
         {
             *angle_deg += lead_deg - 1.5;
         }
-        let drives = md_drives_from_assembly_mates(
+        let has_coupled_followers = !md_asm.mate_couplings.is_empty();
+        // On standalone bearings/rotors with no coupled follower gears, restrict the kinematic
+        // motor drive to the inner 35% radial hub so the outer bearing raceway and sliding
+        // interface remain elastically free to respond to interatomic forces.
+        let elastic_hub = (!has_coupled_followers).then_some(0.35);
+        let drives = md_drives_from_assembly_mates_with_options(
             &md_asm,
             std::f64::consts::TAU / 48.0, // 7.5°/ps (~380 m/s smooth C² ramped nanomechanical drive)
             0.5,
+            elastic_hub,
         );
         let cfg = LangevinConfig {
             temp_k: 300.0,
             dt_fs: 0.5,
-            damp_fs: if drives.is_empty() { 80.0 } else { 0.0 },
+            damp_fs: if drives.is_empty() {
+                80.0
+            } else if has_coupled_followers {
+                0.0
+            } else {
+                100.0
+            },
             steps: if drives.is_empty() { 240 } else { 6_400 },
             max_frames: 60,
             drives,
@@ -4493,6 +4681,8 @@ impl WorkbenchState {
                         self.pending_auto_play_machine = false;
                         self.init_machine_sim();
                         self.machine_playing = true;
+                    } else if self.active_mode == WorkbenchMode::Simulate {
+                        self.init_machine_sim();
                     }
                     state_changed = true;
                 }
@@ -5313,21 +5503,44 @@ impl WorkbenchState {
         (cmd, state_changed)
     }
 
-    /// Initializes (or re-initializes) the M11 coupled BAOAB multibody simulator for the active
-    /// assembly, using `[machine]` from the active recipe if present or the calibrated preset spec.
-    pub fn init_machine_sim(&mut self) {
-        let mut spec = if let Some(ref recipe) = self.active_recipe {
+    /// Resolves the authoritative [`eutactic_phys::MachineSpec`] for the active assembly:
+    /// active recipe `[machine]` -> authored assembly mates (for imported / standalone assemblies)
+    /// -> calibrated built-in preset spec.
+    #[must_use]
+    pub fn resolved_machine_spec(&self) -> (eutactic_phys::MachineSpec, Option<String>) {
+        if let Some(ref recipe) = self.active_recipe {
             match eutactic_cad::compile_recipe_machine_for_assembly(recipe, &self.assembly) {
-                Ok(Some(s)) => s,
-                Ok(None) => eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly),
-                Err(err) => {
-                    self.pending_toast = Some((true, err.to_string()));
-                    eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly)
-                }
+                Ok(Some(s)) => (s, None),
+                Ok(None) => (
+                    eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly),
+                    None,
+                ),
+                Err(err) => (
+                    eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly),
+                    Some(err.to_string()),
+                ),
             }
+        } else if self.is_imported_or_standalone() {
+            (
+                eutactic_phys::MachineSpec::from_assembly_mates(&self.assembly),
+                None,
+            )
         } else {
-            eutactic_cad::default_machine_spec_for_preset(&self.params, &self.assembly)
-        };
+            (
+                eutactic_cad::default_machine_spec_for_preset(&self.params, &self.assembly),
+                None,
+            )
+        }
+    }
+
+    /// Initializes (or re-initializes) the M11 coupled BAOAB multibody simulator for the active
+    /// assembly, using `[machine]` from the active recipe if present, authored mates on imported
+    /// structures, or the calibrated preset spec.
+    pub fn init_machine_sim(&mut self) {
+        let (mut spec, compile_err) = self.resolved_machine_spec();
+        if let Some(err) = compile_err {
+            self.pending_toast = Some((true, err));
+        }
         if self.machine_free_6dof {
             spec = spec.promote_to_free_6dof();
         }
@@ -6775,6 +6988,10 @@ pub struct WorkbenchUiInner {
     pub export_part_groups_toggle: Signal<bool>,
     /// Export modal driven mate actuation step count (`0` = commented ready-to-enable drive block).
     pub export_actuation_input: NumberInputState,
+    /// Export modal rotation period in picoseconds per revolution (`1000` = `1 GHz`).
+    pub export_actuation_period_input: NumberInputState,
+    /// Export modal toggle for also writing a binary CHARMM/NAMD `.dcd` trajectory.
+    pub export_dump_dcd_toggle: Signal<bool>,
     /// Scroll controller for the Export modal body.
     pub export_scroll: ScrollController,
     /// Relaxed-Structure Round-Trip Verification modal visibility.
@@ -7050,6 +7267,8 @@ impl WorkbenchUi {
             export_steps_input: NumberInputState::new(draft.steps),
             export_part_groups_toggle: Signal::new(draft.include_part_groups),
             export_actuation_input: NumberInputState::new(draft.actuation_steps),
+            export_actuation_period_input: NumberInputState::new(draft.actuation_period_ps),
+            export_dump_dcd_toggle: Signal::new(draft.dump_dcd),
             export_scroll: ScrollController::new(0.0, 0.0),
             roundtrip_open: Signal::new(false),
             roundtrip_scroll: ScrollController::new(0.0, 0.0),
@@ -7785,6 +8004,8 @@ impl WorkbenchUi {
             steps: self.export_steps_input.get_untracked(),
             include_part_groups: self.export_part_groups_toggle.get_untracked(),
             actuation_steps: self.export_actuation_input.get_untracked(),
+            actuation_period_ps: self.export_actuation_period_input.get_untracked(),
+            dump_dcd: self.export_dump_dcd_toggle.get_untracked(),
         };
         state.borrow_mut().export_snapshot = Some(draft);
         self.export_open.set(true);
@@ -8184,18 +8405,32 @@ impl WorkbenchUi {
             self.export_steps_input.set(snap.steps);
             self.export_part_groups_toggle.set(snap.include_part_groups);
             self.export_actuation_input.set(snap.actuation_steps);
+            self.export_actuation_period_input
+                .set(snap.actuation_period_ps);
+            self.export_dump_dcd_toggle.set(snap.dump_dcd);
         }
         self.export_open.set(false);
     }
 
-    /// Switches to a new preset, syncing the workbench mode for dedicated workflow presets.
+    /// Switches to a new preset, preserving `Simulate` mode when already simulating and syncing
+    /// the workbench mode for dedicated workflow presets otherwise.
     pub fn select_preset(&self, kind: PresetKind, state: &Rc<RefCell<WorkbenchState>>) {
+        let cur_mode = self.workbench_mode.get_untracked();
         self.select_preset_without_mode_override(kind, state);
+        if cur_mode == WorkbenchMode::Simulate {
+            self.workbench_mode.set(WorkbenchMode::Simulate);
+            self.drawer_tab.set(7);
+            self.drawer_open.set(true);
+            state.borrow_mut().active_mode = WorkbenchMode::Simulate;
+            self.bump_scene();
+            return;
+        }
         match kind {
             PresetKind::Diamond100Seed => {
                 self.workbench_mode.set(WorkbenchMode::Place);
                 self.drawer_tab.set(6);
                 self.drawer_open.set(true);
+                state.borrow_mut().active_mode = WorkbenchMode::Place;
             }
             PresetKind::PlanetaryReducer
             | PresetKind::OrthogonalGears
@@ -8203,13 +8438,15 @@ impl WorkbenchUi {
                 self.workbench_mode.set(WorkbenchMode::Simulate);
                 self.drawer_tab.set(7);
                 self.drawer_open.set(true);
+                state.borrow_mut().active_mode = WorkbenchMode::Simulate;
             }
             _ => {
-                if self.workbench_mode.get_untracked() != WorkbenchMode::Design {
+                if cur_mode != WorkbenchMode::Design {
                     self.workbench_mode.set(WorkbenchMode::Design);
                     if self.drawer_tab.get_untracked() >= 6 {
                         self.drawer_tab.set(0);
                     }
+                    state.borrow_mut().active_mode = WorkbenchMode::Design;
                 }
             }
         }
@@ -8232,6 +8469,7 @@ impl WorkbenchUi {
             st.last_recipe_fingerprint = None;
             st.last_import_summary = None;
             st.last_import_filename = None;
+            st.is_standalone_assembly = false;
             st.factory_playing = false;
             st.factory_scene_mounted = false;
             st.params = new_params;
@@ -8377,7 +8615,7 @@ impl WorkbenchUi {
                 state.borrow_mut().active_project_path = path;
                 let (style_idx, lens_idx, recipe_opt, preset_idx, restored_params) = {
                     let st = state.borrow();
-                    let p_idx = if st.active_recipe.is_none() && st.last_import_summary.is_none() {
+                    let p_idx = if st.active_recipe.is_none() && !st.is_imported_or_standalone() {
                         PresetKind::ALL.iter().position(|&k| k == st.params.kind())
                     } else {
                         None
@@ -8451,10 +8689,7 @@ impl WorkbenchUi {
                 let mut st = state.borrow_mut();
                 let asm = st.assembly.clone();
                 let rec = st.active_recipe.clone();
-                let spec = rec
-                    .as_ref()
-                    .and_then(|r| compile_recipe_machine(r).ok().flatten())
-                    .unwrap_or_else(|| default_machine_spec_for_preset(&st.params, &asm));
+                let (spec, _) = st.resolved_machine_spec();
                 let settings = st.view;
                 let mut snaps: Vec<(&'static str, Vec<u8>)> = Vec::new();
                 if let Some(ref mut renderer) = st.renderer {
@@ -8494,11 +8729,7 @@ impl WorkbenchUi {
             let (slug, assembly, machine_spec) = {
                 let st = state.borrow();
                 let asm = st.assembly.clone();
-                let spec = st
-                    .active_recipe
-                    .as_ref()
-                    .and_then(|r| compile_recipe_machine(r).ok().flatten())
-                    .unwrap_or_else(|| default_machine_spec_for_preset(&st.params, &asm));
+                let (spec, _) = st.resolved_machine_spec();
                 (st.active_export_slug(), asm, spec)
             };
             let report = eutactic_cad::generate_engineering_report(

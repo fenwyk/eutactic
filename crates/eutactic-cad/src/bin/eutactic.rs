@@ -13,10 +13,11 @@ use eutactic_cad::{
     generate_stewart_pick_and_place_trajectory, write_engineering_package,
 };
 use eutactic_core::{
-    AtomicCamPlan, BuildBudget, CamConfig, ComplianceClass, DfmBuildMode, DfmConfig, DrcConfig,
-    ImportOptions, MechanosyntheticOp, PassivationStats, SubboxConfig, SubboxShape, TooltipKind,
-    TooltipRack, carve_reactive_subbox, compile_atomic_cam, find_diamond_100_epitaxial_pairs,
-    import_structure_str, resolve_dimer_partner, run_atomic_dfm, run_drc, suggested_subbox_center,
+    AtomFlags, AtomicCamPlan, BuildBudget, CamConfig, ComplianceClass, DfmBuildMode, DfmConfig,
+    DrcConfig, ImportOptions, KinematicMate, MechanosyntheticOp, PassivationStats, SubboxConfig,
+    SubboxShape, TooltipKind, TooltipRack, carve_reactive_subbox, compile_atomic_cam,
+    find_diamond_100_epitaxial_pairs, import_structure_str, resolve_dimer_partner, run_atomic_dfm,
+    run_drc, suggested_subbox_center,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, FactoryExecutionConfig, FireConfig, ForceFieldTopology,
@@ -27,9 +28,9 @@ use eutactic_phys::{
     calibrate_steric_cell_with_delta, compare_relaxed_structure, compute_mate_pmf,
     compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
     execute_cam_plan_with_cache, execute_mechanosynthetic_stroke, export_extxyz,
-    export_reactive_subbox_lammps_deck, md_drives_from_assembly_mates, measure_part_com_drift_a,
-    measure_part_rotation_deg, parse_trajectory_bytes_auto, relax_fire_cpu,
-    relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
+    export_reactive_subbox_lammps_deck, md_drives_from_assembly_mates_with_options,
+    measure_part_com_drift_a, measure_part_rotation_deg, parse_trajectory_bytes_auto,
+    relax_fire_cpu, relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
     run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
     write_lammps_deck_streaming, write_mmp_file, write_pdb_file, write_psf_pdb_streaming,
     write_reactive_lammps_deck, write_samson_bundle,
@@ -111,7 +112,7 @@ fn print_usage() {
         "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <relaxed.xyz>] [--json]"
     );
     println!(
-        "  md                 (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--drive-mates] [--omega <rad/ps>] [--torque <eV>] [--max-frames <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <traj.xyz>] [--json]"
+        "  md                 (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--drive-mates] [--omega <rad/ps> | --period-ps <ps>] [--hub-fraction <0.15..0.70>] [--torque <eV>] [--max-frames <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <traj.xyz>] [--json]"
     );
     println!(
         "  stiffness          (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--part <id>] [--relax-steps <n>] [--temp <K>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
@@ -131,7 +132,7 @@ fn print_usage() {
         "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend lammps|mlip] [--ge-tips] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
     );
     println!(
-        "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file>] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--check-envelope] [--envelope-samples <n>] [--json]"
+        "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file> | --project <path> | --input <file> [--revolute-part <id>]] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--check-envelope] [--envelope-samples <n>] [--json]"
     );
     println!(
         "  cam                [--target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--compliance 12nm|20nm|degraded] [--check-dfm] [--out <plan.eutactic-build.json>] [--json]"
@@ -145,7 +146,7 @@ fn print_usage() {
     println!("  audit-presets      [--include-million] [--json]");
     println!("  project            (info | pack | unpack) --in <path> [--out <path>] [--json]");
     println!(
-        "  export-lammps      (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded|reaxff|mace] [--potential-dir <dir>] [--steps <n>] [--actuation-steps <n>] [--actuation-period <ps>] [--no-part-groups] [--skip-drc] [--max-atoms <n>] [--json]"
+        "  export-lammps      (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] --out <dir> [--potential airebo|airebo-m|tersoff|bonded|reaxff|mace] [--potential-dir <dir>] [--steps <n>] [--actuation-steps <n>] [--actuation-period <ps>] [--dcd] [--no-part-groups] [--skip-drc] [--max-atoms <n>] [--json]"
     );
     println!(
         "  export-samson      (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] --out <dir> [--slug <name>] [--json]"
@@ -572,6 +573,7 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
         }
     };
     let include_part_groups = !has_flag(args, "--no-part-groups");
+    let dump_dcd = has_flag(args, "--dcd");
 
     let out = match build_from_cli_source(args) {
         Ok(o) => o,
@@ -589,6 +591,7 @@ fn run_export_lammps(args: &[String]) -> ExitCode {
         include_part_groups,
         actuation_steps,
         actuation_period_ps,
+        dump_dcd,
         ..LammpsExportOptions::default()
     };
 
@@ -1238,12 +1241,35 @@ fn run_md(args: &[String]) -> ExitCode {
         }
     };
     let drive_mates = has_flag(args, "--drive-mates");
-    let omega_rad_ps = match parse_f64_flag(args, "--omega", std::f64::consts::TAU / 48.0) {
-        Ok(v) => v,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(2);
-        }
+    let period_ps = match flag_value(args, "--period-ps") {
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => Some(v),
+            _ => {
+                eprintln!("Invalid --period-ps '{raw}' (expected positive number).");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let omega_rad_ps = match period_ps {
+        Some(p) => std::f64::consts::TAU / p,
+        None => match parse_f64_flag(args, "--omega", std::f64::consts::TAU / 48.0) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let hub_fraction = match flag_value(args, "--hub-fraction") {
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 && v <= 1.0 => Some(v),
+            _ => {
+                eprintln!("Invalid --hub-fraction '{raw}' (expected value in (0, 1]).");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
     };
     let torque_ev = flag_value(args, "--torque").and_then(|s| s.parse::<f64>().ok());
     let max_frames = flag_value(args, "--max-frames")
@@ -1259,7 +1285,7 @@ fn run_md(args: &[String]) -> ExitCode {
     };
     let topo = ForceFieldTopology::from_assembly(&out.assembly, &[]);
     let drives: Vec<MdDrive> = if let Some(tq) = torque_ev {
-        md_drives_from_assembly_mates(&out.assembly, omega_rad_ps, 0.5)
+        md_drives_from_assembly_mates_with_options(&out.assembly, omega_rad_ps, 0.5, hub_fraction)
             .into_iter()
             .map(|mut d| {
                 if let MdDriveKind::KinematicRotate {
@@ -1278,7 +1304,7 @@ fn run_md(args: &[String]) -> ExitCode {
             })
             .collect()
     } else if drive_mates {
-        md_drives_from_assembly_mates(&out.assembly, omega_rad_ps, 0.5)
+        md_drives_from_assembly_mates_with_options(&out.assembly, omega_rad_ps, 0.5, hub_fraction)
     } else {
         Vec::new()
     };
@@ -2345,6 +2371,8 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
     let mut preset_slug = String::from("planetary-reducer");
     let mut recipe_path: Option<PathBuf> = None;
     let mut project_path: Option<PathBuf> = None;
+    let mut input_path: Option<PathBuf> = None;
+    let mut revolute_part: Option<u16> = None;
     let mut overrides: Vec<(String, f64)> = Vec::new();
     let mut full_scale = false;
     let mut steps: usize = 2_000;
@@ -2372,6 +2400,20 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
             }
             "--project" if i + 1 < args.len() => {
                 project_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--input" if i + 1 < args.len() => {
+                input_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--revolute-part" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u16>() {
+                    Ok(v) => revolute_part = Some(v),
+                    Err(_) => {
+                        eprintln!("Invalid --revolute-part '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
                 i += 2;
             }
             "--set" if i + 1 < args.len() => {
@@ -2487,7 +2529,78 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
         ..BuildBudget::default()
     };
 
-    let (built, mut spec) = if let Some(ref ppath) = project_path {
+    let (built, mut spec) = if let Some(ref ipath) = input_path {
+        let text = match std::fs::read_to_string(ipath) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("Failed to read '{}': {e}", ipath.display());
+                return ExitCode::from(1);
+            }
+        };
+        let stem = ipath
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Imported Structure".to_string());
+        let fname = ipath.file_name().map(|s| s.to_string_lossy().to_string());
+        let (mut asm, _) =
+            match import_structure_str(&stem, fname.as_deref(), &text, &ImportOptions::default()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("Failed to import '{}': {e}", ipath.display());
+                    return ExitCode::from(1);
+                }
+            };
+        if let Some(pid) = revolute_part {
+            if !asm.parts.iter().any(|p| p.id == pid) {
+                eprintln!(
+                    "Part ID {pid} not found in '{}' ({} parts available).",
+                    ipath.display(),
+                    asm.parts.len()
+                );
+                return ExitCode::from(2);
+            }
+            let mut sum = glam::DVec3::ZERO;
+            let mut count = 0usize;
+            for p in &mut asm.parts {
+                p.frozen = p.id != pid;
+            }
+            for a in &mut asm.atoms {
+                if a.part_id == pid {
+                    a.flags = a.flags.without(AtomFlags::FROZEN);
+                    sum += a.position();
+                    count += 1;
+                } else {
+                    a.flags = a.flags.with(AtomFlags::FROZEN);
+                }
+            }
+            let origin = if count > 0 {
+                sum / (count as f64)
+            } else {
+                glam::DVec3::ZERO
+            };
+            let pname = asm.part_name(pid).to_string();
+            asm.mates.push(KinematicMate::Revolute {
+                name: format!("{pname} Bearing Axis"),
+                part_id: pid,
+                axis_origin: origin,
+                axis_dir: glam::DVec3::Z,
+                angle_deg: 0.0,
+                min_deg: -180.0,
+                max_deg: 180.0,
+            });
+        }
+        let drc = run_drc(&asm, &DrcConfig::default());
+        let spec = MachineSpec::from_assembly_mates(&asm);
+        (
+            BuildOutput {
+                assembly: asm,
+                drc,
+                passivation: PassivationStats::default(),
+            },
+            spec,
+        )
+    } else if let Some(ref ppath) = project_path {
         let bundle = match ProjectBundle::read_path(ppath) {
             Ok(b) => b,
             Err(e) => {

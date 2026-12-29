@@ -78,6 +78,56 @@ pub struct MdDrive {
     pub kind: MdDriveKind,
 }
 
+/// Computes an inner radial drive-hub cutoff (`Å` perpendicular to `axis_dir`) for `part_id` so
+/// full-atomistic driven MD can rotate an inner core or inner bearing ring while leaving the outer
+/// rim, teeth, or sliding raceway free to deform elastically under real interatomic forces.
+///
+/// Works uniformly on solid rotors (`r_min ≈ 0`) and hollow bearing rings (`r_min > 0`) via
+/// `r_cut = r_min + radial_fraction * (r_max - r_min)`. Returns `None` when the part is too thin
+/// radially (`r_max - r_min < 2.0 Å`, e.g. a single-wall CNT) or when the cutoff would select
+/// fewer than 8 atoms or more than 70% of the part.
+#[must_use]
+pub fn compute_elastic_drive_hub_radius_a(
+    assembly: &Assembly,
+    part_id: u16,
+    axis_origin: DVec3,
+    axis_dir: DVec3,
+    radial_fraction: f64,
+) -> Option<f64> {
+    let u = axis_dir.normalize_or(DVec3::Z);
+    let posed = assembly.posed_positions();
+    let mut r_min = f64::INFINITY;
+    let mut r_max = f64::NEG_INFINITY;
+    let mut total = 0usize;
+    for (atom, &p) in assembly.atoms.iter().zip(posed.iter()) {
+        if atom.part_id != part_id {
+            continue;
+        }
+        let rel = p - axis_origin;
+        let r_perp = (rel - u * rel.dot(u)).length();
+        r_min = r_min.min(r_perp);
+        r_max = r_max.max(r_perp);
+        total += 1;
+    }
+    if total < 16 || !r_min.is_finite() || !r_max.is_finite() || (r_max - r_min) < 2.0 {
+        return None;
+    }
+    let frac = radial_fraction.clamp(0.15, 0.70);
+    let r_cut = r_min + frac * (r_max - r_min);
+    let mut selected = 0usize;
+    for (atom, &p) in assembly.atoms.iter().zip(posed.iter()) {
+        if atom.part_id != part_id {
+            continue;
+        }
+        let rel = p - axis_origin;
+        let r_perp = (rel - u * rel.dot(u)).length();
+        if r_perp <= r_cut {
+            selected += 1;
+        }
+    }
+    (selected >= 8 && selected * 10 <= total * 7).then_some(r_cut)
+}
+
 /// Builds full-atomistic [`MdDrive`] actuators from primary (non-follower) authored mates.
 ///
 /// Any mate listed as `follower_mate_idx` in [`Assembly::mate_couplings`] is intentionally left
@@ -87,6 +137,24 @@ pub fn md_drives_from_assembly_mates(
     assembly: &Assembly,
     angular_velocity_rad_ps: f64,
     linear_velocity_a_ps: f64,
+) -> Vec<MdDrive> {
+    md_drives_from_assembly_mates_with_options(
+        assembly,
+        angular_velocity_rad_ps,
+        linear_velocity_a_ps,
+        None,
+    )
+}
+
+/// Builds full-atomistic [`MdDrive`] actuators from primary (non-follower) authored mates,
+/// optionally restricting rotary drives to an inner elastic hub (`elastic_hub_fraction`, e.g.
+/// `Some(0.35)`) so the remaining bearing raceway or gear teeth respond elastically to forces.
+#[must_use]
+pub fn md_drives_from_assembly_mates_with_options(
+    assembly: &Assembly,
+    angular_velocity_rad_ps: f64,
+    linear_velocity_a_ps: f64,
+    elastic_hub_fraction: Option<f64>,
 ) -> Vec<MdDrive> {
     let follower_indices: Vec<usize> = assembly
         .mate_couplings
@@ -106,13 +174,17 @@ pub fn md_drives_from_assembly_mates(
                 axis_dir,
                 ..
             } => {
+                let u = axis_dir.normalize_or(DVec3::Z);
+                let hub_r = elastic_hub_fraction.and_then(|frac| {
+                    compute_elastic_drive_hub_radius_a(assembly, *part_id, *axis_origin, u, frac)
+                });
                 drives.push(MdDrive {
                     name: name.clone(),
                     part_id: *part_id,
-                    max_radius_from_axis_a: None,
+                    max_radius_from_axis_a: hub_r,
                     kind: MdDriveKind::KinematicRotate {
                         axis_origin_a: axis_origin.to_array(),
-                        axis_dir: axis_dir.normalize_or(DVec3::Z).to_array(),
+                        axis_dir: u.to_array(),
                         angular_velocity_rad_ps,
                         ramp_ps: 1.2,
                     },
@@ -141,13 +213,17 @@ pub fn md_drives_from_assembly_mates(
                 axis_dir,
                 ..
             } => {
+                let u = axis_dir.normalize_or(DVec3::Z);
+                let hub_r = elastic_hub_fraction.and_then(|frac| {
+                    compute_elastic_drive_hub_radius_a(assembly, *part_id, *axis_origin, u, frac)
+                });
                 drives.push(MdDrive {
                     name: name.clone(),
                     part_id: *part_id,
-                    max_radius_from_axis_a: None,
+                    max_radius_from_axis_a: hub_r,
                     kind: MdDriveKind::KinematicRotate {
                         axis_origin_a: axis_origin.to_array(),
-                        axis_dir: axis_dir.normalize_or(DVec3::Z).to_array(),
+                        axis_dir: u.to_array(),
                         angular_velocity_rad_ps,
                         ramp_ps: 1.2,
                     },
@@ -1276,5 +1352,57 @@ mod tests {
             mass_drift < 1e-10,
             "pure torque must conserve mass-weighted COM identically, got drift {mass_drift:.3e} Å (geom={drift_geom:.4} Å)"
         );
+    }
+
+    #[test]
+    fn elastic_drive_hub_selects_inner_ring_and_leaves_outer_raceway_mobile() {
+        let mut asm = Assembly::new("Hollow Bearing Ring");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Inner Ring".to_string(),
+            material_summary: "C".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        let ox = -2.968_f64;
+        let oy = -0.498_f64;
+        let mut sid = 1u32;
+        for &(r, n) in &[(11.2_f64, 16usize), (14.0, 16), (16.7, 16)] {
+            for k in 0..n {
+                let th = std::f64::consts::TAU * (k as f64) / (n as f64);
+                asm.atoms.push(Atom::new(
+                    [ox + r * th.cos(), oy + r * th.sin(), 0.0],
+                    Element::C,
+                    Hybridization::Sp3,
+                    0,
+                    sid,
+                ));
+                sid += 1;
+            }
+        }
+        asm.mates.push(KinematicMate::Revolute {
+            name: "Inner Ring".to_string(),
+            part_id: 0,
+            axis_origin: DVec3::new(ox, oy, 0.0),
+            axis_dir: DVec3::Z,
+            angle_deg: 0.0,
+            min_deg: -180.0,
+            max_deg: 180.0,
+        });
+        let r_hub =
+            compute_elastic_drive_hub_radius_a(&asm, 0, DVec3::new(ox, oy, 0.0), DVec3::Z, 0.35)
+                .expect("hollow ring should yield an inner elastic drive hub");
+        assert!(
+            r_hub > 11.2 && r_hub < 14.0,
+            "expected hub cutoff between inner 11.2 Å and middle 14.0 Å rings, got {r_hub:.3} Å"
+        );
+        let drives = md_drives_from_assembly_mates_with_options(
+            &asm,
+            std::f64::consts::TAU / 1000.0,
+            0.5,
+            Some(0.35),
+        );
+        assert_eq!(drives.len(), 1);
+        assert_eq!(drives[0].max_radius_from_axis_a, Some(r_hub));
     }
 }

@@ -929,7 +929,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         let st = state.borrow();
         let ext_lbl = if st.factory_scene_mounted {
             Some("Additive Nanofactory".to_string())
-        } else if st.last_import_summary.is_some() {
+        } else if st.is_imported_or_standalone() {
             Some(
                 st.last_import_filename
                     .clone()
@@ -1030,7 +1030,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         )
         .trigger(
             icon_button(icons::UPLOAD, "Import atomic structure")
-                .active(state.borrow().last_import_summary.is_some())
+                .active(state.borrow().is_imported_or_standalone())
                 .on_click(clone!([state, ui], move || {
                     ui.import_structure_via_dialog(&state);
                 }))
@@ -3731,6 +3731,214 @@ mod headless_tests {
                 b.width >= 16.0 && b.height >= 16.0,
                 "Track 3 modal widget '{key}' collapsed: {b:?}"
             );
+        }
+    }
+
+    #[test]
+    fn imported_pdb_mates_simulate_and_project_roundtrip_preserve_structure() {
+        // Minimal 2-chain off-origin concentric bearing PDB (Chain A inner ring + Chain B outer ring)
+        // centered at (-2.968, -0.498, 0.0) Å, mirroring Tom Moore's large_bearing.pdb layout.
+        let mut pdb = String::new();
+        let ox = -2.968_f64;
+        let oy = -0.498_f64;
+        let mut ser = 1usize;
+        for i in 0..12 {
+            let th = std::f64::consts::TAU * (i as f64) / 12.0;
+            let r = if i % 2 == 0 { 11.2 } else { 15.8 };
+            let x = ox + r * th.cos();
+            let y = oy + r * th.sin();
+            pdb.push_str(&format!(
+                "HETATM{ser:5}  C   RNG A   1    {x:8.3}{y:8.3}{z:8.3}  1.00  0.00           C\n",
+                z = 0.0
+            ));
+            ser += 1;
+        }
+        for i in 0..12 {
+            let th = std::f64::consts::TAU * (i as f64) / 12.0;
+            let r = 19.6;
+            let x = ox + r * th.cos();
+            let y = oy + r * th.sin();
+            pdb.push_str(&format!(
+                "HETATM{ser:5}  C   RNG B   1    {x:8.3}{y:8.3}{z:8.3}  1.00  0.00           C\n",
+                z = 0.0
+            ));
+            ser += 1;
+        }
+        for i in 1..=12 {
+            let next = if i == 12 { 1 } else { i + 1 };
+            pdb.push_str(&format!("CONECT{i:5}{next:5}\n"));
+        }
+        for i in 13..=24 {
+            let next = if i == 24 { 13 } else { i + 1 };
+            pdb.push_str(&format!("CONECT{i:5}{next:5}\n"));
+        }
+        pdb.push_str("END\n");
+
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        {
+            let mut st = state.borrow_mut();
+            let sum = st
+                .import_structure_text("off_origin_bearing.pdb", &pdb)
+                .expect("import 2-chain PDB");
+            assert_eq!(sum.atom_count, 24);
+            assert_eq!(st.assembly.parts.len(), 2);
+            assert!(st.is_imported_or_standalone());
+
+            // 1. Freeze Chain B (outer ring, part_idx 1) directly on the imported assembly.
+            let (_, toml) = st
+                .visual_update_part_material(1, None, None, Some(true))
+                .expect("freeze outer ring");
+            assert!(toml.is_empty());
+            assert!(st.assembly.parts[1].frozen);
+            assert_eq!(st.assembly.atoms.len(), 24);
+
+            // 2. Add a Revolute Bearing mate on Chain A (part_id 0) — MUST NOT wipe the PDB!
+            let (_, mate_toml) = st
+                .visual_add_mate_with_options(
+                    0,
+                    Some(1),
+                    eutactic_cad::VisualMateKind::RevoluteBearing,
+                    eutactic_cad::VisualMateOptions::default(),
+                )
+                .expect("add revolute mate directly on imported PDB");
+            assert!(mate_toml.is_empty());
+            assert_eq!(
+                st.assembly.atoms.len(),
+                24,
+                "Add Mate must preserve imported PDB atoms rather than forking a built-in preset"
+            );
+            assert_eq!(st.assembly.mates.len(), 1);
+            if let eutactic_core::KinematicMate::Revolute {
+                part_id,
+                axis_origin,
+                ..
+            } = &st.assembly.mates[0]
+            {
+                assert_eq!(*part_id, 0);
+                assert!((axis_origin.x - ox).abs() < 0.05);
+                assert!((axis_origin.y - oy).abs() < 0.05);
+            } else {
+                panic!("expected Revolute mate on imported Chain A");
+            }
+
+            // 3. Init Simulate: must resolve MachineSpec from the imported PDB's authored mates,
+            //    never from the previously loaded built-in preset.
+            st.init_machine_sim();
+            let tel = st
+                .machine_telemetry
+                .as_ref()
+                .expect("machine telemetry for imported PDB");
+            assert_eq!(tel.joints.len(), 1);
+            assert!(tel.joints[0].is_rotational);
+
+            // 4. Save & reload .eutactic ProjectBundle: preserves standalone identity & Simulate spec.
+            let bundle = st.export_project_bundle(WorkbenchMode::Simulate);
+            assert!(bundle.preset_params.is_none());
+            assert!(bundle.recipe_toml.is_none());
+            assert!(bundle.edits.assembly_override.is_some());
+
+            let mut reloaded = WorkbenchState::new_default();
+            let mode = reloaded
+                .load_project_bundle(bundle)
+                .expect("reload standalone imported .eutactic bundle");
+            assert_eq!(mode, WorkbenchMode::Simulate);
+            assert!(reloaded.is_imported_or_standalone());
+            assert_eq!(reloaded.assembly.atoms.len(), 24);
+            assert_eq!(reloaded.assembly.mates.len(), 1);
+            reloaded.init_machine_sim();
+            assert_eq!(
+                reloaded
+                    .machine_telemetry
+                    .as_ref()
+                    .expect("reloaded telemetry")
+                    .joints
+                    .len(),
+                1
+            );
+
+            // 5. Removing the mate directly works without forking a preset.
+            let (_, rem_toml) = st.visual_remove_mate(0).expect("remove direct mate");
+            assert!(rem_toml.is_empty());
+            assert!(st.assembly.mates.is_empty());
+            assert_eq!(st.assembly.atoms.len(), 24);
+        }
+    }
+
+    #[test]
+    fn simulate_mode_preserves_mode_on_preset_switch_and_locks_card_widths_on_contact() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // 1. Switching presets while already in Simulate mode must stay in Simulate (never drop to Design).
+        ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+        assert_eq!(ui.workbench_mode.get_untracked(), WorkbenchMode::Simulate);
+        assert_eq!(state.borrow().active_mode, WorkbenchMode::Simulate);
+
+        ui.select_preset(eutactic_cad::PresetKind::HeteroatomicBearing, &state);
+        assert_eq!(ui.workbench_mode.get_untracked(), WorkbenchMode::Simulate);
+        assert_eq!(ui.drawer_tab.get_untracked(), 7);
+        assert_eq!(state.borrow().active_mode, WorkbenchMode::Simulate);
+
+        ui.select_preset(eutactic_cad::PresetKind::SleeveBearing, &state);
+        assert_eq!(ui.workbench_mode.get_untracked(), WorkbenchMode::Simulate);
+        assert_eq!(ui.drawer_tab.get_untracked(), 7);
+        assert_eq!(state.borrow().active_mode, WorkbenchMode::Simulate);
+
+        // 2. Machine Sim right card must maintain exact layout width & height when atomic contact
+        //    toggles between Clear (0 pairs) and active green Contact (2146 pairs).
+        state.borrow_mut().init_machine_sim();
+
+        let measure_cards = |active_pairs: usize, peak_nn: f64| -> Vec<(f32, f32)> {
+            {
+                let mut st = state.borrow_mut();
+                if let Some(ref mut tel) = st.machine_telemetry {
+                    tel.physics_mode = eutactic_phys::MachinePhysicsMode::AtomicContact;
+                    tel.active_contact_pairs = active_pairs;
+                    tel.min_contact_dist_a = Some(if active_pairs > 0 { 2.57 } else { 3.45 });
+                    tel.peak_contact_force_nn = peak_nn;
+                }
+            }
+            let body = crate::machine_panel::build_machine_tab_body(&state, &ui);
+            let mut tree = ViewTree::new(body).expect("machine tab tree");
+            tree.compute_layout(1360.0, 260.0)
+                .expect("machine tab layout");
+            [
+                "machine-first-law-card",
+                "machine-joints-card",
+                "machine-gpu-card",
+            ]
+            .into_iter()
+            .map(|k| {
+                let b = tree
+                    .find_view_by_key(k)
+                    .and_then(|id| tree.get_bounds(id))
+                    .unwrap_or_else(|| panic!("missing card '{k}'"));
+                (b.width, b.height)
+            })
+            .collect()
+        };
+
+        let clear_dims = measure_cards(0, 0.0);
+        let contact_dims = measure_cards(2_146, 12.34);
+        for (idx, ((w0, h0), (w1, h1))) in clear_dims.iter().zip(contact_dims.iter()).enumerate() {
+            assert!(
+                (w0 - w1).abs() < 0.01 && (h0 - h1).abs() < 0.01,
+                "Simulate summary card #{idx} jittered on contact toggle: clear=({w0:.2}x{h0:.2}) vs contact=({w1:.2}x{h1:.2})"
+            );
+        }
+
+        // 3. Export modal includes rotation period (ps/rev) and binary DCD dump toggle.
+        let export_shell = crate::export_dialog::build_export_shell(&state, &ui);
+        let mut exp_tree = ViewTree::new(export_shell).expect("export modal tree");
+        exp_tree
+            .compute_layout(640.0, 560.0)
+            .expect("export modal layout");
+        for key in ["export-actuation-period", "export-dump-dcd-toggle"] {
+            let b = exp_tree
+                .find_view_by_key(key)
+                .and_then(|id| exp_tree.get_bounds(id))
+                .unwrap_or_else(|| panic!("missing export control '{key}'"));
+            assert!(b.width >= 16.0 && b.height >= 16.0);
         }
     }
 }

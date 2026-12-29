@@ -128,6 +128,9 @@ pub struct LammpsExportOptions {
     /// Rotation period (picoseconds per full revolution) for driven revolute/helical mates (default `50.0 ps`).
     #[serde(default = "default_actuation_period_ps")]
     pub actuation_period_ps: f64,
+    /// Also emit a binary CHARMM/NAMD `.dcd` trajectory dump alongside `dump.lammpstrj` (requires LAMMPS `EXTRA-DUMP`).
+    #[serde(default)]
+    pub dump_dcd: bool,
 }
 
 impl Default for LammpsExportOptions {
@@ -144,6 +147,7 @@ impl Default for LammpsExportOptions {
             include_part_groups: true,
             actuation_steps: 0,
             actuation_period_ps: default_actuation_period_ps(),
+            dump_dcd: false,
         }
     }
 }
@@ -716,6 +720,13 @@ fn write_lammps_data_and_script<W: IoWrite>(
             opts.dump_every
         );
         let _ = writeln!(script, "dump_modify     traj sort id");
+        if opts.dump_dcd {
+            let _ = writeln!(
+                script,
+                "dump            dcd_traj all dcd {} trajectory.dcd",
+                opts.dump_every
+            );
+        }
         let _ = writeln!(script);
     }
 
@@ -1289,6 +1300,27 @@ mod tests {
         assert!(
             !coupled.input_script.contains("drive_1"),
             "coupled follower mate must stay free_mobile, not kinematically forced"
+        );
+
+        let dcd = export_lammps_deck(
+            &asm,
+            &LammpsExportOptions {
+                potential: LammpsPotential::BondedMolecular,
+                actuation_steps: 1_000,
+                actuation_period_ps: 1_000.0,
+                dump_dcd: true,
+                ..LammpsExportOptions::default()
+            },
+        )
+        .expect("dcd deck");
+        assert!(
+            dcd.input_script
+                .contains("dump            dcd_traj all dcd 200 trajectory.dcd"),
+            "dump_dcd should emit a binary DCD dump line"
+        );
+        assert!(
+            dcd.input_script.contains("1000.000"),
+            "1000 ps (1 GHz) period should appear in fix move rotate"
         );
     }
 }

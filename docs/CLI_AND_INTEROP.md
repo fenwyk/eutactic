@@ -56,6 +56,9 @@ eutactic machine --recipe examples/recipes/molecular_pump.eutactic.toml --steps 
 
 # Full-scale 111k-atom planetary reducer with swept motion-envelope DRC
 eutactic machine --preset planetary-reducer --full-scale --steps 4000 --check-envelope
+
+# Simulate an imported multi-chain PDB bearing directly (auto-freezing the outer ring and rotating part 0)
+eutactic machine --input ./large_bearing.pdb --revolute-part 0 --steps 2000
 ```
 
 Key flags:
@@ -72,8 +75,9 @@ Key flags:
 eutactic relax --preset sleeve-bearing --steps 150 --delta-potential bundled
 eutactic md --preset telescoping-strut --steps 300 --temp 300 --delta-potential bundled
 
-# Full-atomistic driven tooth-contact MD on 90° orthogonal gears
+# Full-atomistic driven tooth-contact MD on 90° orthogonal gears, or 1 GHz elastic-hub bearing MD
 eutactic md --preset orthogonal-gears --drive-mates --steps 3000 --damp 0 --out ./ortho_md.xyz
+eutactic md --project ./large_bearing.eutactic --drive-mates --period-ps 1000 --hub-fraction 0.35 --steps 2000 --delta-potential bundled-dft --out ./bearing_md.xyz
 
 # 6×6 Cartesian stiffness tensor & kinematic PMF barrier scan
 eutactic stiffness --preset telescoping-strut --delta-potential bundled-dft
@@ -90,6 +94,7 @@ eutactic pmf --preset heteroatomic-bearing --samples 19 --delta-potential bundle
 
 ```bash
 eutactic export-lammps --preset orthogonal-gears --potential airebo --actuation-steps 20000 --out ./lammps_deck
+eutactic export-lammps --project ./large_bearing.eutactic --potential bonded --actuation-steps 10000 --actuation-period 1000 --dcd --out ./bearing_lammps
 eutactic export-lammps --preset heteroatomic-bearing --potential reaxff --out ./reaxff_deck
 eutactic export-lammps --preset heteroatomic-bearing --potential mace --out ./mace_deck
 ```

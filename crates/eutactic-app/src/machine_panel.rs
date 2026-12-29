@@ -536,8 +536,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     .build()
     .key("machine-first-law-card")
     .with_style(move |s| {
-        s.flex_grow(1.1)
+        s.flex(1.1)
             .min_width(250.0)
+            .overflow(Overflow::Hidden)
             .background(tc.surface_elevated)
             .corner_radius(lumina::Radius::Sm)
             .border(1.0, tc.border)
@@ -1034,8 +1035,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .build()
         .key("machine-joints-card")
         .with_style(move |s| {
-            s.flex_grow(1.1)
+            s.flex(1.1)
                 .min_width(240.0)
+                .overflow(Overflow::Hidden)
                 .background(tc.surface_elevated)
                 .corner_radius(lumina::Radius::Sm)
                 .border(1.0, tc.border)
@@ -1198,34 +1200,39 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         match tel.physics_mode {
             eutactic_phys::MachinePhysicsMode::AtomicContact => {
                 let tier = tel.fidelity_tier_label();
-                let (c_text, c_var) = if tel.active_contact_pairs > 0 {
-                    let gap_s = tel
-                        .min_contact_dist_a
-                        .map_or_else(|| "—".to_string(), |d| unit.format_angstrom(d));
-                    let pair_lbl = if tel.active_contact_pairs == 1 {
-                        "pair"
-                    } else {
-                        "pairs"
-                    };
-                    (
-                        format!(
-                            "{tier} · {} {pair_lbl} · {} · {:.2} nN",
-                            tel.active_contact_pairs, gap_s, tel.peak_contact_force_nn
-                        ),
-                        BadgeVariant::Success,
-                    )
+                let in_contact = tel.active_contact_pairs > 0;
+                let (pill_txt, pill_var) = if in_contact {
+                    ("Contact", BadgeVariant::Success)
                 } else {
-                    let gap_s = tel
-                        .min_contact_dist_a
-                        .map_or_else(|| "Free".to_string(), |d| unit.format_angstrom(d));
-                    (format!("{tier} ({gap_s})"), BadgeVariant::Default)
+                    ("Clear", BadgeVariant::Default)
                 };
+                let gap_s = tel
+                    .min_contact_dist_a
+                    .map_or_else(|| "—".to_string(), |d| unit.format_angstrom(d));
+                let detail = format!(
+                    "{tier} · {:>4} pairs · {gap_s} · {:.2} nN",
+                    tel.active_contact_pairs, tel.peak_contact_force_nn
+                );
                 gpu_card_children.push(
-                    badge(c_text)
-                        .variant(c_var)
-                        .build()
-                        .key("machine-atomic-contact-badge")
-                        .no_shrink(),
+                    hstack([
+                        badge(pill_txt)
+                            .variant(pill_var)
+                            .build()
+                            .key("machine-atomic-contact-badge")
+                            .with_style(|s| s.min_width(64.0).flex_shrink(0.0)),
+                        label(detail)
+                            .caption()
+                            .secondary()
+                            .monospace()
+                            .tabular_nums()
+                            .build()
+                            .with_style(|s| s.flex(1.0).min_width(0.0)),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .key("machine-atomic-contact-row")
+                    .fill_width(),
                 );
             }
             eutactic_phys::MachinePhysicsMode::IdealizedKinematic => {
@@ -1368,8 +1375,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .build()
         .key("machine-gpu-card")
         .with_style(move |s| {
-            s.flex_grow(1.0)
-                .min_width(230.0)
+            s.flex(1.0)
+                .min_width(240.0)
+                .overflow(Overflow::Hidden)
                 .background(tc.surface_elevated)
                 .corner_radius(lumina::Radius::Sm)
                 .border(1.0, tc.border)

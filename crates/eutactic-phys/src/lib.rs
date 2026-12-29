@@ -37,10 +37,12 @@ pub use delta_mlp::{
 };
 pub use dynamics::{
     ACCEL_CONV_A_FS2, BOLTZMANN_EV_PER_K, KE_CONV_EV, LangevinConfig, LangevinResult, MdDrive,
-    MdDriveKind, MdStepSample, compute_coupled_mate_contact_lead_deg, kinetic_energy_and_temp,
-    md_drives_from_assembly_mates, measure_frame_min_inter_part_gap_a, measure_part_com_drift_a,
-    measure_part_rotation_deg, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
-    run_langevin_md_generic, run_langevin_md_generic_async, sample_maxwell_boltzmann_velocities,
+    MdDriveKind, MdStepSample, compute_coupled_mate_contact_lead_deg,
+    compute_elastic_drive_hub_radius_a, kinetic_energy_and_temp, md_drives_from_assembly_mates,
+    md_drives_from_assembly_mates_with_options, measure_frame_min_inter_part_gap_a,
+    measure_part_com_drift_a, measure_part_rotation_deg, run_langevin_md_cpu,
+    run_langevin_md_cpu_with_delta, run_langevin_md_generic, run_langevin_md_generic_async,
+    sample_maxwell_boltzmann_velocities,
 };
 
 pub use atomic_contact::{

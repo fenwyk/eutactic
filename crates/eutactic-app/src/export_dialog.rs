@@ -203,6 +203,56 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .fill_width(),
         );
 
+        rows.push(
+            hstack([
+                Tooltip::new(
+                    "Rotation period in picoseconds per full revolution for driven revolute/helical mates (1000 ps = 1 GHz).",
+                )
+                .trigger(
+                    label("Rotation period (ps/rev · 1000 = 1 GHz)")
+                        .caption()
+                        .secondary()
+                        .build(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                number_input(&ui.export_actuation_period_input)
+                    .key("export-actuation-period")
+                    .range(10.0, 10_000.0)
+                    .step(50.0)
+                    .precision(0)
+                    .build()
+                    .with_style(|s| s.width(108.0)),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
+        rows.push(
+            hstack([
+                Tooltip::new(
+                    "Also emit a binary CHARMM/NAMD trajectory.dcd dump alongside dump.lammpstrj (requires LAMMPS EXTRA-DUMP).",
+                )
+                .trigger(
+                    label("Also write binary DCD trajectory (.dcd)")
+                        .caption()
+                        .secondary()
+                        .build(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                toggle(&ui.export_dump_dcd_toggle, "")
+                    .build()
+                    .key("export-dump-dcd-toggle"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
         let samson_btn = Tooltip::new(
             "Export TRIPOS .mol2 (SYBYL atom types, explicit bond orders, named part substructures), .pdb, and a SAMSON Python script that locks frozen anchor atoms.",
         )
@@ -498,6 +548,8 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 steps: ui.export_steps_input.get_untracked(),
                 include_part_groups: ui.export_part_groups_toggle.get_untracked(),
                 actuation_steps: ui.export_actuation_input.get_untracked(),
+                actuation_period_ps: ui.export_actuation_period_input.get_untracked(),
+                dump_dcd: ui.export_dump_dcd_toggle.get_untracked(),
             };
             let opts = draft.to_options();
             let result = {

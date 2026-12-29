@@ -128,7 +128,7 @@ pub fn run() {
                         let (style_idx, lens_idx, recipe_opt, preset_idx, restored_params) = {
                             let st = state.borrow();
                             let p_idx =
-                                if st.active_recipe.is_none() && st.last_import_summary.is_none() {
+                                if st.active_recipe.is_none() && !st.is_imported_or_standalone() {
                                     eutactic_cad::PresetKind::ALL
                                         .iter()
                                         .position(|&k| k == st.params.kind())

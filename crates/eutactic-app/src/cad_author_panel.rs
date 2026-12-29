@@ -109,29 +109,52 @@ pub fn build_visual_cad_and_mate_sections(
             .iter()
             .map(|p| (p.id, p.name.clone()))
             .collect();
-        let mates_list: Vec<String> = st
-            .active_recipe
-            .as_ref()
-            .map(|rec| {
-                rec.mates
-                    .iter()
-                    .map(|m| match m {
-                        RecipeMate::Fixed { name, .. } => format!("Fixed · {name}"),
-                        RecipeMate::Revolute {
-                            name, coupled_to, ..
-                        } => {
-                            if coupled_to.is_some() {
-                                format!("Gear Mesh · {name}")
-                            } else {
-                                format!("Revolute · {name}")
-                            }
+        let mates_list: Vec<String> = if let Some(ref rec) = st.active_recipe {
+            rec.mates
+                .iter()
+                .map(|m| match m {
+                    RecipeMate::Fixed { name, .. } => format!("Fixed · {name}"),
+                    RecipeMate::Revolute {
+                        name, coupled_to, ..
+                    } => {
+                        if coupled_to.is_some() {
+                            format!("Gear Mesh · {name}")
+                        } else {
+                            format!("Revolute · {name}")
                         }
-                        RecipeMate::Prismatic { name, .. } => format!("Prismatic · {name}"),
-                        RecipeMate::Helical { name, .. } => format!("Helical · {name}"),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    }
+                    RecipeMate::Prismatic { name, .. } => format!("Prismatic · {name}"),
+                    RecipeMate::Helical { name, .. } => format!("Helical · {name}"),
+                })
+                .collect()
+        } else {
+            st.assembly
+                .mates
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| match m {
+                    eutactic_core::KinematicMate::Fixed { name, .. } => format!("Fixed · {name}"),
+                    eutactic_core::KinematicMate::Revolute { name, .. } => {
+                        let is_coupled = st
+                            .assembly
+                            .mate_couplings
+                            .iter()
+                            .any(|c| c.follower_mate_idx == idx);
+                        if is_coupled {
+                            format!("Gear Mesh · {name}")
+                        } else {
+                            format!("Revolute · {name}")
+                        }
+                    }
+                    eutactic_core::KinematicMate::Prismatic { name, .. } => {
+                        format!("Prismatic · {name}")
+                    }
+                    eutactic_core::KinematicMate::Helical { name, .. } => {
+                        format!("Helical · {name}")
+                    }
+                })
+                .collect()
+        };
         (
             st.active_recipe.is_some(),
             st.worker.is_busy(),
@@ -771,8 +794,10 @@ pub fn build_visual_cad_and_mate_sections(
                         );
                         match res {
                             Ok((desc, toml)) => {
-                                ui.preset_select.selected_signal().set(None);
-                                ui.sync_recipe_editor_text(&toml);
+                                if !toml.is_empty() {
+                                    ui.preset_select.selected_signal().set(None);
+                                    ui.sync_recipe_editor_text(&toml);
+                                }
                                 let _ = ui.toasts.success(desc);
                             }
                             Err(err) => {
@@ -810,7 +835,9 @@ pub fn build_visual_cad_and_mate_sections(
                                         let res = state.borrow_mut().visual_remove_mate(midx);
                                         match res {
                                             Ok((desc, toml)) => {
-                                                ui.sync_recipe_editor_text(&toml);
+                                                if !toml.is_empty() {
+                                                    ui.sync_recipe_editor_text(&toml);
+                                                }
                                                 let _ = ui.toasts.info(desc);
                                             }
                                             Err(err) => {
