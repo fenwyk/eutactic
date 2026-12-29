@@ -30,12 +30,12 @@ pub const EDELTA_MAGIC: &[u8; 8] = b"EDELTA01";
 pub const BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON: &str =
     include_str!("../../../training/models/twoscale_airebo_ch_v1.json");
 
-/// Bundled 8-element (`C, H, Si, Ge, N, O, F, S`) DFT-class two-scale Δ-potential
+/// Bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) DFT-class two-scale Δ-potential
 /// (`orb-v3-conservative-inf-omat` + PBE-D3(BJ) minus UFF, compact mixed `f16`/`f32` `.edelta`,
-/// `213.5 KB`, MIT OR Apache-2.0).
+/// `280.7 KB`, MIT OR Apache-2.0).
 #[cfg(feature = "bundled-dft-hetero")]
-pub const BUNDLED_TWOSCALE_ORB3_D3_HETERO8_V1_EDELTA: &[u8] =
-    include_bytes!("../../../training/models/twoscale_orb3_d3_hetero8_v1.edelta");
+pub const BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V1_EDELTA: &[u8] =
+    include_bytes!("../../../training/models/twoscale_orb3_d3_hetero9_v1.edelta");
 
 /// Provenance and model-card metadata embedded inside every serialized Δ-potential pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1323,14 +1323,14 @@ impl TwoScaleDeltaPotential {
         Self::from_json_str(BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON)
     }
 
-    /// Parses and validates the bundled 8-element (`C, H, Si, Ge, N, O, F, S`) DFT-class
+    /// Parses and validates the bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) DFT-class
     /// two-scale Δ-potential (`orb-v3-conservative-inf-omat` + PBE-D3(BJ) minus UFF).
     ///
-    /// Stored as a compact `213.5 KB` mixed `f16`/`f32` `.edelta` binary pack, available on
+    /// Stored as a compact `280.7 KB` mixed `f16`/`f32` `.edelta` binary pack, available on
     /// native desktop and `wasm32` targets without filesystem access.
     #[cfg(feature = "bundled-dft-hetero")]
-    pub fn bundled_orb3_d3_hetero8_v1() -> Result<Self, DeltaPotentialError> {
-        Self::from_edelta_bytes(BUNDLED_TWOSCALE_ORB3_D3_HETERO8_V1_EDELTA)
+    pub fn bundled_orb3_d3_hetero9_v1() -> Result<Self, DeltaPotentialError> {
+        Self::from_edelta_bytes(BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V1_EDELTA)
     }
 
     /// Loads and validates a [`TwoScaleDeltaPotential`] from disk, auto-detecting compact
@@ -1955,19 +1955,20 @@ mod tests {
     fn edelta_binary_roundtrip_and_bundled_dft_hetero_load() {
         #[cfg(feature = "bundled-dft-hetero")]
         {
-            let dft = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
-                .expect("bundled 8-element DFT .edelta pack must load");
-            assert_eq!(dft.intra.species.len(), 8);
-            assert_eq!(dft.intra.descriptor_dim(), 208);
+            let dft = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+                .expect("bundled 9-element DFT .edelta pack must load");
+            assert_eq!(dft.intra.species.len(), 9);
+            assert_eq!(dft.intra.descriptor_dim(), 252);
 
             let pos = vec![
                 DVec3::new(0.0, 0.0, 0.0),
                 DVec3::new(1.54, 0.0, 0.0),
                 DVec3::new(0.0, 1.88, 0.0),
+                DVec3::new(-1.77, 0.0, 0.0),
                 DVec3::new(0.2, 0.1, 4.1),
             ];
-            let elems = vec![Element::C, Element::O, Element::Si, Element::S];
-            let pids = vec![0, 0, 0, 1];
+            let elems = vec![Element::C, Element::O, Element::Si, Element::Cl, Element::S];
+            let pids = vec![0, 0, 0, 0, 1];
             let ref_eval = dft.evaluate(&pos, &elems, &pids).expect("eval ref");
 
             // Round-trip via f32 binary and mixed f16 binary and verify exact/tight parity.

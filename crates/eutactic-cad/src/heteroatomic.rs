@@ -509,7 +509,7 @@ mod tests {
         )
         .expect("heteroatomic bearing build");
         let delta =
-            TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1().expect("bundled ORB3-D3 delta");
+            TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1().expect("bundled ORB3-D3 delta");
         let samples = 36usize;
         let pmf_ref = compute_mate_pmf_with_delta(&out.assembly, 0, samples, 0, &delta)
             .expect("pmf_with_delta")

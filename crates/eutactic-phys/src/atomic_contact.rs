@@ -163,14 +163,14 @@ fn bundled_airebo_inter_pair() -> Option<&'static InterPartPairPotential> {
     }
 }
 
-/// Returns the lazily cached bundled `ORB3-D3 Hetero-8` inter-part pair residual, if compiled in.
+/// Returns the lazily cached bundled `ORB3-D3 Hetero-9` inter-part pair residual, if compiled in.
 fn bundled_orb3_inter_pair() -> Option<&'static InterPartPairPotential> {
     #[cfg(feature = "bundled-dft-hetero")]
     {
         static CACHE: OnceLock<Option<InterPartPairPotential>> = OnceLock::new();
         CACHE
             .get_or_init(|| {
-                TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1()
+                TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
                     .ok()
                     .map(|m| m.inter_pair)
             })

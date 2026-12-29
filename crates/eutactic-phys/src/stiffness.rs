@@ -509,21 +509,27 @@ impl ComplianceCalibrationSource {
 }
 
 /// Automatically selects the bundled [`TwoScaleDeltaPotential`] covering every chemical element in
-/// `assembly` (`AIREBO C/H` for pure hydrocarbon assemblies, `ORB3-D3 Hetero-8` for heteroatomic
-/// `C/H/Si/Ge/N/O/F/S` assemblies, or `None` for UFF fallback).
+/// `assembly` (`AIREBO C/H` for pure hydrocarbon assemblies, `ORB3-D3 Hetero-9` for heteroatomic
+/// `C/H/Si/Ge/N/O/F/S/Cl` assemblies, or `None` for UFF fallback).
 #[must_use]
 pub fn select_bundled_delta_for_assembly(assembly: &Assembly) -> Option<TwoScaleDeltaPotential> {
     let mut only_ch = true;
-    let mut all_hetero8 = true;
+    let mut all_hetero9 = true;
     for atom in &assembly.atoms {
         match atom.element {
             Element::C | Element::H => {}
-            Element::Si | Element::Ge | Element::N | Element::O | Element::F | Element::S => {
+            Element::Si
+            | Element::Ge
+            | Element::N
+            | Element::O
+            | Element::F
+            | Element::S
+            | Element::Cl => {
                 only_ch = false;
             }
             _ => {
                 only_ch = false;
-                all_hetero8 = false;
+                all_hetero9 = false;
             }
         }
     }
@@ -533,9 +539,9 @@ pub fn select_bundled_delta_for_assembly(assembly: &Assembly) -> Option<TwoScale
             return Some(d);
         }
     }
-    if all_hetero8 {
+    if all_hetero9 {
         #[cfg(feature = "bundled-dft-hetero")]
-        if let Ok(d) = TwoScaleDeltaPotential::bundled_orb3_d3_hetero8_v1() {
+        if let Ok(d) = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1() {
             return Some(d);
         }
     }
