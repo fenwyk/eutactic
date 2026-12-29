@@ -414,7 +414,18 @@ struct GpuBond {
     part_ids: [u32; 4],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuGizmoArc {
+    center_major_r: [f32; 4],
+    axis_minor_r: [f32; 4],
+    mid_dir_half_angle: [f32; 4],
+    color: [f32; 4],
+}
+
 const WORLD_OVERLAY_PART: u32 = u32::MAX;
+const BOND_SHAPE_CONE: u32 = 1;
+const BOND_SHAPE_CAPSULE: u32 = 2;
 const STUDIO_SHADOW_MAP_SIZE: u32 = 2048;
 
 fn compute_studio_light_matrices(
@@ -517,6 +528,9 @@ pub struct AtomicRenderer {
     bond_buf: wgpu::Buffer,
     bond_capacity: usize,
     bond_count: u32,
+    gizmo_arc_buf: wgpu::Buffer,
+    gizmo_arc_capacity: usize,
+    gizmo_arc_count: u32,
     part_transform_buf: wgpu::Buffer,
     part_transform_capacity: usize,
     cached_part_transforms: Vec<[[f32; 4]; 4]>,
@@ -527,6 +541,7 @@ pub struct AtomicRenderer {
     shadow_bind_group: wgpu::BindGroup,
     atom_pipeline: wgpu::RenderPipeline,
     bond_pipeline: wgpu::RenderPipeline,
+    gizmo_arc_pipeline: wgpu::RenderPipeline,
     atom_shadow_pipeline: wgpu::RenderPipeline,
     bond_shadow_pipeline: wgpu::RenderPipeline,
     #[cfg(not(target_arch = "wasm32"))]
@@ -624,6 +639,16 @@ impl AtomicRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -707,6 +732,38 @@ impl AtomicRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_bond"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let gizmo_arc_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("eutactic-gizmo-arc-impostor"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_gizmo_arc"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_gizmo_arc"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8UnormSrgb,
                     blend: None,
@@ -846,6 +903,13 @@ impl AtomicRenderer {
             bond_capacity,
             std::mem::size_of::<GpuBond>(),
         );
+        let gizmo_arc_capacity = 256;
+        let gizmo_arc_buf = create_storage_buf(
+            &device,
+            "eutactic-gizmo-arcs",
+            gizmo_arc_capacity,
+            std::mem::size_of::<GpuGizmoArc>(),
+        );
         let part_transform_capacity = 64;
         let part_transform_buf = create_storage_buf(
             &device,
@@ -863,6 +927,7 @@ impl AtomicRenderer {
             &atom_buf,
             &bond_buf,
             &part_transform_buf,
+            &gizmo_arc_buf,
         );
 
         Self {
@@ -881,6 +946,9 @@ impl AtomicRenderer {
             bond_buf,
             bond_capacity,
             bond_count: 0,
+            gizmo_arc_buf,
+            gizmo_arc_capacity,
+            gizmo_arc_count: 0,
             part_transform_buf,
             part_transform_capacity,
             cached_part_transforms: init_tfs,
@@ -891,6 +959,7 @@ impl AtomicRenderer {
             shadow_bind_group,
             atom_pipeline,
             bond_pipeline,
+            gizmo_arc_pipeline,
             atom_shadow_pipeline,
             bond_shadow_pipeline,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1435,14 +1504,17 @@ impl AtomicRenderer {
             }
         }
 
+        // Collect exact analytical 3D torus-arc gizmo overlays (zero polygonization at any zoom).
+        let mut gizmo_arcs: Vec<GpuGizmoArc> = Vec::new();
+
         // Render 3D directional torque/thrust drive indicators on actively driven joints in `Simulate`.
         if settings.overlay_joint_drives && !diag.joint_drives.is_empty() {
-            append_joint_drive_overlay_bonds(&mut gpu_bonds, diag.joint_drives);
+            append_joint_drive_overlays(&mut gpu_bonds, &mut gizmo_arcs, diag.joint_drives);
         }
 
         // Render 3D 5-axis tooltip approach cone & 300 K thermal jitter sphere in `Place` mode.
         if let Some(cone) = diag.approach_cone {
-            append_approach_cone_overlay_bonds(&mut gpu_bonds, cone);
+            append_approach_cone_overlays(&mut gpu_bonds, &mut gizmo_arcs, cone);
         }
 
         // Render interactive 3D Part Transform Gizmo (Translate arrows or Rotate rings) on selected part.
@@ -1452,7 +1524,7 @@ impl AtomicRenderer {
                 TransformGizmoMode::Translate | TransformGizmoMode::Rotate
             )
         {
-            append_transform_gizmo_bonds(&mut gpu_bonds, gizmo);
+            append_transform_gizmo_overlays(&mut gpu_bonds, &mut gizmo_arcs, gizmo);
         }
 
         // Render live 3D closest-pair inter-part clearance beam, halo rings, and caliper arch
@@ -1468,12 +1540,7 @@ impl AtomicRenderer {
                 [0.32, 0.82, 0.98, 1.0]
             };
             // Primary clearance strut between exact closest atom centers.
-            gpu_bonds.push(GpuBond {
-                a_pos: [pair.pos_a.x, pair.pos_a.y, pair.pos_a.z, 0.34],
-                b_pos: [pair.pos_b.x, pair.pos_b.y, pair.pos_b.z, 1.0],
-                color: col,
-                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-            });
+            push_overlay_capsule(&mut gpu_bonds, pair.pos_a, pair.pos_b, 0.34, col, 1.0);
             let dir = (pair.pos_b - pair.pos_a).normalize_or(Vec3::X);
             let ref_up = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
             let u_vec = dir.cross(ref_up).normalize_or(Vec3::Y);
@@ -1489,29 +1556,12 @@ impl AtomicRenderer {
                 (pair.pos_b, top_b, 0.22_f32),
                 (top_a, top_b, 0.30_f32),
             ] {
-                gpu_bonds.push(GpuBond {
-                    a_pos: [p0.x, p0.y, p0.z, rad],
-                    b_pos: [p1.x, p1.y, p1.z, 0.98],
-                    color: col,
-                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                });
+                push_overlay_capsule(&mut gpu_bonds, p0, p1, rad, col, 0.98);
             }
-            // End-cap halo rings clearing carbon/hydrogen vdW radii (1.70 Å) in Space-Filling view.
+            // Smooth analytical end-cap halo rings clearing carbon/hydrogen vdW radii (1.70 Å).
             let ring_r = 2.05_f32;
-            let segs = 20usize;
             for center in [pair.pos_a, pair.pos_b] {
-                for s in 0..segs {
-                    let a0 = std::f32::consts::TAU * (s as f32) / (segs as f32);
-                    let a1 = std::f32::consts::TAU * ((s + 1) as f32) / (segs as f32);
-                    let p0 = center + (u_vec * a0.cos() + v_vec * a0.sin()) * ring_r;
-                    let p1 = center + (u_vec * a1.cos() + v_vec * a1.sin()) * ring_r;
-                    gpu_bonds.push(GpuBond {
-                        a_pos: [p0.x, p0.y, p0.z, 0.18],
-                        b_pos: [p1.x, p1.y, p1.z, 0.98],
-                        color: col,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
-                }
+                push_gizmo_ring(&mut gizmo_arcs, center, dir, u_vec, ring_r, 0.18, col, 0.98);
             }
         }
 
@@ -1526,59 +1576,45 @@ impl AtomicRenderer {
                 [0.24, 0.94, 0.64, 1.0]
             };
             let r = zone.radius_a.max(1.5);
-            let segs = 36usize;
-            let push_ring = |bonds: &mut Vec<GpuBond>, z_val: f32| {
-                for s in 0..segs {
-                    let a0 = std::f32::consts::TAU * (s as f32) / (segs as f32);
-                    let a1 = std::f32::consts::TAU * ((s + 1) as f32) / (segs as f32);
-                    let p0 = Vec3::new(
-                        zone.origin.x + r * a0.cos(),
-                        zone.origin.y + r * a0.sin(),
-                        z_val,
-                    );
-                    let p1 = Vec3::new(
-                        zone.origin.x + r * a1.cos(),
-                        zone.origin.y + r * a1.sin(),
-                        z_val,
-                    );
-                    bonds.push(GpuBond {
-                        a_pos: [p0.x, p0.y, p0.z, wire_r],
-                        b_pos: [p1.x, p1.y, p1.z, 0.92],
-                        color: col,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
-                }
-            };
             if zone.is_planar {
                 let z = zone.origin.z + zone.plane_z_a;
-                push_ring(&mut gpu_bonds, z);
+                let center = Vec3::new(zone.origin.x, zone.origin.y, z);
+                push_gizmo_ring(
+                    &mut gizmo_arcs,
+                    center,
+                    Vec3::Z,
+                    Vec3::X,
+                    r,
+                    wire_r,
+                    col,
+                    0.92,
+                );
                 for (dx, dy) in [(r, 0.0), (0.0, r)] {
                     let p0 = Vec3::new(zone.origin.x - dx, zone.origin.y - dy, z);
                     let p1 = Vec3::new(zone.origin.x + dx, zone.origin.y + dy, z);
-                    gpu_bonds.push(GpuBond {
-                        a_pos: [p0.x, p0.y, p0.z, wire_r * 0.75],
-                        b_pos: [p1.x, p1.y, p1.z, 0.72],
-                        color: col,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
+                    push_overlay_capsule(&mut gpu_bonds, p0, p1, wire_r * 0.75, col, 0.72);
                 }
             } else {
                 let hh = zone.half_height_a.max(4.0);
-                push_ring(&mut gpu_bonds, zone.origin.z - hh);
-                push_ring(&mut gpu_bonds, zone.origin.z);
-                push_ring(&mut gpu_bonds, zone.origin.z + hh);
+                for z_val in [zone.origin.z - hh, zone.origin.z, zone.origin.z + hh] {
+                    push_gizmo_ring(
+                        &mut gizmo_arcs,
+                        Vec3::new(zone.origin.x, zone.origin.y, z_val),
+                        Vec3::Z,
+                        Vec3::X,
+                        r,
+                        wire_r,
+                        col,
+                        0.92,
+                    );
+                }
                 for rib in 0..8usize {
                     let ang = std::f32::consts::TAU * (rib as f32) / 8.0;
                     let x = zone.origin.x + r * ang.cos();
                     let y = zone.origin.y + r * ang.sin();
                     let p0 = Vec3::new(x, y, zone.origin.z - hh);
                     let p1 = Vec3::new(x, y, zone.origin.z + hh);
-                    gpu_bonds.push(GpuBond {
-                        a_pos: [p0.x, p0.y, p0.z, wire_r * 0.72],
-                        b_pos: [p1.x, p1.y, p1.z, 0.70],
-                        color: col,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
+                    push_overlay_capsule(&mut gpu_bonds, p0, p1, wire_r * 0.72, col, 0.70);
                 }
             }
         }
@@ -1602,7 +1638,7 @@ impl AtomicRenderer {
                     a_pos: [pa.x, pa.y, pa.z, 0.19],
                     b_pos: [pb.x, pb.y, pb.z, 1.0],
                     color: [0.98, 0.78, 0.22, 1.0],
-                    part_ids: [pa_part, pb_part, 0, 0],
+                    part_ids: [pa_part, pb_part, 0, BOND_SHAPE_CAPSULE],
                 });
             }
         }
@@ -1685,34 +1721,25 @@ impl AtomicRenderer {
                     let p0 = origin - dir * half_span;
                     let p1 = origin + dir * half_span;
                     let teal = [0.16, 0.86, 0.88, 1.0];
-                    gpu_bonds.push(GpuBond {
-                        a_pos: [p0.x, p0.y, p0.z, gizmo_r],
-                        b_pos: [p1.x, p1.y, p1.z, 0.95],
-                        color: teal,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
+                    push_overlay_capsule(&mut gpu_bonds, p0, p1, gizmo_r, teal, 0.95);
 
                     let ref_v = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
                     let u = dir.cross(ref_v).normalize_or(Vec3::Y);
-                    let v = dir.cross(u).normalize_or(Vec3::X);
 
                     if is_rotary {
-                        // Draw a smooth 24-segment rotation arc ring around the +dir end of the axis.
+                        // Exact analytical 360° rotation collar around the +dir end of the axis.
                         let ring_r = (diag * 0.08).clamp(1.2, 5.5);
                         let ring_c = p1 - dir * (half_span * 0.12);
-                        let segs = 24usize;
-                        for k in 0..segs {
-                            let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
-                            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
-                            let q0 = ring_c + (u * a0.cos() + v * a0.sin()) * ring_r;
-                            let q1 = ring_c + (u * a1.cos() + v * a1.sin()) * ring_r;
-                            gpu_bonds.push(GpuBond {
-                                a_pos: [q0.x, q0.y, q0.z, gizmo_r * 0.78],
-                                b_pos: [q1.x, q1.y, q1.z, 0.9],
-                                color: teal,
-                                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                            });
-                        }
+                        push_gizmo_ring(
+                            &mut gizmo_arcs,
+                            ring_c,
+                            dir,
+                            u,
+                            ring_r,
+                            gizmo_r * 0.82,
+                            teal,
+                            0.94,
+                        );
                     } else {
                         // Draw crisp solid machined cone arrowheads at both ends for prismatic slide axes.
                         let head_len = (diag * 0.09).clamp(1.4, 5.2);
@@ -1748,12 +1775,7 @@ impl AtomicRenderer {
                     for k in 0..4 {
                         let a = pts[k];
                         let b = pts[(k + 1) % 4];
-                        bonds.push(GpuBond {
-                            a_pos: [a.x, a.y, a.z, frame_r],
-                            b_pos: [b.x, b.y, b.z, 0.82],
-                            color: frame_col,
-                            part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                        });
+                        push_overlay_capsule(bonds, a, b, frame_r, frame_col, 0.82);
                     }
                 };
                 if settings.slice_x < 0.999 {
@@ -1811,6 +1833,22 @@ impl AtomicRenderer {
         }
         self.bond_count = u32::try_from(gpu_bonds.len()).unwrap_or(0);
 
+        if gizmo_arcs.len() > self.gizmo_arc_capacity {
+            self.gizmo_arc_capacity = gizmo_arcs.len().next_power_of_two().max(256);
+            self.gizmo_arc_buf = create_storage_buf(
+                &self.device,
+                "eutactic-gizmo-arcs",
+                self.gizmo_arc_capacity,
+                std::mem::size_of::<GpuGizmoArc>(),
+            );
+            rebind = true;
+        }
+        if !gizmo_arcs.is_empty() {
+            self.queue
+                .write_buffer(&self.gizmo_arc_buf, 0, bytemuck::cast_slice(&gizmo_arcs));
+        }
+        self.gizmo_arc_count = u32::try_from(gizmo_arcs.len()).unwrap_or(0);
+
         let needed_parts = visible_parts.len().max(mate_rigid_tfs.len()).max(1);
         if needed_parts > self.part_transform_capacity {
             self.part_transform_capacity = needed_parts.next_power_of_two().max(64);
@@ -1849,6 +1887,7 @@ impl AtomicRenderer {
                 &self.atom_buf,
                 &self.bond_buf,
                 &self.part_transform_buf,
+                &self.gizmo_arc_buf,
             );
         }
     }
@@ -2053,6 +2092,7 @@ impl AtomicRenderer {
         self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
         self.fluid_site_count = 0;
         self.bond_count = 0;
+        self.gizmo_arc_count = 0;
 
         let needed_parts = usize::from(workpiece_part_id) + 1;
         if needed_parts > self.part_transform_capacity {
@@ -2082,6 +2122,7 @@ impl AtomicRenderer {
                 &self.atom_buf,
                 &self.bond_buf,
                 &self.part_transform_buf,
+                &self.gizmo_arc_buf,
             );
         }
 
@@ -2164,6 +2205,7 @@ impl AtomicRenderer {
                 &self.atom_buf,
                 &self.bond_buf,
                 &self.part_transform_buf,
+                &self.gizmo_arc_buf,
             );
         }
         for (dst, &src) in self
@@ -2501,6 +2543,10 @@ impl AtomicRenderer {
             if self.bond_count > 0 {
                 pass.set_pipeline(&self.bond_pipeline);
                 pass.draw(0..6, 0..self.bond_count);
+            }
+            if self.gizmo_arc_count > 0 {
+                pass.set_pipeline(&self.gizmo_arc_pipeline);
+                pass.draw(0..6, 0..self.gizmo_arc_count);
             }
             if draw_atom_count > 0 || self.fluid_site_count > 0 {
                 pass.set_pipeline(&self.atom_pipeline);
@@ -3021,18 +3067,105 @@ fn push_cone_arrowhead(
         a_pos: [base.x, base.y, base.z, base_radius],
         b_pos: [tip.x, tip.y, tip.z, brightness],
         color,
-        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 1],
+        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, BOND_SHAPE_CONE],
     });
 }
 
-/// Appends crisp 3D directional torque arcs (revolute/helical) and axial thrust arrows (prismatic)
-/// for actively driven machine joints directly into `gpu_bonds` (`WORLD_OVERLAY_PART`).
-fn append_joint_drive_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, drives: &[JointDriveOverlay]) {
+fn push_overlay_capsule(
+    gpu_bonds: &mut Vec<GpuBond>,
+    a: Vec3,
+    b: Vec3,
+    radius: f32,
+    color: [f32; 4],
+    brightness: f32,
+) {
+    gpu_bonds.push(GpuBond {
+        a_pos: [a.x, a.y, a.z, radius],
+        b_pos: [b.x, b.y, b.z, brightness],
+        color,
+        part_ids: [
+            WORLD_OVERLAY_PART,
+            WORLD_OVERLAY_PART,
+            0,
+            BOND_SHAPE_CAPSULE,
+        ],
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gizmo_arc(
+    gizmo_arcs: &mut Vec<GpuGizmoArc>,
+    center: Vec3,
+    axis: Vec3,
+    mid_dir: Vec3,
+    major_r: f32,
+    minor_r: f32,
+    half_angle_rad: f32,
+    color: [f32; 4],
+    brightness: f32,
+) {
+    let ax = axis.normalize_or(Vec3::Z);
+    // Project `mid_dir` strictly orthogonal to `ax` so the shader's local frame is exact.
+    let mut u = mid_dir - ax * mid_dir.dot(ax);
+    if u.length_squared() < 1e-8 {
+        let ref_v = if ax.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        u = ax.cross(ref_v);
+    }
+    let u = u.normalize_or(Vec3::X);
+    gizmo_arcs.push(GpuGizmoArc {
+        center_major_r: [center.x, center.y, center.z, major_r],
+        axis_minor_r: [ax.x, ax.y, ax.z, minor_r],
+        mid_dir_half_angle: [
+            u.x,
+            u.y,
+            u.z,
+            half_angle_rad.clamp(0.01, std::f32::consts::PI),
+        ],
+        color: [
+            color[0] * brightness,
+            color[1] * brightness,
+            color[2] * brightness,
+            1.0,
+        ],
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gizmo_ring(
+    gizmo_arcs: &mut Vec<GpuGizmoArc>,
+    center: Vec3,
+    axis: Vec3,
+    ref_dir: Vec3,
+    major_r: f32,
+    minor_r: f32,
+    color: [f32; 4],
+    brightness: f32,
+) {
+    push_gizmo_arc(
+        gizmo_arcs,
+        center,
+        axis,
+        ref_dir,
+        major_r,
+        minor_r,
+        std::f32::consts::PI,
+        color,
+        brightness,
+    );
+}
+
+/// Appends exact analytical 3D torus arcs, capsules, and machined cones for actively driven
+/// machine joints and anchored / carbon-locked parts in `Simulate`.
+fn append_joint_drive_overlays(
+    gpu_bonds: &mut Vec<GpuBond>,
+    gizmo_arcs: &mut Vec<GpuGizmoArc>,
+    drives: &[JointDriveOverlay],
+) {
     for d in drives {
         let axis = d.dir.normalize_or(Vec3::Z);
         let sign = if d.direction_sign < 0.0 { -1.0 } else { 1.0 };
         let r = d.radius.clamp(4.0, 40.0);
-        let tube_r = (r * 0.042).clamp(0.14, 0.65);
+        let tube_r = (r * 0.040).clamp(0.14, 0.62);
         // Optical Interferometer Teal blended toward warm amber at high drive intensity.
         let t = d.intensity.clamp(0.0, 1.0);
         let col = [
@@ -3048,100 +3181,113 @@ fn append_joint_drive_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, drives: &[Join
 
         match d.kind {
             DriveOverlayKind::RotaryMotor => {
-                // Draw subtle axial spindle reference + two symmetric 120° smooth torque arcs with
-                // solid machined cone arrowheads.
-                let segs = 20usize;
+                // Machined analytical axial spindle + two symmetric 115° exact analytical torus
+                // arcs terminating flush into solid analytical 3D cone arrowheads.
                 let arc_span = 2.0_f32;
+                let half_ang = arc_span * 0.5;
                 let head_len = (r * 0.26).clamp(1.5, 5.8);
                 let head_r = (tube_r * 2.65).max(head_len * 0.30);
-                let spindle_col = [col[0], col[1], col[2], 0.55];
+                let spindle_r = (tube_r * 0.48).max(0.09);
                 let sp0 = d.origin - axis * (r * 0.32);
                 let sp1 = d.origin + axis * (r * 0.32);
-                gpu_bonds.push(GpuBond {
-                    a_pos: [sp0.x, sp0.y, sp0.z, (tube_r * 0.45).max(0.08)],
-                    b_pos: [sp1.x, sp1.y, sp1.z, 0.72],
-                    color: spindle_col,
-                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                });
+                push_overlay_capsule(gpu_bonds, sp0, sp1, spindle_r, col, 0.72);
                 for arc_idx in 0..2 {
                     let base_ang = (arc_idx as f32) * std::f32::consts::PI;
-                    for k in 0..segs {
-                        let f0 = (k as f32) / (segs as f32);
-                        let f1 = ((k + 1) as f32) / (segs as f32);
-                        let a0 = base_ang + sign * arc_span * f0;
-                        let a1 = base_ang + sign * arc_span * f1;
-                        let p0 = d.origin + (u * a0.cos() + v * a0.sin()) * r;
-                        let p1 = d.origin + (u * a1.cos() + v * a1.sin()) * r;
-                        gpu_bonds.push(GpuBond {
-                            a_pos: [p0.x, p0.y, p0.z, tube_r],
-                            b_pos: [p1.x, p1.y, p1.z, 0.98],
-                            color: col,
-                            part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                        });
-                    }
+                    let mid_ang = base_ang + sign * half_ang;
+                    let mid_dir = (u * mid_ang.cos() + v * mid_ang.sin()).normalize_or(u);
+                    push_gizmo_arc(
+                        gizmo_arcs, d.origin, axis, mid_dir, r, tube_r, half_ang, col, 0.98,
+                    );
                     let tip_ang = base_ang + sign * arc_span;
                     let radial = (u * tip_ang.cos() + v * tip_ang.sin()).normalize_or(u);
                     let tangent = (axis.cross(radial) * sign).normalize_or(v);
                     let arc_end = d.origin + radial * r;
-                    let cone_base = arc_end - tangent * (head_len * 0.20);
+                    let cone_base = arc_end - tangent * (head_len * 0.14);
                     let cone_tip = cone_base + tangent * head_len;
                     push_cone_arrowhead(gpu_bonds, cone_base, cone_tip, head_r, col, 1.0);
                 }
             }
             DriveOverlayKind::LinearActuator => {
-                // Draw directional axial thrust shaft + solid machined cone arrowhead along `axis * sign`.
+                // Analytical 3D capsule axial thrust shaft + flush solid machined cone arrowhead.
                 let dir_s = axis * sign;
                 let head_len = (r * 0.30).clamp(1.6, 6.2);
                 let head_r = (tube_r * 2.75).max(head_len * 0.30);
                 let p0 = d.origin - dir_s * (r * 0.65);
                 let p1 = d.origin + dir_s * (r * 0.85);
-                let shaft_end = p1 - dir_s * (head_len * 0.90);
-                gpu_bonds.push(GpuBond {
-                    a_pos: [p0.x, p0.y, p0.z, tube_r * 1.1],
-                    b_pos: [shaft_end.x, shaft_end.y, shaft_end.z, 1.0],
-                    color: col,
-                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                });
+                let shaft_end = p1 - dir_s * (head_len * 0.85);
+                push_overlay_capsule(gpu_bonds, p0, shaft_end, tube_r * 1.08, col, 1.0);
                 push_cone_arrowhead(gpu_bonds, p1 - dir_s * head_len, p1, head_r, col, 1.0);
             }
             DriveOverlayKind::AnchorPin | DriveOverlayKind::CarbonLockAnchor => {
-                // Draw an understated machined hexagonal clamp ring + anchor pin marker.
-                let anchor_col = if d.kind == DriveOverlayKind::CarbonLockAnchor {
-                    [0.36, 0.78, 0.88, 0.88]
+                // Machined analytical optical-bench clamp collar + tapered seat cone + anchor pin.
+                // Carbon-lock anchors carry a distinct concentric double-collar silhouette.
+                let is_c_lock = d.kind == DriveOverlayKind::CarbonLockAnchor;
+                let anchor_col = if is_c_lock {
+                    [0.28, 0.86, 0.96, 1.0]
                 } else {
-                    [0.64, 0.56, 0.92, 0.88]
+                    [0.66, 0.56, 0.96, 1.0]
                 };
                 let pin_r = (r * 0.20).clamp(1.6, 4.2);
-                let pin_tube = (pin_r * 0.14).clamp(0.14, 0.34);
-                let hex_n = 6usize;
-                for k in 0..hex_n {
-                    let a0 = (k as f32) * std::f32::consts::TAU / (hex_n as f32);
-                    let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (hex_n as f32);
-                    let p0 = d.origin + (u * a0.cos() + v * a0.sin()) * pin_r;
-                    let p1 = d.origin + (u * a1.cos() + v * a1.sin()) * pin_r;
-                    gpu_bonds.push(GpuBond {
-                        a_pos: [p0.x, p0.y, p0.z, pin_tube],
-                        b_pos: [p1.x, p1.y, p1.z, 0.92],
-                        color: anchor_col,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
+                let pin_tube = (pin_r * 0.135).clamp(0.14, 0.34);
+                push_gizmo_ring(
+                    gizmo_arcs, d.origin, axis, u, pin_r, pin_tube, anchor_col, 0.96,
+                );
+                if is_c_lock {
+                    push_gizmo_ring(
+                        gizmo_arcs,
+                        d.origin + axis * (pin_tube * 0.55),
+                        axis,
+                        u,
+                        pin_r * 0.56,
+                        pin_tube * 0.82,
+                        anchor_col,
+                        1.0,
+                    );
                 }
-                let stem_top = d.origin + axis * (pin_r * 1.25);
-                let stem_bot = d.origin - axis * (pin_r * 0.35);
-                gpu_bonds.push(GpuBond {
-                    a_pos: [stem_bot.x, stem_bot.y, stem_bot.z, pin_tube * 1.15],
-                    b_pos: [stem_top.x, stem_top.y, stem_top.z, 0.95],
-                    color: anchor_col,
-                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                });
+                let seat_tip = d.origin - axis * (pin_r * 0.55);
+                let seat_base = d.origin + axis * (pin_r * 0.10);
+                push_cone_arrowhead(
+                    gpu_bonds,
+                    seat_base,
+                    seat_tip,
+                    pin_tube * 2.15,
+                    anchor_col,
+                    0.92,
+                );
+                let stem_bot = d.origin;
+                let stem_top = d.origin + axis * (pin_r * 1.18);
+                push_overlay_capsule(
+                    gpu_bonds,
+                    stem_bot,
+                    stem_top,
+                    pin_tube * 1.15,
+                    anchor_col,
+                    0.98,
+                );
+                if !is_c_lock {
+                    push_gizmo_ring(
+                        gizmo_arcs,
+                        stem_top,
+                        axis,
+                        u,
+                        pin_r * 0.34,
+                        pin_tube * 0.80,
+                        anchor_col,
+                        1.0,
+                    );
+                }
             }
         }
     }
 }
 
-/// Appends a wireframe 5-axis tooltip approach cone (colored by accessibility status) and a
+/// Appends an analytical 5-axis tooltip approach cone (colored by accessibility status) and a
 /// 3-plane orthogonal 300 K thermal jitter sphere around the target site for `Place` mode.
-fn append_approach_cone_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, cone: ApproachConeOverlay) {
+fn append_approach_cone_overlays(
+    gpu_bonds: &mut Vec<GpuBond>,
+    gizmo_arcs: &mut Vec<GpuGizmoArc>,
+    cone: ApproachConeOverlay,
+) {
     let dir = cone.approach_dir.normalize_or(Vec3::Z);
     let ref_v = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
     let u = dir.cross(ref_v).normalize_or(Vec3::Y);
@@ -3169,16 +3315,11 @@ fn append_approach_cone_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, cone: Approa
     let mid_r = (cone_len * 0.45 * half_ang.tan()).clamp(0.65, 3.2);
     let tube_r = 0.085_f32;
 
-    // 1. Central approach vector rod from top down to reactive standoff apex + solid machined cone.
+    // 1. Central approach vector capsule from top down to reactive standoff apex + machined cone.
     let head_len = 1.05_f32;
     let head_r = 0.36_f32;
-    let rod_end = apex + dir * (head_len * 0.90);
-    gpu_bonds.push(GpuBond {
-        a_pos: [top_center.x, top_center.y, top_center.z, tube_r * 1.2],
-        b_pos: [rod_end.x, rod_end.y, rod_end.z, 1.0],
-        color: cone_col,
-        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-    });
+    let rod_end = apex + dir * (head_len * 0.85);
+    push_overlay_capsule(gpu_bonds, top_center, rod_end, tube_r * 1.2, cone_col, 1.0);
     push_cone_arrowhead(
         gpu_bonds,
         apex + dir * head_len,
@@ -3188,58 +3329,51 @@ fn append_approach_cone_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, cone: Approa
         1.0,
     );
 
-    // 2. Wireframe 5-axis tooltip steric envelope: top rim ring, mid ring, and 4 generator rays.
-    let segs = 16usize;
+    // 2. Analytical 5-axis tooltip steric envelope: top/mid torus rings and 4 capsule rays.
     for (center, radius, r_scale) in [(top_center, top_r, 0.95), (mid_center, mid_r, 0.75)] {
-        for k in 0..segs {
-            let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
-            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
-            let p0 = center + (u * a0.cos() + v * a0.sin()) * radius;
-            let p1 = center + (u * a1.cos() + v * a1.sin()) * radius;
-            gpu_bonds.push(GpuBond {
-                a_pos: [p0.x, p0.y, p0.z, tube_r * r_scale],
-                b_pos: [p1.x, p1.y, p1.z, 0.92],
-                color: cone_col,
-                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-            });
-        }
+        push_gizmo_ring(
+            gizmo_arcs,
+            center,
+            dir,
+            u,
+            radius,
+            tube_r * r_scale,
+            cone_col,
+            0.92,
+        );
     }
     for k in 0..4 {
         let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
         let rim = top_center + (u * ang.cos() + v * ang.sin()) * top_r;
-        gpu_bonds.push(GpuBond {
-            a_pos: [apex.x, apex.y, apex.z, tube_r * 0.85],
-            b_pos: [rim.x, rim.y, rim.z, 0.90],
-            color: cone_col,
-            part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-        });
+        push_overlay_capsule(gpu_bonds, apex, rim, tube_r * 0.85, cone_col, 0.90);
     }
 
     // 3. 3-plane orthogonal 300 K thermal jitter sphere centered at the target surface atom.
     // Enforce a minimum visual ring radius of 0.45 Å so stiff 14.7 pm (0.147 Å) jitter remains
     // legible around the atom's vdW surface while degraded >2 Å jitter dramatically balloons out.
     let jr = cone.jitter_radius_a.clamp(0.45, 3.8);
-    let j_segs = 14usize;
     let j_tube = 0.065_f32;
-    for (e1, e2) in [(u, v), (u, dir), (v, dir)] {
-        for k in 0..j_segs {
-            let a0 = (k as f32) * std::f32::consts::TAU / (j_segs as f32);
-            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (j_segs as f32);
-            let p0 = cone.site_pos + (e1 * a0.cos() + e2 * a0.sin()) * jr;
-            let p1 = cone.site_pos + (e1 * a1.cos() + e2 * a1.sin()) * jr;
-            gpu_bonds.push(GpuBond {
-                a_pos: [p0.x, p0.y, p0.z, j_tube],
-                b_pos: [p1.x, p1.y, p1.z, 0.90],
-                color: jitter_col,
-                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-            });
-        }
+    for (ring_axis, ring_ref) in [(dir, u), (v, u), (u, v)] {
+        push_gizmo_ring(
+            gizmo_arcs,
+            cone.site_pos,
+            ring_axis,
+            ring_ref,
+            jr,
+            j_tube,
+            jitter_col,
+            0.90,
+        );
     }
 }
 
-/// Appends crisp RGB `X / Y / Z` translation arrows (with solid analytical machined 3D cones) or
-/// smooth orthogonal rotation rings for the interactive 3D Part Transform Gizmo (`WORLD_OVERLAY_PART`).
-fn append_transform_gizmo_bonds(gpu_bonds: &mut Vec<GpuBond>, gizmo: TransformGizmoOverlay) {
+/// Appends crisp RGB `X / Y / Z` translation arrows (analytical capsules + solid machined 3D cones)
+/// or exact analytical orthogonal rotation rings for the interactive 3D Part Transform Gizmo.
+fn append_transform_gizmo_overlays(
+    gpu_bonds: &mut Vec<GpuBond>,
+    gizmo_arcs: &mut Vec<GpuGizmoArc>,
+    gizmo: TransformGizmoOverlay,
+) {
     let s = gizmo.scale.clamp(8.0, 72.0);
     let tube_r = (s * 0.028).clamp(0.14, 0.50);
     let gold = [0.98, 0.84, 0.24, 1.0];
@@ -3259,7 +3393,6 @@ fn append_transform_gizmo_bonds(gpu_bonds: &mut Vec<GpuBond>, gizmo: TransformGi
         let r = if is_active { tube_r * 1.40 } else { tube_r };
         let ref_v = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
         let u = dir.cross(ref_v).normalize_or(Vec3::Y);
-        let v = dir.cross(u).normalize_or(Vec3::X);
 
         match gizmo.mode {
             TransformGizmoMode::Off | TransformGizmoMode::Sculpt => {}
@@ -3267,30 +3400,22 @@ fn append_transform_gizmo_bonds(gpu_bonds: &mut Vec<GpuBond>, gizmo: TransformGi
                 let tip = gizmo.origin + dir * s;
                 let head_len = (s * 0.25).clamp(2.0, 7.2);
                 let head_r = (r * 2.85).max(head_len * 0.30);
-                let shaft_end = tip - dir * (head_len * 0.90);
-                gpu_bonds.push(GpuBond {
-                    a_pos: [gizmo.origin.x, gizmo.origin.y, gizmo.origin.z, r],
-                    b_pos: [shaft_end.x, shaft_end.y, shaft_end.z, 1.0],
-                    color: col,
-                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                });
+                let shaft_end = tip - dir * (head_len * 0.85);
+                push_overlay_capsule(gpu_bonds, gizmo.origin, shaft_end, r, col, 1.0);
                 push_cone_arrowhead(gpu_bonds, tip - dir * head_len, tip, head_r, col, 1.0);
             }
             TransformGizmoMode::Rotate => {
                 let ring_r = s * 0.92;
-                let segs = 36usize;
-                for k in 0..segs {
-                    let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
-                    let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
-                    let p0 = gizmo.origin + (u * a0.cos() + v * a0.sin()) * ring_r;
-                    let p1 = gizmo.origin + (u * a1.cos() + v * a1.sin()) * ring_r;
-                    gpu_bonds.push(GpuBond {
-                        a_pos: [p0.x, p0.y, p0.z, r * 0.85],
-                        b_pos: [p1.x, p1.y, p1.z, 0.96],
-                        color: col,
-                        part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-                    });
-                }
+                push_gizmo_ring(
+                    gizmo_arcs,
+                    gizmo.origin,
+                    dir,
+                    u,
+                    ring_r,
+                    r * 0.88,
+                    col,
+                    0.96,
+                );
             }
         }
     }
@@ -3547,6 +3672,7 @@ fn create_bind_group(
     atom_buf: &wgpu::Buffer,
     bond_buf: &wgpu::Buffer,
     part_transform_buf: &wgpu::Buffer,
+    gizmo_arc_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("eutactic-bg"),
@@ -3567,6 +3693,10 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: part_transform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: gizmo_arc_buf.as_entire_binding(),
             },
         ],
     })
@@ -3840,6 +3970,70 @@ mod tests {
         validator
             .validate(&module)
             .expect("impostors.wgsl failed naga validation");
+    }
+
+    #[test]
+    fn analytical_gizmos_emit_zero_flat_bond_quads() {
+        let mut bonds = Vec::new();
+        let mut arcs = Vec::new();
+        let drives = [
+            JointDriveOverlay {
+                origin: Vec3::ZERO,
+                dir: Vec3::Z,
+                radius: 16.0,
+                kind: DriveOverlayKind::RotaryMotor,
+                direction_sign: 1.0,
+                intensity: 0.6,
+            },
+            JointDriveOverlay {
+                origin: Vec3::new(10.0, 0.0, 0.0),
+                dir: Vec3::X,
+                radius: 12.0,
+                kind: DriveOverlayKind::LinearActuator,
+                direction_sign: -1.0,
+                intensity: 0.4,
+            },
+            JointDriveOverlay {
+                origin: Vec3::new(0.0, 10.0, 0.0),
+                dir: Vec3::Z,
+                radius: 15.0,
+                kind: DriveOverlayKind::AnchorPin,
+                direction_sign: 1.0,
+                intensity: 0.0,
+            },
+            JointDriveOverlay {
+                origin: Vec3::new(0.0, -10.0, 0.0),
+                dir: Vec3::Z,
+                radius: 15.0,
+                kind: DriveOverlayKind::CarbonLockAnchor,
+                direction_sign: 1.0,
+                intensity: 0.0,
+            },
+        ];
+        append_joint_drive_overlays(&mut bonds, &mut arcs, &drives);
+        append_transform_gizmo_overlays(
+            &mut bonds,
+            &mut arcs,
+            TransformGizmoOverlay {
+                origin: Vec3::ZERO,
+                scale: 20.0,
+                mode: TransformGizmoMode::Rotate,
+                active_axis: Some(TransformGizmoAxis::Z),
+            },
+        );
+        // Zero flat ribbon quads (`part_ids[3] == 0`); every gizmo primitive is an analytical
+        // cone (`1`), analytical capsule (`2`), or analytical torus arc (`GpuGizmoArc`).
+        assert!(
+            bonds
+                .iter()
+                .all(|b| b.part_ids[3] == BOND_SHAPE_CONE || b.part_ids[3] == BOND_SHAPE_CAPSULE),
+            "expected every gizmo bond to use analytical cone or capsule impostors"
+        );
+        assert_eq!(
+            arcs.len(),
+            2 + 2 + 2 + 3,
+            "2 rotary arcs + 2 anchor rings + 2 carbon-lock rings + 3 rotate gizmo rings"
+        );
     }
 
     #[test]

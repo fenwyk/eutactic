@@ -42,13 +42,25 @@ struct GpuBond {
     a_pos: vec4<f32>,    // xyz = start, w = radius
     b_pos: vec4<f32>,    // xyz = end, w = dim factor * AO
     color: vec4<f32>,    // rgb = tint, a = cut_exempt (1.0 if exempt from housing-only cutaway)
-    part_ids: vec4<u32>, // x = part_a, y = part_b (0xFFFFFFFFu = world-space overlay), z/w = 0
+    part_ids: vec4<u32>, // x = part_a, y = part_b (0xFFFFFFFFu = world-space overlay), z = 0, w = shape (0=bond, 1=cone, 2=capsule)
+}
+
+struct GpuGizmoArc {
+    // xyz = world center, w = major radius R (Å)
+    center_major_r: vec4<f32>,
+    // xyz = unit ring normal (axis), w = minor tube radius r (Å)
+    axis_minor_r: vec4<f32>,
+    // xyz = unit vector in ring plane pointing to arc midpoint, w = half_angle in radians (PI = full 360° torus)
+    mid_dir_half_angle: vec4<f32>,
+    // rgb = base color * brightness, a = 1.0
+    color: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> atoms: array<GpuAtom>;
 @group(0) @binding(2) var<storage, read> bonds: array<GpuBond>;
 @group(0) @binding(3) var<storage, read> part_transforms: array<mat4x4<f32>>;
+@group(0) @binding(4) var<storage, read> gizmo_arcs: array<GpuGizmoArc>;
 
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
@@ -284,7 +296,23 @@ struct BondVsOut {
     @location(3) @interpolate(flat) va: vec3<f32>,
     @location(4) @interpolate(flat) vb: vec3<f32>,
     @location(5) @interpolate(flat) radius: f32,
-    @location(6) @interpolate(flat) is_cone: f32,
+    // 0.0 = billboard covalent bond, 1.0 = analytical 3D cone, 2.0 = analytical 3D capsule
+    @location(6) @interpolate(flat) shape_kind: f32,
+}
+
+fn shade_machined_gizmo(base_color: vec3<f32>, n_in: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+    let n = select(n_in, -n_in, dot(n_in, view_dir) < 0.0);
+    let key_l = normalize(u.light_dir.xyz);
+    let fill_l = normalize(vec3<f32>(-0.58, -0.32, 0.75));
+    let ndl_key = max(dot(n, key_l), 0.0);
+    let ndl_fill = max(dot(n, fill_l), 0.0);
+    let half_v = normalize(key_l + view_dir);
+    let spec = pow(max(dot(n, half_v), 0.0), 56.0) * 0.42;
+    let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 2.4);
+    let shade = 0.34 + 0.58 * ndl_key + 0.24 * ndl_fill;
+    var col = base_color * shade + vec3<f32>(spec);
+    col *= mix(1.0, 0.74, rim);
+    return col;
 }
 
 @vertex
@@ -316,7 +344,7 @@ fn vs_bond(
     );
     let mid = (pa + pb) * 0.5;
     let radius = b.a_pos.w;
-    let is_cone = b.part_ids.w == 1u;
+    let shape_u = b.part_ids.w;
     let exempt = (u.params.z > 0.5) && (b.color.w > 0.5);
     let cutaway_active = u.clip_min.w > 0.5;
 
@@ -334,7 +362,7 @@ fn vs_bond(
         out.va = vec3<f32>(0.0);
         out.vb = vec3<f32>(0.0);
         out.radius = 0.0;
-        out.is_cone = 0.0;
+        out.shape_kind = 0.0;
         return out;
     }
 
@@ -345,35 +373,47 @@ fn vs_bond(
     out.radius = radius;
     out.base_color = b.color.xyz * b.b_pos.w;
 
-    if (is_cone) {
-        let near_z = u.clip_max.w;
-        let pad_base = vec3<f32>(radius * 1.04, radius * 1.04, radius * 1.04);
-        let pad_tip = vec3<f32>(radius * 0.12, radius * 0.12, radius * 0.12);
-        let bmin = min(va - pad_base, vb - pad_tip);
-        let bmax = max(va + pad_base, vb + pad_tip);
+    if (shape_u == 1u || shape_u == 2u) {
+        let near_z = max(u.clip_max.w, 0.05);
+        let pad_a = vec3<f32>(radius * 1.06, radius * 1.06, radius * 1.06);
+        let pad_b = select(
+            vec3<f32>(radius * 0.14, radius * 0.14, radius * 0.14),
+            pad_a,
+            shape_u == 2u,
+        );
+        let bmin = min(va - pad_a, vb - pad_b);
+        let bmax = max(va + pad_a, vb + pad_b);
         if (bmin.z >= -near_z) {
             out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
             out.normal_u = 0.0;
             out.view_ray = vec3<f32>(0.0, 0.0, -1.0);
-            out.is_cone = 1.0;
+            out.shape_kind = f32(shape_u);
             return out;
         }
         let z_front = min(bmax.z, -near_z - 0.02);
         let z_back = min(bmin.z, z_front);
+        let cam_inside = bmin.x <= near_z && bmax.x >= -near_z
+            && bmin.y <= near_z && bmax.y >= -near_z
+            && bmax.z >= -near_z - 0.05;
 
         var ndc_min = vec2<f32>(1e9, 1e9);
         var ndc_max = vec2<f32>(-1e9, -1e9);
-        for (var c = 0u; c < 8u; c = c + 1u) {
-            let cx = select(bmin.x, bmax.x, (c & 1u) != 0u);
-            let cy = select(bmin.y, bmax.y, (c & 2u) != 0u);
-            let cz = select(z_back, z_front, (c & 4u) != 0u);
-            let cp = u.proj * vec4<f32>(cx, cy, cz, 1.0);
-            let ndc = cp.xy / max(cp.w, 1e-5);
-            ndc_min = min(ndc_min, ndc);
-            ndc_max = max(ndc_max, ndc);
+        if (cam_inside) {
+            ndc_min = vec2<f32>(-1.02, -1.02);
+            ndc_max = vec2<f32>(1.02, 1.02);
+        } else {
+            for (var c = 0u; c < 8u; c = c + 1u) {
+                let cx = select(bmin.x, bmax.x, (c & 1u) != 0u);
+                let cy = select(bmin.y, bmax.y, (c & 2u) != 0u);
+                let cz = select(z_back, z_front, (c & 4u) != 0u);
+                let cp = u.proj * vec4<f32>(cx, cy, cz, 1.0);
+                let ndc = cp.xy / max(cp.w, 1e-5);
+                ndc_min = min(ndc_min, ndc);
+                ndc_max = max(ndc_max, ndc);
+            }
+            ndc_min = clamp(ndc_min - vec2<f32>(0.004, 0.004), vec2<f32>(-1.2), vec2<f32>(1.2));
+            ndc_max = clamp(ndc_max + vec2<f32>(0.004, 0.004), vec2<f32>(-1.2), vec2<f32>(1.2));
         }
-        ndc_min = clamp(ndc_min - vec2<f32>(0.004, 0.004), vec2<f32>(-1.2), vec2<f32>(1.2));
-        ndc_max = clamp(ndc_max + vec2<f32>(0.004, 0.004), vec2<f32>(-1.2), vec2<f32>(1.2));
 
         let nx = mix(ndc_min.x, ndc_max.x, q.x);
         let ny = mix(ndc_min.y, ndc_max.y, q.y * 0.5 + 0.5);
@@ -384,7 +424,7 @@ fn vs_bond(
         out.clip_pos = u.proj * vec4<f32>(view_p, 1.0);
         out.normal_u = q.y;
         out.view_ray = view_p;
-        out.is_cone = 1.0;
+        out.shape_kind = f32(shape_u);
         return out;
     }
 
@@ -396,14 +436,79 @@ fn vs_bond(
     out.clip_pos = u.proj * vec4<f32>(view_p, 1.0);
     out.normal_u = q.y;
     out.view_ray = view_p;
-    out.is_cone = 0.0;
+    out.shape_kind = 0.0;
     return out;
 }
 
 @fragment
 fn fs_bond(in: BondVsOut) -> FragOut {
     var out: FragOut;
-    if (in.is_cone > 0.5) {
+    if (in.shape_kind > 1.5) {
+        // Exact analytical ray-traced 3D solid capsule (cylinder + hemispherical end-caps).
+        let rd = normalize(in.view_ray);
+        let pa = in.va;
+        let pb = in.vb;
+        let r = in.radius;
+        let r2 = r * r;
+        let ba = pb - pa;
+        let oa = -pa;
+        let baba = dot(ba, ba);
+        let near_t = max(u.clip_max.w, 0.05) / max(-rd.z, 1e-4);
+
+        var best_t = 1e9;
+        var best_n = vec3<f32>(0.0, 0.0, 1.0);
+
+        if (baba > 1e-8) {
+            let bard = dot(ba, rd);
+            let baoa = dot(ba, oa);
+            let rdoa = dot(rd, oa);
+            let oaoa = dot(oa, oa);
+            let a = baba - bard * bard;
+            let b = baba * rdoa - baoa * bard;
+            let c = baba * oaoa - baoa * baoa - r2 * baba;
+            let disc = b * b - a * c;
+            if (disc >= 0.0 && a > 1e-8) {
+                let t = (-b - sqrt(disc)) / a;
+                let y = baoa + t * bard;
+                if (t > near_t && t < best_t && y >= 0.0 && y <= baba) {
+                    let hit_p = rd * t;
+                    let axis_p = pa + ba * (y / baba);
+                    best_t = t;
+                    best_n = normalize(hit_p - axis_p);
+                }
+            }
+        }
+
+        // Hemispherical end-caps at `pa` and `pb` (union guarantees seamless rounded joints).
+        for (var k = 0u; k < 2u; k = k + 1u) {
+            let cap_c = select(pb, pa, k == 0u);
+            let oc = -cap_c;
+            let b = dot(rd, oc);
+            let c = dot(oc, oc) - r2;
+            let disc = b * b - c;
+            if (disc >= 0.0) {
+                let t = -b - sqrt(disc);
+                if (t > near_t && t < best_t) {
+                    let hit_p = rd * t;
+                    best_t = t;
+                    best_n = normalize(hit_p - cap_c);
+                }
+            }
+        }
+
+        if (best_t > 1e8) {
+            discard;
+        }
+
+        let hit_p = rd * best_t;
+        let col = shade_machined_gizmo(in.base_color, best_n, -rd);
+        let ndc_z = (u.proj[2][2] * hit_p.z + u.proj[3][2]) / max(-hit_p.z, 1e-4);
+        out.color = vec4<f32>(col, 1.0);
+        out.depth = clamp(ndc_z, 0.0, 1.0);
+        return out;
+    }
+
+    if (in.shape_kind > 0.5) {
         // Exact analytical ray-traced 3D solid machined cone + circular base cap in view space.
         let rd = normalize(in.view_ray);
         let base_c = in.va;
@@ -416,6 +521,7 @@ fn fs_bond(in: BondVsOut) -> FragOut {
         }
         let v = axis_vec / h;
         let cos2 = (h * h) / (h * h + r * r);
+        let near_t = max(u.clip_max.w, 0.05) / max(-rd.z, 1e-4);
 
         let co = -apex;
         let dv = dot(rd, v);
@@ -436,7 +542,7 @@ fn fs_bond(in: BondVsOut) -> FragOut {
                 let t1 = (-qb + sdisc) * inv2a;
                 for (var k = 0u; k < 2u; k = k + 1u) {
                     let t = select(t1, t0, k == 0u);
-                    if (t > 0.0 && t < best_t) {
+                    if (t > near_t && t < best_t) {
                         let p = rd * t;
                         let ap = p - apex;
                         let m = dot(ap, v);
@@ -454,7 +560,7 @@ fn fs_bond(in: BondVsOut) -> FragOut {
             }
         } else if (abs(qb) > 1e-6) {
             let t = -qc / qb;
-            if (t > 0.0 && t < best_t) {
+            if (t > near_t && t < best_t) {
                 let p = rd * t;
                 let ap = p - apex;
                 let m = dot(ap, v);
@@ -473,7 +579,7 @@ fn fs_bond(in: BondVsOut) -> FragOut {
         // Circular base cap disk at `base_c` with outward normal `v`.
         if (abs(dv) > 1e-5) {
             let t_cap = dot(base_c, v) / dv;
-            if (t_cap > 0.0 && t_cap < best_t) {
+            if (t_cap > near_t && t_cap < best_t) {
                 let p_cap = rd * t_cap;
                 let d_base = p_cap - base_c;
                 if (dot(d_base, d_base) <= r * r) {
@@ -488,22 +594,10 @@ fn fs_bond(in: BondVsOut) -> FragOut {
         }
 
         let hit_p = rd * best_t;
-        let view_dir = -rd;
-        let key_l = normalize(u.light_dir.xyz);
-        let fill_l = normalize(vec3<f32>(-0.6, -0.3, 0.7));
-        let ndl_key = max(dot(best_n, key_l), 0.0);
-        let ndl_fill = max(dot(best_n, fill_l), 0.0);
-        let half_v = normalize(key_l + view_dir);
-        let spec = pow(max(dot(best_n, half_v), 0.0), 48.0) * 0.34;
-        let rim = pow(1.0 - max(dot(best_n, view_dir), 0.0), 2.4);
-
-        let shade = 0.32 + 0.60 * ndl_key + 0.22 * ndl_fill;
-        var col = in.base_color * shade + vec3<f32>(spec);
-        col *= mix(1.0, 0.76, rim);
-
-        let clip_p = u.proj * vec4<f32>(hit_p, 1.0);
+        let col = shade_machined_gizmo(in.base_color, best_n, -rd);
+        let ndc_z = (u.proj[2][2] * hit_p.z + u.proj[3][2]) / max(-hit_p.z, 1e-4);
         out.color = vec4<f32>(col, 1.0);
-        out.depth = clamp(clip_p.z / clip_p.w, 0.0, 1.0);
+        out.depth = clamp(ndc_z, 0.0, 1.0);
         return out;
     }
 
@@ -517,6 +611,200 @@ fn fs_bond(in: BondVsOut) -> FragOut {
     let clip_p = u.proj * vec4<f32>(in.view_ray, 1.0);
     out.color = vec4<f32>(col, 1.0);
     out.depth = clamp(clip_p.z / clip_p.w, 0.0, 1.0);
+    return out;
+}
+
+// ============================================================================
+// Analytical 3D Torus-Arc Gizmo Impostor (zero polygonization at arbitrary zoom)
+// ============================================================================
+
+struct GizmoArcVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) view_ray: vec3<f32>,
+    @location(1) @interpolate(flat) center_major: vec4<f32>,
+    @location(2) @interpolate(flat) u_minor: vec4<f32>,
+    @location(3) @interpolate(flat) v_sin: vec4<f32>,
+    @location(4) @interpolate(flat) axis_cos: vec4<f32>,
+    @location(5) @interpolate(flat) color: vec4<f32>,
+}
+
+fn arc_closest_point(p: vec3<f32>, major_r: f32, sin_a: f32, cos_a: f32) -> vec3<f32> {
+    let rho = length(p.xy);
+    if (p.x >= rho * cos_a) {
+        let dir_xy = select(vec2<f32>(1.0, 0.0), p.xy / rho, rho > 1e-6);
+        return vec3<f32>(dir_xy * major_r, 0.0);
+    }
+    let sy = select(-1.0, 1.0, p.y >= 0.0);
+    return vec3<f32>(major_r * cos_a, sy * major_r * sin_a, 0.0);
+}
+
+@vertex
+fn vs_gizmo_arc(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> GizmoArcVsOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let q = quad[vid];
+    let arc = gizmo_arcs[iid];
+    let major_r = arc.center_major_r.w;
+    let minor_r = arc.axis_minor_r.w;
+
+    var out: GizmoArcVsOut;
+    if (major_r <= 0.0 || minor_r <= 0.0) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.view_ray = vec3<f32>(0.0, 0.0, -1.0);
+        out.center_major = vec4<f32>(0.0);
+        out.u_minor = vec4<f32>(0.0);
+        out.v_sin = vec4<f32>(0.0);
+        out.axis_cos = vec4<f32>(0.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+
+    let axis_w = normalize(arc.axis_minor_r.xyz);
+    let u_w = normalize(arc.mid_dir_half_angle.xyz);
+    let v_w = normalize(cross(axis_w, u_w));
+    let c_v = (u.view * vec4<f32>(arc.center_major_r.xyz, 1.0)).xyz;
+    let u_v = normalize((u.view * vec4<f32>(u_w, 0.0)).xyz);
+    let v_v = normalize((u.view * vec4<f32>(v_w, 0.0)).xyz);
+    let ax_v = normalize((u.view * vec4<f32>(axis_w, 0.0)).xyz);
+
+    let half_ang = clamp(arc.mid_dir_half_angle.w, 0.01, 3.1415927);
+    let near_z = max(u.clip_max.w, 0.05);
+    let ext_xy = (major_r + minor_r) * 1.03;
+    let ext_z = minor_r * 1.08;
+
+    // Project tight 8-corner oriented bounding box (OBB) of the torus arc into NDC.
+    var min_z = 1e9;
+    var max_z = -1e9;
+    var ndc_min = vec2<f32>(1e9, 1e9);
+    var ndc_max = vec2<f32>(-1e9, -1e9);
+    for (var c = 0u; c < 8u; c = c + 1u) {
+        let sx = select(-ext_xy, ext_xy, (c & 1u) != 0u);
+        let sy = select(-ext_xy, ext_xy, (c & 2u) != 0u);
+        let sz = select(-ext_z, ext_z, (c & 4u) != 0u);
+        let corner_v = c_v + u_v * sx + v_v * sy + ax_v * sz;
+        min_z = min(min_z, corner_v.z);
+        max_z = max(max_z, corner_v.z);
+        let clamped_v = vec3<f32>(corner_v.xy, min(corner_v.z, -near_z - 0.01));
+        let cp = u.proj * vec4<f32>(clamped_v, 1.0);
+        let ndc = cp.xy / max(cp.w, 1e-5);
+        ndc_min = min(ndc_min, ndc);
+        ndc_max = max(ndc_max, ndc);
+    }
+
+    if (min_z >= -near_z) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.view_ray = vec3<f32>(0.0, 0.0, -1.0);
+        out.center_major = vec4<f32>(0.0);
+        out.u_minor = vec4<f32>(0.0);
+        out.v_sin = vec4<f32>(0.0);
+        out.axis_cos = vec4<f32>(0.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+
+    let cam_l = vec3<f32>(dot(-c_v, u_v), dot(-c_v, v_v), dot(-c_v, ax_v));
+    let cam_near_obb = abs(cam_l.x) <= ext_xy + near_z * 2.0
+        && abs(cam_l.y) <= ext_xy + near_z * 2.0
+        && abs(cam_l.z) <= ext_z + near_z * 2.0;
+    if (cam_near_obb || max_z >= -near_z) {
+        ndc_min = vec2<f32>(-1.02, -1.02);
+        ndc_max = vec2<f32>(1.02, 1.02);
+    } else {
+        ndc_min = clamp(ndc_min - vec2<f32>(0.004, 0.004), vec2<f32>(-1.2), vec2<f32>(1.2));
+        ndc_max = clamp(ndc_max + vec2<f32>(0.004, 0.004), vec2<f32>(-1.2), vec2<f32>(1.2));
+    }
+
+    let z_front = min(max_z, -near_z - 0.02);
+    let nx = mix(ndc_min.x, ndc_max.x, q.x);
+    let ny = mix(ndc_min.y, ndc_max.y, q.y);
+    let vx = nx * (-z_front) / max(u.proj[0][0], 1e-5);
+    let vy = ny * (-z_front) / max(u.proj[1][1], 1e-5);
+    let view_p = vec3<f32>(vx, vy, z_front);
+
+    out.clip_pos = u.proj * vec4<f32>(view_p, 1.0);
+    out.view_ray = view_p;
+    out.center_major = vec4<f32>(c_v, major_r);
+    out.u_minor = vec4<f32>(u_v, minor_r);
+    out.v_sin = vec4<f32>(v_v, sin(half_ang));
+    out.axis_cos = vec4<f32>(ax_v, cos(half_ang));
+    out.color = arc.color;
+    return out;
+}
+
+@fragment
+fn fs_gizmo_arc(in: GizmoArcVsOut) -> FragOut {
+    let rd_v = normalize(in.view_ray);
+    let c_v = in.center_major.xyz;
+    let major_r = in.center_major.w;
+    let u_v = in.u_minor.xyz;
+    let minor_r = in.u_minor.w;
+    let v_v = in.v_sin.xyz;
+    let sin_a = in.v_sin.w;
+    let ax_v = in.axis_cos.xyz;
+    let cos_a = in.axis_cos.w;
+
+    let ro_rel = -c_v;
+    let ro = vec3<f32>(dot(ro_rel, u_v), dot(ro_rel, v_v), dot(ro_rel, ax_v));
+    let rd = normalize(vec3<f32>(dot(rd_v, u_v), dot(rd_v, v_v), dot(rd_v, ax_v)));
+
+    // Exact ray-AABB slab intersection in the arc's tight local frame.
+    let box_ext = vec3<f32>(major_r + minor_r * 1.05, major_r + minor_r * 1.05, minor_r * 1.05);
+    let safe_rd = select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
+    let inv_d = 1.0 / safe_rd;
+    let t0 = (-box_ext - ro) * inv_d;
+    let t1 = (box_ext - ro) * inv_d;
+    let tmin = min(t0, t1);
+    let tmax = max(t0, t1);
+    let t_near = max(max(tmin.x, tmin.y), tmin.z);
+    let t_far = min(min(tmax.x, tmax.y), tmax.z);
+    let near_t = max(u.clip_max.w, 0.05) / max(-rd_v.z, 1e-4);
+    let t_start = max(t_near, near_t);
+    if (t_far < t_start) {
+        discard;
+    }
+
+    // Exact Euclidean sphere tracing against the capped torus SDF (converges in ~4–12 steps).
+    var t = t_start;
+    var hit = false;
+    var hit_l = vec3<f32>(0.0);
+    let eps = max(minor_r * 0.0015, 1e-4);
+    for (var step = 0u; step < 48u; step = step + 1u) {
+        let p = ro + rd * t;
+        let cp = arc_closest_point(p, major_r, sin_a, cos_a);
+        let d = length(p - cp) - minor_r;
+        if (d <= eps) {
+            hit = true;
+            hit_l = p;
+            break;
+        }
+        t = t + d;
+        if (t > t_far) {
+            break;
+        }
+    }
+    if (!hit) {
+        discard;
+    }
+
+    let cp = arc_closest_point(hit_l, major_r, sin_a, cos_a);
+    let n_local = normalize(hit_l - cp);
+    let n_view = normalize(u_v * n_local.x + v_v * n_local.y + ax_v * n_local.z);
+    let hit_view = rd_v * t;
+    let col = shade_machined_gizmo(in.color.rgb, n_view, -rd_v);
+    let ndc_z = (u.proj[2][2] * hit_view.z + u.proj[3][2]) / max(-hit_view.z, 1e-4);
+
+    var out: FragOut;
+    out.color = vec4<f32>(col, 1.0);
+    out.depth = clamp(ndc_z, 0.0, 1.0);
     return out;
 }
 
@@ -616,7 +904,7 @@ fn vs_bond_shadow(
     let q = quad[vid];
     let b = bonds[iid];
     // Skip world-space overlays (gizmos, calipers, clearance beams) from casting shadows onto atoms.
-    if (b.part_ids.x == 0xFFFFFFFFu || b.part_ids.y == 0xFFFFFFFFu || b.part_ids.w == 1u) {
+    if (b.part_ids.x == 0xFFFFFFFFu || b.part_ids.y == 0xFFFFFFFFu || b.part_ids.w != 0u) {
         return vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     let pa = (part_transforms[b.part_ids.x] * vec4<f32>(b.a_pos.xyz, 1.0)).xyz;
