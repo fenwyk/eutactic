@@ -976,8 +976,11 @@ impl MachineSpec {
                 {
                     max_effort_si = max_effort_si.max(2.5 * peak_tau).min(2.5e-16);
                 }
-                let kp_desired = 2.0 * max_effort_si / target_vel_si;
-                let kp_stable_max = 0.25 * i_axis / (7.5 * FS_TO_S);
+                let kp_desired = 1.25 * max_effort_si / target_vel_si;
+                // Allow enough proportional gain for the servo to reach full `max_effort_si`
+                // from rest even on small lightweight rotors (`step_n` enforces servo CFL
+                // substepping so explicit BAOAB remains unconditionally stable).
+                let kp_stable_max = 0.45 * i_axis / (0.625 * FS_TO_S);
                 let kp_si = kp_desired.min(kp_stable_max).max(1.0e-31);
                 drives.push(MachineDriveSpec::VelocityServo {
                     name: format!("{} Drive", j.name()),
@@ -1050,8 +1053,11 @@ impl MachineSpec {
         let u = DVec3::from_array(axis_dir).normalize_or(DVec3::Z);
         let rest_com = states[pid].world_com_a;
         let mut peak_tau = 0.0_f64;
+        // Prime/irrational-spaced angle grid covering both dense high-symmetry corrugation
+        // peaks (up to 36-fold rings) and full-turn eccentricity without stroboscopic aliasing.
         for &deg in &[
-            0.5_f64, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 20.0, 35.0, 55.0, 80.0, 110.0, 145.0,
+            0.5_f64, 1.3, 2.2, 3.5, 5.1, 7.3, 10.2, 13.7, 17.9, 23.4, 31.1, 43.7, 61.3, 83.9,
+            109.7, 139.3, 173.1, 227.3,
         ] {
             let rot = DQuat::from_axis_angle(u, deg.to_radians());
             let trans = orig - rot * orig;
@@ -4962,8 +4968,57 @@ impl MultibodySimulation {
             };
             max_sub_fs = max_sub_fs.min(fluid_cap);
         }
+        // Respect active VelocityServo relaxation time constants `tau = I / kp` so lightweight
+        // rotors with high corrugation-sized servo gains remain strictly CFL-stable in BAOAB,
+        // and fold `f_long` into the inner substeps whenever `tau_servo < dt_fs` so the servo
+        // never erases an outer r-RESPA `B_long` momentum kick mid-macro-step.
+        let mut min_servo_tau_fs = f64::INFINITY;
+        for drive in &self.spec.drives {
+            if let MachineDriveSpec::VelocityServo {
+                target_joint,
+                kp_si,
+                ..
+            } = drive
+                && *kp_si > 0.0
+            {
+                let inertia_opt = if let Some(&dof_idx) = self
+                    .joint_to_dof
+                    .get(*target_joint)
+                    .and_then(|o| o.as_ref())
+                {
+                    self.dofs.get(dof_idx).map(|d| d.inertia_si)
+                } else if let Some(&fb_idx) = self
+                    .joint_to_free
+                    .get(*target_joint)
+                    .and_then(|o| o.as_ref())
+                {
+                    self.free_bodies.get(fb_idx).map(|fb| {
+                        if fb.drive_is_linear {
+                            1.0 / fb.inv_mass_kg.max(1.0e-30)
+                        } else {
+                            let inv_i = fb.inv_i_prin;
+                            let axis_b = fb.q_rot.conjugate() * fb.ref_axis;
+                            let inv_i_axis = axis_b.x * axis_b.x * inv_i.x
+                                + axis_b.y * axis_b.y * inv_i.y
+                                + axis_b.z * axis_b.z * inv_i.z;
+                            1.0 / inv_i_axis.max(1.0e-50)
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(inertia) = inertia_opt {
+                    let tau_fs = inertia / (*kp_si * FS_TO_S);
+                    min_servo_tau_fs = min_servo_tau_fs.min(tau_fs);
+                    let servo_cap_fs = (0.25 * tau_fs).max(0.5);
+                    max_sub_fs = max_sub_fs.min(servo_cap_fs);
+                }
+            }
+        }
+        let use_outer_respa = is_atomic && min_servo_tau_fs >= self.spec.dt_fs;
+        let fold_long_into_inner = is_atomic && !use_outer_respa;
         let substeps = if is_atomic && self.spec.dt_fs > max_sub_fs {
-            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 20.0) as usize
+            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 50.0) as usize
         } else {
             1
         };
@@ -4995,7 +5050,7 @@ impl MultibodySimulation {
             let half_dt_outer = 0.5 * (macro_steps as f64) * dt_s;
 
             // Outer r-RESPA B_long(dt_outer / 2) half-kick (strictly conservative).
-            if is_atomic {
+            if use_outer_respa {
                 for i in 0..n_dof {
                     self.p[i] += half_dt_outer * self.f_long[i];
                 }
@@ -5017,7 +5072,13 @@ impl MultibodySimulation {
                 for i in 0..n_dof {
                     let m = self.dofs[i].inertia_si;
                     let v0 = self.p[i] / m;
-                    self.p[i] += half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
+                    let f_l = if fold_long_into_inner {
+                        self.f_long[i]
+                    } else {
+                        0.0
+                    };
+                    self.p[i] +=
+                        half_dt * (self.f_cons[i] + f_l + self.f_drive[i] + self.f_mesh_damp[i]);
                     let v1 = self.p[i] / m;
                     let dq_b1 = 0.5 * (v0 + v1) * half_dt;
                     self.drive_work_j += self.f_drive[i] * dq_b1;
@@ -5025,14 +5086,24 @@ impl MultibodySimulation {
                 }
                 for fb in &mut self.free_bodies {
                     let v0 = fb.p_lin * fb.inv_mass_kg;
-                    fb.p_lin += half_dt * (fb.f_short_n + fb.f_drive_n + fb.f_damp_n);
+                    let f_l = if fold_long_into_inner {
+                        fb.f_long_n
+                    } else {
+                        DVec3::ZERO
+                    };
+                    fb.p_lin += half_dt * (fb.f_short_n + f_l + fb.f_drive_n + fb.f_damp_n);
                     let v1 = fb.p_lin * fb.inv_mass_kg;
                     let dx_b1 = 0.5 * (v0 + v1) * half_dt;
                     self.drive_work_j += fb.f_drive_n.dot(dx_b1);
                     self.mesh_damping_heat_j -= fb.f_damp_n.dot(dx_b1);
 
                     let q_conj = fb.q_rot.conjugate();
-                    let tau_s_b = q_conj * fb.tau_short_nm;
+                    let tau_l = if fold_long_into_inner {
+                        fb.tau_long_nm
+                    } else {
+                        DVec3::ZERO
+                    };
+                    let tau_s_b = q_conj * (fb.tau_short_nm + tau_l);
                     let tau_drv_b = q_conj * fb.tau_drive_nm;
                     let tau_dmp_b = q_conj * fb.tau_damp_nm;
                     let w0 = fb.l_body * fb.inv_i_prin;
@@ -5172,14 +5243,20 @@ impl MultibodySimulation {
 
                 self.time_s += dt_sub_s;
 
-                // Fast short-range force evaluation at new coordinates.
-                self.evaluate_forces_inner(false);
+                // Fast short-range force evaluation at new coordinates (plus long-range when folded).
+                self.evaluate_forces_inner(fold_long_into_inner);
 
                 // B_short (dt_sub / 2): second momentum half-kick + exact discrete work/damping accounting
                 for i in 0..n_dof {
                     let m = self.dofs[i].inertia_si;
                     let v2 = self.p[i] / m;
-                    self.p[i] += half_dt * (self.f_cons[i] + self.f_drive[i] + self.f_mesh_damp[i]);
+                    let f_l = if fold_long_into_inner {
+                        self.f_long[i]
+                    } else {
+                        0.0
+                    };
+                    self.p[i] +=
+                        half_dt * (self.f_cons[i] + f_l + self.f_drive[i] + self.f_mesh_damp[i]);
                     if !self.q[i].is_finite() || !self.p[i].is_finite() {
                         return Err(MultibodyError::Numerical(format!(
                             "Non-finite state on DOF {i} at step {} (try smaller dt_fs)",
@@ -5193,14 +5270,24 @@ impl MultibodySimulation {
                 }
                 for fb in &mut self.free_bodies {
                     let v2 = fb.p_lin * fb.inv_mass_kg;
-                    fb.p_lin += half_dt * (fb.f_short_n + fb.f_drive_n + fb.f_damp_n);
+                    let f_l = if fold_long_into_inner {
+                        fb.f_long_n
+                    } else {
+                        DVec3::ZERO
+                    };
+                    fb.p_lin += half_dt * (fb.f_short_n + f_l + fb.f_drive_n + fb.f_damp_n);
                     let v3 = fb.p_lin * fb.inv_mass_kg;
                     let dx_b2 = 0.5 * (v2 + v3) * half_dt;
                     self.drive_work_j += fb.f_drive_n.dot(dx_b2);
                     self.mesh_damping_heat_j -= fb.f_damp_n.dot(dx_b2);
 
                     let q_conj = fb.q_rot.conjugate();
-                    let tau_s_b = q_conj * fb.tau_short_nm;
+                    let tau_l = if fold_long_into_inner {
+                        fb.tau_long_nm
+                    } else {
+                        DVec3::ZERO
+                    };
+                    let tau_s_b = q_conj * (fb.tau_short_nm + tau_l);
                     let tau_drv_b = q_conj * fb.tau_drive_nm;
                     let tau_dmp_b = q_conj * fb.tau_damp_nm;
                     let w2 = fb.l_body * fb.inv_i_prin;
@@ -5223,7 +5310,12 @@ impl MultibodySimulation {
                 }
                 for mp in &mut self.modal_parts {
                     for m in 0..mp.n_modes {
-                        mp.p_u[m] += half_dt * mp.q_short_n[m];
+                        let q_l = if fold_long_into_inner {
+                            mp.q_long_n[m]
+                        } else {
+                            0.0
+                        };
+                        mp.p_u[m] += half_dt * (mp.q_short_n[m] + q_l);
                         if !mp.u_m[m].is_finite() || !mp.p_u[m].is_finite() {
                             return Err(MultibodyError::Numerical(format!(
                                 "Non-finite modal state on part {} mode {m} at step {}",
@@ -5245,7 +5337,7 @@ impl MultibodySimulation {
             }
 
             // Refresh r-RESPA long-range shell ONCE per macro-block & apply outer B_long(dt_outer / 2).
-            if is_atomic {
+            if use_outer_respa {
                 self.evaluate_long_only();
                 for i in 0..n_dof {
                     self.p[i] += half_dt_outer * self.f_long[i];

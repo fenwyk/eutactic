@@ -587,13 +587,54 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     if let Some(ref tel) = telemetry {
         if tel.joints.is_empty() {
             joint_children.push(
-                label(format!(
-                    "'{machine_name}' has no movable mates yet. Add a kinematic mate in Design, or load an example machine:"
-                ))
+                label(if part_count >= 2 {
+                    format!(
+                        "'{machine_name}' has no movable mates yet. Auto-setup a coaxial bearing, or load an example machine:"
+                    )
+                } else {
+                    format!(
+                        "'{machine_name}' has no movable mates yet. Add a kinematic mate in Design, or load an example machine:"
+                    )
+                })
                 .caption()
                 .secondary()
                 .build(),
             );
+            if part_count >= 2 {
+                let auto_row = with_control_size(ControlSize::Small, || {
+                    let auto_btn = Tooltip::new(
+                        "Freeze the outer housing part, add a coaxial revolute mate on the inner rotor, and start simulating immediately",
+                    )
+                    .trigger(
+                        button("Auto-Setup Bearing")
+                            .variant(ButtonVariant::Primary)
+                            .icon(icons::PLAY)
+                            .on_click(clone!([state, ui], move || {
+                                let res = state.borrow_mut().auto_setup_bearing_from_parts();
+                                match res {
+                                    Ok(msg) => {
+                                        ui.sync_selected_part_inputs(&state.borrow());
+                                        let _ = ui.toasts.success(msg);
+                                    }
+                                    Err(err) => {
+                                        let _ = ui.toasts.error(err);
+                                    }
+                                }
+                                ui.bump_scene();
+                                ui.bump_hud();
+                            }))
+                            .build()
+                            .key("machine-auto-setup-bearing-btn")
+                            .no_shrink(),
+                    )
+                    .build();
+                    hstack([auto_btn])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                });
+                joint_children.push(auto_row);
+            }
             let ex_row = with_control_size(ControlSize::Small, || {
                 let p_btn = button("Load Planetary Reducer")
                     .variant(ButtonVariant::Secondary)

@@ -38,6 +38,9 @@ pub mod wasm_worker;
 pub mod worker;
 pub mod workspace;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod workflow_e2e;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;

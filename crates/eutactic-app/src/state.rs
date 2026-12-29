@@ -602,6 +602,21 @@ pub struct WorkbenchState {
     pub pending_camera_pose: Option<CameraBookmark>,
 }
 
+/// Authoritative classification of what backs the active assembly in [`WorkbenchState`].
+///
+/// Every authoring mutator, simulation builder, and export path dispatches on this enum
+/// rather than probing `active_recipe.is_none()` and silently falling back to `self.params`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentSourceKind {
+    /// A built-in preset (either recipe-exact or procedural showcase).
+    Preset(PresetKind),
+    /// An explicit declarative `.eutactic.toml` [`AssemblyRecipe`].
+    Recipe,
+    /// An imported external structure (`.pdb`, `.mmp`, `.mol2`, `.xyz`, LAMMPS `.data`)
+    /// or standalone `.eutactic` assembly snapshot.
+    ImportedStandalone,
+}
+
 impl WorkbenchState {
     /// Boots immediately into the DRC-clean Heteroatomic Strained-Shell Bearing (`C, Si, O, S, N, F, H`)
     /// using default in-memory preferences (used by deterministic headless tests).
@@ -832,6 +847,18 @@ impl WorkbenchState {
         self.is_standalone_assembly
             || self.last_import_summary.is_some()
             || self.last_import_filename.is_some()
+    }
+
+    /// Returns the authoritative [`DocumentSourceKind`] backing the current assembly.
+    #[must_use]
+    pub const fn document_source_kind(&self) -> DocumentSourceKind {
+        if self.active_recipe.is_some() {
+            DocumentSourceKind::Recipe
+        } else if self.is_imported_or_standalone() {
+            DocumentSourceKind::ImportedStandalone
+        } else {
+            DocumentSourceKind::Preset(self.params.kind())
+        }
     }
 
     /// Exports the complete active workbench session into a portable `.eutactic` [`ProjectBundle`].
@@ -1652,6 +1679,21 @@ impl WorkbenchState {
         self.recipe_redo_stack.clear();
     }
 
+    /// Discards the most recent paired undo snapshot (used when a direct edit aborts cleanly).
+    fn discard_last_undo_snapshot(&mut self) {
+        let _ = self.undo_stack.pop();
+        let _ = self.recipe_undo_stack.pop();
+    }
+
+    /// Rolls back a failed recipe mutation, restoring any auto-forked `active_recipe` and
+    /// popping the paired undo snapshot.
+    fn rollback_failed_recipe_edit(&mut self) {
+        let _ = self.undo_stack.pop();
+        if let Some(prev_rec) = self.recipe_undo_stack.pop() {
+            self.active_recipe = prev_rec;
+        }
+    }
+
     /// Reverts the most recent direct atomic or visual CAD edit snapshot, returning `true` if restored.
     pub fn undo_direct_edit(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
@@ -1735,7 +1777,29 @@ impl WorkbenchState {
         Ok((name, toml))
     }
 
-    fn ensure_editable_recipe_mut(&mut self) -> &mut AssemblyRecipe {
+    /// Verifies that the active document supports recipe-only parametric mutations without
+    /// silently overwriting an imported file or procedural showcase preset.
+    fn check_editable_recipe_allowed(&self, action_label: &str) -> Result<(), String> {
+        match self.document_source_kind() {
+            DocumentSourceKind::Recipe => Ok(()),
+            DocumentSourceKind::Preset(kind) if preset_has_exact_recipe(kind) => Ok(()),
+            DocumentSourceKind::ImportedStandalone => Err(format!(
+                "{action_label} requires a parametric crystal recipe. Imported structures support direct atomic editing, mates, and simulation."
+            )),
+            DocumentSourceKind::Preset(_) => Err(format!(
+                "{action_label} requires an editable recipe (click Fork or File → New Machine…)."
+            )),
+        }
+    }
+
+    /// Returns a mutable handle to the active declarative [`AssemblyRecipe`], auto-forking only
+    /// when the current document is a recipe-exact built-in preset. Never overwrites imported
+    /// files or procedural showcase presets.
+    fn require_editable_recipe_mut(
+        &mut self,
+        action_label: &str,
+    ) -> Result<&mut AssemblyRecipe, String> {
+        self.check_editable_recipe_allowed(action_label)?;
         if self.active_recipe.is_none() {
             let rec = preset_to_editable_recipe(&self.params);
             self.active_recipe = Some(rec);
@@ -1745,10 +1809,9 @@ impl WorkbenchState {
             self.last_import_filename = None;
             self.is_standalone_assembly = false;
         }
-        // Safe: guaranteed `Some` immediately above.
         self.active_recipe
             .as_mut()
-            .unwrap_or_else(|| unreachable!())
+            .ok_or_else(|| "Active editable recipe is unavailable.".to_string())
     }
 
     /// Focuses the 3D camera smoothly onto atom `atom_idx` in posed world coordinates.
@@ -1935,9 +1998,13 @@ impl WorkbenchState {
     /// rather than auto-forking into a generic starter recipe (true for imported `.pdb`/`.mmp`
     /// structures and procedural showcase presets whose geometry is not represented 1:1 by
     /// `preset_to_editable_recipe`).
-    fn should_edit_assembly_directly(&self) -> bool {
-        self.active_recipe.is_none()
-            && (self.is_imported_or_standalone() || !preset_has_exact_recipe(self.params.kind()))
+    #[must_use]
+    pub fn should_edit_assembly_directly(&self) -> bool {
+        match self.document_source_kind() {
+            DocumentSourceKind::Recipe => false,
+            DocumentSourceKind::ImportedStandalone => true,
+            DocumentSourceKind::Preset(kind) => !preset_has_exact_recipe(kind),
+        }
     }
 
     /// Adds a visual CAD primitive part to the active recipe (or directly onto the live assembly
@@ -2074,10 +2141,22 @@ impl WorkbenchState {
                 String::new(),
             ));
         }
-        let rec = self.ensure_editable_recipe_mut();
+        let rec = match self.require_editable_recipe_mut("Add part") {
+            Ok(rec) => rec,
+            Err(err) => {
+                self.discard_last_undo_snapshot();
+                return Err(err);
+            }
+        };
         let new_id = recipe_add_part_with_reference(rec, template, offset, around_r);
         let new_part_idx = rec.parts.len().saturating_sub(1);
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        let toml = match rec.to_toml_string() {
+            Ok(t) => t,
+            Err(e) => {
+                self.rollback_failed_recipe_edit();
+                return Err(e.to_string());
+            }
+        };
         self.selected_part = u16::try_from(new_part_idx).ok();
         self.request_rebuild_preserving_undo(false);
         Ok((
@@ -2102,14 +2181,14 @@ impl WorkbenchState {
         let span_x = if max_x > min_x { max_x - min_x } else { 20.0 };
         if self.should_edit_assembly_directly() {
             let Some(orig_meta) = self.assembly.parts.get(part_idx).cloned() else {
-                self.undo_stack.pop();
+                self.discard_last_undo_snapshot();
                 return Err(format!("Part index {part_idx} not found."));
             };
             let new_part_idx = self.assembly.parts.len();
-            let new_pid = u16::try_from(new_part_idx).map_err(|_| {
-                self.undo_stack.pop();
-                "Maximum part count exceeded.".to_string()
-            })?;
+            let Ok(new_pid) = u16::try_from(new_part_idx) else {
+                self.discard_last_undo_snapshot();
+                return Err("Maximum part count exceeded.".to_string());
+            };
             let shift_x = span_x + 4.5;
             let mut old_to_new: Vec<Option<usize>> = vec![None; self.assembly.atoms.len()];
             let mut clones: Vec<eutactic_core::Atom> = Vec::new();
@@ -2162,9 +2241,27 @@ impl WorkbenchState {
                 String::new(),
             ));
         }
-        let rec = self.ensure_editable_recipe_mut();
-        let (new_idx, desc) = recipe_duplicate_part(rec, part_idx, [span_x + 4.5, 0.0, 0.0])?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        let rec = match self.require_editable_recipe_mut("Duplicate part") {
+            Ok(rec) => rec,
+            Err(err) => {
+                self.discard_last_undo_snapshot();
+                return Err(err);
+            }
+        };
+        let (new_idx, desc) = match recipe_duplicate_part(rec, part_idx, [span_x + 4.5, 0.0, 0.0]) {
+            Ok(v) => v,
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                return Err(err);
+            }
+        };
+        let toml = match rec.to_toml_string() {
+            Ok(t) => t,
+            Err(e) => {
+                self.rollback_failed_recipe_edit();
+                return Err(e.to_string());
+            }
+        };
         self.selected_part = u16::try_from(new_idx).ok();
         self.request_rebuild_preserving_undo(false);
         Ok((desc, toml))
@@ -2176,12 +2273,25 @@ impl WorkbenchState {
         part_idx: usize,
         geom: EditablePartGeometry,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Editing part dimensions")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_update_part_geometry(rec, part_idx, geom)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Editing part dimensions")
+            .and_then(|rec| {
+                let desc = recipe_update_part_geometry(rec, part_idx, geom)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Sets exact absolute translation (`Å`) and XYZ Euler rotation (`°`) on `part_idx`.
@@ -2191,12 +2301,25 @@ impl WorkbenchState {
         translation_a: [f64; 3],
         rotation_deg: [f64; 3],
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Setting parametric part transform")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_set_part_transform(rec, part_idx, translation_a, rotation_deg)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Setting parametric part transform")
+            .and_then(|rec| {
+                let desc = recipe_set_part_transform(rec, part_idx, translation_a, rotation_deg)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Sets the crystallographic Miller plane aligned to `+Z` on crystal part `part_idx`.
@@ -2205,12 +2328,25 @@ impl WorkbenchState {
         part_idx: usize,
         miller: Option<[i32; 3]>,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Aligning crystallographic Miller plane")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_set_part_miller_align(rec, part_idx, miller)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Aligning crystallographic Miller plane")
+            .and_then(|rec| {
+                let desc = recipe_set_part_miller_align(rec, part_idx, miller)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Sets or clears a symmetric polar array repeat around `+Z` on `part_idx`.
@@ -2219,12 +2355,25 @@ impl WorkbenchState {
         part_idx: usize,
         count: u32,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Applying polar array repeat")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_set_part_polar_array(rec, part_idx, count, false)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Applying polar array repeat")
+            .and_then(|rec| {
+                let desc = recipe_set_part_polar_array(rec, part_idx, count, false)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Removes CSG feature layer `depth` from crystal part `part_idx`.
@@ -2233,12 +2382,25 @@ impl WorkbenchState {
         part_idx: usize,
         depth: usize,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Removing CSG feature")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_remove_csg_feature(rec, part_idx, depth)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Removing CSG feature")
+            .and_then(|rec| {
+                let desc = recipe_remove_csg_feature(rec, part_idx, depth)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Removes kinematic mate `mate_idx` from the active recipe and rebuilds.
@@ -2246,7 +2408,7 @@ impl WorkbenchState {
         self.push_undo_snapshot();
         if self.should_edit_assembly_directly() {
             if mate_idx >= self.assembly.mates.len() {
-                self.undo_stack.pop();
+                self.discard_last_undo_snapshot();
                 return Err(format!("Mate index {mate_idx} is out of range."));
             }
             let removed = self.assembly.mates.remove(mate_idx);
@@ -2274,14 +2436,26 @@ impl WorkbenchState {
             }
             return Ok((format!("Removed mate '{}'.", removed.name()), String::new()));
         }
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_remove_mate(rec, mate_idx)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.active_mate_idx = 0;
-        self.view.active_mate_idx = 0;
-        self.machine_sim = None;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Removing mate")
+            .and_then(|rec| {
+                let desc = recipe_remove_mate(rec, mate_idx)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.active_mate_idx = 0;
+                self.view.active_mate_idx = 0;
+                self.machine_sim = None;
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Adds a region-scoped surface passivation override to `part_idx` in the active recipe.
@@ -2291,12 +2465,25 @@ impl WorkbenchState {
         zone: VisualSurfaceZone,
         passivant: RecipePassivantKind,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Adding surface passivation zone")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_add_passivation_region(rec, part_idx, zone, passivant)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Adding surface passivation zone")
+            .and_then(|rec| {
+                let desc = recipe_add_passivation_region(rec, part_idx, zone, passivant)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Removes surface passivation region `region_idx` from `part_idx`.
@@ -2305,12 +2492,25 @@ impl WorkbenchState {
         part_idx: usize,
         region_idx: usize,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Removing surface passivation zone")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_remove_passivation_region(rec, part_idx, region_idx)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Removing surface passivation zone")
+            .and_then(|rec| {
+                let desc = recipe_remove_passivation_region(rec, part_idx, region_idx)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Adds a valence-safe heteroatomic substitutional doping rule to `part_idx`.
@@ -2320,12 +2520,25 @@ impl WorkbenchState {
         zone: VisualSurfaceZone,
         preset: VisualDopingPreset,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Adding heteroatomic doping rule")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_add_substitution(rec, part_idx, zone, preset)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Adding heteroatomic doping rule")
+            .and_then(|rec| {
+                let desc = recipe_add_substitution(rec, part_idx, zone, preset)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Removes heteroatomic doping rule `sub_idx` from `part_idx`.
@@ -2334,12 +2547,25 @@ impl WorkbenchState {
         part_idx: usize,
         sub_idx: usize,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Removing heteroatomic doping rule")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_remove_substitution(rec, part_idx, sub_idx)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Removing heteroatomic doping rule")
+            .and_then(|rec| {
+                let desc = recipe_remove_substitution(rec, part_idx, sub_idx)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Covalently welds `source_part_idx` into `target_part_idx` via `SmoothUnion` / `Union`.
@@ -2349,19 +2575,36 @@ impl WorkbenchState {
         source_part_idx: usize,
         fillet_radius_a: f64,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Welding crystal parts")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc =
-            recipe_weld_crystal_parts(rec, target_part_idx, source_part_idx, fillet_radius_a)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        let new_sel = if source_part_idx < target_part_idx {
-            target_part_idx.saturating_sub(1)
-        } else {
-            target_part_idx
-        };
-        self.selected_part = u16::try_from(new_sel).ok();
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Welding crystal parts")
+            .and_then(|rec| {
+                let desc = recipe_weld_crystal_parts(
+                    rec,
+                    target_part_idx,
+                    source_part_idx,
+                    fillet_radius_a,
+                )?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                let new_sel = if source_part_idx < target_part_idx {
+                    target_part_idx.saturating_sub(1)
+                } else {
+                    target_part_idx
+                };
+                self.selected_part = u16::try_from(new_sel).ok();
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Carves `cutter_part_idx` out of `target_part_idx` via analytic CSG `Subtract` (`A − B`).
@@ -2370,18 +2613,31 @@ impl WorkbenchState {
         target_part_idx: usize,
         cutter_part_idx: usize,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Subtracting crystal parts")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_subtract_crystal_parts(rec, target_part_idx, cutter_part_idx)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        let new_sel = if cutter_part_idx < target_part_idx {
-            target_part_idx.saturating_sub(1)
-        } else {
-            target_part_idx
-        };
-        self.selected_part = u16::try_from(new_sel).ok();
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Subtracting crystal parts")
+            .and_then(|rec| {
+                let desc = recipe_subtract_crystal_parts(rec, target_part_idx, cutter_part_idx)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                let new_sel = if cutter_part_idx < target_part_idx {
+                    target_part_idx.saturating_sub(1)
+                } else {
+                    target_part_idx
+                };
+                self.selected_part = u16::try_from(new_sel).ok();
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Links `housing_idx` and `rotor_idx` via shared parametric `[params]` locking `target_gap_a`.
@@ -2391,43 +2647,196 @@ impl WorkbenchState {
         rotor_idx: usize,
         target_gap_a: f64,
     ) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Linking concentric clearance")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_link_concentric_clearance(rec, housing_idx, rotor_idx, target_gap_a)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Linking concentric clearance")
+            .and_then(|rec| {
+                let desc =
+                    recipe_link_concentric_clearance(rec, housing_idx, rotor_idx, target_gap_a)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Scales the active recipe geometry by `scale_factor` while preserving atomic vdW clearances.
     pub fn visual_scale_assembly(&mut self, scale_factor: f64) -> Result<(String, String), String> {
+        self.check_editable_recipe_allowed("Parametric assembly scaling")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_scale_assembly(rec, scale_factor)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(true);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Parametric assembly scaling")
+            .and_then(|rec| {
+                let desc = recipe_scale_assembly(rec, scale_factor)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(true);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
-    /// Adds an external structure file as a declarative `kind = "import"` part in the active recipe.
+    /// Adds an external structure file as a new part in the active recipe (or directly onto
+    /// the live assembly for imported standalone structures and procedural showcase presets).
     pub fn visual_import_part(
         &mut self,
         path: String,
         display_name: String,
         inline_content: Option<String>,
     ) -> Result<(String, String), String> {
+        if self.should_edit_assembly_directly() {
+            let text = match inline_content {
+                Some(t) => t,
+                None => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        std::fs::read_to_string(&path)
+                            .map_err(|e| format!("Failed to read '{path}': {e}"))?
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        return Err(
+                            "Inline file contents are required to import parts in the browser."
+                                .to_string(),
+                        );
+                    }
+                }
+            };
+            let stem = std::path::Path::new(&display_name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| display_name.clone());
+            let (imp_asm, summary) =
+                import_structure_str(&stem, Some(&path), &text, &ImportOptions::default())
+                    .map_err(|e| e.to_string())?;
+            if imp_asm.atoms.is_empty() {
+                return Err(format!(
+                    "Imported structure '{display_name}' contains no atoms."
+                ));
+            }
+            let existing_max_x = self
+                .assembly
+                .posed_positions()
+                .iter()
+                .map(|p| p.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let imp_min_x = imp_asm
+                .atoms
+                .iter()
+                .map(|a| a.pos[0])
+                .fold(f64::INFINITY, f64::min);
+            let shift_x = if existing_max_x.is_finite() && imp_min_x.is_finite() {
+                (existing_max_x - imp_min_x) + 4.5
+            } else {
+                0.0
+            };
+            let base_part_idx = self.assembly.parts.len();
+            let first_new_pid = u16::try_from(base_part_idx)
+                .map_err(|_| "Maximum part count exceeded.".to_string())?;
+            let max_new_pid = base_part_idx.saturating_add(imp_asm.parts.len().max(1));
+            if u16::try_from(max_new_pid).is_err() {
+                return Err("Maximum part count exceeded.".to_string());
+            }
+            self.push_undo_snapshot();
+            let base_atom_offset = self.assembly.atoms.len();
+            let added_parts = imp_asm.parts.len().max(1);
+            let added_atoms = imp_asm.atoms.len();
+            for (local_idx, p) in imp_asm.parts.into_iter().enumerate() {
+                let new_pid = u16::try_from(base_part_idx + local_idx).unwrap_or(first_new_pid);
+                self.assembly.parts.push(eutactic_core::PartMeta {
+                    id: new_pid,
+                    name: if added_parts == 1 {
+                        display_name.clone()
+                    } else {
+                        format!("{stem} · {}", p.name)
+                    },
+                    material_summary: p.material_summary,
+                    visible: true,
+                    frozen: p.frozen,
+                });
+            }
+            for mut a in imp_asm.atoms {
+                a.part_id = first_new_pid.saturating_add(a.part_id);
+                a.pos[0] += shift_x;
+                a.stable_id = self.assembly.next_stable_id;
+                self.assembly.next_stable_id = self.assembly.next_stable_id.wrapping_add(1);
+                let remapped: Vec<eutactic_core::InlineBond> = a
+                    .bonds
+                    .iter()
+                    .filter_map(|b| {
+                        u32::try_from(b.target() + base_atom_offset)
+                            .ok()
+                            .and_then(|t| eutactic_core::InlineBond::new(t, b.order()))
+                    })
+                    .collect();
+                a.bonds.clear();
+                for b in remapped {
+                    a.bonds.push(b);
+                }
+                self.assembly.atoms.push(a);
+            }
+            self.selected_part = Some(first_new_pid);
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
+            self.gpu_dirty = true;
+            self.machine_sim = None;
+            self.machine_telemetry = None;
+            self.machine_fluid_sites.clear();
+            self.machine_playing = false;
+            self.refresh_pose_and_drc();
+            return Ok((
+                format!(
+                    "Imported '{display_name}' ({added_atoms} atoms, {} parts) into assembly.",
+                    summary.part_count.max(added_parts)
+                ),
+                String::new(),
+            ));
+        }
+        self.check_editable_recipe_allowed("Importing a part into recipe")?;
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        let new_id =
-            recipe_add_imported_part_with_content(rec, path, display_name.clone(), inline_content);
-        let new_part_idx = rec.parts.len().saturating_sub(1);
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.selected_part = u16::try_from(new_part_idx).ok();
-        self.request_rebuild_preserving_undo(false);
-        Ok((
-            format!("Added imported part '{display_name}' ({new_id})."),
-            toml,
-        ))
+        let res = self
+            .require_editable_recipe_mut("Importing a part into recipe")
+            .and_then(|rec| {
+                let new_id = recipe_add_imported_part_with_content(
+                    rec,
+                    path,
+                    display_name.clone(),
+                    inline_content,
+                );
+                let new_part_idx = rec.parts.len().saturating_sub(1);
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((new_id, new_part_idx, toml))
+            });
+        match res {
+            Ok((new_id, new_part_idx, toml)) => {
+                self.selected_part = u16::try_from(new_part_idx).ok();
+                self.request_rebuild_preserving_undo(false);
+                Ok((
+                    format!("Added imported part '{display_name}' ({new_id})."),
+                    toml,
+                ))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Applies a CSG boolean operation to `part_idx` in the active recipe and triggers rebuild.
@@ -2663,16 +3072,28 @@ impl WorkbenchState {
             match self.apply_direct_assembly_boolean(part_idx, op) {
                 Ok(desc) => return Ok((desc, String::new())),
                 Err(err) => {
-                    self.undo_stack.pop();
+                    self.discard_last_undo_snapshot();
                     return Err(err);
                 }
             }
         }
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_apply_boolean(rec, part_idx, op)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Applying CSG boolean")
+            .and_then(|rec| {
+                let desc = recipe_apply_boolean(rec, part_idx, op)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Updates crystal motif, passivant, or frozen anchor state on `part_idx` in the active recipe
@@ -2687,7 +3108,7 @@ impl WorkbenchState {
         self.push_undo_snapshot();
         if self.should_edit_assembly_directly() {
             let Some(part_meta) = self.assembly.parts.get_mut(part_idx) else {
-                self.undo_stack.pop();
+                self.discard_last_undo_snapshot();
                 return Err(format!("Part index {part_idx} not found."));
             };
             let pid = part_meta.id;
@@ -2740,23 +3161,38 @@ impl WorkbenchState {
                     self.machine_fluid_sites.clear();
                     self.machine_playing = false;
                     return Ok((
-                        format!("Updated surface passivants on {part_name} to {el:?}."),
+                        format!(
+                            "Updated surface passivants on {part_name} to {}.",
+                            el.symbol()
+                        ),
                         String::new(),
                     ));
                 }
             }
-            self.undo_stack.pop();
+            self.discard_last_undo_snapshot();
             let _ = motif;
             return Err(
-                "Changing bulk crystal lattice on a procedural showcase preset requires an editable recipe (click Fork or File → New Machine…)."
+                "Changing bulk crystal lattice on a procedural showcase preset or imported structure requires an editable recipe (click Fork or File → New Machine…)."
                     .to_string(),
             );
         }
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_update_part_material(rec, part_idx, motif, passivant, frozen)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Updating part material")
+            .and_then(|rec| {
+                let desc = recipe_update_part_material(rec, part_idx, motif, passivant, frozen)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Deletes `part_idx` from the active recipe (or directly from the live assembly).
@@ -2764,11 +3200,11 @@ impl WorkbenchState {
         self.push_undo_snapshot();
         if self.should_edit_assembly_directly() {
             if self.assembly.parts.len() <= 1 {
-                self.undo_stack.pop();
+                self.discard_last_undo_snapshot();
                 return Err("Cannot delete the last remaining part in the assembly.".to_string());
             }
             let Some(part_meta) = self.assembly.parts.get(part_idx).cloned() else {
-                self.undo_stack.pop();
+                self.discard_last_undo_snapshot();
                 return Err(format!("Part index {part_idx} not found."));
             };
             let removed_pid = part_meta.id;
@@ -2814,12 +3250,24 @@ impl WorkbenchState {
             self.machine_playing = false;
             return Ok((format!("Deleted {}.", part_meta.name), String::new()));
         }
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_delete_part(rec, part_idx)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.selected_part = Some(0);
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Deleting part")
+            .and_then(|rec| {
+                let desc = recipe_delete_part(rec, part_idx)?;
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, toml))
+            });
+        match res {
+            Ok((desc, toml)) => {
+                self.selected_part = Some(0);
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Coaxially aligns `moving_part_id` to `ref_part_id` (or meshes gear pitch circles at `0.34 nm`),
@@ -3055,23 +3503,232 @@ impl WorkbenchState {
         }
         let moving_idx = usize::from(moving_part_id);
         let ref_idx = ref_part_id.map(usize::from);
-        let rec = self.ensure_editable_recipe_mut();
-        let desc = recipe_add_mate_with_options(
-            rec,
-            moving_idx,
-            ref_idx,
-            mate_kind,
-            axis_origin_a,
-            options,
-        )?;
-        let new_mate_idx = rec.mates.len().saturating_sub(1);
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.active_mate_idx = new_mate_idx;
-        self.view.active_mate_idx = new_mate_idx;
-        self.view.show_mate_gizmo = true;
-        self.machine_sim = None;
-        self.request_rebuild_preserving_undo(false);
-        Ok((desc, toml))
+        let res = self
+            .require_editable_recipe_mut("Adding kinematic mate")
+            .and_then(|rec| {
+                let desc = recipe_add_mate_with_options(
+                    rec,
+                    moving_idx,
+                    ref_idx,
+                    mate_kind,
+                    axis_origin_a,
+                    options,
+                )?;
+                let new_mate_idx = rec.mates.len().saturating_sub(1);
+                let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+                Ok((desc, new_mate_idx, toml))
+            });
+        match res {
+            Ok((desc, new_mate_idx, toml)) => {
+                self.active_mate_idx = new_mate_idx;
+                self.view.active_mate_idx = new_mate_idx;
+                self.view.show_mate_gizmo = true;
+                self.machine_sim = None;
+                self.request_rebuild_preserving_undo(false);
+                Ok((desc, toml))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
+    }
+
+    /// One-click coaxial bearing setup for any multi-part assembly (especially imported `.pdb`,
+    /// `.mmp`, `.mol2`, or LAMMPS `.data` bearings with zero authored mates).
+    ///
+    /// Detects the symmetry axis (`+Z`, `+X`, or `+Y`) from radial circularity, anchors (freezes)
+    /// the enclosing outer housing part (largest radial extent), adds a coaxial `Revolute` mate
+    /// on the innermost rotor part, initializes `MachineSim`, and begins live simulation.
+    pub fn auto_setup_bearing_from_parts(&mut self) -> Result<String, String> {
+        if self.assembly.parts.len() < 2 {
+            return Err(
+                "Auto-Setup Bearing requires at least 2 parts (an outer housing and an inner rotor)."
+                    .to_string(),
+            );
+        }
+        let posed = self.assembly.posed_positions();
+        if posed.is_empty() {
+            return Err("Assembly contains no atoms.".to_string());
+        }
+        let total_n = posed.len() as f64;
+        let center = posed.iter().copied().fold(DVec3::ZERO, |acc, p| acc + p) / total_n;
+
+        // Detect symmetry axis among (+Z, +X, +Y) by perpendicular-plane circularity.
+        let canonical_axes = [
+            (DVec3::Z, DVec3::X, DVec3::Y, "+Z"),
+            (DVec3::X, DVec3::Y, DVec3::Z, "+X"),
+            (DVec3::Y, DVec3::Z, DVec3::X, "+Y"),
+        ];
+        let mut best_axis = canonical_axes[0];
+        let mut best_circ = -1.0_f64;
+        for cand in canonical_axes {
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &p in &posed {
+                let rel = p - center;
+                let u = rel.dot(cand.1);
+                let v = rel.dot(cand.2);
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            let su = (max_u - min_u).max(1.0e-6);
+            let sv = (max_v - min_v).max(1.0e-6);
+            let circ = su.min(sv) / su.max(sv);
+            // Prefer +Z on near-ties (within 5%), matching standard bearing coordinates.
+            let bonus = if cand.0 == DVec3::Z { 0.05 } else { 0.0 };
+            if circ + bonus > best_circ {
+                best_circ = circ + bonus;
+                best_axis = cand;
+            }
+        }
+        let axis_dir = best_axis.0;
+        let axis_label = best_axis.3;
+
+        // Compute per-part mean radial distance from the symmetry axis & atom count.
+        let mut part_stats: Vec<(usize, u16, f64, usize, DVec3)> = Vec::new();
+        for (idx, pm) in self.assembly.parts.iter().enumerate() {
+            let mut r_sum = 0.0_f64;
+            let mut centroid_sum = DVec3::ZERO;
+            let mut cnt = 0usize;
+            for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+                if a.part_id == pm.id {
+                    let rel = p - center;
+                    let radial = rel - axis_dir * rel.dot(axis_dir);
+                    r_sum += radial.length();
+                    centroid_sum += p;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                part_stats.push((
+                    idx,
+                    pm.id,
+                    r_sum / cnt as f64,
+                    cnt,
+                    centroid_sum / cnt as f64,
+                ));
+            }
+        }
+        if part_stats.len() < 2 {
+            return Err("Need at least two non-empty parts to set up a bearing.".to_string());
+        }
+
+        // Outer housing = largest mean radius (ties broken by larger atom count);
+        // Inner rotor = smallest mean radius (distinct from outer housing).
+        part_stats.sort_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let rotor = part_stats[0];
+        let outer = part_stats[part_stats.len() - 1];
+        let rotor_idx = rotor.0;
+        let rotor_pid = rotor.1;
+        let rotor_centroid = rotor.4;
+        let outer_idx = outer.0;
+        let outer_pid = outer.1;
+
+        let rotor_name = self.assembly.part_name(rotor_pid).to_string();
+        let outer_name = self.assembly.part_name(outer_pid).to_string();
+
+        self.push_undo_snapshot();
+        if self.should_edit_assembly_directly() {
+            // Anchor outer housing, ensure inner rotor is mobile.
+            if let Some(p) = self.assembly.parts.get_mut(outer_idx) {
+                p.frozen = true;
+            }
+            if let Some(p) = self.assembly.parts.get_mut(rotor_idx) {
+                p.frozen = false;
+            }
+            for a in &mut self.assembly.atoms {
+                if a.part_id == outer_pid {
+                    a.flags = a.flags.with(eutactic_core::AtomFlags::FROZEN);
+                } else if a.part_id == rotor_pid {
+                    a.flags = a.flags.without(eutactic_core::AtomFlags::FROZEN);
+                }
+            }
+            let new_mate = KinematicMate::Revolute {
+                name: format!("{rotor_name} Revolute"),
+                part_id: rotor_pid,
+                axis_origin: rotor_centroid,
+                axis_dir,
+                angle_deg: 0.0,
+                min_deg: -180.0,
+                max_deg: 180.0,
+            };
+            let new_mate_idx = if let Some(existing) = self
+                .assembly
+                .mates
+                .iter()
+                .position(|m| m.part_id() == rotor_pid)
+            {
+                self.assembly.mates[existing] = new_mate;
+                existing
+            } else {
+                self.assembly.mates.push(new_mate);
+                self.assembly.mates.len().saturating_sub(1)
+            };
+            self.selected_part = Some(rotor_pid);
+            self.active_mate_idx = new_mate_idx;
+            self.view.active_mate_idx = new_mate_idx;
+            self.view.show_mate_gizmo = true;
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
+            self.gpu_dirty = true;
+            self.machine_sim = None;
+            self.machine_telemetry = None;
+            self.machine_fluid_sites.clear();
+            self.refresh_pose_and_drc();
+            self.init_machine_sim();
+            self.machine_playing = self
+                .machine_telemetry
+                .as_ref()
+                .is_some_and(|t| !t.joints.is_empty());
+            return Ok(format!(
+                "Auto-setup bearing: anchored '{outer_name}', added {axis_label} revolute mate on '{rotor_name}'."
+            ));
+        }
+
+        // Recipe / recipe-exact preset path.
+        let opts = VisualMateOptions {
+            axis_dir: axis_dir.to_array(),
+            ..VisualMateOptions::default()
+        };
+        let res = self
+            .require_editable_recipe_mut("Auto-setup bearing")
+            .and_then(|rec| {
+                let _ = recipe_update_part_material(rec, outer_idx, None, None, Some(true))?;
+                let _ = recipe_update_part_material(rec, rotor_idx, None, None, Some(false))?;
+                let _ = recipe_add_mate_with_options(
+                    rec,
+                    rotor_idx,
+                    Some(outer_idx),
+                    VisualMateKind::RevoluteBearing,
+                    rotor_centroid,
+                    opts,
+                )?;
+                let new_mate_idx = rec.mates.len().saturating_sub(1);
+                Ok(new_mate_idx)
+            });
+        match res {
+            Ok(new_mate_idx) => {
+                self.selected_part = Some(rotor_pid);
+                self.active_mate_idx = new_mate_idx;
+                self.view.active_mate_idx = new_mate_idx;
+                self.view.show_mate_gizmo = true;
+                self.machine_sim = None;
+                self.request_rebuild_preserving_undo(false);
+                Ok(format!(
+                    "Auto-setup bearing: anchored '{outer_name}', added {axis_label} revolute mate on '{rotor_name}'."
+                ))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Sets the active 3D Part Transform Gizmo or Atomic Sculpt mode (`Off`, `Translate`, `Rotate`, `Sculpt`).
@@ -3845,18 +4502,73 @@ impl WorkbenchState {
             f64::from(dir.z) * shift,
         ];
         self.push_undo_snapshot();
-        let rec = self.ensure_editable_recipe_mut();
-        recipe_translate_part(rec, usize::from(part_id), delta)?;
-        let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
-        self.playbook_optimized = true;
-        self.request_rebuild_preserving_undo(false);
-        Ok((
-            format!(
-                "Snapped part clearance {:.2} Å → {:.2} Å (Δ {:.2} Å)",
-                dist, target_gap_a, shift
-            ),
-            toml,
-        ))
+        if self.should_edit_assembly_directly() {
+            for a in &mut self.assembly.atoms {
+                if a.part_id == part_id {
+                    a.pos[0] += delta[0];
+                    a.pos[1] += delta[1];
+                    a.pos[2] += delta[2];
+                }
+            }
+            let d_vec = DVec3::from_array(delta);
+            for mate in &mut self.assembly.mates {
+                match mate {
+                    KinematicMate::Revolute {
+                        part_id: mp,
+                        axis_origin,
+                        ..
+                    }
+                    | KinematicMate::Helical {
+                        part_id: mp,
+                        axis_origin,
+                        ..
+                    } if *mp == part_id => {
+                        *axis_origin += d_vec;
+                    }
+                    _ => {}
+                }
+            }
+            self.playbook_optimized = true;
+            self.geometry_rev = self.geometry_rev.wrapping_add(1);
+            self.gpu_dirty = true;
+            self.machine_sim = None;
+            self.machine_telemetry = None;
+            self.machine_playing = false;
+            self.refresh_pose_and_drc();
+            if self.active_mode == WorkbenchMode::Simulate {
+                self.init_machine_sim();
+            }
+            return Ok((
+                format!(
+                    "Snapped part clearance {:.2} Å → {:.2} Å (Δ {:.2} Å)",
+                    dist, target_gap_a, shift
+                ),
+                String::new(),
+            ));
+        }
+        let res = self
+            .require_editable_recipe_mut("Snap part clearance")
+            .and_then(|rec| {
+                recipe_translate_part(rec, usize::from(part_id), delta)?;
+                rec.to_toml_string().map_err(|e| e.to_string())
+            });
+        match res {
+            Ok(toml) => {
+                self.playbook_optimized = true;
+                self.request_rebuild_preserving_undo(false);
+                Ok((
+                    format!(
+                        "Snapped part clearance {:.2} Å → {:.2} Å (Δ {:.2} Å)",
+                        dist, target_gap_a, shift
+                    ),
+                    toml,
+                ))
+            }
+            Err(err) => {
+                self.rollback_failed_recipe_edit();
+                Err(err)
+            }
+        }
     }
 
     /// Submits an off-thread Parametric Design-Space Sweep across `param_name`.
@@ -6083,7 +6795,31 @@ impl WorkbenchState {
             round1(cam.target.y),
             round1(cam.target.z),
         ];
-        let rec = self.ensure_editable_recipe_mut();
+        if self.should_edit_assembly_directly() {
+            let bm = CameraBookmark {
+                name: "Hero View".to_string(),
+                target,
+                yaw: cam.yaw,
+                pitch: cam.pitch.clamp(-1.52, 1.52),
+                distance,
+            };
+            if let Some(existing) = self
+                .camera_bookmarks
+                .iter_mut()
+                .find(|b| b.name == "Hero View")
+            {
+                *existing = bm;
+            } else {
+                self.camera_bookmarks.push(bm);
+            }
+            return Ok((
+                format!(
+                    "Saved 'Hero View' camera bookmark (yaw {yaw_deg:.1}°, pitch {pitch_deg:.1}°)"
+                ),
+                String::new(),
+            ));
+        }
+        let rec = self.require_editable_recipe_mut("Save recipe hero camera")?;
         rec.camera = Some(eutactic_cad::RecipeCamera {
             yaw_deg: Some(yaw_deg),
             pitch_deg: Some(pitch_deg),
