@@ -277,6 +277,8 @@ pub struct FreehandGhostOverlay {
     pub ghost_atoms: Vec<(Vec3, Element, bool)>,
     /// Candidate ghost bond struts: `(from_world, to_world, is_primary_target)`.
     pub ghost_bonds: Vec<(Vec3, Vec3, bool)>,
+    /// Optional hovered atom target `(world_pos, radius)` highlighted in crimson when Erase mode is active.
+    pub erase_target: Option<(Vec3, f32)>,
 }
 
 /// Interactive drag handle on the 3D Box / Cylinder / Sphere reference wireframe.
@@ -380,6 +382,8 @@ pub struct ShapeFillOverlay {
     pub center: Vec3,
     /// Positive half-extents `[hx, hy, hz]` (`Å`).
     pub half_extents: Vec3,
+    /// Wall thickness (`Å`) rendered as an inner analytical cavity wireframe in `HollowShell` mode.
+    pub wall_thickness_a: f32,
     /// Currently hovered or actively dragged handle.
     pub active_handle: Option<ShapeFillHandle>,
 }
@@ -1811,6 +1815,38 @@ impl AtomicRenderer {
                     push_overlay_capsule(&mut gpu_bonds, p0, p1, wire_r * 0.72, col, 0.70);
                 }
             }
+        }
+
+        // Render a subtle analytical working-plane origin reticle on a 0-atom empty canvas so
+        // beginners have immediate 3D spatial grounding before dropping their first atom.
+        if assembly.atoms.is_empty() && diag.shape_fill.is_none() {
+            let reticle_col = [0.22, 0.78, 0.86, 1.0];
+            push_gizmo_ring(
+                &mut gizmo_arcs,
+                Vec3::ZERO,
+                Vec3::Z,
+                Vec3::X,
+                1.6,
+                0.045,
+                reticle_col,
+                0.55,
+            );
+            push_overlay_capsule(
+                &mut gpu_bonds,
+                Vec3::new(-2.4, 0.0, 0.0),
+                Vec3::new(2.4, 0.0, 0.0),
+                0.04,
+                reticle_col,
+                0.42,
+            );
+            push_overlay_capsule(
+                &mut gpu_bonds,
+                Vec3::new(0.0, -2.4, 0.0),
+                Vec3::new(0.0, 2.4, 0.0),
+                0.04,
+                reticle_col,
+                0.42,
+            );
         }
 
         // Render live 3D Freehand Draw analytical ghost bond capsules & snap-target halo rings.
@@ -3925,6 +3961,16 @@ fn append_freehand_ghost_overlays(
         let ring_r = sphere_r + 0.24;
         push_gizmo_ring(gizmo_arcs, pos, axis, u, ring_r, 0.055, reticle_col, 1.0);
     }
+
+    if let Some((pos, atom_r)) = ghost.erase_target {
+        let crimson = [0.98, 0.28, 0.24, 1.0];
+        let ring_r = atom_r.max(0.42) + 0.26;
+        for (ring_axis, ring_ref) in [(Vec3::Z, Vec3::X), (Vec3::X, Vec3::Y)] {
+            push_gizmo_ring(
+                gizmo_arcs, pos, ring_axis, ring_ref, ring_r, 0.065, crimson, 1.0,
+            );
+        }
+    }
 }
 
 /// Appends exact analytical 3D capsule edges, torus rings, machined handle collars, and active
@@ -4020,6 +4066,85 @@ fn append_shape_fill_overlays(
             {
                 push_gizmo_ring(gizmo_arcs, c, ring_axis, ring_ref, r, wire_r, col, 0.96);
             }
+        }
+    }
+
+    // In `HollowShell` mode, render an exact inner analytical cavity wireframe matching
+    // `ShapeFillSpec::to_recipe_volume()` so users see wall thickness live before filling.
+    if sf.mode == eutactic_cad::ShapeFillMode::HollowShell {
+        let w = sf.wall_thickness_a.clamp(2.2, 30.0);
+        let inner_r = (wire_r * 0.62).max(0.065);
+        let inner_col = [0.30, 0.98, 0.76, 1.0];
+        match sf.kind {
+            eutactic_cad::ShapeFillKind::Box if h.x > w + 1.0 && h.y > w + 1.0 && h.z > w + 1.0 => {
+                let ih = h - Vec3::splat(w);
+                let ic = [
+                    c + Vec3::new(-ih.x, -ih.y, -ih.z),
+                    c + Vec3::new(ih.x, -ih.y, -ih.z),
+                    c + Vec3::new(ih.x, ih.y, -ih.z),
+                    c + Vec3::new(-ih.x, ih.y, -ih.z),
+                    c + Vec3::new(-ih.x, -ih.y, ih.z),
+                    c + Vec3::new(ih.x, -ih.y, ih.z),
+                    c + Vec3::new(ih.x, ih.y, ih.z),
+                    c + Vec3::new(-ih.x, ih.y, ih.z),
+                ];
+                for (i, j) in [
+                    (0, 1),
+                    (1, 2),
+                    (2, 3),
+                    (3, 0),
+                    (4, 5),
+                    (5, 6),
+                    (6, 7),
+                    (7, 4),
+                    (0, 4),
+                    (1, 5),
+                    (2, 6),
+                    (3, 7),
+                ] {
+                    push_overlay_capsule(gpu_bonds, ic[i], ic[j], inner_r, inner_col, 0.66);
+                }
+            }
+            eutactic_cad::ShapeFillKind::Cylinder if h.x.max(h.y) > w + 1.0 && h.z > w + 1.0 => {
+                let ir = h.x.max(h.y) - w;
+                let ihz = h.z - w;
+                for z_off in [-ihz, ihz] {
+                    push_gizmo_ring(
+                        gizmo_arcs,
+                        c + Vec3::new(0.0, 0.0, z_off),
+                        Vec3::Z,
+                        Vec3::X,
+                        ir,
+                        inner_r,
+                        inner_col,
+                        0.68,
+                    );
+                }
+                for k in 0..4usize {
+                    let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
+                    let rx = ir * ang.cos();
+                    let ry = ir * ang.sin();
+                    push_overlay_capsule(
+                        gpu_bonds,
+                        c + Vec3::new(rx, ry, -ihz),
+                        c + Vec3::new(rx, ry, ihz),
+                        inner_r,
+                        inner_col,
+                        0.62,
+                    );
+                }
+            }
+            eutactic_cad::ShapeFillKind::Sphere if h.x.max(h.y).max(h.z) > w + 1.0 => {
+                let ir = h.x.max(h.y).max(h.z) - w;
+                for (ring_axis, ring_ref) in
+                    [(Vec3::Z, Vec3::X), (Vec3::Y, Vec3::X), (Vec3::X, Vec3::Y)]
+                {
+                    push_gizmo_ring(
+                        gizmo_arcs, c, ring_axis, ring_ref, ir, inner_r, inner_col, 0.66,
+                    );
+                }
+            }
+            _ => {}
         }
     }
 

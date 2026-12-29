@@ -322,7 +322,8 @@ pub fn run() {
                 if ui.any_modal_open() {
                     return false;
                 }
-                if let Some(msg) = state.borrow_mut().copy_selected_atoms_to_clipboard() {
+                let msg = state.borrow_mut().copy_selected_atoms_to_clipboard();
+                if let Some(msg) = msg {
                     let _ = ui.toasts.info(msg);
                     ui.bump_hud();
                     true
@@ -334,7 +335,8 @@ pub fn run() {
                 if ui.any_modal_open() {
                     return false;
                 }
-                if let Some(msg) = state.borrow_mut().paste_clipboard_atoms() {
+                let msg = state.borrow_mut().paste_clipboard_atoms();
+                if let Some(msg) = msg {
                     let _ = ui.toasts.success(msg);
                     ui.bump_scene();
                     true
@@ -461,6 +463,34 @@ pub fn run() {
                     == crate::renderer::TransformGizmoMode::ShapeFill;
                 if is_shape {
                     ui.commit_active_shape_fill(&state);
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Backspace),
+            "Erase Hovered or Selected Atoms",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                let msg = state.borrow_mut().erase_hovered_or_selected_atoms();
+                if let Some(msg) = msg {
+                    let _ = ui.toasts.info(msg);
+                    ui.bump_scene();
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Delete),
+            "Erase Hovered or Selected Atoms",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                let msg = state.borrow_mut().erase_hovered_or_selected_atoms();
+                if let Some(msg) = msg {
+                    let _ = ui.toasts.info(msg);
+                    ui.bump_scene();
                 }
             }),
         )

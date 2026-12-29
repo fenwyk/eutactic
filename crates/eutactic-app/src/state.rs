@@ -4199,6 +4199,7 @@ impl WorkbenchState {
                     f64::from(r.camera.target.z),
                 ];
             }
+            self.frame_shape_fill_in_view();
         }
         self.gizmo_drag_delta_a = Vec3::ZERO;
         self.gizmo_drag_angle_deg = Vec3::ZERO;
@@ -8393,8 +8394,10 @@ pub struct WorkbenchUiInner {
     pub shape_center_x: NumberInputState,
     /// 3D Box/Shape Fill center Y (`Å`).
     pub shape_center_y: NumberInputState,
-    /// 3D Box/Shape Fill center Z (`Å`).
+    /// 3D Box/Shape Fill center Z (`Å` or `nm`).
     pub shape_center_z: NumberInputState,
+    /// 3D Box/Shape Fill hollow shell wall thickness (`Å` or `nm`).
+    pub shape_wall_thickness: NumberInputState,
     /// 3D Box/Shape Fill crystal lattice motif selector.
     pub shape_motif_select: SelectState,
     /// 3D Box/Shape Fill surface passivant selector.
@@ -8727,6 +8730,7 @@ impl WorkbenchUi {
             shape_center_x: NumberInputState::new(0.0),
             shape_center_y: NumberInputState::new(0.0),
             shape_center_z: NumberInputState::new(0.0),
+            shape_wall_thickness: NumberInputState::new(3.5),
             shape_motif_select: SelectState::new(Some(0)),
             shape_passivant_select: SelectState::new(Some(0)),
             shortcuts_scroll: ScrollController::new(0.0, 0.0),

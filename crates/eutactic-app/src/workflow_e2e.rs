@@ -1150,10 +1150,10 @@ fn e2e_viewport_span_readout_zero_jitter_and_unit_toggle() -> Result<(), TestErr
         let span_label = harness.find(&by_key("status-view-span-label"))?;
         assert_eq!(span_label.text.as_deref(), Some("View 6.42 nm"));
 
-        // Click the real `nm` status-bar toggle button to switch to Ångströms and back.
+        // Click the real `Units: nm` status-bar toggle button to switch to Ångströms and back.
         assert_eq!(state.borrow().length_unit, LengthUnit::Nanometers);
         let src_before = state.borrow().document_source_kind();
-        harness.click(&by_role_and_label(Role::Button, "nm"))?;
+        harness.click(&by_role_and_label(Role::Button, "Units: nm"))?;
         harness.run_until_idle(Duration::from_secs(1))?;
         assert_eq!(state.borrow().length_unit, LengthUnit::Angstroms);
         let span_label_a = harness.find(&by_key("status-view-span-label"))?;

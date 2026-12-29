@@ -212,6 +212,17 @@ impl OrbitCamera {
         self.pitch = 0.40;
     }
 
+    /// Smoothly frames `bounds` inside the viewport while preserving the user's current orbit
+    /// orientation (`yaw` / `pitch`) so activating 3D Box Fill never jolts the viewing angle.
+    pub fn frame_bounds_preserving_angles(&mut self, bounds: Aabb) {
+        self.set_scene_bounds(bounds);
+        let center = bounds.center();
+        self.target = Vec3::new(center.x as f32, center.y as f32, center.z as f32);
+        let needed =
+            (self.scene_radius / (self.fov_y * 0.5).sin() * 1.28).clamp(16.0, self.max_distance());
+        self.distance = self.clamp_distance(needed);
+    }
+
     /// Smoothly focuses a specific 3D point (e.g. a clicked Atomic DRC violation or part center).
     pub fn focus_point(&mut self, pos: [f64; 3], zoom_distance: f32) {
         self.target = Vec3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32);

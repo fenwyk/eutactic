@@ -10,8 +10,9 @@ use eutactic_cad::{
     materialize_shape_fill_standalone, recipe_add_shape_fill_part, recipe_carve_shape_from_part,
 };
 use eutactic_core::{
-    Assembly, AtomicEditOp, BuildBudget, DrcConfig, GhostValenceSite, Hybridization, PartMeta,
-    Passivant, apply_atomic_edit, connected_component_atoms, predict_ghost_sites, run_drc,
+    Aabb, Assembly, AtomicEditOp, BuildBudget, DrcConfig, GhostValenceSite, Hybridization,
+    NanomechMotif, PartMeta, Passivant, apply_atomic_edit, connected_component_atoms,
+    predict_ghost_sites, run_drc,
 };
 use eutactic_phys::settle_local_patch;
 use glam::{DVec3, Vec3};
@@ -49,6 +50,32 @@ impl WorkbenchState {
         Some(self.authoring.build_shape_overlay())
     }
 
+    /// Smoothly frames the union of existing assembly atoms and the active 3D `ShapeFill`
+    /// wireframe while preserving the user's current camera orbit angles (`yaw` / `pitch`).
+    pub fn frame_shape_fill_in_view(&mut self) {
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+        let c = DVec3::from_array(self.authoring.shape_spec.center_a);
+        let h = DVec3::new(
+            self.authoring.shape_spec.half_extents_a[0].abs().max(1.5),
+            self.authoring.shape_spec.half_extents_a[1].abs().max(1.5),
+            self.authoring.shape_spec.half_extents_a[2].abs().max(1.5),
+        );
+        let pad = DVec3::splat(2.5);
+        let mut min_p = c - h - pad;
+        let mut max_p = c + h + pad;
+        for p in self.assembly.posed_positions() {
+            min_p = min_p.min(p - DVec3::splat(1.8));
+            max_p = max_p.max(p + DVec3::splat(1.8));
+        }
+        r.camera.frame_bounds_preserving_angles(Aabb {
+            min: min_p,
+            max: max_p,
+        });
+        self.gpu_dirty = true;
+    }
+
     /// Updates hover ghost previews in `Draw (A)` and handle highlights in `ShapeFill (B)`.
     /// Returns `true` when the visual overlay changed and needs a HUD/GPU refresh.
     pub fn update_authoring_hover(&mut self, u: f32, v: f32) -> bool {
@@ -63,7 +90,9 @@ impl WorkbenchState {
                     .and_then(|r| r.pick_atom_at_uv(u, v, self.view));
                 let mut next_ghost: Option<GhostValenceSite> = None;
                 let mut next_plane: Option<Vec3> = None;
-                if let Some(atom_idx) = picked {
+                if self.authoring.draw_erase_mode {
+                    // Erase mode shows a crimson reticle around the hovered atom instead of a growth ghost.
+                } else if let Some(atom_idx) = picked {
                     let candidates = predict_ghost_sites(
                         &self.assembly,
                         atom_idx,
@@ -302,6 +331,7 @@ impl WorkbenchState {
         v: f32,
         was_click: bool,
         is_double_click: bool,
+        alt_erase: bool,
     ) -> Option<String> {
         // 1. Box / Marquee Selection completion
         if self.authoring.marquee_dragging {
@@ -375,9 +405,10 @@ impl WorkbenchState {
         if self.transform_gizmo_mode == TransformGizmoMode::Draw {
             let drag_src = self.authoring.draw_drag_from_atom.take();
             self.authoring.draw_drag_cursor_world = None;
+            let erase_active = self.authoring.draw_erase_mode || alt_erase;
 
             if !was_click {
-                // Dragged from atom A to atom B -> create or cycle covalent bond!
+                // Dragged from atom A to atom B -> remove bond in Erase mode, or create/cycle bond!
                 if let Some(src_idx) = drag_src {
                     let dst_opt = self
                         .renderer
@@ -391,6 +422,20 @@ impl WorkbenchState {
                             .atoms
                             .get(src_idx)
                             .is_some_and(|a| a.bonds.iter().any(|b| b.target() == dst_idx));
+                        if erase_active {
+                            if already_bonded {
+                                let sum = self.apply_direct_edit(&AtomicEditOp::RemoveBond {
+                                    a: src_idx,
+                                    b: dst_idx,
+                                });
+                                self.authoring.has_freehand_edits = true;
+                                self.sync_inline_freehand_recipe_if_applicable();
+                                return Some(sum.description);
+                            }
+                            return Some(
+                                "No covalent bond between those atoms to erase.".to_string(),
+                            );
+                        }
                         let op = if already_bonded {
                             AtomicEditOp::CycleBondOrder {
                                 a: src_idx,
@@ -410,6 +455,53 @@ impl WorkbenchState {
                     }
                 }
                 return None;
+            }
+
+            // Erase mode (or Option+Click): delete the clicked atom immediately!
+            if erase_active {
+                let target_idx = drag_src.or_else(|| {
+                    self.renderer
+                        .as_ref()
+                        .and_then(|r| r.pick_atom_at_uv(u, v, self.view))
+                });
+                if let Some(idx) = target_idx {
+                    let sum = self.apply_direct_edit(&AtomicEditOp::DeleteAtoms {
+                        atom_indices: vec![idx],
+                    });
+                    self.authoring.hovered_atom = None;
+                    self.authoring.hovered_ghost_site = None;
+                    self.authoring.has_freehand_edits = true;
+                    self.sync_inline_freehand_recipe_if_applicable();
+                    self.geometry_rev = self.geometry_rev.wrapping_add(1);
+                    self.gpu_dirty = true;
+                    return Some(sum.description);
+                }
+                return None;
+            }
+
+            // Armed Quick Fragment Stamp: clicking any atom/H in Draw mode grafts that fragment!
+            if let Some(stamp) = self.authoring.draw_fragment_stamp {
+                let picked = drag_src.or_else(|| {
+                    self.renderer
+                        .as_ref()
+                        .and_then(|r| r.pick_atom_at_uv(u, v, self.view))
+                });
+                if let Some(atom_idx) = picked {
+                    let target_idx = self.resolve_fragment_graft_target(atom_idx);
+                    match self.graft_motif_and_settle(
+                        target_idx,
+                        stamp,
+                        0.0,
+                        self.authoring.auto_relax,
+                    ) {
+                        Ok(msg) => {
+                            self.authoring.has_freehand_edits = true;
+                            self.sync_inline_freehand_recipe_if_applicable();
+                            return Some(msg);
+                        }
+                        Err(err) => return Some(err),
+                    }
+                }
             }
 
             // Clean click in Freehand Draw mode: grow from hovered atom/H, or drop in empty space!
@@ -653,6 +745,131 @@ impl WorkbenchState {
             format!("Filled '{part_name}' (+{added_atoms} atoms)."),
             None,
         ))
+    }
+
+    /// Deletes the hovered atom (in `Draw` mode) or the current atom selection via `Backspace`/`Delete`.
+    pub fn erase_hovered_or_selected_atoms(&mut self) -> Option<String> {
+        let indices = if self.transform_gizmo_mode == TransformGizmoMode::Draw
+            && let Some(hov) = self.authoring.hovered_atom
+            && hov < self.assembly.atoms.len()
+        {
+            vec![hov]
+        } else {
+            self.active_edit_atoms()
+        };
+        if indices.is_empty() {
+            return None;
+        }
+        let sum = self.apply_direct_edit(&AtomicEditOp::DeleteAtoms {
+            atom_indices: indices,
+        });
+        self.batch_selected_atoms.clear();
+        self.view.selected_atom = None;
+        self.authoring.hovered_atom = None;
+        self.authoring.hovered_ghost_site = None;
+        self.authoring.has_freehand_edits = true;
+        self.sync_inline_freehand_recipe_if_applicable();
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
+        self.gpu_dirty = true;
+        Some(sum.description)
+    }
+
+    /// Drops the active Freehand Draw element right at the origin (`0, 0, 0`), useful as a
+    /// zero-friction starter button on an empty 0-atom canvas.
+    pub fn drop_starter_atom_at_origin(&mut self) -> String {
+        let elem = self.authoring.draw_element;
+        let auto_h = self.authoring.auto_passivate_h;
+        let pid = self
+            .selected_part
+            .or_else(|| self.assembly.parts.first().map(|p| p.id))
+            .unwrap_or(0);
+        let new_idx = self.assembly.atoms.len();
+        let sum = self.apply_direct_edit(&AtomicEditOp::AddAtom {
+            pos: DVec3::ZERO,
+            element: elem,
+            hybridization: Hybridization::Unassigned,
+            part_id: pid,
+            bond_to: None,
+            auto_passivate_h: auto_h,
+        });
+        self.view.selected_atom = Some(new_idx);
+        self.authoring.has_freehand_edits = true;
+        self.sync_inline_freehand_recipe_if_applicable();
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
+        self.gpu_dirty = true;
+        sum.description
+    }
+
+    /// Resolves a user-clicked/selected atom into the best replaceable terminal passivant or
+    /// open-valence host site for grafting a [`NanomechMotif`].
+    fn resolve_fragment_graft_target(&self, preferred_idx: usize) -> usize {
+        if let Some(atom) = self.assembly.atoms.get(preferred_idx) {
+            let is_terminal_passivant = atom.bonds.len() == 1
+                && matches!(
+                    atom.element,
+                    eutactic_core::Element::H
+                        | eutactic_core::Element::F
+                        | eutactic_core::Element::Cl
+                );
+            if is_terminal_passivant {
+                return preferred_idx;
+            }
+            // If the user clicked a saturated heavy atom (like CH₄'s central C), automatically
+            // pick one of its terminal passivant neighbors so 1-click stamping just works!
+            for bond in &atom.bonds {
+                let nb_idx = bond.target();
+                if let Some(nb) = self.assembly.atoms.get(nb_idx)
+                    && nb.bonds.len() == 1
+                    && matches!(
+                        nb.element,
+                        eutactic_core::Element::H
+                            | eutactic_core::Element::F
+                            | eutactic_core::Element::Cl
+                    )
+                {
+                    return nb_idx;
+                }
+            }
+        }
+        preferred_idx
+    }
+
+    /// Stamps a curated [`NanomechMotif`] building block in Simple Mode:
+    /// - On an empty canvas: drops a starter carbon seed and grafts the fragment at the origin.
+    /// - On an existing structure: grafts onto the selected atom (auto-resolving terminal `–H`
+    ///   neighbors) or the first replaceable surface `–H`, and arms the stamp for repeat clicks.
+    pub fn stamp_quick_fragment(&mut self, motif: NanomechMotif) -> Result<String, String> {
+        self.authoring.draw_erase_mode = false;
+        self.authoring.draw_fragment_stamp = Some(motif);
+        self.activate_transform_gizmo_mode(TransformGizmoMode::Draw);
+
+        if self.assembly.atoms.is_empty() {
+            let _ = self.drop_starter_atom_at_origin();
+        }
+
+        let candidate_idx = self
+            .view
+            .selected_atom
+            .or_else(|| {
+                self.assembly.atoms.iter().position(|a| {
+                    a.bonds.len() == 1
+                        && matches!(
+                            a.element,
+                            eutactic_core::Element::H
+                                | eutactic_core::Element::F
+                                | eutactic_core::Element::Cl
+                        )
+                })
+            })
+            .or_else(|| (!self.assembly.atoms.is_empty()).then_some(0))
+            .ok_or_else(|| "Unable to find a graft site for this fragment.".to_string())?;
+
+        let target_idx = self.resolve_fragment_graft_target(candidate_idx);
+        let msg = self.graft_motif_and_settle(target_idx, motif, 0.0, self.authoring.auto_relax)?;
+        self.authoring.has_freehand_edits = true;
+        self.sync_inline_freehand_recipe_if_applicable();
+        self.pending_refit = true;
+        Ok(msg)
     }
 
     /// Starts a clean 0-atom freehand sandbox ready for click-to-drop atoms or 3D Box Fill.
@@ -984,17 +1201,24 @@ impl WorkbenchUi {
         self.bump_scene();
     }
 
-    /// Synchronizes the Inspector `ShapeFill` `NumberInputState`s and dropdowns from `spec`.
-    pub fn sync_shape_fill_inputs(&self, spec: &ShapeFillSpec) {
+    /// Synchronizes the Inspector `ShapeFill` `NumberInputState`s and dropdowns from `spec`,
+    /// converting values into the user's active [`LengthUnit`](crate::state::LengthUnit).
+    pub fn sync_shape_fill_inputs(&self, spec: &ShapeFillSpec, unit: crate::state::LengthUnit) {
+        let scale = match unit {
+            crate::state::LengthUnit::Nanometers => 0.1_f64,
+            crate::state::LengthUnit::Angstroms => 1.0_f64,
+        };
         self.shape_width_x
-            .sync((spec.half_extents_a[0] * 2.0) as f32);
+            .sync((spec.half_extents_a[0] * 2.0 * scale) as f32);
         self.shape_depth_y
-            .sync((spec.half_extents_a[1] * 2.0) as f32);
+            .sync((spec.half_extents_a[1] * 2.0 * scale) as f32);
         self.shape_height_z
-            .sync((spec.half_extents_a[2] * 2.0) as f32);
-        self.shape_center_x.sync(spec.center_a[0] as f32);
-        self.shape_center_y.sync(spec.center_a[1] as f32);
-        self.shape_center_z.sync(spec.center_a[2] as f32);
+            .sync((spec.half_extents_a[2] * 2.0 * scale) as f32);
+        self.shape_center_x.sync((spec.center_a[0] * scale) as f32);
+        self.shape_center_y.sync((spec.center_a[1] * scale) as f32);
+        self.shape_center_z.sync((spec.center_a[2] * scale) as f32);
+        self.shape_wall_thickness
+            .sync((spec.wall_thickness_a * scale) as f32);
         self.shape_motif_select
             .selected_signal()
             .set(Some(shape_motif_to_index(&spec.motif)));
@@ -1007,20 +1231,44 @@ impl WorkbenchUi {
     pub fn apply_shape_fill_inputs(&self, state: &Rc<RefCell<WorkbenchState>>) {
         {
             let mut st = state.borrow_mut();
+            let to_a = match st.length_unit {
+                crate::state::LengthUnit::Nanometers => 10.0_f64,
+                crate::state::LengthUnit::Angstroms => 1.0_f64,
+            };
             st.authoring.shape_spec.half_extents_a = [
-                (f64::from(self.shape_width_x.get_untracked()) * 0.5).clamp(1.5, 60.0),
-                (f64::from(self.shape_depth_y.get_untracked()) * 0.5).clamp(1.5, 60.0),
-                (f64::from(self.shape_height_z.get_untracked()) * 0.5).clamp(1.5, 60.0),
+                (f64::from(self.shape_width_x.get_untracked()) * to_a * 0.5).clamp(1.5, 60.0),
+                (f64::from(self.shape_depth_y.get_untracked()) * to_a * 0.5).clamp(1.5, 60.0),
+                (f64::from(self.shape_height_z.get_untracked()) * to_a * 0.5).clamp(1.5, 60.0),
             ];
             st.authoring.shape_spec.center_a = [
-                f64::from(self.shape_center_x.get_untracked()),
-                f64::from(self.shape_center_y.get_untracked()),
-                f64::from(self.shape_center_z.get_untracked()),
+                f64::from(self.shape_center_x.get_untracked()) * to_a,
+                f64::from(self.shape_center_y.get_untracked()) * to_a,
+                f64::from(self.shape_center_z.get_untracked()) * to_a,
             ];
+            st.authoring.shape_spec.wall_thickness_a =
+                (f64::from(self.shape_wall_thickness.get_untracked()) * to_a).clamp(2.2, 30.0);
             st.transform_gizmo_mode = TransformGizmoMode::ShapeFill;
             st.gpu_dirty = true;
         }
         self.bump_hud();
+    }
+
+    /// Stamps a quick nanomechanical building block in Simple Mode and notifies via toast.
+    pub fn stamp_quick_fragment_in_simple(
+        &self,
+        motif: NanomechMotif,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        let res = state.borrow_mut().stamp_quick_fragment(motif);
+        match res {
+            Ok(msg) => {
+                let _ = self.toasts.success(msg);
+            }
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+        self.bump_scene();
     }
 
     /// Commits the live 3D Box / Cylinder / Sphere wireframe fill or carve into the assembly.
@@ -1087,7 +1335,8 @@ impl WorkbenchUi {
 
     /// Copies the selected atom(s) to the session clipboard.
     pub fn copy_selected_cluster(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        if let Some(msg) = state.borrow_mut().copy_selected_atoms_to_clipboard() {
+        let msg = state.borrow_mut().copy_selected_atoms_to_clipboard();
+        if let Some(msg) = msg {
             let _ = self.toasts.info(msg);
             self.bump_hud();
         }
@@ -1095,7 +1344,8 @@ impl WorkbenchUi {
 
     /// Pastes the clipboard atom cluster into the active assembly.
     pub fn paste_clipboard_cluster(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        if let Some(msg) = state.borrow_mut().paste_clipboard_atoms() {
+        let msg = state.borrow_mut().paste_clipboard_atoms();
+        if let Some(msg) = msg {
             let _ = self.toasts.success(msg);
             self.bump_scene();
         }
@@ -1103,7 +1353,8 @@ impl WorkbenchUi {
 
     /// Duplicates the selected atom cluster cleanly alongside the selection.
     pub fn duplicate_selected_cluster(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        if let Some(msg) = state.borrow_mut().duplicate_selected_atoms() {
+        let msg = state.borrow_mut().duplicate_selected_atoms();
+        if let Some(msg) = msg {
             let _ = self.toasts.success(msg);
             self.bump_scene();
         }
@@ -1111,7 +1362,8 @@ impl WorkbenchUi {
 
     /// Splits the selected atom cluster into its own independent subassembly part.
     pub fn split_selected_cluster_to_part(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        if let Some(msg) = state.borrow_mut().split_selected_atoms_to_part() {
+        let msg = state.borrow_mut().split_selected_atoms_to_part();
+        if let Some(msg) = msg {
             let _ = self.toasts.success(msg);
             self.bump_scene();
         }

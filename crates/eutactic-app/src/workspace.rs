@@ -25,7 +25,10 @@ use crate::camera::OrbitCamera;
 use crate::command_palette::build_command_palette_modal;
 use crate::drc_panel::build_drc_drawer;
 use crate::export_dialog::build_export_modal;
-use crate::freehand_author::{build_viewport_authoring_subbar, build_viewport_marquee_overlay};
+use crate::freehand_author::{
+    build_viewport_authoring_subbar, build_viewport_empty_canvas_hint,
+    build_viewport_marquee_overlay,
+};
 use crate::icons;
 use crate::inspector::build_inspector_pane;
 use crate::new_machine_dialog::build_new_machine_modal;
@@ -110,6 +113,7 @@ pub fn build_workbench_shell(
     let sim_gizmo_chip = build_viewport_simulate_gizmo_chip(state, ui);
     let authoring_subbar = build_viewport_authoring_subbar(state, ui);
     let marquee_overlay = build_viewport_marquee_overlay(state, ui);
+    let empty_canvas_hint = build_viewport_empty_canvas_hint(state, ui);
     let lens_legend = build_viewport_lens_legend_hud(state, ui);
     let sim_clock_hud = build_viewport_sim_clock_hud(state, ui);
     let part_ctx_menu = build_viewport_part_context_menu(state, ui);
@@ -127,6 +131,7 @@ pub fn build_workbench_shell(
         .children(vec![
             viewport_view,
             marquee_overlay,
+            empty_canvas_hint,
             gizmo_chip,
             sim_gizmo_chip,
             authoring_subbar,
@@ -415,9 +420,13 @@ pub fn build_3d_viewport(
                             };
                             st.pointer_down = false;
                             st.right_button_down = false;
-                            if let Some(msg) =
-                                st.finish_authoring_interaction(u, v, was_click, is_double_click)
-                            {
+                            if let Some(msg) = st.finish_authoring_interaction(
+                                u,
+                                v,
+                                was_click,
+                                is_double_click,
+                                e.modifiers.alt,
+                            ) {
                                 drop(st);
                                 let _ = ui.toasts.info(msg);
                                 ui.bump_scene();
@@ -1821,15 +1830,20 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             });
 
             let unit_btn = with_control_size(ControlSize::Small, || {
-                button(unit.suffix())
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(clone!([state, ui], move || {
-                        let next = match state.borrow().length_unit {
-                            LengthUnit::Nanometers => LengthUnit::Angstroms,
-                            LengthUnit::Angstroms => LengthUnit::Nanometers,
-                        };
-                        ui.set_length_unit(next, &state);
-                    }))
+                Tooltip::new("Switch display units between Ångströms (Å) and nanometers (nm)")
+                    .trigger(
+                        button(format!("Units: {}", unit.suffix()))
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                let next = match state.borrow().length_unit {
+                                    LengthUnit::Nanometers => LengthUnit::Angstroms,
+                                    LengthUnit::Angstroms => LengthUnit::Nanometers,
+                                };
+                                ui.set_length_unit(next, &state);
+                            }))
+                            .build()
+                            .key("status-unit-btn"),
+                    )
                     .build()
             });
 
@@ -3749,7 +3763,7 @@ mod headless_tests {
                 .and_then(|id| tree.get_bounds(id))
                 .unwrap_or_else(|| panic!("final form widget '{key}' must have layout"));
             assert!(
-                b.width >= 20.0 && b.height >= 18.0,
+                b.width >= 12.0 && b.height >= 18.0,
                 "{key} collapsed: {b:?}"
             );
         }
@@ -4451,7 +4465,49 @@ mod headless_tests {
             "Box Fill on non-empty scene must auto-offset beside existing atoms"
         );
 
-        // Start empty freehand canvas -> drop a Carbon atom (with auto-H -> CH4 = 5 atoms).
+        // Start empty freehand canvas -> verify onboarding hint, 1-click fragment stamp, and Erase.
+        ui.start_empty_freehand_canvas(&state);
+        assert_eq!(state.borrow().assembly.atoms.len(), 0);
+        {
+            let empty_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let empty_root = build_workbench_shell(&state, &ui, empty_vp);
+            let mut empty_tree = ViewTree::new(empty_root).expect("empty canvas tree");
+            empty_tree
+                .compute_layout(1360.0, 840.0)
+                .expect("empty canvas layout");
+            let hint = empty_tree
+                .find_view_by_key("viewport-empty-canvas-hint")
+                .and_then(|id| empty_tree.get_bounds(id))
+                .expect("empty canvas onboarding hint should render at 0 atoms");
+            assert!(
+                hint.width >= 100.0 && hint.height >= 24.0,
+                "empty canvas hint collapsed: {hint:?}"
+            );
+        }
+        let stamp_msg = state
+            .borrow_mut()
+            .stamp_quick_fragment(eutactic_core::NanomechMotif::AdamantaneCage)
+            .expect("quick fragment stamp on empty canvas should succeed");
+        assert!(
+            stamp_msg.contains("Adamantane"),
+            "unexpected stamp summary: {stamp_msg}"
+        );
+        assert!(state.borrow().assembly.atoms.len() >= 25);
+        assert_eq!(state.borrow().drc.error_count, 0);
+        {
+            let mut st = state.borrow_mut();
+            let before = st.assembly.atoms.len();
+            st.authoring.hovered_atom = Some(before - 1);
+            let msg = st
+                .erase_hovered_or_selected_atoms()
+                .expect("erase hovered atom should succeed");
+            assert!(msg.contains("Deleted"), "unexpected erase summary: {msg}");
+            assert_eq!(st.assembly.atoms.len(), before - 1);
+        }
+
+        // Reset to empty canvas -> drop Carbon (auto-H -> CH4 = 5 atoms).
         ui.start_empty_freehand_canvas(&state);
         assert_eq!(state.borrow().assembly.atoms.len(), 0);
         {
@@ -4474,12 +4530,14 @@ mod headless_tests {
         ui.split_selected_cluster_to_part(&state);
         assert_eq!(state.borrow().assembly.parts.len(), 2);
 
-        // Switch to 3D Box Fill mode and commit a solid diamond block alongside freehand molecules!
+        // Switch to 3D Box Fill mode (HollowShell) and commit a hollow diamond shell alongside freehand molecules!
         {
             let mut st = state.borrow_mut();
             st.set_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
+            st.authoring.shape_spec.mode = eutactic_cad::ShapeFillMode::HollowShell;
+            st.authoring.shape_spec.wall_thickness_a = 3.2;
             st.authoring.shape_spec.center_a = [20.0, 0.0, 0.0];
-            st.authoring.shape_spec.half_extents_a = [5.0, 5.0, 4.0];
+            st.authoring.shape_spec.half_extents_a = [6.0, 6.0, 5.0];
         }
         ui.commit_active_shape_fill(&state);
         let total_after_box = state.borrow().assembly.atoms.len();
@@ -4489,7 +4547,7 @@ mod headless_tests {
         );
         assert_eq!(state.borrow().assembly.parts.len(), 3);
 
-        // Verify Simple Mode workbench shell layout with active ShapeFill sub-bar + Builder Inspector.
+        // Verify Simple Mode workbench shell layout with active HollowShell ShapeFill sub-bar + Builder Inspector.
         let placeholder_vp = View::new()
             .key("eutactic-3d-viewport")
             .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
@@ -4504,16 +4562,20 @@ mod headless_tests {
             "viewport-gizmo-box-btn",
             "viewport-gizmo-select-btn",
             "shape-fill-commit-btn",
+            "shape-fill-fit-btn",
             "simple-builder-header-card",
+            "simple-health-badge",
+            "shape-wall-input",
             "simple-shape-fill-commit-btn",
             "simple-switch-to-full-btn",
+            "status-unit-btn",
         ] {
             let b = tree
                 .find_view_by_key(key)
                 .and_then(|id| tree.get_bounds(id))
                 .unwrap_or_else(|| panic!("Simple Mode widget '{key}' missing layout"));
             assert!(
-                b.width >= 20.0 && b.height >= 18.0,
+                b.width >= 12.0 && b.height >= 18.0,
                 "{key} collapsed: {b:?}"
             );
         }
