@@ -201,6 +201,8 @@
       display: flex;
       flex-direction: column;
       gap: 4px;
+      max-height: calc(100vh - 110px);
+      overflow-y: auto;
     }
 
     .tour-btn {
@@ -330,36 +332,40 @@
       </div>
     </div>
     <div class="tour-body">
+      <button type="button" class="tour-btn" data-tour="co2">
+        <strong>1. CO₂ Cam Filter</strong>
+        <span>Tilted annular cam · 16 CO₂ + 16 N₂ cutaway</span>
+      </button>
       <button type="button" class="tour-btn" data-tour="pump">
-        <strong>1. Molecular Fluid Pump</strong>
+        <strong>2. Molecular Fluid Pump</strong>
         <span>64 explicit Ne · passive check-valve cutaway</span>
       </button>
       <button type="button" class="tour-btn" data-tour="gears">
-        <strong>2. 90° Orthogonal Gears</strong>
+        <strong>3. 90° Orthogonal Gears</strong>
         <span>Unconstrained Free 6-DOF · AIREBO Δ-NN</span>
       </button>
       <button type="button" class="tour-btn" data-tour="simulate">
-        <strong>3. Planetary Gearbox</strong>
+        <strong>4. Planetary Gearbox</strong>
         <span>4:1 Willis epicyclic · live 60 fps BAOAB</span>
       </button>
       <button type="button" class="tour-btn" data-tour="bearing">
-        <strong>4. Strained-Shell Bearing</strong>
+        <strong>5. Strained-Shell Bearing</strong>
         <span>C/Si/O/S/N/F/H · live housing cutaway</span>
       </button>
       <button type="button" class="tour-btn" data-tour="stewart">
-        <strong>5. 6-DOF Stewart Arm</strong>
+        <strong>6. 6-DOF Stewart Arm</strong>
         <span>Diamondoid hexapod · interactive IK poses</span>
       </button>
       <button type="button" class="tour-btn" data-tour="dfm">
-        <strong>6. Atomic DFM Audit</strong>
+        <strong>7. Atomic DFM Audit</strong>
         <span>5-axis mechanosynthetic tooltip clearance</span>
       </button>
       <button type="button" class="tour-btn" data-tour="reactive">
-        <strong>7. Reactive Sub-Box</strong>
+        <strong>8. Reactive Sub-Box</strong>
         <span>Boundary spring coupling &amp; active zone</span>
       </button>
       <button type="button" class="tour-btn" data-tour="recipe">
-        <strong>8. Live Recipe Editor</strong>
+        <strong>9. Live Recipe Editor</strong>
         <span>Edit .eutactic.toml · ⌘Enter to build</span>
       </button>
     </div>

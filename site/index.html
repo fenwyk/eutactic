@@ -60,12 +60,12 @@
             quantitative parity against <code>LAMMPS CH.airebo</code> and <code>ORB-v3 + PBE-D3</code>.
           </p>
           <div class="hero-ctas">
-            <a class="btn btn-primary btn-lg" href="./app/?tour=pump">Launch WebGPU Workbench →</a>
+            <a class="btn btn-primary btn-lg" href="./app/?tour=co2">Launch WebGPU Workbench →</a>
             <a class="btn btn-secondary btn-lg" href="./docs/physics.html">Read Physics Docs</a>
           </div>
           <div class="hero-meta tabular">
             <span><strong>0.019 Å</strong> vs. live AIREBO</span>
-            <span><strong>60–69 fps</strong> 6-DOF + Modal + Fluid</span>
+            <span><strong>60–127 fps</strong> 6-DOF + Modal + Fluid</span>
             <span><strong>Zero</strong> Python / CUDA deps</span>
           </div>
         </div>
@@ -73,6 +73,12 @@
         <div class="showcase-frame">
           <div class="showcase-tabs" role="tablist" aria-label="Live simulation gallery">
             <button type="button" class="showcase-tab active"
+              data-src="./assets/co2_cam_filter_cutaway.jpg"
+              data-alt="Cutaway tilted-annular-cam CO2 filter compressing 16 CO2 and 16 N2 gas molecules inside a sealed diamondoid compression barrel"
+              data-title="Tilted-Annular-Cam CO₂ Filter"
+              data-meta="16 CO₂ + 16 N₂ · sealed barrel · 0 blow-by · First Law 5.0e-7 · 127 fps"
+              data-href="./app/?tour=co2">CO₂ Cam Filter</button>
+            <button type="button" class="showcase-tab"
               data-src="./assets/physics_phase4_fluid_pump.jpg"
               data-alt="Cutaway molecular piston pump compressing 64 explicit Neon molecules to lift a passive check-valve"
               data-title="Molecular Fluid Pump (Phase 4)"
@@ -104,15 +110,15 @@
               data-href="./app/?tour=bearing">Sculpt &amp; Motifs</button>
           </div>
           <div class="showcase-viewport">
-            <img id="showcase-img" src="./assets/physics_phase4_fluid_pump.jpg" alt="Cutaway molecular piston pump compressing 64 explicit Neon molecules to lift a passive check-valve" />
+            <img id="showcase-img" src="./assets/co2_cam_filter_cutaway.jpg" alt="Cutaway tilted-annular-cam CO2 filter compressing 16 CO2 and 16 N2 gas molecules inside a sealed diamondoid compression barrel" />
           </div>
           <div class="showcase-caption tabular">
             <div>
-              <strong id="showcase-title">Molecular Fluid Pump (Phase 4)</strong>
+              <strong id="showcase-title">Tilted-Annular-Cam CO₂ Filter</strong>
               <span style="margin:0 6px;opacity:0.45;">·</span>
-              <span id="showcase-meta">64 explicit Ne · 292 MPa · passive valve +10.45 Å · 69 fps</span>
+              <span id="showcase-meta">16 CO₂ + 16 N₂ · sealed barrel · 0 blow-by · First Law 5.0e-7 · 127 fps</span>
             </div>
-            <a id="showcase-launch" href="./app/?tour=pump">Open in WebGPU →</a>
+            <a id="showcase-launch" href="./app/?tour=co2">Open in WebGPU →</a>
           </div>
         </div>
       </section>
@@ -403,7 +409,7 @@
     <section class="section">
       <div class="section-header">
         <div class="section-kicker">Zero-Install WebGPU Showcase</div>
-        <h2>Try 8 interactive scenes—or drag-and-drop your own files—in the browser.</h2>
+        <h2>Try 9 interactive scenes—or drag-and-drop your own files—in the browser.</h2>
         <p>
           Runs the exact same Rust + <code>wgpu</code> engine compiled to <code>wasm32-unknown-unknown</code>
           with full browser file pickers, drag-and-drop (<code>.mmp</code>, <code>.pdb</code>, <code>.mol2</code>,
@@ -412,43 +418,48 @@
         </p>
       </div>
         <div class="tour-grid">
+          <a class="tour-card" href="./app/?tour=co2">
+            <span class="tour-num">01 · CO₂ SEPARATOR</span>
+            <strong>CO₂ Cam Filter</strong>
+            <span>14° tilted annular cam · sealed barrel compressing 16 CO₂ + 16 N₂ under cutaway</span>
+          </a>
           <a class="tour-card" href="./app/?tour=pump">
-            <span class="tour-num">01 · FLUIDS</span>
+            <span class="tour-num">02 · FLUIDS</span>
             <strong>Molecular Fluid Pump</strong>
             <span>64 explicit Ne molecules · passive check-valve under housing cutaway</span>
           </a>
           <a class="tour-card" href="./app/?tour=gears">
-            <span class="tour-num">02 · FREE 6-DOF</span>
+            <span class="tour-num">03 · FREE 6-DOF</span>
             <strong>90° Orthogonal Gears</strong>
             <span>Spoked diamondoid gears on CNT axles &amp; hex endcaps · AIREBO Δ-NN</span>
           </a>
           <a class="tour-card" href="./app/?tour=simulate">
-            <span class="tour-num">03 · GEARBOX</span>
+            <span class="tour-num">04 · GEARBOX</span>
             <strong>Planetary Reducer</strong>
             <span>23.9k-atom 4:1 Willis epicyclic gearbox running live 60 fps BAOAB</span>
           </a>
           <a class="tour-card" href="./app/?tour=bearing">
-            <span class="tour-num">04 · BEARING</span>
+            <span class="tour-num">05 · BEARING</span>
             <strong>Strained-Shell Bearing</strong>
             <span>7-element C/Si/O/S/N/F/H cutaway with baked cavity ambient occlusion</span>
           </a>
           <a class="tour-card" href="./app/?tour=stewart">
-            <span class="tour-num">05 · MANIPULATOR</span>
+            <span class="tour-num">06 · MANIPULATOR</span>
             <strong>6-DOF Stewart Arm</strong>
             <span>Diamondoid hexapod manipulator with interactive inverse kinematics</span>
           </a>
           <a class="tour-card" href="./app/?tour=dfm">
-            <span class="tour-num">06 · ATOMIC DFM</span>
+            <span class="tour-num">07 · ATOMIC DFM</span>
             <strong>Tooltip Reachability</strong>
             <span>5-axis DCB6Ge mechanosynthetic approach-cone audit lens</span>
           </a>
           <a class="tour-card" href="./app/?tour=reactive">
-            <span class="tour-num">07 · MULTISCALE</span>
+            <span class="tour-num">08 · MULTISCALE</span>
             <strong>Reactive Sub-Box</strong>
             <span>Graph-convex active zone coupled via calibrated 6×6 boundary springs</span>
           </a>
           <a class="tour-card" href="./app/?tour=recipe">
-            <span class="tour-num">08 · CODE-FIRST</span>
+            <span class="tour-num">09 · CODE-FIRST</span>
             <strong>Live Recipe Editor</strong>
             <span>Edit declarative <code>.eutactic.toml</code> geometry and press ⌘Enter to build</span>
           </a>

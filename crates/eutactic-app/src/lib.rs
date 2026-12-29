@@ -678,6 +678,8 @@ pub enum WebTourStop {
     Gears,
     /// Molecular Piston Pump compressing 64 explicit 6-DOF Ne molecules under a housing cutaway.
     Pump,
+    /// Sealed Tilted-Annular-Cam CO₂ Filter compressing 16 CO₂ + 16 N₂ under a housing cutaway.
+    Co2,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -688,6 +690,7 @@ fn parse_web_tour_key(raw: &str) -> Option<WebTourStop> {
         "simulate" | "machine" | "planetary" | "gearbox" => Some(WebTourStop::Simulate),
         "gears" | "orthogonal" | "6dof" => Some(WebTourStop::Gears),
         "pump" | "fluid" | "valve" => Some(WebTourStop::Pump),
+        "co2" | "cam" | "filter" | "separator" => Some(WebTourStop::Co2),
         "dfm" | "tooltip" | "reachability" => Some(WebTourStop::Dfm),
         "reactive" | "subbox" | "m5b" => Some(WebTourStop::Reactive),
         "recipe" | "editor" | "toml" => Some(WebTourStop::Recipe),
@@ -911,6 +914,25 @@ fn apply_web_tour(stop: WebTourStop, state: &Rc<RefCell<WorkbenchState>>, ui: &W
             set_cutaway(0.51, true);
             ui.set_workbench_mode(crate::state::WorkbenchMode::Simulate, state);
         }
+        WebTourStop::Co2 => {
+            const CO2_TOML: &str =
+                include_str!("../../../examples/recipes/co2_cam_filter.eutactic.toml");
+            ui.recipe_editor.set_text(CO2_TOML);
+            ui.recipe_editor.set_diagnostics(Vec::new());
+            {
+                let mut st = state.borrow_mut();
+                st.active_recipe_path = None;
+                st.machine_free_6dof = false;
+                st.pending_auto_play_machine = true;
+            }
+            crate::recipe_editor::compile_and_load_recipe_from_editor(state, ui, true);
+            ui.lens_select
+                .selected_signal()
+                .set(Some(ViewportLens::ElementCpk as usize));
+            ui.select_lens(ViewportLens::ElementCpk as usize, state);
+            set_cutaway(0.53, true);
+            ui.set_workbench_mode(crate::state::WorkbenchMode::Simulate, state);
+        }
     }
     ui.bump_scene();
 }
@@ -920,7 +942,7 @@ mod web_tour_tests {
     use super::*;
 
     #[test]
-    fn web_tour_key_parsing_covers_all_eight_stops() {
+    fn web_tour_key_parsing_covers_all_nine_stops() {
         assert_eq!(parse_web_tour_key("bearing"), Some(WebTourStop::Bearing));
         assert_eq!(parse_web_tour_key("stewart"), Some(WebTourStop::Stewart));
         assert_eq!(parse_web_tour_key("simulate"), Some(WebTourStop::Simulate));
@@ -928,6 +950,9 @@ mod web_tour_tests {
         assert_eq!(parse_web_tour_key("gears"), Some(WebTourStop::Gears));
         assert_eq!(parse_web_tour_key("pump"), Some(WebTourStop::Pump));
         assert_eq!(parse_web_tour_key("fluid"), Some(WebTourStop::Pump));
+        assert_eq!(parse_web_tour_key("co2"), Some(WebTourStop::Co2));
+        assert_eq!(parse_web_tour_key("cam"), Some(WebTourStop::Co2));
+        assert_eq!(parse_web_tour_key("filter"), Some(WebTourStop::Co2));
         assert_eq!(parse_web_tour_key("dfm"), Some(WebTourStop::Dfm));
         assert_eq!(parse_web_tour_key("reactive"), Some(WebTourStop::Reactive));
         assert_eq!(parse_web_tour_key("recipe"), Some(WebTourStop::Recipe));
@@ -935,10 +960,11 @@ mod web_tour_tests {
     }
 
     #[test]
-    fn apply_web_tour_transitions_all_eight_stops_cleanly() {
+    fn apply_web_tour_transitions_all_nine_stops_cleanly() {
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let ui = WorkbenchUi::new();
         for stop in [
+            WebTourStop::Co2,
             WebTourStop::Bearing,
             WebTourStop::Stewart,
             WebTourStop::Simulate,
@@ -951,7 +977,7 @@ mod web_tour_tests {
             apply_web_tour(stop, &state, &ui);
             if matches!(
                 stop,
-                WebTourStop::Simulate | WebTourStop::Gears | WebTourStop::Pump
+                WebTourStop::Co2 | WebTourStop::Simulate | WebTourStop::Gears | WebTourStop::Pump
             ) {
                 assert_eq!(
                     ui.workbench_mode.get_untracked(),
@@ -959,6 +985,11 @@ mod web_tour_tests {
                 );
                 assert!(ui.drawer_open.get_untracked());
                 assert!(state.borrow().pending_auto_play_machine);
+            }
+            if stop == WebTourStop::Co2 {
+                assert!((state.borrow().view.slice_x - 0.53).abs() < 1e-4);
+                assert!(state.borrow().view.cut_housing_only);
+                assert!(state.borrow().active_recipe.is_some());
             }
         }
         assert!(ui.drawer_open.get_untracked());
