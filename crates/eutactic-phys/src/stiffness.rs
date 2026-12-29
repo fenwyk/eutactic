@@ -742,7 +742,16 @@ fn probe_flexure_axis_inner(
     let part_ids: Vec<u16> = assembly.atoms.iter().map(|a| a.part_id).collect();
 
     // Constrained relaxation topology: pin handle atoms + existing frozen anchors, relax compliant web.
+    // Use uniform effective mass (`12.0 amu`, standard Bitzek/Guénolé static FIRE preconditioning)
+    // so light H passivants do not choke or destabilize the timestep relative to C/Si/Ge backbones.
     let mut relax_topo = ForceFieldTopology::from_assembly(assembly, &[]);
+    for i in 0..relax_topo.atom_count {
+        if let Some(im) = relax_topo.inv_mass.get_mut(i)
+            && !relax_topo.frozen.get(i).copied().unwrap_or(false)
+        {
+            *im = 1.0 / 12.0;
+        }
+    }
     for &idx in &handle_indices {
         if let Some(f) = relax_topo.frozen.get_mut(idx) {
             *f = true;
@@ -764,28 +773,47 @@ fn probe_flexure_axis_inner(
 
     let fire_cfg = FireConfig {
         max_steps: cfg.relax_steps.max(60),
-        force_tol_ev_a: 1.0e-5,
-        ..FireConfig::default()
+        force_tol_ev_a: 1.0e-4,
+        dt_init: 0.10,
+        dt_max: 0.25,
+        max_disp_angstrom: 0.08,
     };
 
-    // Relax baseline web at zero deflection so initial strain relaxes cleanly to the exact
-    // `UFF` / `Two-Scale Δ-NN` equilibrium before finite-difference probing.
+    // Relax baseline web at zero deflection directly under the active potential (`UFF` or
+    // `UFF + Two-Scale Δ-NN`). Starting directly from the canted passivation geometry avoids
+    // UFF-only LJ pre-crushing geminal `H–C–H` angles or bonded-only FIRE undoing `(100):2H`
+    // steric canting before Δ-NN evaluation. Converge `eq_pos` cleanly before displacing `±q`
+    // so residual surface relaxation cannot bias `+q` vs. `-q` into different basins.
     let eq_fire_cfg = FireConfig {
-        max_steps: (cfg.relax_steps + 40).max(120),
-        force_tol_ev_a: 1.0e-4,
-        ..FireConfig::default()
+        max_steps: (cfg.relax_steps * 2 + 120).max(260),
+        force_tol_ev_a: 5.0e-3,
+        dt_init: 0.10,
+        dt_max: 0.25,
+        max_disp_angstrom: 0.08,
     };
-    let eq_pos = if cfg.relax_steps > 0 {
+    let (eq_pos, eq_energy_ev) = if cfg.relax_steps > 0 {
         let mut p0 = base_pos;
-        relax_bonded_fire(&relax_topo, &elements, &mut p0, None, 200, 1.0e-3);
+        // Precondition any pinched geminal `H–C–H` passivants into a clean coherent `(100):2H`
+        // canted-dihydride geometry before active-potential FIRE so no H–H pair enters a
+        // short-range Δ-NN extrapolation regime.
+        precondition_flexure_passivants(assembly, part_id, &mut p0);
         if let Some(d) = delta {
-            relax_fire_cpu_with_delta(&relax_topo, &p0, &elements, &part_ids, d, &eq_fire_cfg)?
-                .positions
+            let res =
+                relax_fire_cpu_with_delta(&relax_topo, &p0, &elements, &part_ids, d, &eq_fire_cfg)?;
+            (res.positions, res.final_energy.total_ev)
         } else {
-            relax_fire_cpu(&relax_topo, &p0, &eq_fire_cfg).positions
+            let res = relax_fire_cpu(&relax_topo, &p0, &eq_fire_cfg);
+            (res.positions, res.final_energy.total_ev)
         }
     } else {
-        base_pos
+        let e0 = if let Some(d) = delta {
+            evaluate_forces_with_two_scale_delta(&eval_topo, &base_pos, &elements, &part_ids, d)?
+                .energy
+                .total_ev
+        } else {
+            evaluate_forces(&eval_topo, &base_pos).energy.total_ev
+        };
+        (base_pos, e0)
     };
 
     // Effective inertia of the driven handle along the motion axis.
@@ -812,11 +840,37 @@ fn probe_flexure_axis_inner(
         (d1, d2)
     };
 
-    let eval_restoring = |q_raw: f64| -> Result<f64, StiffnessProbeError> {
+    let web_neutral_y = if let Some((c_anc, span_hat, s0, s1)) = warm_span {
+        let mut sum_y = 0.0_f64;
+        let mut count = 0usize;
+        for (idx, &p) in eq_pos.iter().enumerate() {
+            if assembly.atoms[idx].part_id != part_id
+                || assembly.atoms[idx].flags.contains(AtomFlags::FROZEN)
+                || is_handle[idx]
+            {
+                continue;
+            }
+            let s = (p - c_anc).dot(span_hat);
+            if s >= s0 && s <= s1 {
+                sum_y += (p - c_anc).dot(axis);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            sum_y / (count as f64)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let eval_restoring = |q_raw: f64| -> Result<(f64, f64), StiffnessProbeError> {
         let mut pos = eq_pos.clone();
         if let Some((c_anc, span_hat, s0, s1)) = warm_span {
-            // Smooth Euler-Bernoulli Hermite warm-start `w(u) = 3u² - 2u³` plus exact second-order
-            // uniform-tension axial displacement removes both shear and longitudinal acoustic lag.
+            // Exact zero-shear Euler-Bernoulli Hermite warm-start:
+            // transverse `w(u) = 3u² - 2u³`, cross-section rotation `Δx_bend = -y_local * dw/dx`,
+            // and second-order uniform-tension axial shortening remove both shear and acoustic lag.
             let span_len = (s1 - s0).max(1.0e-6);
             let inv_span = 1.0 / span_len;
             for (idx, p) in pos.iter_mut().enumerate() {
@@ -834,7 +888,8 @@ fn probe_flexure_axis_inner(
                     }
                     continue;
                 }
-                let u = (((*p - c_anc).dot(span_hat) - s0) * inv_span).clamp(0.0, 1.0);
+                let rel = *p - c_anc;
+                let u = ((rel.dot(span_hat) - s0) * inv_span).clamp(0.0, 1.0);
                 let w = u * u * (3.0 - 2.0 * u);
                 if w > 0.0 {
                     if is_rotational {
@@ -843,9 +898,12 @@ fn probe_flexure_axis_inner(
                     } else {
                         let u2 = u * u;
                         let u3 = u2 * u;
+                        let y_local = rel.dot(axis) - web_neutral_y;
+                        let slope = (q_raw * inv_span) * 6.0 * u * (1.0 - u);
+                        let bend_x = -y_local * slope;
                         let ax_shift = -(18.0 * q_raw * q_raw * inv_span)
                             * (u3 / 3.0 - 0.5 * u2 * u2 + 0.2 * u3 * u2 - u / 30.0);
-                        *p += axis * (q_raw * w) + span_hat * ax_shift;
+                        *p += axis * (q_raw * w) + span_hat * (bend_x + ax_shift);
                     }
                 }
             }
@@ -870,32 +928,34 @@ fn probe_flexure_axis_inner(
                 relax_fire_cpu(&relax_topo, &pos, &fire_cfg).positions
             };
         }
-        let forces = if let Some(d) = delta {
-            evaluate_forces_with_two_scale_delta(&eval_topo, &pos, &elements, &part_ids, d)?.forces
+        let eval = if let Some(d) = delta {
+            evaluate_forces_with_two_scale_delta(&eval_topo, &pos, &elements, &part_ids, d)?
         } else {
-            evaluate_forces(&eval_topo, &pos).forces
+            evaluate_forces(&eval_topo, &pos)
         };
-        if is_rotational {
+        let total_ev = eval.energy.total_ev;
+        let restoring = if is_rotational {
             let mut tau_ev = 0.0_f64;
             for &idx in &handle_indices {
-                let f = forces.get(idx).copied().unwrap_or(DVec3::ZERO);
+                let f = eval.forces.get(idx).copied().unwrap_or(DVec3::ZERO);
                 tau_ev += (pos[idx] - origin).cross(f).dot(axis);
             }
             // Restoring torque is `-tau_internal`.
-            Ok(-tau_ev * EV_TO_NM)
+            -tau_ev * EV_TO_NM
         } else {
             let mut f_ev_a = 0.0_f64;
             for &idx in &handle_indices {
-                let f = forces.get(idx).copied().unwrap_or(DVec3::ZERO);
+                let f = eval.forces.get(idx).copied().unwrap_or(DVec3::ZERO);
                 f_ev_a += f.dot(axis);
             }
-            Ok(-f_ev_a * EV_PER_ANGSTROM_TO_NEWTON)
-        }
+            -f_ev_a * EV_PER_ANGSTROM_TO_NEWTON
+        };
+        Ok((restoring, total_ev))
     };
 
     let probes = [q1_raw, -q1_raw, q2_raw, -q2_raw];
     #[cfg(not(target_arch = "wasm32"))]
-    let rest_vals: Vec<f64> = {
+    let rest_vals: Vec<(f64, f64)> = {
         use rayon::prelude::*;
         probes
             .par_iter()
@@ -903,25 +963,59 @@ fn probe_flexure_axis_inner(
             .collect::<Result<Vec<_>, _>>()?
     };
     #[cfg(target_arch = "wasm32")]
-    let rest_vals: Vec<f64> = probes
+    let rest_vals: Vec<(f64, f64)> = probes
         .iter()
         .map(|&q| eval_restoring(q))
         .collect::<Result<Vec<_>, _>>()?;
 
     // Odd antisymmetric restoring force `f(q) = k₂ q + k₄ q³` cancels baseline offset to O(q⁴).
-    let f1 = 0.5 * (rest_vals[0] - rest_vals[1]);
-    let f2 = 0.5 * (rest_vals[2] - rest_vals[3]);
+    let f1 = 0.5 * (rest_vals[0].0 - rest_vals[1].0);
+    let e_ref = eq_energy_ev.min(rest_vals[0].1).min(rest_vals[1].1);
+
+    // Guard against inelastic surface-passivant conformational slips at large deflection `±q₂`:
+    // reversible elastic deformation from equilibrium satisfies `E(±q₂) >= E_ref`. If `±q₂` drops
+    // below `E_ref`, step `q₂` back once into the elastic regime; if still inelastic, fit pure `k₂`.
+    let (mut q2_eff_raw, mut f2, mut q2_elastic) = (
+        q2_raw,
+        0.5 * (rest_vals[2].0 - rest_vals[3].0),
+        rest_vals[2].1 >= e_ref - 0.02 && rest_vals[3].1 >= e_ref - 0.02,
+    );
+    if !q2_elastic && q2_raw > q1_raw * 2.25 {
+        let q2_retry = (0.75 * q2_raw).max(q1_raw * 2.2);
+        let retry_probes = [q2_retry, -q2_retry];
+        #[cfg(not(target_arch = "wasm32"))]
+        let retry_vals: Vec<(f64, f64)> = {
+            use rayon::prelude::*;
+            retry_probes
+                .par_iter()
+                .map(|&q| eval_restoring(q))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        #[cfg(target_arch = "wasm32")]
+        let retry_vals: Vec<(f64, f64)> = retry_probes
+            .iter()
+            .map(|&q| eval_restoring(q))
+            .collect::<Result<Vec<_>, _>>()?;
+        q2_elastic = retry_vals[0].1 >= e_ref - 0.02 && retry_vals[1].1 >= e_ref - 0.02;
+        if q2_elastic {
+            q2_eff_raw = q2_retry;
+            f2 = 0.5 * (retry_vals[0].0 - retry_vals[1].0);
+        }
+    }
+
     let (q1_si, q2_si) = if is_rotational {
-        (q1_raw, q2_raw)
+        (q1_raw, q2_eff_raw)
     } else {
-        (q1_raw * 1.0e-10, q2_raw * 1.0e-10)
+        (q1_raw * 1.0e-10, q2_eff_raw * 1.0e-10)
     };
     let s1 = f1 / q1_si;
     let s2 = f2 / q2_si;
     let denom = (q2_si * q2_si - q1_si * q1_si).max(1.0e-40);
-    let k4_raw = (s2 - s1) / denom;
+    let k4_raw = if q2_elastic { (s2 - s1) / denom } else { 0.0 };
     let (stiffness_si, cubic_stiffness_si) = if s1 <= 0.0 {
         (s2.max(0.0), 0.0)
+    } else if !q2_elastic {
+        (s1, 0.0)
     } else if k4_raw >= 0.0 {
         let k2 = (s1 - k4_raw * q1_si * q1_si).max(0.25 * s1);
         let k4 = ((s2 - k2) / (q2_si * q2_si).max(1.0e-40)).max(0.0);
@@ -1560,6 +1654,204 @@ fn compute_part_elastic_modes_inner(
     })
 }
 
+/// Restores pinched geminal `H–C–H` dihydride passivants on `part_id` to a coherent right-handed
+/// canted-dihydride `(100):2H` geometry (`min H–H >= 1.5 Å`, exact `C–H` bond lengths) on a working
+/// coordinate buffer prior to constrained FIRE compliance probing.
+fn precondition_flexure_passivants(assembly: &Assembly, part_id: u16, pos: &mut [DVec3]) {
+    let n = assembly.atoms.len().min(pos.len());
+    // Collect mobile terminal H passivants belonging to `part_id`: `(p_idx, host_idx, bond_len)`.
+    let mut passivants: Vec<(usize, usize, f64)> = Vec::new();
+    let mut part_indices: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let atom = &assembly.atoms[i];
+        if atom.part_id != part_id {
+            continue;
+        }
+        part_indices.push(i);
+        if atom.element == Element::H
+            && !atom.flags.contains(AtomFlags::FROZEN)
+            && atom.bonds.len() == 1
+        {
+            let host_idx = atom.bonds[0].target();
+            if host_idx < n && assembly.atoms[host_idx].part_id == part_id {
+                let bond_len = (pos[i] - pos[host_idx]).length().clamp(0.95, 1.55);
+                passivants.push((i, host_idx, bond_len));
+            }
+        }
+    }
+    if passivants.is_empty() {
+        return;
+    }
+
+    // Identify geminal H–host–H partners and reconstruct ideal tetrahedral directions from the
+    // host's heavy back-bonds so pinched geminal or bent surface angles reset cleanly before canting.
+    let mut geminal_partner: Vec<Option<usize>> = vec![None; passivants.len()];
+    let mut orig_dirs: Vec<Option<DVec3>> = vec![None; passivants.len()];
+
+    const COS_HALF_TETRA: f64 = 0.577_350_269_189_625_7; // 1 / sqrt(3)
+    const SIN_HALF_TETRA: f64 = 0.816_496_580_927_726; // sqrt(2/3)
+    const TETRA_CHORD_RATIO: f64 = 1.632_993_161_855_452; // 2 * sin(109.4712° / 2)
+
+    for (slot, &(p_idx, host_idx, bond_len)) in passivants.iter().enumerate() {
+        let host_pos = pos[host_idx];
+        let heavy_dirs: Vec<DVec3> = assembly.atoms[host_idx]
+            .bonds
+            .iter()
+            .map(|b| b.target())
+            .filter(|&nbr| nbr < n && !assembly.atoms[nbr].flags.contains(AtomFlags::PASSIVANT))
+            .map(|nbr| (pos[nbr] - host_pos).normalize_or(DVec3::X))
+            .collect();
+        if heavy_dirs.len() == 3 {
+            let ideal = -(heavy_dirs[0] + heavy_dirs[1] + heavy_dirs[2])
+                .normalize_or((pos[p_idx] - host_pos).normalize_or(DVec3::Z));
+            orig_dirs[slot] = Some(ideal);
+            pos[p_idx] = host_pos + ideal * bond_len;
+        }
+    }
+
+    for slot_a in 0..passivants.len() {
+        let (p_a, host_a, len_a) = passivants[slot_a];
+        for slot_b in (slot_a + 1)..passivants.len() {
+            let (p_b, host_b, len_b) = passivants[slot_b];
+            if host_a != host_b || p_a == p_b {
+                continue;
+            }
+            if geminal_partner[slot_a].is_none() {
+                geminal_partner[slot_a] = Some(p_b);
+            }
+            if geminal_partner[slot_b].is_none() {
+                geminal_partner[slot_b] = Some(p_a);
+            }
+            // Reconstruct ideal sp3 directions from the host's two non-passivant back-bonds.
+            let host_pos = pos[host_a];
+            let heavy_dirs: Vec<DVec3> = assembly.atoms[host_a]
+                .bonds
+                .iter()
+                .map(|b| b.target())
+                .filter(|&nbr| nbr < n && nbr != p_a && nbr != p_b)
+                .map(|nbr| (pos[nbr] - host_pos).normalize_or(DVec3::X))
+                .collect();
+            if heavy_dirs.len() == 2 {
+                let bisector = -(heavy_dirs[0] + heavy_dirs[1]).normalize_or(DVec3::Z);
+                let perp = heavy_dirs[0].cross(heavy_dirs[1]).normalize_or(DVec3::X);
+                let ideal_plus = (bisector * COS_HALF_TETRA + perp * SIN_HALF_TETRA).normalize();
+                let ideal_minus = (bisector * COS_HALF_TETRA - perp * SIN_HALF_TETRA).normalize();
+                let cur_a = (pos[p_a] - host_pos).normalize_or(ideal_plus);
+                let cur_b = (pos[p_b] - host_pos).normalize_or(ideal_minus);
+                let (dir_a, dir_b) = if cur_a.dot(ideal_plus) + cur_b.dot(ideal_minus)
+                    >= cur_a.dot(ideal_minus) + cur_b.dot(ideal_plus)
+                {
+                    (ideal_plus, ideal_minus)
+                } else {
+                    (ideal_minus, ideal_plus)
+                };
+                orig_dirs[slot_a] = Some(dir_a);
+                orig_dirs[slot_b] = Some(dir_b);
+                pos[p_a] = host_pos + dir_a * len_a;
+                pos[p_b] = host_pos + dir_b * len_b;
+            }
+        }
+    }
+
+    let mut deltas = vec![DVec3::ZERO; passivants.len()];
+    for _iter in 0..14 {
+        let mut grid = eutactic_core::SpatialHash::with_capacity(2.6, part_indices.len() / 2 + 1);
+        for &idx in &part_indices {
+            grid.insert(idx, pos[idx]);
+        }
+
+        let mut max_push = 0.0_f64;
+        for (slot, &(p_idx, host_idx, bond_len)) in passivants.iter().enumerate() {
+            let p_pos = pos[p_idx];
+            let host_pos = pos[host_idx];
+            let r_p = assembly.atoms[p_idx].element.vdw_radius_angstrom();
+            let gem_pos = geminal_partner[slot].map(|gi| pos[gi]);
+            let mut push = DVec3::ZERO;
+
+            grid.for_each_in_radius(p_pos, 2.55, |other_idx| {
+                if other_idx == p_idx || other_idx == host_idx {
+                    return;
+                }
+                let other = &assembly.atoms[other_idx];
+                let diff = p_pos - pos[other_idx];
+                let dist = diff.length();
+                if dist <= 1e-5 {
+                    return;
+                }
+
+                // Preserve tetrahedral geminal H–C–H separation (~1.78 Å).
+                if other.is_bonded_to(host_idx) && other.element == Element::H {
+                    let target_gem = TETRA_CHORD_RATIO * bond_len;
+                    if dist < target_gem {
+                        push += (diff / dist) * ((target_gem - dist) * 0.75);
+                    }
+                    return;
+                }
+
+                let target_sep = if other.flags.contains(AtomFlags::PASSIVANT) {
+                    0.72 * (r_p + other.element.vdw_radius_angstrom())
+                } else {
+                    0.68 * (r_p + other.element.vdw_radius_angstrom())
+                };
+                if dist < target_sep {
+                    let overlap = target_sep - dist;
+                    let dir = diff / dist;
+                    let weight = if other.flags.contains(AtomFlags::PASSIVANT) {
+                        0.45
+                    } else {
+                        0.75
+                    };
+                    push += dir * (overlap * weight);
+
+                    // Coherent right-handed `(100):2H` canting breaks planar `(1-10)` head-on
+                    // degeneracy so adjacent `CH₂` rows separate cleanly without collapsing
+                    // geminal `H–C–H` angles.
+                    if other.element == Element::H
+                        && other.flags.contains(AtomFlags::PASSIVANT)
+                        && let Some(gp) = gem_pos
+                    {
+                        let n = ((p_pos - host_pos) + (gp - host_pos)).normalize_or(DVec3::Z);
+                        let pair_axis = (p_pos - gp).normalize_or(DVec3::X);
+                        if dir.dot(pair_axis) < -0.35 {
+                            let cant_dir = n.cross(pair_axis).normalize_or(DVec3::Y);
+                            push += cant_dir * (overlap * 0.55);
+                        }
+                    }
+                }
+            });
+
+            if let Some(orig_dir) = orig_dirs[slot] {
+                let target_pos = host_pos + orig_dir * bond_len;
+                push += (target_pos - p_pos) * 0.12;
+            }
+
+            max_push = max_push.max(push.length());
+            deltas[slot] = push;
+        }
+
+        if max_push < 1e-3 {
+            break;
+        }
+
+        for (slot, &(p_idx, host_idx, bond_len)) in passivants.iter().enumerate() {
+            let push = deltas[slot];
+            if push.length_squared() < 1e-10 {
+                continue;
+            }
+            let host_pos = pos[host_idx];
+            let cur_pos = pos[p_idx];
+            let clamped = if push.length() > 0.35 {
+                push.normalize() * 0.35
+            } else {
+                push
+            };
+            let new_dir = (cur_pos + clamped - host_pos)
+                .normalize_or((cur_pos - host_pos).normalize_or(DVec3::Z));
+            pos[p_idx] = host_pos + new_dir * bond_len;
+        }
+    }
+}
+
 /// Fast covalent bonded-only (`bonds + angles`) Bitzek et al. (2006) FIRE minimizer
 /// (`~100 µs/step` on 4k atoms) with optional constant external load `ext_forces`, eliminating
 /// bond-stretch locking across long compliant blades, spokes, and teeth.
@@ -1996,5 +2288,101 @@ mod tests {
                 net_p.length()
             );
         }
+    }
+
+    #[test]
+    fn flexure_passivant_preconditioner_restores_pinched_geminal_h_ch_pairs() {
+        let mut asm = Assembly::new("pinched-100-dihydride");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Diamond (100) Row".to_string(),
+            material_summary: "C/H".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        // Two adjacent (100) surface CH2 carbons spaced 2.522 Å along X, each with two bulk C
+        // back-bonds and two deliberately pinched geminal H atoms (0.55 Å apart, ~29° H-C-H).
+        let x_step = 2.522;
+        let mut next_id = 1u32;
+        let mut h_pairs = Vec::new();
+        for k in 0..2 {
+            let cx = (k as f64) * x_step;
+            let c_idx = asm.atoms.len();
+            asm.atoms.push(Atom::new(
+                [cx, 0.0, 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                next_id,
+            ));
+            next_id += 1;
+            let b0 = asm.atoms.len();
+            asm.atoms.push(Atom::new(
+                [cx, -0.89, -0.89],
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                next_id,
+            ));
+            next_id += 1;
+            let b1 = asm.atoms.len();
+            asm.atoms.push(Atom::new(
+                [cx, 0.89, -0.89],
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                next_id,
+            ));
+            next_id += 1;
+            let h0 = asm.atoms.len();
+            let mut a_h0 = Atom::new(
+                [cx - 0.275, 0.0, 1.055],
+                Element::H,
+                Hybridization::Terminal,
+                0,
+                next_id,
+            );
+            a_h0.flags = AtomFlags::PASSIVANT.with(AtomFlags::SURFACE);
+            next_id += 1;
+            asm.atoms.push(a_h0);
+            let h1 = asm.atoms.len();
+            let mut a_h1 = Atom::new(
+                [cx + 0.275, 0.0, 1.055],
+                Element::H,
+                Hybridization::Terminal,
+                0,
+                next_id,
+            );
+            a_h1.flags = AtomFlags::PASSIVANT.with(AtomFlags::SURFACE);
+            next_id += 1;
+            asm.atoms.push(a_h1);
+
+            for nbr in [b0, b1, h0, h1] {
+                asm.atoms[c_idx].add_bond(nbr, BondOrder::Single);
+                asm.atoms[nbr].add_bond(c_idx, BondOrder::Single);
+            }
+            h_pairs.push((c_idx, h0, h1));
+        }
+
+        let mut pos = asm.posed_positions();
+        precondition_flexure_passivants(&asm, 0, &mut pos);
+
+        for &(c_idx, h0, h1) in &h_pairs {
+            let d_ch0 = (pos[h0] - pos[c_idx]).length();
+            let d_ch1 = (pos[h1] - pos[c_idx]).length();
+            assert!((d_ch0 - 1.09).abs() < 0.02, "C-H length drifted: {d_ch0}");
+            assert!((d_ch1 - 1.09).abs() < 0.02, "C-H length drifted: {d_ch1}");
+            let d_gem = (pos[h0] - pos[h1]).length();
+            assert!(
+                d_gem >= 1.55,
+                "pinched geminal H-C-H must restore >= 1.55 Å, got {d_gem:.3} Å"
+            );
+        }
+        // Adjacent non-bonded H atoms on neighboring carbons must separate cleanly via canting.
+        let d_adj = (pos[h_pairs[0].2] - pos[h_pairs[1].1]).length();
+        assert!(
+            d_adj >= 1.35,
+            "adjacent (100):2H hydrogens must cant cleanly >= 1.35 Å, got {d_adj:.3} Å"
+        );
     }
 }
