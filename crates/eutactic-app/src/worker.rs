@@ -43,6 +43,9 @@ use eutactic_phys::{
     run_langevin_md_cpu_with_delta, select_bundled_delta_for_assembly,
 };
 use serde::{Deserialize, Serialize};
+
+/// Maximum atom count supported for in-app full-atomistic GPU/CPU MD runs (`MD` / `Atom MD`).
+pub const MAX_GPU_MD_ATOMS: usize = 150_000;
 use web_time::Instant;
 
 #[cfg(target_arch = "wasm32")]
@@ -441,10 +444,10 @@ impl BuildWorker {
                         if cancel.load(Ordering::Relaxed) {
                             return Err(MaterializeError::Cancelled);
                         }
-                        if assembly.atoms.len() > 150_000 {
+                        if assembly.atoms.len() > MAX_GPU_MD_ATOMS {
                             return Err(MaterializeError::AtomBudgetExceeded {
                                 estimated: assembly.atoms.len(),
-                                max_atoms: 150_000,
+                                max_atoms: MAX_GPU_MD_ATOMS,
                             });
                         }
                         let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
@@ -519,10 +522,10 @@ impl BuildWorker {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(MaterializeError::Cancelled);
                 }
-                if assembly.atoms.len() > 150_000 {
+                if assembly.atoms.len() > MAX_GPU_MD_ATOMS {
                     return Err(MaterializeError::AtomBudgetExceeded {
                         estimated: assembly.atoms.len(),
-                        max_atoms: 150_000,
+                        max_atoms: MAX_GPU_MD_ATOMS,
                     });
                 }
                 let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
@@ -614,10 +617,10 @@ impl BuildWorker {
                         if cancel.load(Ordering::Relaxed) {
                             return Err(MaterializeError::Cancelled);
                         }
-                        if assembly.atoms.len() > 150_000 {
+                        if assembly.atoms.len() > MAX_GPU_MD_ATOMS {
                             return Err(MaterializeError::AtomBudgetExceeded {
                                 estimated: assembly.atoms.len(),
-                                max_atoms: 150_000,
+                                max_atoms: MAX_GPU_MD_ATOMS,
                             });
                         }
                         let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
@@ -711,10 +714,10 @@ impl BuildWorker {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(MaterializeError::Cancelled);
                 }
-                if assembly.atoms.len() > 150_000 {
+                if assembly.atoms.len() > MAX_GPU_MD_ATOMS {
                     return Err(MaterializeError::AtomBudgetExceeded {
                         estimated: assembly.atoms.len(),
-                        max_atoms: 150_000,
+                        max_atoms: MAX_GPU_MD_ATOMS,
                     });
                 }
                 let topo = ForceFieldTopology::from_assembly(&assembly, &[]);
@@ -884,10 +887,10 @@ impl BuildWorker {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(MaterializeError::Cancelled);
                 }
-                if assembly.atoms.len() > 150_000 {
+                if assembly.atoms.len() > MAX_GPU_MD_ATOMS {
                     return Err(MaterializeError::AtomBudgetExceeded {
                         estimated: assembly.atoms.len(),
-                        max_atoms: 150_000,
+                        max_atoms: MAX_GPU_MD_ATOMS,
                     });
                 }
                 let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();
@@ -931,10 +934,10 @@ impl BuildWorker {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(MaterializeError::Cancelled);
                 }
-                if assembly.atoms.len() > 150_000 {
+                if assembly.atoms.len() > MAX_GPU_MD_ATOMS {
                     return Err(MaterializeError::AtomBudgetExceeded {
                         estimated: assembly.atoms.len(),
-                        max_atoms: 150_000,
+                        max_atoms: MAX_GPU_MD_ATOMS,
                     });
                 }
                 let report = run_atomic_dfm(&assembly, &config);
@@ -1308,10 +1311,10 @@ impl BuildWorker {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(MaterializeError::Cancelled);
                 }
-                if assembly.atoms.len() > 150_000 {
+                if assembly.atoms.len() > MAX_GPU_MD_ATOMS {
                     return Err(MaterializeError::AtomBudgetExceeded {
                         estimated: assembly.atoms.len(),
-                        max_atoms: 150_000,
+                        max_atoms: MAX_GPU_MD_ATOMS,
                     });
                 }
                 let elements: Vec<_> = assembly.atoms.iter().map(|a| a.element).collect();

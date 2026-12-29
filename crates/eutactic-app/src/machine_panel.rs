@@ -9,8 +9,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{PlanetaryReducerParams, PresetKind, PresetParams, StewartWorkstationParams};
+use eutactic_core::KinematicMate;
 use eutactic_phys::{GearMeshContactStatus, JointDriveKind};
 use lumina::{AlignItems, Overflow, Role, Space, View, clone};
+use lumina_ui::component;
 use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
@@ -20,7 +22,8 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
-use crate::state::{WorkbenchState, WorkbenchUi};
+use crate::state::{WorkbenchState, WorkbenchUi, format_count};
+use crate::worker::MAX_GPU_MD_ATOMS;
 
 const TEMP_OPTIONS: &[&str] = &["300 K (BAOAB)", "0 K (NVE)"];
 const DRIVE_OPTIONS: &[&str] = &[
@@ -45,42 +48,51 @@ struct SelectedJointSetup {
 
 /// Builds the **Machine Sim** bottom drawer tab body (`drawer_tab == 7`).
 pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
-    let theme = ThemeContext::current_theme();
-    let tc = theme.colors();
-    // Subscribe to low-rate HUD tick (5 Hz) so live telemetry refreshes without per-frame UI churn.
-    let _hud_rev = ui.hud_rev.get();
+    // Keep the top control bar subscribed strictly to `scene_rev` (never `hud_rev`) so 5 Hz
+    // live telemetry refreshes never tear down button hover state or reset tooltip delay timers.
     let _scene_rev = ui.scene_rev.get();
 
     let (
         is_playing,
         atom_count,
-        part_count,
-        machine_name,
         has_dofs,
-        telemetry,
-        swept_drc,
+        has_movable_mates,
+        has_coupled_followers,
+        physics_mode,
+        is_free_6dof,
+        is_modal,
         is_busy,
-        unit,
         is_planetary_full,
         is_workstation_full,
-        fps,
-        selected_joint_idx,
-        joint_driven_flags,
-        selected_joint_setup,
-        mesh_audits,
     ) = {
         let mut st = state.borrow_mut();
         if st.machine_sim.is_none() {
             st.init_machine_sim();
         }
-        let name = st
-            .machine_sim
-            .as_ref()
-            .map_or_else(|| st.assembly.name.clone(), |s| s.spec.name.clone());
         let has_dofs = st
             .machine_telemetry
             .as_ref()
             .is_some_and(|t| !t.joints.is_empty());
+        let has_movable_mates = st
+            .assembly
+            .mates
+            .iter()
+            .any(|m| !matches!(m, KinematicMate::Fixed { .. }));
+        let has_coupled_followers = !st.assembly.mate_couplings.is_empty();
+        let physics_mode = st
+            .machine_telemetry
+            .as_ref()
+            .map_or(eutactic_phys::MachinePhysicsMode::AtomicContact, |t| {
+                t.physics_mode
+            });
+        let is_free_6dof = st
+            .machine_telemetry
+            .as_ref()
+            .is_some_and(|t| t.has_free_6dof);
+        let is_modal = st
+            .machine_telemetry
+            .as_ref()
+            .is_some_and(|t| t.has_modal_elasticity);
         let p_full = matches!(
             st.params,
             PresetParams::PlanetaryReducer(p) if p.full_scale_100k
@@ -89,57 +101,18 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             st.params,
             PresetParams::StewartWorkstation(p) if p.full_scale_20nm
         );
-        let tel_joints_len = st.machine_telemetry.as_ref().map_or(0, |t| t.joints.len());
-        if tel_joints_len > 0 && st.machine_selected_joint_idx >= tel_joints_len {
-            st.machine_selected_joint_idx = 0;
-        }
-        let sel_row_idx = st.machine_selected_joint_idx;
-        let mut driven_flags = Vec::new();
-        let mut sel_setup: Option<SelectedJointSetup> = None;
-        if let (Some(sim), Some(tel)) = (st.machine_sim.as_ref(), st.machine_telemetry.as_ref()) {
-            for jt in &tel.joints {
-                driven_flags.push(sim.is_joint_driven(jt.joint_index));
-            }
-            if let Some(jt) = tel.joints.get(sel_row_idx) {
-                let spec_j_idx = jt.joint_index;
-                let part_id = sim.spec.joints.get(spec_j_idx).and_then(|j| j.part_id());
-                let has_mate = part_id.is_some_and(|pid| {
-                    st.assembly
-                        .mates
-                        .iter()
-                        .any(|m| m.part_id() == pid && m.scalar_range().is_some())
-                });
-                sel_setup = Some(SelectedJointSetup {
-                    spec_joint_idx: spec_j_idx,
-                    name: jt.name.clone(),
-                    is_rotational: jt.is_rotational,
-                    is_driven: sim.is_joint_driven(spec_j_idx),
-                    drive_kind: sim.joint_drive_kind(spec_j_idx),
-                    harmonic_freq_ghz: sim.joint_harmonic_freq_ghz(spec_j_idx),
-                    drive_target: sim.joint_drive_target_si(spec_j_idx),
-                    pmf_mev: sim.joint_pmf_amplitude_mev(spec_j_idx),
-                    hard_stop: sim.joint_hard_stop_bounds(spec_j_idx),
-                    has_mate,
-                });
-            }
-        }
         (
             st.machine_playing,
             st.assembly.atoms.len(),
-            st.assembly.parts.len(),
-            name,
             has_dofs,
-            st.machine_telemetry.clone(),
-            st.swept_drc.clone(),
+            has_movable_mates,
+            has_coupled_followers,
+            physics_mode,
+            is_free_6dof,
+            is_modal,
             st.worker.is_busy(),
-            st.length_unit,
             p_full,
             w_full,
-            st.fps,
-            sel_row_idx,
-            driven_flags,
-            sel_setup,
-            st.machine_mesh_audits.clone(),
         )
     };
 
@@ -219,11 +192,6 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
-        let physics_mode = telemetry
-            .as_ref()
-            .map_or(eutactic_phys::MachinePhysicsMode::AtomicContact, |t| {
-                t.physics_mode
-            });
         let physics_btn = Tooltip::new(match physics_mode {
             eutactic_phys::MachinePhysicsMode::AtomicContact => {
                 "Real-time pairwise inter-part van der Waals & Pauli contact forces (zero phantom coupling springs). Click to switch to Idealized Kinematic mode."
@@ -249,7 +217,6 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
         .build();
 
-        let is_free_6dof = telemetry.as_ref().is_some_and(|t| t.has_free_6dof);
         let free_6dof_btn = Tooltip::new(if is_free_6dof {
             "Unconstrained 6-DOF quaternion BAOAB active: parts are restrained purely by real atomic bearings & end-caps (showing radial runout, axial play & shaft tilt). Click to return to 1-DOF rails."
         } else {
@@ -273,7 +240,6 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
         .build();
 
-        let is_modal = telemetry.as_ref().is_some_and(|t| t.has_modal_elasticity);
         let modal_btn = Tooltip::new(if is_modal {
             "Covalent modal elasticity active: slender gear teeth, spokes, and flexures bend elastically under real atomic contact loads (cached by geometry & force model). Click to switch back to rigid sub-parts."
         } else {
@@ -329,24 +295,29 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
         .build();
 
-        let load_planetary = button(if is_planetary_full {
-            "Planetary (111k)"
-        } else {
-            "Planetary"
-        })
-        .variant(ButtonVariant::Ghost)
-        .icon(icons::MACHINE)
-        .on_click(clone!([state, ui], move || {
-            if let Some(idx) = PresetKind::ALL
-                .iter()
-                .position(|&k| k == PresetKind::PlanetaryReducer)
-            {
-                ui.preset_select.selected_signal().set(Some(idx));
-            }
-            ui.select_preset_without_mode_override(PresetKind::PlanetaryReducer, &state);
-        }))
-        .build()
-        .no_shrink();
+        let load_planetary = Tooltip::new("Load the interactive epicyclic planetary gear reducer")
+            .trigger(
+                button(if is_planetary_full {
+                    "Planetary (111k)"
+                } else {
+                    "Planetary"
+                })
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::MACHINE)
+                .on_click(clone!([state, ui], move || {
+                    if let Some(idx) = PresetKind::ALL
+                        .iter()
+                        .position(|&k| k == PresetKind::PlanetaryReducer)
+                    {
+                        ui.preset_select.selected_signal().set(Some(idx));
+                    }
+                    ui.select_preset_without_mode_override(PresetKind::PlanetaryReducer, &state);
+                }))
+                .build()
+                .key("machine-load-planetary-btn")
+                .no_shrink(),
+            )
+            .build();
 
         let toggle_100k = Tooltip::new("Load the full-scale 111k-atom planetary gear reducer")
             .trigger(
@@ -373,64 +344,100 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         ui.bump_scene();
                     }))
                     .build()
+                    .key("machine-load-111k-btn")
                     .no_shrink(),
             )
             .build();
 
-        let load_ortho = button("90° Gears")
-            .variant(ButtonVariant::Ghost)
-            .on_click(clone!([state, ui], move || {
-                if let Some(idx) = PresetKind::ALL
-                    .iter()
-                    .position(|&k| k == PresetKind::OrthogonalGears)
-                {
-                    ui.preset_select.selected_signal().set(Some(idx));
-                }
-                ui.select_preset_without_mode_override(PresetKind::OrthogonalGears, &state);
-            }))
-            .build()
-            .no_shrink();
-
-        let driven_md_btn = Tooltip::new(
-            "Run GPU full-atomistic molecular dynamics driving primary shafts while follower gears rotate purely from interatomic tooth contact",
+        let load_ortho = Tooltip::new(
+            "Load the 90-degree orthogonal diamondoid gear pair for tooth-contact simulation and full-atom MD",
         )
         .trigger(
-            button("Atom MD")
+            button("90° Gears")
                 .variant(ButtonVariant::Ghost)
-                .icon(icons::THERMOMETER)
                 .on_click(clone!([state, ui], move || {
-                    state.borrow_mut().request_driven_md();
-                    ui.bump_scene();
+                    if let Some(idx) = PresetKind::ALL
+                        .iter()
+                        .position(|&k| k == PresetKind::OrthogonalGears)
+                    {
+                        ui.preset_select.selected_signal().set(Some(idx));
+                    }
+                    ui.select_preset_without_mode_override(PresetKind::OrthogonalGears, &state);
                 }))
                 .build()
-                .key("machine-driven-md-btn")
+                .key("machine-load-ortho-btn")
                 .no_shrink(),
         )
         .build();
 
-        let load_workstation = button(if is_workstation_full {
-            "20 nm Stewart"
+        let atom_md_over_budget = atom_count > MAX_GPU_MD_ATOMS;
+        let atom_md_disabled = is_busy || atom_md_over_budget || !has_movable_mates;
+        let atom_md_tooltip = if is_busy {
+            "Wait for the active background physics job to finish\nbefore running Full-Atom MD."
+                .to_string()
+        } else if atom_md_over_budget {
+            format!(
+                "Full-Atom MD supports up to {} atoms (current: {})\nSwitch to a smaller preset or export to LAMMPS for batch MD.",
+                format_count(MAX_GPU_MD_ATOMS),
+                format_count(atom_count),
+            )
+        } else if !has_movable_mates {
+            "Add a rotary or linear joint to run Driven Full-Atom MD\nUse toolbar MD (M) for an undriven 300 K thermal soak."
+                .to_string()
+        } else if has_coupled_followers {
+            "Driven Full-Atom MD (3.2 ps GPU verification)\nDrives primary shafts while followers spin from atomic contact, then opens Trajectory."
+                .to_string()
         } else {
-            "Stewart"
-        })
-        .variant(ButtonVariant::Ghost)
-        .on_click(clone!([state, ui], move || {
-            let mut st = state.borrow_mut();
-            st.active_recipe = None;
-            st.active_recipe_path = None;
-            st.params = PresetParams::StewartWorkstation(StewartWorkstationParams::default());
-            st.request_rebuild(true);
-            drop(st);
-            if let Some(idx) = PresetKind::ALL
-                .iter()
-                .position(|&k| k == PresetKind::StewartWorkstation)
-            {
-                ui.preset_select.selected_signal().set(Some(idx));
-            }
-            ui.bump_scene();
-        }))
-        .build()
-        .no_shrink();
+            "Driven Full-Atom MD (3.2 ps GPU 300 K Langevin)\nDrives the inner hub while surfaces and bonds flex freely, then opens Trajectory."
+                .to_string()
+        };
+
+        let driven_md_btn = Tooltip::new(atom_md_tooltip)
+            .trigger(
+                button("Atom MD")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::THERMOMETER)
+                    .disabled(atom_md_disabled)
+                    .on_click(clone!([state, ui], move || {
+                        state.borrow_mut().request_driven_md();
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("machine-driven-md-btn")
+                    .no_shrink(),
+            )
+            .build();
+
+        let load_workstation =
+            Tooltip::new("Load the 6-DOF Stewart hexapod mechanosynthetic workstation")
+                .trigger(
+                    button(if is_workstation_full {
+                        "20 nm Stewart"
+                    } else {
+                        "Stewart"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(clone!([state, ui], move || {
+                        let mut st = state.borrow_mut();
+                        st.active_recipe = None;
+                        st.active_recipe_path = None;
+                        st.params =
+                            PresetParams::StewartWorkstation(StewartWorkstationParams::default());
+                        st.request_rebuild(true);
+                        drop(st);
+                        if let Some(idx) = PresetKind::ALL
+                            .iter()
+                            .position(|&k| k == PresetKind::StewartWorkstation)
+                        {
+                            ui.preset_select.selected_signal().set(Some(idx));
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("machine-load-workstation-btn")
+                    .no_shrink(),
+                )
+                .build();
 
         hstack([
             play_btn,
@@ -440,6 +447,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             physics_btn,
             free_6dof_btn,
             modal_btn,
+            driven_md_btn,
             sync_recipe_btn,
             temp_sel,
             drive_sel,
@@ -448,7 +456,6 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             load_planetary,
             toggle_100k,
             load_workstation,
-            driven_md_btn,
         ])
         .gap(Space::Xs)
         .align(AlignItems::Center)
@@ -457,6 +464,115 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .key("machine-controls-bar")
         .no_shrink()
     });
+
+    let body = component(
+        "machine-telemetry-body",
+        clone!([state, ui], move || build_machine_telemetry_body(
+            &state, &ui
+        )),
+    )
+    .with_style(|s| {
+        s.column()
+            .flex_grow(1.0)
+            .min_width(0.0)
+            .min_height(0.0)
+            .width_percent(100.0)
+            .overflow(Overflow::Hidden)
+    });
+
+    vstack([controls, body])
+        .gap(Space::None)
+        .build()
+        .with_style(|s| {
+            s.flex_grow(1.0)
+                .min_width(0.0)
+                .min_height(0.0)
+                .width_percent(100.0)
+                .overflow(Overflow::Hidden)
+        })
+}
+
+fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+    // Subscribe to low-rate HUD tick (5 Hz during active playback) strictly inside the
+    // telemetry cards so live numbers refresh without rebuilding `machine-controls-bar`.
+    let _hud_rev = ui.hud_rev.get();
+    let _scene_rev = ui.scene_rev.get();
+
+    let (
+        is_playing,
+        atom_count,
+        part_count,
+        machine_name,
+        telemetry,
+        swept_drc,
+        is_busy,
+        unit,
+        fps,
+        selected_joint_idx,
+        joint_driven_flags,
+        selected_joint_setup,
+        mesh_audits,
+    ) = {
+        let mut st = state.borrow_mut();
+        if st.machine_sim.is_none() {
+            st.init_machine_sim();
+        }
+        let name = st
+            .machine_sim
+            .as_ref()
+            .map_or_else(|| st.assembly.name.clone(), |s| s.spec.name.clone());
+        let tel_joints_len = st.machine_telemetry.as_ref().map_or(0, |t| t.joints.len());
+        if tel_joints_len > 0 && st.machine_selected_joint_idx >= tel_joints_len {
+            st.machine_selected_joint_idx = 0;
+        }
+        let sel_row_idx = st.machine_selected_joint_idx;
+        let mut driven_flags = Vec::new();
+        let mut sel_setup: Option<SelectedJointSetup> = None;
+        if let (Some(sim), Some(tel)) = (st.machine_sim.as_ref(), st.machine_telemetry.as_ref()) {
+            for jt in &tel.joints {
+                driven_flags.push(sim.is_joint_driven(jt.joint_index));
+            }
+            if let Some(jt) = tel.joints.get(sel_row_idx) {
+                let spec_j_idx = jt.joint_index;
+                let part_id = sim.spec.joints.get(spec_j_idx).and_then(|j| j.part_id());
+                let has_mate = part_id.is_some_and(|pid| {
+                    st.assembly
+                        .mates
+                        .iter()
+                        .any(|m| m.part_id() == pid && m.scalar_range().is_some())
+                });
+                sel_setup = Some(SelectedJointSetup {
+                    spec_joint_idx: spec_j_idx,
+                    name: jt.name.clone(),
+                    is_rotational: jt.is_rotational,
+                    is_driven: sim.is_joint_driven(spec_j_idx),
+                    drive_kind: sim.joint_drive_kind(spec_j_idx),
+                    harmonic_freq_ghz: sim.joint_harmonic_freq_ghz(spec_j_idx),
+                    drive_target: sim.joint_drive_target_si(spec_j_idx),
+                    pmf_mev: sim.joint_pmf_amplitude_mev(spec_j_idx),
+                    hard_stop: sim.joint_hard_stop_bounds(spec_j_idx),
+                    has_mate,
+                });
+            }
+        }
+        (
+            st.machine_playing,
+            st.assembly.atoms.len(),
+            st.assembly.parts.len(),
+            name,
+            st.machine_telemetry.clone(),
+            st.swept_drc.clone(),
+            st.worker.is_busy(),
+            st.length_unit,
+            st.fps,
+            sel_row_idx,
+            driven_flags,
+            sel_setup,
+            st.machine_mesh_audits.clone(),
+        )
+    };
 
     // Card 1: First-Law Conservation & Energetics
     let (law_badge_text, law_badge_var, time_line, energy_line, work_line) =
@@ -1439,7 +1555,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .fill()
         .build();
 
-    let body = View::new()
+    View::new()
         .with_style(|s| {
             s.column()
                 .flex_grow(1.0)
@@ -1448,16 +1564,5 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 .width_percent(100.0)
                 .overflow(Overflow::Hidden)
         })
-        .child(scroller);
-
-    vstack([controls, body])
-        .gap(Space::None)
-        .build()
-        .with_style(|s| {
-            s.flex_grow(1.0)
-                .min_width(0.0)
-                .min_height(0.0)
-                .width_percent(100.0)
-                .overflow(Overflow::Hidden)
-        })
+        .child(scroller)
 }

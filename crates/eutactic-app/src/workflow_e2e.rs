@@ -1307,3 +1307,65 @@ fn e2e_viewport_motor_anchor_gizmos_and_sim_clock_overlay() -> Result<(), TestEr
     ui.studio_open.set(false);
     Ok(())
 }
+
+/// Regression gate for `Atom MD` placement, precondition guards, and live tooltip survival:
+/// - `Atom MD` sits immediately to the right of `Modal` on the `Simulate` fidelity ladder (and
+///   left of `Sync`), never buried beside the preset loaders.
+/// - Hovering `Atom MD` opens its tooltip overlay and keeps it open even while `ui.bump_hud()`
+///   and `ui.bump_fps()` fire at 5 Hz (every 150 ms < 350 ms tooltip delay) during live playback.
+/// - `Atom MD` disables cleanly when the assembly has no movable kinematic mates.
+#[test]
+fn atom_md_fidelity_ladder_guards_and_tooltip_survive_hud_ticks() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1440, 900)?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(10));
+
+    // Switch into Simulate mode so `machine-controls-bar` is mounted.
+    ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    let modal_bounds = harness.find(&by_key("machine-modal-elastic-btn"))?.bounds;
+    let atom_md_bounds = harness.find(&by_key("machine-driven-md-btn"))?.bounds;
+    let sync_bounds = harness.find(&by_key("machine-sync-recipe-btn"))?.bounds;
+
+    assert!(
+        modal_bounds.x + modal_bounds.width <= atom_md_bounds.x + 0.5
+            && atom_md_bounds.x + atom_md_bounds.width <= sync_bounds.x + 0.5,
+        "Atom MD must sit immediately between Modal and Sync on the fidelity ladder: modal={modal_bounds:?}, atom_md={atom_md_bounds:?}, sync={sync_bounds:?}"
+    );
+
+    // Hover `Atom MD` and pump repeated 5 Hz HUD + FPS ticks across the 350 ms tooltip delay.
+    // Previously, `hud_rev` leaked into the workbench root and `machine-controls-bar`, tearing
+    // down button ViewIds every 200 ms and resetting tooltip delay timers forever.
+    harness.hover(&by_key("machine-driven-md-btn"))?;
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(120));
+        ui.bump_hud();
+        ui.bump_fps();
+        harness.step_frames(2)?;
+    }
+    let has_atom_md_tooltip = harness
+        .tree()?
+        .overlays()
+        .any(|ov| ov.key == "machine-driven-md-btn");
+    assert!(
+        has_atom_md_tooltip,
+        "Hovering Atom MD must show its tooltip overlay even under 5 Hz HUD/FPS ticks"
+    );
+
+    // Clear all kinematic mates and verify `Atom MD` disables cleanly instead of silently
+    // running an undriven soak.
+    {
+        let mut st = state.borrow_mut();
+        st.assembly.mates.clear();
+        st.assembly.mate_couplings.clear();
+    }
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let atom_md_node = harness.find(&by_key("machine-driven-md-btn"))?;
+    assert!(
+        atom_md_node.disabled,
+        "Atom MD must be disabled when the active assembly has no movable kinematic mates"
+    );
+
+    Ok(())
+}

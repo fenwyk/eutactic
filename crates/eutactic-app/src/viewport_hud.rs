@@ -26,6 +26,7 @@ pub fn build_viewport_sim_clock_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
         "viewport-sim-clock-hud",
         clone!([state, ui], move || {
             let _scene = ui.scene_rev.get();
+            let _hud = ui.hud_rev.get();
             let _dark = ui.dark_mode.get();
             let (visible, time_fs, is_running, has_lens_legend) = {
                 let st = state.borrow();

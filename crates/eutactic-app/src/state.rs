@@ -628,9 +628,11 @@ pub struct WorkbenchState {
     pub drag_distance: f32,
     /// Rolling FPS measurement.
     pub fps: f32,
+    /// Last rounded FPS value pushed to the status-bar FPS readout.
+    pub last_reported_fps: u32,
     /// Last frame timestamp for FPS calculation (`web_time::Instant` for `wasm32`).
     pub last_frame: Instant,
-    /// Last HUD sync timestamp (throttled to ~10 Hz).
+    /// Last HUD sync timestamp (throttled to ~5 Hz).
     pub last_hud_sync: Instant,
     /// Snapshot captured when the Export dialog opens so Cancel/Escape reverts cleanly.
     pub export_snapshot: Option<ExportDraft>,
@@ -873,6 +875,7 @@ impl WorkbenchState {
             headless_view_span_a: None,
             drag_distance: 0.0,
             fps: 60.0,
+            last_reported_fps: 60,
             last_frame: now,
             last_hud_sync: now,
             export_snapshot: None,
@@ -5786,6 +5789,21 @@ impl WorkbenchState {
         active.display_name()
     }
 
+    /// Returns `true` when any live playback, background worker, or video capture is running
+    /// and needs periodic HUD telemetry refreshes.
+    #[must_use]
+    pub fn has_live_hud_activity(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let capturing = self.active_capture.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let capturing = self.wasm_capture_cancel.is_some();
+        self.machine_playing
+            || self.traj_playing
+            || self.factory_playing
+            || self.worker.is_busy()
+            || capturing
+    }
+
     /// Cancels any active non-blocking turntable or simulation video capture cleanly.
     pub fn cancel_active_capture(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -8387,8 +8405,11 @@ pub struct WorkbenchUiInner {
     pub prefs_scroll: ScrollController,
     /// Revision bumped whenever the assembly, DRC, or selection changes.
     pub scene_rev: Signal<u64>,
-    /// Revision bumped at low rate for status bar FPS / worker progress.
+    /// Revision bumped at low rate for live simulation / factory / gizmo-drag telemetry.
     pub hud_rev: Signal<u64>,
+    /// Dedicated low-rate signal for the status-bar FPS counter so idle FPS updates never
+    /// rebuild drawers, toolbars, or tooltipped status-bar buttons.
+    pub fps_rev: Signal<u64>,
     /// Dedicated high-frequency signal for the status-bar viewport span readout so 120 Hz
     /// trackpad scroll/pinch zoom never rebuilds the Inspector or Simulate panels.
     pub view_span_rev: Signal<u64>,
@@ -8712,6 +8733,7 @@ impl WorkbenchUi {
             prefs_scroll: ScrollController::new(0.0, 0.0),
             scene_rev: Signal::new(0),
             hud_rev: Signal::new(0),
+            fps_rev: Signal::new(0),
             view_span_rev: Signal::new(0),
             preset_select: SelectState::new(Some(0)),
             style_select: SelectState::new(Some(prefs.default_render_style as usize)),
@@ -9306,9 +9328,14 @@ impl WorkbenchUi {
         self.scene_rev.update(|v| *v = v.wrapping_add(1));
     }
 
-    /// Bumps the lightweight status-bar HUD revision signal.
+    /// Bumps the lightweight live-telemetry HUD revision signal.
     pub fn bump_hud(&self) {
         self.hud_rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Bumps only the status-bar FPS label without rebuilding surrounding chrome or tooltips.
+    pub fn bump_fps(&self) {
+        self.fps_rev.update(|v| *v = v.wrapping_add(1));
     }
 
     /// Bumps only the status-bar viewport scale readout (`View … nm/Å`) without rebuilding sidebars.

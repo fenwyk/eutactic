@@ -2163,16 +2163,37 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .build()
                             .fill_width(),
                     );
+                    let atom_count = state.borrow().assembly.atoms.len();
+                    let over_budget = atom_count > crate::worker::MAX_GPU_MD_ATOMS;
+                    let md_tip = if is_busy {
+                        "Wait for the active background physics job to finish\nbefore running Full-Atom MD."
+                            .to_string()
+                    } else if over_budget {
+                        format!(
+                            "Full-Atom MD supports up to {} atoms (current: {})\nExport to LAMMPS for batch MD.",
+                            format_count(crate::worker::MAX_GPU_MD_ATOMS),
+                            format_count(atom_count),
+                        )
+                    } else {
+                        "Driven Full-Atom MD (3.2 ps GPU verification)\nDrives primary gear shafts while the follower spins from atomic contact, then opens Trajectory."
+                            .to_string()
+                    };
                     sections.push(
-                        button("Run Driven Full-Atom MD")
-                            .variant(ButtonVariant::Secondary)
-                            .icon(icons::THERMOMETER)
-                            .on_click(clone!([state, ui], move || {
-                                state.borrow_mut().request_driven_md();
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .fill_width(),
+                        Tooltip::new(md_tip)
+                            .trigger(
+                                button("Run Driven Full-Atom MD")
+                                    .variant(ButtonVariant::Secondary)
+                                    .icon(icons::THERMOMETER)
+                                    .disabled(is_busy || over_budget)
+                                    .on_click(clone!([state, ui], move || {
+                                        state.borrow_mut().request_driven_md();
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("inspector-driven-md-btn")
+                                    .fill_width(),
+                            )
+                            .build(),
                     );
                 }
                 PresetParams::ConcaveChannel(_) => {

@@ -17,7 +17,7 @@ No calibrated magic numbers. No invisible analytical springs pretending teeth ar
 | **`Atomic Contact (Free 6-DOF · Δ-NN)`** | Unconstrained 6-DOF rigid bodies (DLM quaternion BAOAB) held **only** by real atomic bearing/endcap contacts — zero mathematical rails | `68 µs/micro-step` (`60 fps`) | Auditing radial runout, shaft tilt, endcap axial retention, and bearing jamming |
 | **`Atomic Contact (6-DOF + Modal · Δ-NN)`** | Unconstrained 6-DOF + Craig–Bampton covalent elastic bending modes (`u₁…uₖ`) + FIRE auto-calibrated flexure stiffness | `89 µs/micro-step` (`60 fps`) | Slender gear teeth, compliant flexures, living hinges, and elastic impact deflection |
 | **`Atomic Contact (1-DOF/6-DOF + Fluid · Δ-NN)`** | Coupled explicit 3/5/6-DOF working-fluid & feedstock molecules (`Ne`, `Ar`, `H₂`, `CH₄`, `H₂O`, `C₂H₂`, `C₂H₄`) with 2-way Newton's 3rd Law wrenches | `~212 µs/micro-step` (`60–69 fps`) | Molecular piston/helical pumps, passive check-valves, and gas-tight seal verification |
-| **`Full-Atom GPU MD`** | Unconstrained per-atom WGSL Metal/WebGPU Langevin MD with active drives (`Atom MD`) | Seconds for `10–30 ps` | Full-atom thermal verification before exporting |
+| **`Full-Atom GPU MD`** | Unconstrained per-atom WGSL Metal/WebGPU Langevin/NVE MD with active drives (`Atom MD`, opening `Trajectory` playback & dynamic bond checks; up to `150k` atoms) | Seconds for `3.2 ps` driven (`10–30 ps` CLI) | Full-atom thermal & bond-integrity verification before exporting |
 | **`LAMMPS / SAMSON Export`** | Full-topology `AIREBO`, `ReaxFF`, `MACE-MP`, or `.mol2` SAMSON handoff + `Compare Relaxed Structure…` round-trip | Batch / cluster | Final publication & synthesis sign-off |
 
 ---

@@ -62,7 +62,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             })
             .child(
                 label(
-                    "Run Relax (FIRE) to record an optimization trajectory, or click Load Trajectory… to import a LAMMPS dump or Extended XYZ file.",
+                    "Run Relax (FIRE), toolbar MD (M), or Simulate Atom MD to record a trajectory, or click Load Trajectory… to import a DCD, LAMMPS dump, GRO, or Extended XYZ file.",
                 )
                 .caption()
                 .secondary()

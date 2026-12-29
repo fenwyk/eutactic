@@ -95,7 +95,15 @@ pub fn build_workbench_shell(
 
     let top_bar = build_studio_toolbar(state, ui);
     let left_tree = build_assembly_tree(state, ui);
-    let right_insp = build_inspector_pane(state, ui);
+    let right_insp = component(
+        "eutactic-inspector-pane",
+        clone!([state, ui], move || {
+            let _scene = ui.scene_rev.get();
+            let _dark = ui.dark_mode.get();
+            build_inspector_pane(&state, &ui)
+        }),
+    )
+    .with_style(|s| s.width_percent(100.0).height_percent(100.0).min_width(0.0));
 
     let overlay_chip = build_viewport_overlay_chip(state, ui);
     let gizmo_chip = build_viewport_transform_gizmo_chip(state, ui);
@@ -579,142 +587,117 @@ fn build_viewport_transform_gizmo_chip(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
 ) -> View {
-    let theme = ThemeContext::current_theme();
-    let tc = theme.colors().clone();
-    let inset = theme.spacing().sm;
-    let _hud = ui.hud_rev.get();
-    let (
-        mode,
-        dragging,
-        sculpt_dragging,
-        sculpt_hud,
-        active_axis,
-        delta_a,
-        angle_deg,
-        min_clr_a,
-        unit,
-        visible,
-        can_snap,
-        is_busy,
-        sel_pid,
-        static_gap_a,
-    ) = {
-        let st = state.borrow();
-        let pid = st
-            .selected_part
-            .or_else(|| st.assembly.parts.first().map(|p| p.id))
-            .unwrap_or(0);
-        let sculpt_hud = st.sculpt_last_report.as_ref().map(|r| {
-            (
-                r.anchor_displacement_angstrom,
-                r.patch_mobile_atoms,
-                r.max_bond_stretch_pct,
-                r.elapsed_ms,
-            )
-        });
-        (
-            st.transform_gizmo_mode,
-            st.gizmo_dragging,
-            st.sculpt_dragging,
-            sculpt_hud,
-            st.transform_gizmo_axis,
-            st.gizmo_drag_delta_a,
-            st.gizmo_drag_angle_deg,
-            st.gizmo_drag_min_clearance_a,
-            st.length_unit,
-            st.active_mode == WorkbenchMode::Design && !st.factory_scene_mounted,
-            st.active_recipe.is_some() && st.assembly.parts.len() > 1,
-            st.worker.is_busy(),
-            pid,
-            st.drc.min_inter_part_clearance_angstrom,
-        )
-    };
-    if !visible {
-        return View::new().key("viewport-transform-gizmo-hidden");
-    }
+    component(
+        "viewport-transform-gizmo-host",
+        clone!([state, ui], move || {
+            let theme = ThemeContext::current_theme();
+            let tc = theme.colors().clone();
+            let inset = theme.spacing().sm;
+            let _scene = ui.scene_rev.get();
+            let _dark = ui.dark_mode.get();
+            let (mode, visible, can_snap, is_busy, sel_pid) = {
+                let st = state.borrow();
+                let pid = st
+                    .selected_part
+                    .or_else(|| st.assembly.parts.first().map(|p| p.id))
+                    .unwrap_or(0);
+                (
+                    st.transform_gizmo_mode,
+                    st.active_mode == WorkbenchMode::Design && !st.factory_scene_mounted,
+                    st.active_recipe.is_some() && st.assembly.parts.len() > 1,
+                    st.worker.is_busy(),
+                    pid,
+                )
+            };
+            if !visible {
+                return View::new().key("viewport-transform-gizmo-hidden");
+            }
 
-    with_control_size(ControlSize::Small, || {
-        let draw_on = mode == crate::renderer::TransformGizmoMode::Draw;
-        let box_on = mode == crate::renderer::TransformGizmoMode::ShapeFill;
-        let sel_on = mode == crate::renderer::TransformGizmoMode::BoxSelect;
-        let move_on = mode == crate::renderer::TransformGizmoMode::Translate;
-        let rot_on = mode == crate::renderer::TransformGizmoMode::Rotate;
-        let sculpt_on = mode == crate::renderer::TransformGizmoMode::Sculpt;
+            let state = &state;
+            let ui = &ui;
+            with_control_size(ControlSize::Small, || {
+                let draw_on = mode == crate::renderer::TransformGizmoMode::Draw;
+                let box_on = mode == crate::renderer::TransformGizmoMode::ShapeFill;
+                let sel_on = mode == crate::renderer::TransformGizmoMode::BoxSelect;
+                let move_on = mode == crate::renderer::TransformGizmoMode::Translate;
+                let rot_on = mode == crate::renderer::TransformGizmoMode::Rotate;
+                let sculpt_on = mode == crate::renderer::TransformGizmoMode::Sculpt;
 
-        let draw_btn = Tooltip::new(
-            "Freehand Draw (A): click atoms or hydrogens to grow, drag atom→atom to bond, or click space to drop an atom",
-        )
-        .trigger(
-            button("Draw")
-                .variant(if draw_on {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .icon(icons::PENCIL_DRAW)
-                .active(draw_on)
-                .on_click(clone!([state, ui], move || {
-                    state
-                        .borrow_mut()
-                        .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Draw);
-                    ui.bump_scene();
-                }))
-                .build()
-                .key("viewport-gizmo-draw-btn")
-                .no_shrink(),
-        )
-        .build();
+                let draw_btn = Tooltip::new(
+                    "Freehand Draw (A): click atoms or hydrogens to grow, drag atom→atom to bond, or click space to drop an atom",
+                )
+                .trigger(
+                    button("Draw")
+                        .variant(if draw_on {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .icon(icons::PENCIL_DRAW)
+                        .active(draw_on)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().set_transform_gizmo_mode(
+                                crate::renderer::TransformGizmoMode::Draw,
+                            );
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("viewport-gizmo-draw-btn")
+                        .no_shrink(),
+                )
+                .build();
 
-        let box_btn = Tooltip::new(
-            "3D Box / Shape Fill (B): drag wireframe handles (or Shift+Drag) and press Enter to fill or carve crystal",
-        )
-        .trigger(
-            button("Box")
-                .variant(if box_on {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .icon(icons::BOX_SHAPE)
-                .active(box_on)
-                .on_click(clone!([state, ui], move || {
-                    state
-                        .borrow_mut()
-                        .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::ShapeFill);
-                    ui.bump_scene();
-                }))
-                .build()
-                .key("viewport-gizmo-box-btn")
-                .no_shrink(),
-        )
-        .build();
+                let box_btn = Tooltip::new(
+                    "3D Box / Shape Fill (B): drag wireframe handles (or Shift+Drag) and press Enter to fill or carve crystal",
+                )
+                .trigger(
+                    button("Box")
+                        .variant(if box_on {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .icon(icons::BOX_SHAPE)
+                        .active(box_on)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().set_transform_gizmo_mode(
+                                crate::renderer::TransformGizmoMode::ShapeFill,
+                            );
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("viewport-gizmo-box-btn")
+                        .no_shrink(),
+                )
+                .build();
 
-        let select_btn = Tooltip::new(
-            "Box Select (Q): drag a marquee rectangle to select atoms or double-click a molecule",
-        )
-        .trigger(
-            button("Select")
-                .variant(if sel_on {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .icon(icons::MARQUEE_SELECT)
-                .active(sel_on)
-                .on_click(clone!([state, ui], move || {
-                    state
-                        .borrow_mut()
-                        .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::BoxSelect);
-                    ui.bump_scene();
-                }))
-                .build()
-                .key("viewport-gizmo-select-btn")
-                .no_shrink(),
-        )
-        .build();
+                let select_btn = Tooltip::new(
+                    "Box Select (Q): drag a marquee rectangle to select atoms or double-click a molecule",
+                )
+                .trigger(
+                    button("Select")
+                        .variant(if sel_on {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .icon(icons::MARQUEE_SELECT)
+                        .active(sel_on)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().set_transform_gizmo_mode(
+                                crate::renderer::TransformGizmoMode::BoxSelect,
+                            );
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("viewport-gizmo-select-btn")
+                        .no_shrink(),
+                )
+                .build();
 
-        let move_btn =
-            Tooltip::new("Move Part Gizmo (W): drag X/Y/Z arrows with live clearance readout")
+                let move_btn = Tooltip::new(
+                    "Move Part Gizmo (W): drag X/Y/Z arrows with live clearance readout",
+                )
                 .trigger(
                     button("Move")
                         .variant(if move_on {
@@ -736,8 +719,9 @@ fn build_viewport_transform_gizmo_chip(
                 )
                 .build();
 
-        let rotate_btn =
-            Tooltip::new("Rotate Part Gizmo (E): drag X/Y/Z rings with live clearance readout")
+                let rotate_btn = Tooltip::new(
+                    "Rotate Part Gizmo (E): drag X/Y/Z rings with live clearance readout",
+                )
                 .trigger(
                     button("Rotate")
                         .variant(if rot_on {
@@ -759,205 +743,292 @@ fn build_viewport_transform_gizmo_chip(
                 )
                 .build();
 
-        let sculpt_btn = Tooltip::new(
-            "Sculpt Atoms (S): drag any atom in the view plane with live local FIRE relaxation",
-        )
-        .trigger(
-            button("Sculpt")
-                .variant(if sculpt_on {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .icon(icons::SCULPT)
-                .active(sculpt_on)
-                .on_click(clone!([state, ui], move || {
-                    state
-                        .borrow_mut()
-                        .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
-                    ui.bump_scene();
-                }))
-                .build()
-                .key("viewport-gizmo-sculpt-btn")
-                .no_shrink(),
-        )
-        .build();
-
-        let mut items = vec![
-            draw_btn, box_btn, select_btn, sculpt_btn, move_btn, rotate_btn,
-        ];
-
-        if sculpt_on {
-            if sculpt_dragging && let Some((disp_a, mobile_n, stretch_pct, step_ms)) = sculpt_hud {
-                items.push(
-                    label(format!(
-                        "Δ {} · {mobile_n} atoms · {step_ms:.1} ms",
-                        unit.format_angstrom(disp_a)
-                    ))
-                    .caption()
-                    .monospace()
-                    .tabular_nums()
-                    .build()
-                    .no_shrink(),
-                );
-                let var = if stretch_pct > 12.0 {
-                    BadgeVariant::Error
-                } else if stretch_pct > 6.0 {
-                    BadgeVariant::Warning
-                } else {
-                    BadgeVariant::Success
-                };
-                items.push(
-                    badge(format!("Stretch {stretch_pct:.1}%"))
-                        .variant(var)
+                let sculpt_btn = Tooltip::new(
+                    "Sculpt Atoms (S): drag any atom in the view plane with live local FIRE relaxation",
+                )
+                .trigger(
+                    button("Sculpt")
+                        .variant(if sculpt_on {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .icon(icons::SCULPT)
+                        .active(sculpt_on)
+                        .on_click(clone!([state, ui], move || {
+                            state
+                                .borrow_mut()
+                                .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
+                            ui.bump_scene();
+                        }))
                         .build()
-                        .key("viewport-sculpt-hud-badge")
+                        .key("viewport-gizmo-sculpt-btn")
                         .no_shrink(),
-                );
-            } else {
-                items.push(
-                    badge("Drag any atom · Live FIRE")
-                        .variant(BadgeVariant::Info)
-                        .build()
-                        .key("viewport-sculpt-hint-badge")
-                        .no_shrink(),
-                );
-            }
-        }
+                )
+                .build();
 
-        if can_snap && (move_on || rot_on) {
-            let snap_btn = Tooltip::new(
-                "Snap selected part along exact closest-atom normal to hit 0.34 nm (3.40 Å) vdW sliding contact",
-            )
-            .trigger(
-                button("Snap 0.34 nm")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::CLEARANCE_GLOW)
-                    .disabled(is_busy)
-                    .on_click(clone!([state, ui], move || {
-                        let res = state
-                            .borrow_mut()
-                            .visual_snap_part_to_clearance(sel_pid, 3.4);
-                        match res {
-                            Ok((desc, toml)) => {
-                                if !toml.is_empty() {
-                                    ui.sync_recipe_editor_text(&toml);
+                let mut items = vec![
+                    draw_btn, box_btn, select_btn, sculpt_btn, move_btn, rotate_btn,
+                ];
+
+                if can_snap && (move_on || rot_on) {
+                    let snap_btn = Tooltip::new(
+                        "Snap selected part along exact closest-atom normal to hit 0.34 nm (3.40 Å) vdW sliding contact",
+                    )
+                    .trigger(
+                        button("Snap 0.34 nm")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::CLEARANCE_GLOW)
+                            .disabled(is_busy)
+                            .on_click(clone!([state, ui], move || {
+                                let res = state
+                                    .borrow_mut()
+                                    .visual_snap_part_to_clearance(sel_pid, 3.4);
+                                match res {
+                                    Ok((desc, toml)) => {
+                                        if !toml.is_empty() {
+                                            ui.sync_recipe_editor_text(&toml);
+                                        }
+                                        ui.sync_selected_part_inputs(&state.borrow());
+                                        let _ = ui.toasts.success(desc);
+                                    }
+                                    Err(err) => {
+                                        let _ = ui.toasts.error(err);
+                                    }
                                 }
-                                ui.sync_selected_part_inputs(&state.borrow());
-                                let _ = ui.toasts.success(desc);
-                            }
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        }
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("viewport-gizmo-snap-btn")
-                    .no_shrink(),
-            )
-            .build();
-            items.push(snap_btn);
-            if !dragging && let Some(gap_a) = static_gap_a {
-                let var = if gap_a < 2.6 {
-                    BadgeVariant::Error
-                } else if gap_a < 3.2 {
-                    BadgeVariant::Warning
-                } else if gap_a <= 3.85 {
-                    BadgeVariant::Success
-                } else {
-                    BadgeVariant::Info
-                };
-                items.push(
-                    badge(format!("Gap {}", unit.format_angstrom(gap_a)))
-                        .variant(var)
-                        .build()
-                        .key("viewport-gizmo-gap-badge")
-                        .no_shrink(),
-                );
-            }
-        }
-
-        if dragging {
-            let axis_lbl = active_axis.map_or("Axis", |a| a.label());
-            let delta_txt = match mode {
-                crate::renderer::TransformGizmoMode::Translate => {
-                    let mag = match active_axis {
-                        Some(crate::renderer::TransformGizmoAxis::X) => delta_a.x,
-                        Some(crate::renderer::TransformGizmoAxis::Y) => delta_a.y,
-                        Some(crate::renderer::TransformGizmoAxis::Z) => delta_a.z,
-                        None => delta_a.length(),
-                    };
-                    format!("Move {axis_lbl} {mag:+.2} Å")
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("viewport-gizmo-snap-btn")
+                            .no_shrink(),
+                    )
+                    .build();
+                    items.push(snap_btn);
                 }
-                crate::renderer::TransformGizmoMode::Rotate => {
-                    let deg = match active_axis {
-                        Some(crate::renderer::TransformGizmoAxis::X) => angle_deg.x,
-                        Some(crate::renderer::TransformGizmoAxis::Y) => angle_deg.y,
-                        Some(crate::renderer::TransformGizmoAxis::Z) => angle_deg.z,
-                        None => angle_deg.length(),
-                    };
-                    format!("Rotate {axis_lbl} {deg:+.1}°")
-                }
-                crate::renderer::TransformGizmoMode::Off
-                | crate::renderer::TransformGizmoMode::Sculpt
-                | crate::renderer::TransformGizmoMode::Draw
-                | crate::renderer::TransformGizmoMode::ShapeFill
-                | crate::renderer::TransformGizmoMode::BoxSelect => String::new(),
-            };
-            items.push(
-                label(delta_txt)
-                    .caption()
-                    .monospace()
-                    .tabular_nums()
-                    .build()
-                    .no_shrink(),
-            );
-            if let Some(gap_a) = min_clr_a {
-                let var = if gap_a < 2.4 {
-                    BadgeVariant::Error
-                } else if gap_a < 3.0 {
-                    BadgeVariant::Warning
-                } else {
-                    BadgeVariant::Success
-                };
-                items.push(
-                    badge(format!("Min Gap {}", unit.format_angstrom(gap_a)))
-                        .variant(var)
-                        .build()
-                        .key("viewport-gizmo-clearance-badge")
-                        .no_shrink(),
-                );
-            }
-        } else if let Some(axis) = active_axis {
-            let hover_lbl = match mode {
-                crate::renderer::TransformGizmoMode::Rotate => format!("Rotate {}", axis.label()),
-                _ => format!("{} Axis", axis.label()),
-            };
-            items.push(
-                badge(hover_lbl)
-                    .variant(BadgeVariant::Warning)
-                    .build()
-                    .key("viewport-gizmo-hover-badge")
-                    .no_shrink(),
-            );
-        }
 
-        hstack(items)
-            .gap(Space::Xs)
-            .align(AlignItems::Center)
-            .padding(Space::Px(3.0))
-            .build()
-            .key("viewport-transform-gizmo-chip")
-            .with_style(move |s| {
-                s.position(Position::Absolute)
-                    .top(inset)
-                    .left(inset)
-                    .background(tc.surface.with_alpha(0.90))
-                    .corner_radius(lumina::Radius::Sm)
-                    .border(1.0, tc.border)
+                // Isolate live drag/hover/sculpt telemetry inside its own component so HUD ticks
+                // never rebuild the button row or cancel Move/Rotate/Sculpt/Snap hover tooltips.
+                let live_readout = component(
+                    "viewport-gizmo-live-readout",
+                    clone!([state, ui], move || {
+                        let _hud = ui.hud_rev.get();
+                        let _scene = ui.scene_rev.get();
+                        let (
+                            mode,
+                            dragging,
+                            sculpt_dragging,
+                            sculpt_hud,
+                            active_axis,
+                            delta_a,
+                            angle_deg,
+                            min_clr_a,
+                            unit,
+                            can_snap,
+                            static_gap_a,
+                        ) = {
+                            let st = state.borrow();
+                            let sculpt_hud = st.sculpt_last_report.as_ref().map(|r| {
+                                (
+                                    r.anchor_displacement_angstrom,
+                                    r.patch_mobile_atoms,
+                                    r.max_bond_stretch_pct,
+                                    r.elapsed_ms,
+                                )
+                            });
+                            (
+                                st.transform_gizmo_mode,
+                                st.gizmo_dragging,
+                                st.sculpt_dragging,
+                                sculpt_hud,
+                                st.transform_gizmo_axis,
+                                st.gizmo_drag_delta_a,
+                                st.gizmo_drag_angle_deg,
+                                st.gizmo_drag_min_clearance_a,
+                                st.length_unit,
+                                st.active_recipe.is_some() && st.assembly.parts.len() > 1,
+                                st.drc.min_inter_part_clearance_angstrom,
+                            )
+                        };
+                        let move_on = mode == crate::renderer::TransformGizmoMode::Translate;
+                        let rot_on = mode == crate::renderer::TransformGizmoMode::Rotate;
+                        let sculpt_on = mode == crate::renderer::TransformGizmoMode::Sculpt;
+
+                        with_control_size(ControlSize::Small, || {
+                            let mut live_items: Vec<View> = Vec::new();
+                            if sculpt_on {
+                                if sculpt_dragging
+                                    && let Some((disp_a, mobile_n, stretch_pct, step_ms)) =
+                                        sculpt_hud
+                                {
+                                    live_items.push(
+                                        label(format!(
+                                            "Δ {} · {mobile_n} atoms · {step_ms:.1} ms",
+                                            unit.format_angstrom(disp_a)
+                                        ))
+                                        .caption()
+                                        .monospace()
+                                        .tabular_nums()
+                                        .build()
+                                        .no_shrink(),
+                                    );
+                                    let var = if stretch_pct > 12.0 {
+                                        BadgeVariant::Error
+                                    } else if stretch_pct > 6.0 {
+                                        BadgeVariant::Warning
+                                    } else {
+                                        BadgeVariant::Success
+                                    };
+                                    live_items.push(
+                                        badge(format!("Stretch {stretch_pct:.1}%"))
+                                            .variant(var)
+                                            .build()
+                                            .key("viewport-sculpt-hud-badge")
+                                            .no_shrink(),
+                                    );
+                                } else {
+                                    live_items.push(
+                                        badge("Drag any atom · Live FIRE")
+                                            .variant(BadgeVariant::Info)
+                                            .build()
+                                            .key("viewport-sculpt-hint-badge")
+                                            .no_shrink(),
+                                    );
+                                }
+                            }
+                            if can_snap
+                                && (move_on || rot_on)
+                                && !dragging
+                                && let Some(gap_a) = static_gap_a
+                            {
+                                let var = if gap_a < 2.6 {
+                                    BadgeVariant::Error
+                                } else if gap_a < 3.2 {
+                                    BadgeVariant::Warning
+                                } else if gap_a <= 3.85 {
+                                    BadgeVariant::Success
+                                } else {
+                                    BadgeVariant::Info
+                                };
+                                live_items.push(
+                                    badge(format!("Gap {}", unit.format_angstrom(gap_a)))
+                                        .variant(var)
+                                        .build()
+                                        .key("viewport-gizmo-gap-badge")
+                                        .no_shrink(),
+                                );
+                            }
+                            if dragging {
+                                let axis_lbl = active_axis.map_or("Axis", |a| a.label());
+                                let delta_txt = match mode {
+                                    crate::renderer::TransformGizmoMode::Translate => {
+                                        let mag = match active_axis {
+                                            Some(crate::renderer::TransformGizmoAxis::X) => {
+                                                delta_a.x
+                                            }
+                                            Some(crate::renderer::TransformGizmoAxis::Y) => {
+                                                delta_a.y
+                                            }
+                                            Some(crate::renderer::TransformGizmoAxis::Z) => {
+                                                delta_a.z
+                                            }
+                                            None => delta_a.length(),
+                                        };
+                                        format!("Move {axis_lbl} {mag:+.2} Å")
+                                    }
+                                    crate::renderer::TransformGizmoMode::Rotate => {
+                                        let deg = match active_axis {
+                                            Some(crate::renderer::TransformGizmoAxis::X) => {
+                                                angle_deg.x
+                                            }
+                                            Some(crate::renderer::TransformGizmoAxis::Y) => {
+                                                angle_deg.y
+                                            }
+                                            Some(crate::renderer::TransformGizmoAxis::Z) => {
+                                                angle_deg.z
+                                            }
+                                            None => angle_deg.length(),
+                                        };
+                                        format!("Rotate {axis_lbl} {deg:+.1}°")
+                                    }
+                                    crate::renderer::TransformGizmoMode::Off
+                                    | crate::renderer::TransformGizmoMode::Sculpt
+                                    | crate::renderer::TransformGizmoMode::Draw
+                                    | crate::renderer::TransformGizmoMode::ShapeFill
+                                    | crate::renderer::TransformGizmoMode::BoxSelect => {
+                                        String::new()
+                                    }
+                                };
+                                live_items.push(
+                                    label(delta_txt)
+                                        .caption()
+                                        .monospace()
+                                        .tabular_nums()
+                                        .build()
+                                        .no_shrink(),
+                                );
+                                if let Some(gap_a) = min_clr_a {
+                                    let var = if gap_a < 2.4 {
+                                        BadgeVariant::Error
+                                    } else if gap_a < 3.0 {
+                                        BadgeVariant::Warning
+                                    } else {
+                                        BadgeVariant::Success
+                                    };
+                                    live_items.push(
+                                        badge(format!("Min Gap {}", unit.format_angstrom(gap_a)))
+                                            .variant(var)
+                                            .build()
+                                            .key("viewport-gizmo-clearance-badge")
+                                            .no_shrink(),
+                                    );
+                                }
+                            } else if let Some(axis) = active_axis {
+                                let hover_lbl = match mode {
+                                    crate::renderer::TransformGizmoMode::Rotate => {
+                                        format!("Rotate {}", axis.label())
+                                    }
+                                    _ => format!("{} Axis", axis.label()),
+                                };
+                                live_items.push(
+                                    badge(hover_lbl)
+                                        .variant(BadgeVariant::Warning)
+                                        .build()
+                                        .key("viewport-gizmo-hover-badge")
+                                        .no_shrink(),
+                                );
+                            }
+                            if live_items.is_empty() {
+                                View::new().key("viewport-gizmo-live-empty")
+                            } else {
+                                hstack(live_items)
+                                    .gap(Space::Xs)
+                                    .align(AlignItems::Center)
+                                    .build()
+                                    .no_shrink()
+                            }
+                        })
+                    }),
+                );
+                items.push(live_readout);
+
+                let chip = hstack(items)
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .padding(Space::Px(3.0))
+                    .build()
+                    .key("viewport-transform-gizmo-chip")
+                    .with_style(move |s| {
+                        s.background(tc.surface.with_alpha(0.90))
+                            .corner_radius(lumina::Radius::Sm)
+                            .border(1.0, tc.border)
+                    });
+
+                View::new()
+                    .with_style(move |s| s.position(Position::Absolute).top(inset).left(inset))
+                    .child(chip)
             })
-    })
+        }),
+    )
 }
 
 /// Compact floating Lattice chip anchored at the top-right corner of the 3D viewport
@@ -1679,10 +1750,9 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
     component(
         "eutactic-status-bar",
         clone!([state, ui], move || {
-            let _hud = ui.hud_rev.get();
             let _scene = ui.scene_rev.get();
 
-            let (atoms, part_count, gap, unit, fps, errors, recipe_status, force_model_status) = {
+            let (atoms, part_count, gap, unit, errors, recipe_status, force_model_status) = {
                 let st = state.borrow();
                 let r_stat = if st.active_recipe.is_some() {
                     if st.recipe_live_watch && st.active_recipe_path.is_some() {
@@ -1700,7 +1770,6 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     st.assembly.parts.len(),
                     st.drc.min_inter_part_clearance_angstrom,
                     st.length_unit,
-                    st.fps,
                     st.drc.error_count,
                     r_stat,
                     fm_stat,
@@ -1718,7 +1787,6 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             } else {
                 format!("{errors} DRC errors")
             };
-            let fps_txt = format!("{fps:.0} fps");
 
             let guide_open = ui.playbook_open.get();
             let guide_btn = with_control_size(ControlSize::Small, || {
@@ -1850,8 +1918,23 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             ])
                             .align(AlignItems::Center)
                             .build()
+                            .key("status-view-span-chip")
                             .with_style(|s| s.width(104.0).flex_shrink(0.0)),
                         )
+                        .build()
+                }),
+            );
+
+            let fps_readout = component(
+                "status-fps-readout",
+                clone!([state, ui], move || {
+                    let _fps_rev = ui.fps_rev.get();
+                    let fps = state.borrow().fps;
+                    label(format!("{fps:.0} fps"))
+                        .caption()
+                        .secondary()
+                        .monospace()
+                        .tabular_nums()
                         .build()
                 }),
             );
@@ -1861,12 +1944,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                 shortcuts_btn,
                 view_span_chip,
                 unit_btn,
-                label(&fps_txt)
-                    .caption()
-                    .secondary()
-                    .monospace()
-                    .tabular_nums()
-                    .build(),
+                fps_readout,
             ];
 
             status_bar().left(left_items).right(right_items).build()

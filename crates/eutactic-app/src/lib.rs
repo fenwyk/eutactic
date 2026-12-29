@@ -621,19 +621,26 @@ pub fn run() {
                                 }
                             }
                         }
-                        let (cmd, scene_changed, sync_hud, toast_msg, open_traj) = {
+                        let (cmd, scene_changed, sync_hud, sync_fps, toast_msg, open_traj) = {
                             let mut st = st_render.borrow_mut();
                             let (cmd, changed) = st.tick_and_render();
                             let toast_msg = st.pending_toast.take();
                             let open_traj = std::mem::take(&mut st.pending_open_traj_tab);
                             let now = Instant::now();
-                            let sync = if (now - st.last_hud_sync).as_millis() >= 200 {
-                                st.last_hud_sync = now;
-                                true
-                            } else {
-                                false
-                            };
-                            (cmd, changed, sync, toast_msg, open_traj)
+                            let (sync_hud, sync_fps) =
+                                if (now - st.last_hud_sync).as_millis() >= 200 {
+                                    st.last_hud_sync = now;
+                                    let hud = st.has_live_hud_activity();
+                                    let rounded_fps = st.fps.round().max(0.0) as u32;
+                                    let fps_changed = rounded_fps != st.last_reported_fps;
+                                    if fps_changed {
+                                        st.last_reported_fps = rounded_fps;
+                                    }
+                                    (hud, fps_changed)
+                                } else {
+                                    (false, false)
+                                };
+                            (cmd, changed, sync_hud, sync_fps, toast_msg, open_traj)
                         };
                         if let Some((is_err, msg)) = toast_msg {
                             if is_err {
@@ -662,8 +669,13 @@ pub fn run() {
                                 ui_render.sync_recipe_param_inputs(&rec);
                             }
                             ui_render.bump_scene();
-                        } else if sync_hud {
-                            ui_render.bump_hud();
+                        } else {
+                            if sync_hud {
+                                ui_render.bump_hud();
+                            }
+                            if sync_fps {
+                                ui_render.bump_fps();
+                            }
                         }
                         cmd
                     });
