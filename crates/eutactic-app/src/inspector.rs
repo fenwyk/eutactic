@@ -85,12 +85,26 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let header = hstack([label("Inspector").subheading().build(), spacer().build()])
+    let is_simple = ui.workspace_profile.get().is_simple();
+    let header_title = if is_simple { "Builder" } else { "Inspector" };
+    let header = hstack([label(header_title).subheading().build(), spacer().build()])
         .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
         .build()
         .no_shrink();
 
     let body = with_control_size(ControlSize::Small, || {
+        if is_simple {
+            let _ = ui.hud_rev.get();
+            let simple_sections =
+                crate::freehand_author::build_simple_inspector_sections(state, ui);
+            return vstack(simple_sections)
+                .gap(Space::Sm)
+                .align(AlignItems::Stretch)
+                .padding(Space::Md)
+                .build()
+                .fill_width()
+                .key("simple-inspector-content");
+        }
         if ui.workbench_mode.get() == WorkbenchMode::Factory {
             let _ = ui.hud_rev.get();
         }

@@ -31,16 +31,19 @@ pub enum NewMachineTemplate {
     CompliantFlexure,
     /// Concentric `(14,14)` / `(9,9)` carbon nanotube telescoping linear actuator (`0.34 nm` gap).
     TelescopingCntActuator,
+    /// Minimal 5-atom tetrahedral methane (`CH₄`) seed for freehand atom-by-atom and box-fill authoring.
+    FreehandSeed,
 }
 
 impl NewMachineTemplate {
     /// All starter machine templates in wizard display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::BlankDiamondBlock,
         Self::RotaryBearing,
         Self::SpurGearTrain,
         Self::CompliantFlexure,
         Self::TelescopingCntActuator,
+        Self::FreehandSeed,
     ];
 
     /// Plain-language display title for the New Machine wizard.
@@ -52,6 +55,7 @@ impl NewMachineTemplate {
             Self::SpurGearTrain => "Meshing Spur Gear Train",
             Self::CompliantFlexure => "Compliant Flexure Stage",
             Self::TelescopingCntActuator => "Telescoping CNT Actuator",
+            Self::FreehandSeed => "Freehand Molecule Seed",
         }
     }
 
@@ -74,6 +78,9 @@ impl NewMachineTemplate {
             Self::TelescopingCntActuator => {
                 "Nested (14,14) & (9,9) carbon nanotubes with 0.34 nm vdW clearance and Z stroke."
             }
+            Self::FreehandSeed => {
+                "Tetrahedral CH₄ seed (5 atoms) for freehand click-to-grow molecules and 3D Box Fill."
+            }
         }
     }
 
@@ -85,8 +92,306 @@ impl NewMachineTemplate {
             2 => Self::SpurGearTrain,
             3 => Self::CompliantFlexure,
             4 => Self::TelescopingCntActuator,
+            5 => Self::FreehandSeed,
             _ => Self::BlankDiamondBlock,
         }
+    }
+}
+
+/// Interactive 3D reference-shape primitive used by the viewport Box/Shape Fill tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeFillKind {
+    /// Axis-aligned rectangular crystal block (`Box`).
+    #[default]
+    Box,
+    /// Finite crystal cylinder aligned along `+Z`.
+    Cylinder,
+    /// Solid crystal sphere.
+    Sphere,
+}
+
+impl ShapeFillKind {
+    /// Ordered dropdown / segmented-button labels.
+    pub const LABELS: &'static [&'static str] = &["Box", "Cylinder", "Sphere"];
+
+    /// Converts an index into a [`ShapeFillKind`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Cylinder,
+            2 => Self::Sphere,
+            _ => Self::Box,
+        }
+    }
+
+    /// Index corresponding to this shape kind.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Box => 0,
+            Self::Cylinder => 1,
+            Self::Sphere => 2,
+        }
+    }
+
+    /// Plain-language display label.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Box => "Box",
+            Self::Cylinder => "Cylinder",
+            Self::Sphere => "Sphere",
+        }
+    }
+}
+
+/// How an interactive 3D reference shape fills or modifies the assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeFillMode {
+    /// Materializes a solid passivated crystal filling the reference shape.
+    #[default]
+    SolidCrystal,
+    /// Materializes a hollow shell (`outer \ inner`) with configurable wall thickness.
+    HollowShell,
+    /// Subtracts the reference shape volume from the currently selected crystal part.
+    CarveFromSelected,
+}
+
+impl ShapeFillMode {
+    /// Ordered dropdown / segmented-button labels.
+    pub const LABELS: &'static [&'static str] = &["Solid Fill", "Hollow Shell", "Carve Cut"];
+
+    /// Converts an index into a [`ShapeFillMode`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::HollowShell,
+            2 => Self::CarveFromSelected,
+            _ => Self::SolidCrystal,
+        }
+    }
+
+    /// Index corresponding to this fill mode.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::SolidCrystal => 0,
+            Self::HollowShell => 1,
+            Self::CarveFromSelected => 2,
+        }
+    }
+}
+
+/// Full specification of an interactive 3D Box / Cylinder / Sphere crystal fill or carve operation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShapeFillSpec {
+    /// Geometric primitive kind (`Box`, `Cylinder`, or `Sphere`).
+    pub kind: ShapeFillKind,
+    /// Fill or carve mode (`SolidCrystal`, `HollowShell`, or `CarveFromSelected`).
+    pub mode: ShapeFillMode,
+    /// World-space shape center `[x, y, z]` (`Å`).
+    pub center_a: [f64; 3],
+    /// Positive half-extents `[hx, hy, hz]` (`Å`). For `Cylinder`, radius is `hx.max(hy)` and
+    /// half-length is `hz`; for `Sphere`, radius is `hx.max(hy).max(hz)`.
+    pub half_extents_a: [f64; 3],
+    /// Wall thickness (`Å`) when `mode == ShapeFillMode::HollowShell`.
+    pub wall_thickness_a: f64,
+    /// Crystal lattice motif used to fill the shape.
+    pub motif: RecipeMotif,
+    /// Surface passivant species applied to dangling surface bonds.
+    pub passivant: RecipePassivantKind,
+    /// Whether the created part starts frozen as a stationary anchor.
+    pub frozen: bool,
+}
+
+impl Default for ShapeFillSpec {
+    fn default() -> Self {
+        Self {
+            kind: ShapeFillKind::Box,
+            mode: ShapeFillMode::SolidCrystal,
+            center_a: [0.0, 0.0, 0.0],
+            half_extents_a: [6.0, 6.0, 4.5],
+            wall_thickness_a: 3.5,
+            motif: RecipeMotif::CubicDiamond { a: None },
+            passivant: RecipePassivantKind::Hydrogen,
+            frozen: false,
+        }
+    }
+}
+
+impl ShapeFillSpec {
+    /// Fast analytical estimate of total atoms (bulk + surface passivants) for real-time 3D HUD
+    /// previews without running crystal materialization on every pointer move.
+    #[must_use]
+    pub fn estimate_atoms(&self) -> usize {
+        let hx = self.half_extents_a[0].abs().max(0.5);
+        let hy = self.half_extents_a[1].abs().max(0.5);
+        let hz = self.half_extents_a[2].abs().max(0.5);
+        let (outer_vol, area) = match self.kind {
+            ShapeFillKind::Box => {
+                let (dx, dy, dz) = (2.0 * hx, 2.0 * hy, 2.0 * hz);
+                (dx * dy * dz, 2.0 * (dx * dy + dy * dz + dz * dx))
+            }
+            ShapeFillKind::Cylinder => {
+                let r = hx.max(hy);
+                let h = 2.0 * hz;
+                (
+                    std::f64::consts::PI * r * r * h,
+                    2.0 * std::f64::consts::PI * r * (r + h),
+                )
+            }
+            ShapeFillKind::Sphere => {
+                let r = hx.max(hy).max(hz);
+                (
+                    (4.0 / 3.0) * std::f64::consts::PI * r * r * r,
+                    4.0 * std::f64::consts::PI * r * r,
+                )
+            }
+        };
+        let vol = if self.mode == ShapeFillMode::HollowShell {
+            let w = self.wall_thickness_a.clamp(1.8, 30.0);
+            let inner_vol = match self.kind {
+                ShapeFillKind::Box => {
+                    let ix = (2.0 * (hx - w)).max(0.0);
+                    let iy = (2.0 * (hy - w)).max(0.0);
+                    let iz = (2.0 * (hz - w)).max(0.0);
+                    ix * iy * iz
+                }
+                ShapeFillKind::Cylinder => {
+                    let ir = (hx.max(hy) - w).max(0.0);
+                    let ih = (2.0 * (hz - w)).max(0.0);
+                    std::f64::consts::PI * ir * ir * ih
+                }
+                ShapeFillKind::Sphere => {
+                    let ir = (hx.max(hy).max(hz) - w).max(0.0);
+                    (4.0 / 3.0) * std::f64::consts::PI * ir * ir * ir
+                }
+            };
+            (outer_vol - inner_vol).max(0.0)
+        } else {
+            outer_vol
+        };
+        let density = match self.motif {
+            RecipeMotif::CubicDiamond { .. } | RecipeMotif::Lonsdaleite => 0.1765,
+            RecipeMotif::Silicon { .. } => 0.0500,
+            RecipeMotif::Sic3c { .. } => 0.0965,
+            RecipeMotif::Custom { .. } => 0.10,
+        };
+        let pass_factor = if matches!(self.passivant, RecipePassivantKind::Bare) {
+            0.0
+        } else if self.mode == ShapeFillMode::HollowShell {
+            0.40
+        } else {
+            0.24
+        };
+        ((vol * density) + (area * pass_factor)).round().max(0.0) as usize
+    }
+
+    /// Converts this shape specification into a [`RecipeVolume`] in world coordinates.
+    #[must_use]
+    pub fn to_recipe_volume(&self) -> RecipeVolume {
+        let [cx, cy, cz] = self.center_a;
+        let hx = self.half_extents_a[0].abs().max(1.5);
+        let hy = self.half_extents_a[1].abs().max(1.5);
+        let hz = self.half_extents_a[2].abs().max(1.5);
+        let outer = match self.kind {
+            ShapeFillKind::Box => RecipeVolume::Aabb {
+                min: lit_vec3([cx - hx, cy - hy, cz - hz]),
+                max: lit_vec3([cx + hx, cy + hy, cz + hz]),
+            },
+            ShapeFillKind::Cylinder => RecipeVolume::Cylinder {
+                center: lit_vec3([cx, cy, cz]),
+                axis: lit_vec3([0.0, 0.0, 1.0]),
+                radius: ScalarExpr::Literal(hx.max(hy)),
+                half_length: ScalarExpr::Literal(hz),
+            },
+            ShapeFillKind::Sphere => RecipeVolume::Sphere {
+                center: lit_vec3([cx, cy, cz]),
+                radius: ScalarExpr::Literal(hx.max(hy).max(hz)),
+            },
+        };
+        if self.mode == ShapeFillMode::HollowShell {
+            let w = self.wall_thickness_a.clamp(2.2, 30.0);
+            let inner = match self.kind {
+                ShapeFillKind::Box if hx > w + 1.0 && hy > w + 1.0 && hz > w + 1.0 => {
+                    Some(RecipeVolume::Aabb {
+                        min: lit_vec3([cx - (hx - w), cy - (hy - w), cz - (hz - w)]),
+                        max: lit_vec3([cx + (hx - w), cy + (hy - w), cz + (hz - w)]),
+                    })
+                }
+                ShapeFillKind::Cylinder if hx.max(hy) > w + 1.0 && hz > w + 1.0 => {
+                    Some(RecipeVolume::Cylinder {
+                        center: lit_vec3([cx, cy, cz]),
+                        axis: lit_vec3([0.0, 0.0, 1.0]),
+                        radius: ScalarExpr::Literal(hx.max(hy) - w),
+                        half_length: ScalarExpr::Literal(hz - w),
+                    })
+                }
+                ShapeFillKind::Sphere if hx.max(hy).max(hz) > w + 1.0 => {
+                    Some(RecipeVolume::Sphere {
+                        center: lit_vec3([cx, cy, cz]),
+                        radius: ScalarExpr::Literal(hx.max(hy).max(hz) - w),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(cut) = inner {
+                return RecipeVolume::Subtract {
+                    base: Box::new(outer),
+                    cut: Box::new(cut),
+                };
+            }
+        }
+        outer
+    }
+
+    /// Converts this shape specification into a [`eutactic_core::VolumeExpr`] for standalone materialization.
+    #[must_use]
+    pub fn to_volume_expr(&self) -> eutactic_core::VolumeExpr {
+        let c = DVec3::from_array(self.center_a);
+        let hx = self.half_extents_a[0].abs().max(1.5);
+        let hy = self.half_extents_a[1].abs().max(1.5);
+        let hz = self.half_extents_a[2].abs().max(1.5);
+        let outer = match self.kind {
+            ShapeFillKind::Box => eutactic_core::VolumeExpr::aabb(
+                c - DVec3::new(hx, hy, hz),
+                c + DVec3::new(hx, hy, hz),
+            ),
+            ShapeFillKind::Cylinder => {
+                eutactic_core::VolumeExpr::cylinder(c, DVec3::Z, hx.max(hy), hz)
+            }
+            ShapeFillKind::Sphere => eutactic_core::VolumeExpr::Sphere {
+                center: c,
+                radius: hx.max(hy).max(hz),
+            },
+        };
+        if self.mode == ShapeFillMode::HollowShell {
+            let w = self.wall_thickness_a.clamp(2.2, 30.0);
+            let inner = match self.kind {
+                ShapeFillKind::Box if hx > w + 1.0 && hy > w + 1.0 && hz > w + 1.0 => {
+                    Some(eutactic_core::VolumeExpr::aabb(
+                        c - DVec3::new(hx - w, hy - w, hz - w),
+                        c + DVec3::new(hx - w, hy - w, hz - w),
+                    ))
+                }
+                ShapeFillKind::Cylinder if hx.max(hy) > w + 1.0 && hz > w + 1.0 => Some(
+                    eutactic_core::VolumeExpr::cylinder(c, DVec3::Z, hx.max(hy) - w, hz - w),
+                ),
+                ShapeFillKind::Sphere if hx.max(hy).max(hz) > w + 1.0 => {
+                    Some(eutactic_core::VolumeExpr::Sphere {
+                        center: c,
+                        radius: hx.max(hy).max(hz) - w,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(cut) = inner {
+                return outer.difference(cut);
+            }
+        }
+        outer
     }
 }
 
@@ -1102,7 +1407,268 @@ pub fn build_new_machine_recipe(
                     .to_string();
             rec
         }
+        NewMachineTemplate::FreehandSeed => {
+            // Exact tetrahedral methane (CH4, C-H = 1.09 Å, 109.47° angles) as a clean 0-DRC seed.
+            let s = 1.09 / 3.0_f64.sqrt();
+            let xyz = format!(
+                "5\nTetrahedral methane freehand seed\n\
+                 C 0.000000 0.000000 0.000000\n\
+                 H {s:.6} {s:.6} {s:.6}\n\
+                 H {s:.6} -{s:.6} -{s:.6}\n\
+                 H -{s:.6} {s:.6} -{s:.6}\n\
+                 H -{s:.6} -{s:.6} {s:.6}\n"
+            );
+            AssemblyRecipe {
+                schema_version: RECIPE_SCHEMA_VERSION,
+                name: title,
+                description:
+                    "Minimal tetrahedral CH₄ seed ready for freehand click-to-grow and 3D Box Fill."
+                        .to_string(),
+                max_atoms: None,
+                params: BTreeMap::new(),
+                locals: BTreeMap::new(),
+                parts: vec![RecipePart {
+                    id: "freehand_seed".to_string(),
+                    name: "Freehand Sketch".to_string(),
+                    visible: true,
+                    frozen: false,
+                    freeze_elements: Vec::new(),
+                    geometry: RecipeGeometry::Import {
+                        path: "freehand_seed.xyz".to_string(),
+                        inline_content: Some(xyz),
+                        format: Some("xyz".to_string()),
+                        center_at_origin: false,
+                        split_parts: false,
+                        rotation_deg: None,
+                        translation: None,
+                    },
+                    passivation: None,
+                    substitutions: Vec::new(),
+                    freeze_regions: Vec::new(),
+                    active_site_regions: Vec::new(),
+                    repeat: None,
+                    weld_to: None,
+                }],
+                mates: Vec::new(),
+                machine: None,
+                camera: None,
+                base_dir: None,
+            }
+        }
     }
+}
+
+/// Appends a parametric crystal part matching `spec` (`Box`, `Cylinder`, or `Sphere`, solid or
+/// hollow shell) to `recipe` and returns its unique part slug `id`.
+pub fn recipe_add_shape_fill_part(
+    recipe: &mut AssemblyRecipe,
+    spec: &ShapeFillSpec,
+) -> Result<String, String> {
+    if spec
+        .half_extents_a
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() < 1.5)
+    {
+        return Err(
+            "Shape dimensions must be at least 3.0 Å across to enclose crystal lattice atoms."
+                .to_string(),
+        );
+    }
+    let base_slug = match (spec.kind, spec.mode) {
+        (ShapeFillKind::Box, ShapeFillMode::HollowShell) => "hollow_box",
+        (ShapeFillKind::Box, _) => "filled_box",
+        (ShapeFillKind::Cylinder, ShapeFillMode::HollowShell) => "hollow_cylinder",
+        (ShapeFillKind::Cylinder, _) => "filled_cylinder",
+        (ShapeFillKind::Sphere, ShapeFillMode::HollowShell) => "hollow_sphere",
+        (ShapeFillKind::Sphere, _) => "filled_sphere",
+    };
+    let id = unique_part_slug(recipe, base_slug);
+    let prefix = if spec.mode == ShapeFillMode::HollowShell {
+        "Hollow"
+    } else {
+        "Filled"
+    };
+    let name = format!("{prefix} {} ({id})", spec.kind.display_name());
+    let has_center = spec.center_a.iter().any(|&v| v.abs() > 1.0e-6);
+    let local_spec = ShapeFillSpec {
+        center_a: [0.0, 0.0, 0.0],
+        ..spec.clone()
+    };
+    let volume = Box::new(local_spec.to_recipe_volume());
+    let translation = has_center.then(|| lit_vec3(spec.center_a));
+    recipe.parts.push(RecipePart {
+        id: id.clone(),
+        name,
+        visible: true,
+        frozen: spec.frozen,
+        freeze_elements: Vec::new(),
+        geometry: RecipeGeometry::Crystal {
+            motif: spec.motif.clone(),
+            align_miller_to_z: None,
+            rotation_deg: None,
+            translation,
+            volume,
+            lattice_offset: None,
+            prune_stubs_min_bonds: Some(2),
+        },
+        passivation: Some(RecipePassivation {
+            default: spec.passivant,
+            concave_policy: Some(RecipeConcavePolicy::FillCarbon),
+            reconstruct_100_dimers: false,
+            dimer_axis: None,
+            regions: Vec::new(),
+        }),
+        substitutions: Vec::new(),
+        freeze_regions: Vec::new(),
+        active_site_regions: Vec::new(),
+        repeat: None,
+        weld_to: None,
+    });
+    Ok(id)
+}
+
+/// Subtracts the 3D reference shape `spec` from the crystal part at `part_idx` (`base \ shape`).
+pub fn recipe_carve_shape_from_part(
+    recipe: &mut AssemblyRecipe,
+    part_idx: usize,
+    spec: &ShapeFillSpec,
+) -> Result<String, String> {
+    let env = recipe.resolved_env().unwrap_or_default();
+    let Some(part) = recipe.parts.get_mut(part_idx) else {
+        return Err("Select a crystal part to carve.".to_string());
+    };
+    let RecipeGeometry::Crystal {
+        volume,
+        translation,
+        rotation_deg,
+        ..
+    } = &mut part.geometry
+    else {
+        return Err(
+            "Carve Cut applies to crystal parts (select a diamond, silicon, or SiC part)."
+                .to_string(),
+        );
+    };
+    // Convert world-space carve center into the target part's local coordinates when the part's
+    // `volume` is in local space (i.e. not already carrying an identical outer `Transform`).
+    let vol_has_matching_xform = matches!(
+        volume.as_ref(),
+        RecipeVolume::Transform {
+            translation: vt,
+            rotation_deg: vr,
+            ..
+        } if vt == translation && vr == rotation_deg
+    );
+    let mut carve_spec = ShapeFillSpec {
+        mode: ShapeFillMode::SolidCrystal,
+        ..spec.clone()
+    };
+    if !vol_has_matching_xform {
+        let part_t = translation
+            .as_ref()
+            .and_then(|t| eval_vec3(t, &env).ok())
+            .unwrap_or(DVec3::ZERO);
+        let part_r = rotation_deg
+            .as_ref()
+            .and_then(|r| eval_vec3(r, &env).ok())
+            .map_or(glam::DQuat::IDENTITY, |deg| {
+                glam::DQuat::from_euler(
+                    glam::EulerRot::XYZ,
+                    deg.x.to_radians(),
+                    deg.y.to_radians(),
+                    deg.z.to_radians(),
+                )
+            });
+        let local_c = part_r.inverse() * (DVec3::from_array(spec.center_a) - part_t);
+        carve_spec.center_a = [local_c.x, local_c.y, local_c.z];
+    }
+    let solid_cut = carve_spec.to_recipe_volume();
+    let prev = std::mem::replace(
+        volume,
+        Box::new(RecipeVolume::Sphere {
+            center: lit_vec3([0.0, 0.0, 0.0]),
+            radius: ScalarExpr::Literal(1.0),
+        }),
+    );
+    **volume = RecipeVolume::Subtract {
+        base: prev,
+        cut: Box::new(solid_cut),
+    };
+    Ok(format!(
+        "Carved {} from '{}'",
+        spec.kind.display_name(),
+        part.name
+    ))
+}
+
+/// Materializes a standalone passivated crystal part directly from `spec` without requiring a
+/// declarative recipe (used when box-filling inside a pure freehand canvas).
+pub fn materialize_shape_fill_standalone(
+    spec: &ShapeFillSpec,
+    part_id: u16,
+    part_name: &str,
+    budget: &eutactic_core::BuildBudget,
+) -> Result<Assembly, eutactic_core::MaterializeError> {
+    let (motif, mat_label) = match &spec.motif {
+        RecipeMotif::CubicDiamond { a } => {
+            let a_val = a
+                .as_ref()
+                .and_then(|e| match e {
+                    ScalarExpr::Literal(v) => Some(*v),
+                    _ => None,
+                })
+                .unwrap_or(3.567);
+            (eutactic_core::Motif::cubic_diamond(a_val), "Diamond")
+        }
+        RecipeMotif::Silicon { .. } => (eutactic_core::Motif::silicon(), "Silicon"),
+        RecipeMotif::Sic3c { .. } => (eutactic_core::Motif::sic_3c(), "3C-SiC"),
+        RecipeMotif::Lonsdaleite => (eutactic_core::Motif::lonsdaleite(), "Lonsdaleite"),
+        RecipeMotif::Custom { .. } => (eutactic_core::Motif::cubic_diamond(3.567), "Diamond"),
+    };
+    let mut frame = eutactic_core::CrystalFrame::new(motif);
+    frame.transform.translation = DVec3::from_array(spec.center_a);
+    let vol = spec.to_volume_expr();
+    let mut atoms = eutactic_core::materialize_crystal(&frame, &vol, part_id, 1, budget)?;
+    let mut next_uid = atoms
+        .iter()
+        .map(|a| a.stable_id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    if atoms.is_empty() {
+        return Err(eutactic_core::MaterializeError::InvalidParameters(
+            "Reference shape enclosed zero crystal atoms; enlarge the shape slightly.".to_string(),
+        ));
+    }
+    crate::presets::prune_undercoordinated_stubs(&mut atoms, part_id, 2);
+    eutactic_core::infer_part_bonds(&mut atoms, part_id);
+    let passivant = match spec.passivant {
+        RecipePassivantKind::Hydrogen => eutactic_core::Passivant::Hydrogen,
+        RecipePassivantKind::Fluorine => eutactic_core::Passivant::Fluorine,
+        RecipePassivantKind::Chlorine => eutactic_core::Passivant::Chlorine,
+        RecipePassivantKind::Bare => eutactic_core::Passivant::BareActiveSite,
+    };
+    let pass_opts = eutactic_core::PassivationOptions {
+        default_passivant: passivant,
+        ..eutactic_core::PassivationOptions::default()
+    };
+    let _ = eutactic_core::passivate_part(&mut atoms, part_id, &pass_opts, &mut next_uid, budget)?;
+    if spec.frozen {
+        for a in &mut atoms {
+            a.flags = a.flags.with(eutactic_core::AtomFlags::FROZEN);
+        }
+    }
+    let mut asm = Assembly::new(part_name);
+    asm.parts.push(eutactic_core::PartMeta {
+        id: part_id,
+        name: part_name.to_string(),
+        material_summary: mat_label.to_string(),
+        visible: true,
+        frozen: spec.frozen,
+    });
+    asm.atoms = atoms;
+    asm.next_stable_id = next_uid;
+    Ok(asm)
 }
 
 /// Helper building a parametric diamondoid spur gear volume (`hub + N radial teeth`).
@@ -3884,6 +4450,75 @@ mod tests {
             0,
             "boolean carved crystal must have 0 DRC errors: {:?}",
             cut_out.drc.findings.iter().take(5).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn shape_fill_box_cylinder_sphere_hollow_and_carve_build_cleanly() {
+        let mut rec = build_new_machine_recipe(NewMachineTemplate::FreehandSeed, Some("Sandbox"));
+
+        let box_spec = ShapeFillSpec {
+            kind: ShapeFillKind::Box,
+            mode: ShapeFillMode::SolidCrystal,
+            center_a: [18.0, 0.0, 0.0],
+            half_extents_a: [6.0, 6.0, 5.0],
+            ..ShapeFillSpec::default()
+        };
+        assert!(box_spec.estimate_atoms() > 150);
+        recipe_add_shape_fill_part(&mut rec, &box_spec).expect("add box fill");
+
+        let cyl_spec = ShapeFillSpec {
+            kind: ShapeFillKind::Cylinder,
+            mode: ShapeFillMode::HollowShell,
+            center_a: [44.0, 0.0, 0.0],
+            half_extents_a: [8.0, 8.0, 6.0],
+            wall_thickness_a: 3.5,
+            ..ShapeFillSpec::default()
+        };
+        recipe_add_shape_fill_part(&mut rec, &cyl_spec).expect("add hollow cylinder");
+
+        let sph_spec = ShapeFillSpec {
+            kind: ShapeFillKind::Sphere,
+            mode: ShapeFillMode::SolidCrystal,
+            center_a: [-20.0, 0.0, 0.0],
+            half_extents_a: [6.5, 6.5, 6.5],
+            motif: RecipeMotif::Silicon { a: None },
+            ..ShapeFillSpec::default()
+        };
+        recipe_add_shape_fill_part(&mut rec, &sph_spec).expect("add silicon sphere");
+
+        // Carve a pocket into the filled box (part index 1).
+        let carve_spec = ShapeFillSpec {
+            kind: ShapeFillKind::Box,
+            mode: ShapeFillMode::CarveFromSelected,
+            center_a: [18.0, 0.0, 5.0],
+            half_extents_a: [3.0, 3.0, 3.0],
+            ..ShapeFillSpec::default()
+        };
+        recipe_carve_shape_from_part(&mut rec, 1, &carve_spec).expect("carve box pocket");
+
+        let out = build_recipe(&rec, &BuildBudget::default()).expect("build shape-filled scene");
+        assert_eq!(out.assembly.parts.len(), 4);
+        assert_eq!(
+            out.drc.error_count,
+            0,
+            "shape-filled + carved scene must have 0 DRC errors: {:?}",
+            out.drc.findings.iter().take(5).collect::<Vec<_>>()
+        );
+
+        // Standalone non-recipe materialization also builds a DRC-clean crystal part.
+        let standalone = materialize_shape_fill_standalone(
+            &box_spec,
+            0,
+            "Standalone Block",
+            &BuildBudget::default(),
+        )
+        .expect("standalone box fill");
+        assert!(standalone.atoms.len() > 150);
+        let drc = eutactic_core::run_drc(&standalone, &eutactic_core::DrcConfig::default());
+        assert_eq!(
+            drc.error_count, 0,
+            "standalone shape fill must be DRC-clean"
         );
     }
 }

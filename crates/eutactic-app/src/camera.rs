@@ -258,6 +258,25 @@ impl OrbitCamera {
         let t = (plane_point - ray_o).dot(forward) / denom;
         (t > 0.0).then_some(ray_o + ray_d * t)
     }
+
+    /// Projects a world-space 3D point (`Å`) into normalized viewport UV `[0, 1]²` (top-left origin),
+    /// returning `None` if the point lies behind the camera near plane.
+    #[must_use]
+    pub fn project_to_uv(&self, world_pos: Vec3, aspect: f32) -> Option<[f32; 2]> {
+        let clip = self.proj_matrix(aspect)
+            * self.view_matrix()
+            * Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        if clip.w <= 1.0e-5 {
+            return None;
+        }
+        let ndc_x = clip.x / clip.w;
+        let ndc_y = clip.y / clip.w;
+        let ndc_z = clip.z / clip.w;
+        if !(0.0..=1.0).contains(&ndc_z) {
+            return None;
+        }
+        Some([(ndc_x + 1.0) * 0.5, (1.0 - ndc_y) * 0.5])
+    }
 }
 
 #[cfg(test)]

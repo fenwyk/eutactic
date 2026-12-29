@@ -52,6 +52,10 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
     let sc_help = Shortcut::new(Modifier::Primary, Key::Slash).display();
     let sc_undo = Shortcut::undo().display();
     let sc_redo = Shortcut::redo().display();
+    let sc_copy = Shortcut::new(Modifier::Primary, Key::C).display();
+    let sc_paste = Shortcut::new(Modifier::Primary, Key::V).display();
+    let sc_dup = Shortcut::new(Modifier::Primary, Key::D).display();
+    let sc_cluster_ops = format!("{sc_copy} / {sc_paste} / {sc_dup}");
 
     let body = with_control_size(ControlSize::Small, || {
         let viewport_section = shortcut_group(
@@ -100,8 +104,14 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
         );
 
         let edit_section = shortcut_group(
-            "DIRECT ATOMIC EDITING",
+            "FREEHAND, BOX FILL & EDITING",
             &[
+                ("Freehand atom & bond draw", "A"),
+                ("3D Box / Shape crystal fill", "B"),
+                ("Commit active 3D Box / Shape fill", "Enter"),
+                ("2D drag box / marquee select", "Q"),
+                ("Live FIRE atomic sculpt", "S"),
+                ("Copy / Paste / Duplicate cluster", &sc_cluster_ops),
                 ("Undo last atomic edit", &format!("{sc_undo}  or  Z")),
                 ("Redo last atomic edit", &format!("{sc_redo}  or  Y")),
                 ("Dismiss modal or clear selection", "Esc"),

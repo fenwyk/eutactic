@@ -33,8 +33,9 @@ pub use drc::{
     run_swept_drc,
 };
 pub use edit::{
-    AtomicEditOp, AtomicEditSummary, CaliperMeasurement, FunctionalGroup, apply_atomic_edit,
-    measure_caliper,
+    AtomicEditOp, AtomicEditSummary, CaliperMeasurement, FunctionalGroup, GhostValenceSite,
+    apply_atomic_edit, connected_component_atoms, ideal_bond_length_angstrom, measure_caliper,
+    nominal_bond_capacity, predict_ghost_sites, predict_open_valence_directions,
 };
 pub use element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond, MAX_ATOM_INDEX};
 pub use import::{

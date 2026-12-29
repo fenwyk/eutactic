@@ -12,6 +12,59 @@ use serde::{Deserialize, Serialize};
 use crate::renderer::RenderStyle;
 use crate::state::{ForceModelKind, LengthUnit};
 
+/// Workspace complexity profile persisted in [`UserPreferences`].
+///
+/// Both profiles operate on the exact same `Assembly` / `AssemblyRecipe` / `.eutactic` project
+/// bundle so switching between `Simple` (Beginner) and `Full` (Engineering) never loses edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceProfile {
+    /// Complete engineering workbench (Design / Place / Simulate / Factory, DRC, DFM, PMF, Recipes, LAMMPS).
+    #[default]
+    Full,
+    /// Streamlined beginner-friendly sandbox emphasizing freehand atom/bond drawing, 3D Box/Shape Fill,
+    /// live sculpting, relaxation, and 300 K thermal simulation without advanced panel clutter.
+    Simple,
+}
+
+impl WorkspaceProfile {
+    /// Dropdown selector labels in index order.
+    pub const LABELS: &[&str] = &["Engineering (Full)", "Simple (Beginner)"];
+
+    /// Converts a dropdown index into a [`WorkspaceProfile`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Simple,
+            _ => Self::Full,
+        }
+    }
+
+    /// Dropdown index corresponding to this profile.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Full => 0,
+            Self::Simple => 1,
+        }
+    }
+
+    /// Plain-language display label.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Full => "Engineering (Full)",
+            Self::Simple => "Simple (Beginner)",
+        }
+    }
+
+    /// Returns `true` when the streamlined beginner profile is active.
+    #[must_use]
+    pub const fn is_simple(self) -> bool {
+        matches!(self, Self::Simple)
+    }
+}
+
 /// Visibility behavior for the 3D kinematic mate axis gizmo overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -190,6 +243,8 @@ pub struct UserPreferences {
     pub hide_hydrogens: bool,
     /// Whether cutaway planes slice only the housing part by default.
     pub cut_housing_only: bool,
+    /// Workspace UI complexity profile (`Full` engineering workbench vs. `Simple` beginner sandbox).
+    pub workspace_profile: WorkspaceProfile,
 }
 
 impl Default for UserPreferences {
@@ -205,6 +260,7 @@ impl Default for UserPreferences {
             show_cutaway_frame: true,
             hide_hydrogens: false,
             cut_housing_only: false,
+            workspace_profile: WorkspaceProfile::Full,
         }
     }
 }
@@ -373,6 +429,7 @@ mod tests {
             show_cutaway_frame: false,
             hide_hydrogens: true,
             cut_housing_only: true,
+            workspace_profile: WorkspaceProfile::Simple,
         };
         let json = prefs.to_json_pretty().expect("serialize");
         let parsed = UserPreferences::from_json_str(&json);
@@ -386,6 +443,7 @@ mod tests {
         assert!(!parsed.show_cutaway_frame);
         assert!(parsed.hide_hydrogens);
         assert!(parsed.cut_housing_only);
+        assert_eq!(parsed.workspace_profile, WorkspaceProfile::Simple);
     }
 
     #[test]

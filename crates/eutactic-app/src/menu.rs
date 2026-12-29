@@ -12,7 +12,7 @@ use lumina_ui::widgets::{
     MenuBarItem, MenuEntry, edit_menu_entries, menu_bar_item, menu_item, menu_separator,
 };
 
-use crate::preferences::MateGizmoMode;
+use crate::preferences::{MateGizmoMode, WorkspaceProfile};
 use crate::renderer::{RenderStyle, ViewportLens};
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi};
 
@@ -23,6 +23,7 @@ pub fn build_app_menu_bar(
 ) -> Vec<MenuBarItem> {
     // Subscribe to reactive signals so checkmarks & enabled states stay live.
     let is_dark = ui.dark_mode.get();
+    let is_simple = ui.workspace_profile.get().is_simple();
     let drawer_open = ui.drawer_open.get();
     let caliper_on = ui.caliper_mode.get();
     let _scene_rev = ui.scene_rev.get();
@@ -80,6 +81,16 @@ pub fn build_app_menu_bar(
                 .shortcut(Shortcut::new(Modifier::Primary, Key::N))
                 .action(clone!([state, ui], move || {
                     ui.open_new_machine_dialog(&state);
+                }))
+                .into(),
+            menu_item("New Empty Freehand Canvas")
+                .action(clone!([state, ui], move || {
+                    ui.start_empty_freehand_canvas(&state);
+                }))
+                .into(),
+            menu_item("New Freehand Molecule Seed (CH₄)")
+                .action(clone!([state, ui], move || {
+                    ui.start_freehand_seed_canvas(&state);
                 }))
                 .into(),
             menu_separator(),
@@ -271,6 +282,17 @@ pub fn build_app_menu_bar(
     let view_menu = menu_bar_item(
         "View",
         vec![
+            menu_item("Simple (Beginner) Mode")
+                .checked(is_simple)
+                .action(clone!([state, ui], move || {
+                    let next = if ui.workspace_profile.get_untracked().is_simple() {
+                        WorkspaceProfile::Full
+                    } else {
+                        WorkspaceProfile::Simple
+                    };
+                    ui.set_workspace_profile(next, &state);
+                }))
+                .into(),
             menu_item("Dark Appearance")
                 .checked(is_dark)
                 .action(clone!([state, ui], move || {

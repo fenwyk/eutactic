@@ -56,7 +56,8 @@ use lumina_ui::widgets::{
 use serde::{Deserialize, Serialize};
 use web_time::{Duration, Instant};
 
-use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences};
+use crate::freehand_author::FreehandAuthorState;
+use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences, WorkspaceProfile};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
     ApproachConeOverlay, AtomicRenderer, ChemistryZoneOverlay, ClosestPairOverlay,
@@ -536,8 +537,10 @@ pub struct WorkbenchState {
     pub recipe_undo_stack: Vec<Option<AssemblyRecipe>>,
     /// Parallel recipe AST redo stack synchronized with `redo_stack`.
     pub recipe_redo_stack: Vec<Option<AssemblyRecipe>>,
-    /// Active 3D Part Transform Gizmo or Atomic Sculpt mode (`Off`, `Translate`, `Rotate`, `Sculpt`).
+    /// Active 3D Part Transform Gizmo or Freehand / Box-Fill Authoring mode.
     pub transform_gizmo_mode: TransformGizmoMode,
+    /// Freehand atom/bond drawing, 3D Box/Shape Fill, 2D marquee selection, and cluster clipboard state.
+    pub authoring: FreehandAuthorState,
     /// Currently hovered or actively dragged 3D transform gizmo axis (`X`, `Y`, `Z`).
     pub transform_gizmo_axis: Option<TransformGizmoAxis>,
     /// Whether the user is actively dragging a 3D transform gizmo handle.
@@ -828,6 +831,7 @@ impl WorkbenchState {
             recipe_undo_stack: Vec::new(),
             recipe_redo_stack: Vec::new(),
             transform_gizmo_mode: TransformGizmoMode::Off,
+            authoring: FreehandAuthorState::default(),
             transform_gizmo_axis: None,
             gizmo_dragging: false,
             sculpt_session: None,
@@ -4145,19 +4149,54 @@ impl WorkbenchState {
         ))
     }
 
-    /// Sets the active 3D Part Transform Gizmo or Atomic Sculpt mode (`Off`, `Translate`, `Rotate`, `Sculpt`).
+    /// Sets the active 3D Part Transform Gizmo or Freehand / Box-Fill Authoring mode (toggling
+    /// back to `Off` if `mode` is already active).
     pub fn set_transform_gizmo_mode(&mut self, mode: TransformGizmoMode) {
-        if self.transform_gizmo_mode == mode {
-            self.transform_gizmo_mode = TransformGizmoMode::Off;
+        let next = if self.transform_gizmo_mode == mode {
+            TransformGizmoMode::Off
         } else {
-            self.transform_gizmo_mode = mode;
-        }
+            mode
+        };
+        self.activate_transform_gizmo_mode(next);
+    }
+
+    /// Idempotently activates `mode` without toggling it off when already selected.
+    pub fn activate_transform_gizmo_mode(&mut self, mode: TransformGizmoMode) {
+        self.transform_gizmo_mode = mode;
         self.transform_gizmo_axis = None;
         self.gizmo_dragging = false;
         self.sculpt_session = None;
         self.sculpt_dragging = false;
         self.sculpt_anchor_atom = None;
         self.sculpt_last_report = None;
+        self.authoring.clear_transient();
+        if self.transform_gizmo_mode == TransformGizmoMode::ShapeFill {
+            let posed = self.assembly.posed_positions();
+            if !posed.is_empty() {
+                let mut min_p = DVec3::splat(f64::INFINITY);
+                let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+                for p in posed {
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                }
+                let c = (min_p + max_p) * 0.5;
+                if self.authoring.shape_spec.mode == eutactic_cad::ShapeFillMode::CarveFromSelected
+                {
+                    self.authoring.shape_spec.center_a = [c.x, c.y, c.z];
+                } else {
+                    // Place the new reference box cleanly beside existing geometry at a clash-free
+                    // 4.5 Å gap so 1-click `Fill Shape` yields 0 DRC errors out of the box.
+                    let hx = self.authoring.shape_spec.half_extents_a[0].abs().max(1.5);
+                    self.authoring.shape_spec.center_a = [max_p.x + hx + 4.5, c.y, c.z];
+                }
+            } else if let Some(r) = self.renderer.as_ref() {
+                self.authoring.shape_spec.center_a = [
+                    f64::from(r.camera.target.x),
+                    f64::from(r.camera.target.y),
+                    f64::from(r.camera.target.z),
+                ];
+            }
+        }
         self.gizmo_drag_delta_a = Vec3::ZERO;
         self.gizmo_drag_angle_deg = Vec3::ZERO;
         self.gizmo_drag_min_clearance_a = None;
@@ -4257,9 +4296,9 @@ impl WorkbenchState {
     /// Returns the live 3D Part Transform Gizmo overlay descriptor for `SceneDiagnostics`.
     #[must_use]
     pub fn active_transform_gizmo_overlay(&self) -> Option<TransformGizmoOverlay> {
-        if matches!(
+        if !matches!(
             self.transform_gizmo_mode,
-            TransformGizmoMode::Off | TransformGizmoMode::Sculpt
+            TransformGizmoMode::Translate | TransformGizmoMode::Rotate
         ) {
             return None;
         }
@@ -4277,9 +4316,9 @@ impl WorkbenchState {
     pub fn update_gizmo_hover(&mut self, u: f32, v: f32) -> bool {
         if self.gizmo_dragging
             || self.sculpt_dragging
-            || matches!(
+            || !matches!(
                 self.transform_gizmo_mode,
-                TransformGizmoMode::Off | TransformGizmoMode::Sculpt
+                TransformGizmoMode::Translate | TransformGizmoMode::Rotate
             )
         {
             return false;
@@ -4301,9 +4340,9 @@ impl WorkbenchState {
 
     /// Attempts to begin an interactive 3D gizmo drag at normalized viewport UV `(u, v)`.
     pub fn try_begin_gizmo_drag(&mut self, u: f32, v: f32) -> bool {
-        if matches!(
+        if !matches!(
             self.transform_gizmo_mode,
-            TransformGizmoMode::Off | TransformGizmoMode::Sculpt
+            TransformGizmoMode::Translate | TransformGizmoMode::Rotate
         ) {
             return false;
         }
@@ -4361,7 +4400,11 @@ impl WorkbenchState {
                     TransformGizmoAxis::Z => self.gizmo_drag_angle_deg.z += d_deg,
                 }
             }
-            TransformGizmoMode::Off | TransformGizmoMode::Sculpt => return,
+            TransformGizmoMode::Off
+            | TransformGizmoMode::Sculpt
+            | TransformGizmoMode::Draw
+            | TransformGizmoMode::ShapeFill
+            | TransformGizmoMode::BoxSelect => return,
         }
 
         let mate_tfs = self.assembly.part_rigid_transforms();
@@ -4851,9 +4894,9 @@ impl WorkbenchState {
     /// Returns the live 3D closest-pair clearance laser overlay when the Transform Gizmo is active.
     #[must_use]
     pub fn active_closest_pair_overlay(&self) -> Option<ClosestPairOverlay> {
-        if matches!(
+        if !matches!(
             self.transform_gizmo_mode,
-            TransformGizmoMode::Off | TransformGizmoMode::Sculpt
+            TransformGizmoMode::Translate | TransformGizmoMode::Rotate
         ) || self.active_mode != WorkbenchMode::Design
             || self.factory_scene_mounted
             || self.assembly.parts.len() < 2
@@ -6530,6 +6573,16 @@ impl WorkbenchState {
         } else {
             None
         };
+        let ghost_overlay = if self.gpu_dirty && !self.factory_scene_mounted {
+            self.active_freehand_ghost_overlay()
+        } else {
+            None
+        };
+        let shape_overlay = if self.gpu_dirty && !self.factory_scene_mounted {
+            self.active_shape_fill_overlay()
+        } else {
+            None
+        };
         let cmd = if let Some(r) = self.renderer.as_mut() {
             if self.gpu_dirty {
                 if self.factory_scene_mounted
@@ -6579,6 +6632,8 @@ impl WorkbenchState {
                             transform_gizmo: transform_gizmo_overlay,
                             chemistry_zone: self.chem_zone_preview,
                             closest_pair: closest_pair_overlay,
+                            freehand_ghost: ghost_overlay.as_ref(),
+                            shape_fill: shape_overlay.as_ref(),
                             per_atom_strain: &self.per_atom_strain_ev,
                             per_atom_force: &self.per_atom_force_mag,
                             per_atom_drift_a: drift_slice,
@@ -8302,6 +8357,30 @@ pub struct WorkbenchUiInner {
     pub prefs_hide_h_toggle: Signal<bool>,
     /// Preferences dialog slice housing only draft toggle.
     pub prefs_cut_housing_toggle: Signal<bool>,
+    /// Preferences dialog workspace complexity profile (`Full` engineering vs. `Simple` beginner).
+    pub prefs_profile_select: SelectState,
+    /// Active workspace complexity profile (`Full` vs. `Simple` beginner sandbox).
+    pub workspace_profile: Signal<WorkspaceProfile>,
+    /// Simple Mode Inspector toggle: auto-cap newly placed freehand atoms with terminal hydrogens.
+    pub simple_auto_h_toggle: Signal<bool>,
+    /// Simple Mode Inspector toggle: run fast local FIRE settle after each placed freehand atom.
+    pub simple_auto_relax_toggle: Signal<bool>,
+    /// 3D Box/Shape Fill full width along X (`Å`).
+    pub shape_width_x: NumberInputState,
+    /// 3D Box/Shape Fill full depth along Y (`Å`).
+    pub shape_depth_y: NumberInputState,
+    /// 3D Box/Shape Fill full height along Z (`Å`).
+    pub shape_height_z: NumberInputState,
+    /// 3D Box/Shape Fill center X (`Å`).
+    pub shape_center_x: NumberInputState,
+    /// 3D Box/Shape Fill center Y (`Å`).
+    pub shape_center_y: NumberInputState,
+    /// 3D Box/Shape Fill center Z (`Å`).
+    pub shape_center_z: NumberInputState,
+    /// 3D Box/Shape Fill crystal lattice motif selector.
+    pub shape_motif_select: SelectState,
+    /// 3D Box/Shape Fill surface passivant selector.
+    pub shape_passivant_select: SelectState,
     /// Scroll controller for the Keyboard Shortcuts directory modal.
     pub shortcuts_scroll: ScrollController,
     /// Scroll controller for the Preferences modal body.
@@ -8617,6 +8696,18 @@ impl WorkbenchUi {
             prefs_cut_frame_toggle: Signal::new(prefs.show_cutaway_frame),
             prefs_hide_h_toggle: Signal::new(prefs.hide_hydrogens),
             prefs_cut_housing_toggle: Signal::new(prefs.cut_housing_only),
+            prefs_profile_select: SelectState::new(Some(prefs.workspace_profile.index())),
+            workspace_profile: Signal::new(prefs.workspace_profile),
+            simple_auto_h_toggle: Signal::new(true),
+            simple_auto_relax_toggle: Signal::new(true),
+            shape_width_x: NumberInputState::new(12.0),
+            shape_depth_y: NumberInputState::new(12.0),
+            shape_height_z: NumberInputState::new(9.0),
+            shape_center_x: NumberInputState::new(0.0),
+            shape_center_y: NumberInputState::new(0.0),
+            shape_center_z: NumberInputState::new(0.0),
+            shape_motif_select: SelectState::new(Some(0)),
+            shape_passivant_select: SelectState::new(Some(0)),
             shortcuts_scroll: ScrollController::new(0.0, 0.0),
             prefs_scroll: ScrollController::new(0.0, 0.0),
             scene_rev: Signal::new(0),
@@ -8983,6 +9074,13 @@ impl WorkbenchUi {
         self.show_cutaway_frame_toggle.set(prefs.show_cutaway_frame);
         self.hide_h_toggle.set(prefs.hide_hydrogens);
         self.cut_housing_toggle.set(prefs.cut_housing_only);
+        self.workspace_profile.set(prefs.workspace_profile);
+        if prefs.workspace_profile.is_simple() {
+            if self.workbench_mode.get_untracked() != WorkbenchMode::Design {
+                self.set_workbench_mode(WorkbenchMode::Design, state);
+            }
+            self.drawer_open.set(false);
+        }
         self.sync_prefs_draft_controls(&prefs);
     }
 
@@ -9016,6 +9114,9 @@ impl WorkbenchUi {
         self.prefs_cut_frame_toggle.set(prefs.show_cutaway_frame);
         self.prefs_hide_h_toggle.set(prefs.hide_hydrogens);
         self.prefs_cut_housing_toggle.set(prefs.cut_housing_only);
+        self.prefs_profile_select
+            .selected_signal()
+            .set(Some(prefs.workspace_profile.index()));
     }
 
     /// Reads the current draft [`UserPreferences`] from the Preferences modal controls.
@@ -9060,6 +9161,12 @@ impl WorkbenchUi {
                 .get_untracked()
                 .unwrap_or(1),
         );
+        let workspace_profile = WorkspaceProfile::from_index(
+            self.prefs_profile_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+        );
         UserPreferences {
             theme,
             accent_color,
@@ -9071,6 +9178,7 @@ impl WorkbenchUi {
             show_cutaway_frame: self.prefs_cut_frame_toggle.get_untracked(),
             hide_hydrogens: self.prefs_hide_h_toggle.get_untracked(),
             cut_housing_only: self.prefs_cut_housing_toggle.get_untracked(),
+            workspace_profile,
         }
         .sanitized()
     }

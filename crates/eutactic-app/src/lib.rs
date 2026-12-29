@@ -1,5 +1,6 @@
 //! Interactive 3D atomic CAD workbench for `eutactic`, built on `lumina-ui` + `wgpu 31`.
 
+pub mod authoring_ops;
 pub mod cad_author_panel;
 pub mod camera;
 pub mod capture_job;
@@ -10,6 +11,7 @@ pub mod dfm_panel;
 pub mod drc_panel;
 pub mod export_dialog;
 pub mod factory_panel;
+pub mod freehand_author;
 pub mod headless_capture;
 pub mod icons;
 pub mod inspector;
@@ -275,10 +277,21 @@ pub fn run() {
     // and sync 3D viewport polarity, backdrop clear color, and selection rim accent.
     ui.apply_theme_preferences(&prefs, &state);
 
-    let app_result = lumina_ui::app("eutactic — Atomic CAD & Nanomechanics Workbench")
+    let app_builder = lumina_ui::app("eutactic — Atomic CAD & Nanomechanics Workbench")
         .size(1360, 840)
         .min_size(960, 600)
-        .continuous_redraw()
+        .continuous_redraw();
+    #[cfg(all(feature = "devtools", not(target_arch = "wasm32")))]
+    let app_builder = match std::env::var("LUMINA_DEVTOOLS_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        Some(port) => app_builder.devtools_port(port),
+        None => app_builder,
+    };
+
+    let app_result = app_builder
         .menu_bar(clone!([state, ui], move |_cx| {
             menu::build_app_menu_bar(&state, &ui)
         }))
@@ -304,6 +317,30 @@ pub fn run() {
                     ui.bump_scene();
                 }
                 redone
+            }
+            StandardCommand::Copy => {
+                if ui.any_modal_open() {
+                    return false;
+                }
+                if let Some(msg) = state.borrow_mut().copy_selected_atoms_to_clipboard() {
+                    let _ = ui.toasts.info(msg);
+                    ui.bump_hud();
+                    true
+                } else {
+                    false
+                }
+            }
+            StandardCommand::Paste => {
+                if ui.any_modal_open() {
+                    return false;
+                }
+                if let Some(msg) = state.borrow_mut().paste_clipboard_atoms() {
+                    let _ = ui.toasts.success(msg);
+                    ui.bump_scene();
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         }))
@@ -372,6 +409,69 @@ pub fn run() {
                     .borrow_mut()
                     .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
                 ui.bump_scene();
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::A),
+            "Toggle Freehand Atom & Bond Draw Mode",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                state
+                    .borrow_mut()
+                    .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Draw);
+                ui.bump_scene();
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::B),
+            "Toggle 3D Box / Shape Crystal Fill Mode",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                state
+                    .borrow_mut()
+                    .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::ShapeFill);
+                ui.bump_scene();
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Q),
+            "Toggle 2D Drag Box / Marquee Selection Mode",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                state
+                    .borrow_mut()
+                    .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::BoxSelect);
+                ui.bump_scene();
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Enter),
+            "Commit Active 3D Box / Shape Fill",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                let is_shape = state.borrow().transform_gizmo_mode
+                    == crate::renderer::TransformGizmoMode::ShapeFill;
+                if is_shape {
+                    ui.commit_active_shape_fill(&state);
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::new(Modifier::Primary, Key::D),
+            "Duplicate Selected Atom Cluster",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                ui.duplicate_selected_cluster(&state);
             }),
         )
         .shortcut(

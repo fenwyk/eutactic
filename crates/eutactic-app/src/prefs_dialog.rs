@@ -13,7 +13,7 @@ use lumina_ui::widgets::{
     toggle, with_control_size,
 };
 
-use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences};
+use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences, WorkspaceProfile};
 use crate::renderer::RenderStyle;
 use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi};
 use crate::theme::format_hex_color;
@@ -287,7 +287,27 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         .build()
         .fill_width();
 
+        let workspace_rows = vstack([
+            section_heading("WORKSPACE MODE"),
+            select_row(
+                "Authoring experience",
+                WorkspaceProfile::LABELS,
+                &ui.prefs_profile_select,
+                "prefs-profile-select",
+            ),
+            label("Simple (Beginner) Mode spotlights Freehand Draw, 3D Box Fill, Sculpt, and 1-click Relax/MD while hiding advanced engineering panels. Switching modes never loses edits.")
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
+        ])
+        .gap(Space::Sm)
+        .build()
+        .fill_width();
+
         let content = vstack([
+            workspace_rows,
+            divider().build(),
             appearance_rows,
             divider().build(),
             viewport_rows,

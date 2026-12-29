@@ -17,6 +17,7 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
+use crate::preferences::WorkspaceProfile;
 use crate::renderer::{TransformGizmoMode, ViewportLens};
 use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi};
 
@@ -47,6 +48,16 @@ pub enum CommandId {
     ToggleRotateGizmo,
     /// Toggle 3D Sculpt / live-FIRE local-patch displacer mode (`S`).
     ToggleSculptMode,
+    /// Toggle Freehand Atom & Bond Draw mode (`A`).
+    ToggleDrawMode,
+    /// Toggle 3D Box / Shape Crystal Fill mode (`B`).
+    ToggleShapeFillMode,
+    /// Toggle 2D Drag Box / Marquee Selection mode (`Q`).
+    ToggleBoxSelectMode,
+    /// Start an empty 0-atom freehand sandbox canvas.
+    StartEmptyFreehandCanvas,
+    /// Toggle Simple (Beginner) Mode vs. Full Engineering Mode.
+    ToggleSimpleMode,
     /// Run 1-click bounded-radius local FIRE relaxation around the selected atom(s).
     SettleLocalPatch,
     /// Covalently graft an Adamantane Cage (`C₁₀H₁₅`) onto the selected atom and settle locally.
@@ -229,6 +240,46 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "Edit",
         shortcut: "S",
         keywords: "sculpt displacer drag atom fire live relax pull bend interactive",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleDrawMode,
+        title: "Freehand Atom & Bond Draw Mode",
+        subtitle: "Click atoms or hydrogens to grow molecules, drag atom to atom to bond, or click space to drop",
+        category: "Edit",
+        shortcut: "A",
+        keywords: "freehand draw atom bond build molecule click sketch msep",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleShapeFillMode,
+        title: "3D Box / Cylinder / Sphere Crystal Fill Mode",
+        subtitle: "Drag 3D wireframe handles and fill or carve passivated crystal volumes",
+        category: "Parts",
+        shortcut: "B",
+        keywords: "box fill shape crystal cylinder sphere wireframe carve hollow",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleBoxSelectMode,
+        title: "2D Box / Marquee Atom Selection Mode",
+        subtitle: "Drag a selection box over atoms or double-click to select a whole molecule",
+        category: "Edit",
+        shortcut: "Q",
+        keywords: "box select marquee lasso cluster molecule copy paste",
+    },
+    PaletteCommand {
+        id: CommandId::StartEmptyFreehandCanvas,
+        title: "New Empty Freehand Canvas",
+        subtitle: "Start a blank 0-atom sandbox ready for freehand drawing and 3D Box Fill",
+        category: "Parts",
+        shortcut: "",
+        keywords: "empty blank freehand canvas scratch new sandbox",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleSimpleMode,
+        title: "Toggle Simple (Beginner) / Engineering Mode",
+        subtitle: "Switch between the streamlined beginner builder and the full engineering workbench",
+        category: "View",
+        shortcut: "",
+        keywords: "simple beginner mode easy basic engineering workspace preference",
     },
     PaletteCommand {
         id: CommandId::SettleLocalPatch,
@@ -612,6 +663,35 @@ pub fn execute_palette_command(
             st.set_transform_gizmo_mode(next);
             drop(st);
             ui.bump_scene();
+        }
+        CommandId::ToggleDrawMode => {
+            state
+                .borrow_mut()
+                .set_transform_gizmo_mode(TransformGizmoMode::Draw);
+            ui.bump_scene();
+        }
+        CommandId::ToggleShapeFillMode => {
+            state
+                .borrow_mut()
+                .set_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
+            ui.bump_scene();
+        }
+        CommandId::ToggleBoxSelectMode => {
+            state
+                .borrow_mut()
+                .set_transform_gizmo_mode(TransformGizmoMode::BoxSelect);
+            ui.bump_scene();
+        }
+        CommandId::StartEmptyFreehandCanvas => {
+            ui.start_empty_freehand_canvas(state);
+        }
+        CommandId::ToggleSimpleMode => {
+            let next = if ui.workspace_profile.get_untracked().is_simple() {
+                WorkspaceProfile::Full
+            } else {
+                WorkspaceProfile::Simple
+            };
+            ui.set_workspace_profile(next, state);
         }
         CommandId::SettleLocalPatch => {
             let atoms = {

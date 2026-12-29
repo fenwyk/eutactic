@@ -326,6 +326,8 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
             transform_gizmo: None,
             chemistry_zone: None,
             closest_pair: None,
+            freehand_ghost: None,
+            shape_fill: None,
             per_atom_strain: &zeros,
             per_atom_force: &zeros,
             per_atom_drift_a: &zeros,

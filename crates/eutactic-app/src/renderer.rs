@@ -154,7 +154,7 @@ pub struct JointDriveOverlay {
     pub intensity: f32,
 }
 
-/// Active interactive 3D Part Transform Gizmo or Atomic Sculpt mode in the viewport.
+/// Active interactive 3D Part Transform Gizmo or Freehand / Box-Fill Authoring mode in the viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TransformGizmoMode {
     /// Transform gizmo hidden (standard orbit/pan/pick).
@@ -166,6 +166,12 @@ pub enum TransformGizmoMode {
     Rotate,
     /// Interactive live-FIRE local-patch atomic sculpting (`S`).
     Sculpt,
+    /// Freehand 3D atom & bond placement with ghost valence snapping (`A`).
+    Draw,
+    /// Interactive 3D wireframe Box / Cylinder / Sphere crystal fill & carve (`B`).
+    ShapeFill,
+    /// 2D drag marquee / box atom selection (`Q`).
+    BoxSelect,
 }
 
 /// Cardinal world axis handle of the 3D Part Transform Gizmo.
@@ -264,6 +270,120 @@ pub struct ChemistryZoneOverlay {
     pub is_outer: bool,
 }
 
+/// Live 3D ghost preview for the Freehand Atom & Bond Draw tool (`A`).
+#[derive(Debug, Clone, Default)]
+pub struct FreehandGhostOverlay {
+    /// Candidate ghost atom spheres: `(world_pos, element, is_primary_target)`.
+    pub ghost_atoms: Vec<(Vec3, Element, bool)>,
+    /// Candidate ghost bond struts: `(from_world, to_world, is_primary_target)`.
+    pub ghost_bonds: Vec<(Vec3, Vec3, bool)>,
+}
+
+/// Interactive drag handle on the 3D Box / Cylinder / Sphere reference wireframe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShapeFillHandle {
+    /// Center translation sphere handle.
+    Center,
+    /// `+X` face / radius pull handle.
+    PosX,
+    /// `-X` face / radius pull handle.
+    NegX,
+    /// `+Y` face / radius pull handle.
+    PosY,
+    /// `-Y` face / radius pull handle.
+    NegY,
+    /// `+Z` top face pull handle.
+    PosZ,
+    /// `-Z` bottom face pull handle.
+    NegZ,
+}
+
+impl ShapeFillHandle {
+    /// All 7 interactive shape handles in hit-test order.
+    pub const ALL: [Self; 7] = [
+        Self::Center,
+        Self::PosX,
+        Self::NegX,
+        Self::PosY,
+        Self::NegY,
+        Self::PosZ,
+        Self::NegZ,
+    ];
+
+    /// World-space position of this handle on `overlay`.
+    #[must_use]
+    pub fn world_pos(self, overlay: &ShapeFillOverlay) -> Vec3 {
+        let c = overlay.center;
+        let h = overlay.half_extents;
+        let rx = match overlay.kind {
+            eutactic_cad::ShapeFillKind::Box => h.x,
+            eutactic_cad::ShapeFillKind::Cylinder => h.x.max(h.y),
+            eutactic_cad::ShapeFillKind::Sphere => h.x.max(h.y).max(h.z),
+        };
+        let ry = match overlay.kind {
+            eutactic_cad::ShapeFillKind::Box => h.y,
+            eutactic_cad::ShapeFillKind::Cylinder => h.x.max(h.y),
+            eutactic_cad::ShapeFillKind::Sphere => h.x.max(h.y).max(h.z),
+        };
+        let rz = match overlay.kind {
+            eutactic_cad::ShapeFillKind::Box | eutactic_cad::ShapeFillKind::Cylinder => h.z,
+            eutactic_cad::ShapeFillKind::Sphere => h.x.max(h.y).max(h.z),
+        };
+        match self {
+            Self::Center => c,
+            Self::PosX => c + Vec3::new(rx, 0.0, 0.0),
+            Self::NegX => c + Vec3::new(-rx, 0.0, 0.0),
+            Self::PosY => c + Vec3::new(0.0, ry, 0.0),
+            Self::NegY => c + Vec3::new(0.0, -ry, 0.0),
+            Self::PosZ => c + Vec3::new(0.0, 0.0, rz),
+            Self::NegZ => c + Vec3::new(0.0, 0.0, -rz),
+        }
+    }
+
+    /// Outward axis unit vector for face handles (`None` for [`Self::Center`]).
+    #[must_use]
+    pub const fn outward_dir(self) -> Option<Vec3> {
+        match self {
+            Self::Center => None,
+            Self::PosX => Some(Vec3::X),
+            Self::NegX => Some(Vec3::NEG_X),
+            Self::PosY => Some(Vec3::Y),
+            Self::NegY => Some(Vec3::NEG_Y),
+            Self::PosZ => Some(Vec3::Z),
+            Self::NegZ => Some(Vec3::NEG_Z),
+        }
+    }
+
+    /// Plain-language handle label for HUD readouts.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Center => "Move",
+            Self::PosX => "+X Face",
+            Self::NegX => "-X Face",
+            Self::PosY => "+Y Face",
+            Self::NegY => "-Y Face",
+            Self::PosZ => "+Z Top",
+            Self::NegZ => "-Z Base",
+        }
+    }
+}
+
+/// Live 3D wireframe preview of the interactive Box / Cylinder / Sphere crystal fill or carve volume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeFillOverlay {
+    /// Geometric shape primitive (`Box`, `Cylinder`, or `Sphere`).
+    pub kind: eutactic_cad::ShapeFillKind,
+    /// Fill or carve mode (`SolidCrystal`, `HollowShell`, or `CarveFromSelected`).
+    pub mode: eutactic_cad::ShapeFillMode,
+    /// World-space shape center (`Å`).
+    pub center: Vec3,
+    /// Positive half-extents `[hx, hy, hz]` (`Å`).
+    pub half_extents: Vec3,
+    /// Currently hovered or actively dragged handle.
+    pub active_handle: Option<ShapeFillHandle>,
+}
+
 /// Borrowed per-atom diagnostics uploaded alongside an [`Assembly`] for active lens coloring.
 #[derive(Clone, Copy)]
 pub struct SceneDiagnostics<'a> {
@@ -289,6 +409,10 @@ pub struct SceneDiagnostics<'a> {
     pub chemistry_zone: Option<ChemistryZoneOverlay>,
     /// Optional live 3D closest-pair clearance beam while the Transform Gizmo is active.
     pub closest_pair: Option<ClosestPairOverlay>,
+    /// Optional live 3D ghost atom/bond preview while Freehand Draw (`A`) is active.
+    pub freehand_ghost: Option<&'a FreehandGhostOverlay>,
+    /// Optional live 3D wireframe box/cylinder/sphere preview while Box Fill (`B`) is active.
+    pub shape_fill: Option<&'a ShapeFillOverlay>,
     /// Per-atom strain energy (`eV/atom`).
     pub per_atom_strain: &'a [f32],
     /// Per-atom net force magnitude (`eV/Å`).
@@ -1297,6 +1421,62 @@ impl AtomicRenderer {
             }
         }
 
+        // Append 3D Freehand Draw ghost preview spheres & Box-Fill handle spheres directly to
+        // `surface_atoms` so they are always rendered regardless of Space-Filling interior culling
+        // and never pollute `cached_positions` atom indices.
+        if let Some(ghost) = diag.freehand_ghost {
+            for &(pos, elem, is_primary) in &ghost.ghost_atoms {
+                let rad = if is_primary {
+                    (elem.display_radius_angstrom() * 0.92).max(0.42)
+                } else {
+                    0.34
+                };
+                let cpk = elem.cpk_rgb();
+                let rgb = if is_primary {
+                    [
+                        cpk[0] * 0.45 + 0.14,
+                        cpk[1] * 0.45 + 0.50,
+                        cpk[2] * 0.45 + 0.54,
+                    ]
+                } else {
+                    [0.24, 0.78, 0.86]
+                };
+                surface_atoms.push(GpuAtom {
+                    pos_radius: [pos.x, pos.y, pos.z, rad],
+                    color_ao: [rgb[0], rgb[1], rgb[2], 1.0],
+                    flags: [if is_primary { 1 } else { 7 }, 1, 0, WORLD_OVERLAY_PART],
+                });
+            }
+        }
+        if let Some(sf) = diag.shape_fill {
+            let max_h = sf.half_extents.max_element().max(3.0);
+            let handle_r = (max_h * 0.085).clamp(0.48, 1.35);
+            for handle in ShapeFillHandle::ALL {
+                let pos = handle.world_pos(sf);
+                let is_active = sf.active_handle == Some(handle);
+                let rgb = if is_active {
+                    [0.98, 0.84, 0.24]
+                } else {
+                    match handle {
+                        ShapeFillHandle::Center => [0.22, 0.86, 0.94],
+                        ShapeFillHandle::PosX | ShapeFillHandle::NegX => [0.95, 0.38, 0.34],
+                        ShapeFillHandle::PosY | ShapeFillHandle::NegY => [0.28, 0.88, 0.52],
+                        ShapeFillHandle::PosZ | ShapeFillHandle::NegZ => [0.34, 0.66, 0.98],
+                    }
+                };
+                surface_atoms.push(GpuAtom {
+                    pos_radius: [
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        if is_active { handle_r * 1.28 } else { handle_r },
+                    ],
+                    color_ao: [rgb[0], rgb[1], rgb[2], 1.0],
+                    flags: [if is_active { 1 } else { 0 }, 1, 0, WORLD_OVERLAY_PART],
+                });
+            }
+        }
+
         let surface_count = surface_atoms.len();
         surface_atoms.extend_from_slice(&interior_atoms);
         let gpu_atoms = surface_atoms;
@@ -1631,6 +1811,16 @@ impl AtomicRenderer {
                     push_overlay_capsule(&mut gpu_bonds, p0, p1, wire_r * 0.72, col, 0.70);
                 }
             }
+        }
+
+        // Render live 3D Freehand Draw analytical ghost bond capsules & snap-target halo rings.
+        if let Some(ghost) = diag.freehand_ghost {
+            append_freehand_ghost_overlays(&mut gpu_bonds, &mut gizmo_arcs, ghost);
+        }
+
+        // Render live 3D analytical Box / Cylinder / Sphere crystal-fill wireframe & handle collars.
+        if let Some(sf) = diag.shape_fill {
+            append_shape_fill_overlays(&mut gpu_bonds, &mut gizmo_arcs, sf);
         }
 
         // Always render bright warm-gold 3D caliper measurement struts between selected caliper atoms.
@@ -3106,8 +3296,10 @@ impl AtomicRenderer {
         scale: f32,
         mode: TransformGizmoMode,
     ) -> Option<TransformGizmoAxis> {
-        if matches!(mode, TransformGizmoMode::Off | TransformGizmoMode::Sculpt)
-            || self.width == 0
+        if !matches!(
+            mode,
+            TransformGizmoMode::Translate | TransformGizmoMode::Rotate
+        ) || self.width == 0
             || self.height == 0
         {
             return None;
@@ -3118,7 +3310,11 @@ impl AtomicRenderer {
         let mut best: Option<(TransformGizmoAxis, f32)> = None;
 
         match mode {
-            TransformGizmoMode::Off | TransformGizmoMode::Sculpt => None,
+            TransformGizmoMode::Off
+            | TransformGizmoMode::Sculpt
+            | TransformGizmoMode::Draw
+            | TransformGizmoMode::ShapeFill
+            | TransformGizmoMode::BoxSelect => None,
             TransformGizmoMode::Translate => {
                 let hit_tol = (s * 0.16).max(1.4);
                 for axis in TransformGizmoAxis::ALL {
@@ -3178,6 +3374,105 @@ impl AtomicRenderer {
         let t0 = closest_axis_param_to_ray(origin, dir, ro0, rd0);
         let t1 = closest_axis_param_to_ray(origin, dir, ro1, rd1);
         (t1 - t0).clamp(-40.0, 40.0)
+    }
+
+    /// Ray-picks one of the 7 interactive handles (`Center`, `±X`, `±Y`, `±Z`) on a 3D Box /
+    /// Cylinder / Sphere reference wireframe at normalized viewport UV `(u, v)`.
+    #[must_use]
+    pub fn pick_shape_fill_handle(
+        &self,
+        u: f32,
+        v: f32,
+        overlay: &ShapeFillOverlay,
+    ) -> Option<ShapeFillHandle> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        let (ro, rd) = self.camera.ray_from_uv(u, v, aspect);
+        let max_h = overlay.half_extents.max_element().max(3.0);
+        let pick_r = (max_h * 0.14).clamp(0.95, 2.4);
+        let mut best: Option<(ShapeFillHandle, f32)> = None;
+        for handle in ShapeFillHandle::ALL {
+            let center = handle.world_pos(overlay);
+            let oc = ro - center;
+            let b = oc.dot(rd);
+            let c = oc.length_squared() - pick_r * pick_r;
+            let disc = b * b - c;
+            if disc >= 0.0 {
+                let t = -b - disc.sqrt();
+                if t > 0.0 && best.is_none_or(|(_, bt)| t < bt) {
+                    best = Some((handle, t));
+                }
+            }
+        }
+        best.map(|(h, _)| h)
+    }
+
+    /// Returns all visible atom indices whose projected screen UV falls inside the 2D drag marquee
+    /// rectangle spanning `(u0, v0)..(u1, v1)`.
+    #[must_use]
+    pub fn pick_atoms_in_marquee(
+        &self,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        settings: ViewportSettings,
+    ) -> Vec<usize> {
+        if self.width == 0 || self.height == 0 {
+            return Vec::new();
+        }
+        let min_u = u0.min(u1);
+        let max_u = u0.max(u1);
+        let min_v = v0.min(v1);
+        let max_v = v0.max(v1);
+        let aspect = self.viewport_aspect();
+        let clip_max = self.scene_bounds.map(|bb| {
+            let min = Vec3::new(bb.min.x as f32, bb.min.y as f32, bb.min.z as f32);
+            let max = Vec3::new(bb.max.x as f32, bb.max.y as f32, bb.max.z as f32);
+            let span = (max - min).max(Vec3::splat(1.0));
+            Vec3::new(
+                if settings.slice_x < 0.999 {
+                    min.x + span.x * settings.slice_x
+                } else {
+                    f32::INFINITY
+                },
+                if settings.slice_y < 0.999 {
+                    min.y + span.y * settings.slice_y
+                } else {
+                    f32::INFINITY
+                },
+                if settings.slice_z < 0.999 {
+                    min.z + span.z * settings.slice_z
+                } else {
+                    f32::INFINITY
+                },
+            )
+        });
+        let mut hits = Vec::new();
+        for (idx, &pos) in self.cached_positions.iter().enumerate() {
+            let rad = self.cached_radii.get(idx).copied().unwrap_or(0.0);
+            if rad <= 0.0 {
+                continue;
+            }
+            let cut_exempt = self.cached_cut_exempt.get(idx).copied().unwrap_or(false);
+            if let Some(cmax) = clip_max
+                && !(settings.cut_housing_only && cut_exempt)
+                && (pos.x > cmax.x || pos.y > cmax.y || pos.z > cmax.z)
+            {
+                continue;
+            }
+            if let Some([pu, pv]) = self.camera.project_to_uv(pos, aspect)
+                && pu >= min_u
+                && pu <= max_u
+                && pv >= min_v
+                && pv <= max_v
+            {
+                hits.push(idx);
+            }
+        }
+        hits
     }
 }
 
@@ -3558,7 +3853,11 @@ fn append_transform_gizmo_overlays(
         let u = dir.cross(ref_v).normalize_or(Vec3::Y);
 
         match gizmo.mode {
-            TransformGizmoMode::Off | TransformGizmoMode::Sculpt => {}
+            TransformGizmoMode::Off
+            | TransformGizmoMode::Sculpt
+            | TransformGizmoMode::Draw
+            | TransformGizmoMode::ShapeFill
+            | TransformGizmoMode::BoxSelect => {}
             TransformGizmoMode::Translate => {
                 let tip = gizmo.origin + dir * s;
                 let head_len = (s * 0.25).clamp(2.0, 7.2);
@@ -3578,6 +3877,219 @@ fn append_transform_gizmo_overlays(
                     r * 0.88,
                     col,
                     0.96,
+                );
+            }
+        }
+    }
+}
+
+/// Appends exact analytical 3D capsule struts and machined torus-arc snap halo rings for the
+/// live Freehand Atom & Bond Draw ghost preview (`WORLD_OVERLAY_PART`).
+fn append_freehand_ghost_overlays(
+    gpu_bonds: &mut Vec<GpuBond>,
+    gizmo_arcs: &mut Vec<GpuGizmoArc>,
+    ghost: &FreehandGhostOverlay,
+) {
+    for &(p0, p1, is_primary) in &ghost.ghost_bonds {
+        let col = if is_primary {
+            [0.24, 0.92, 0.96, 1.0]
+        } else {
+            [0.24, 0.74, 0.84, 1.0]
+        };
+        let rad = if is_primary { 0.145 } else { 0.095 };
+        let brightness = if is_primary { 1.0 } else { 0.86 };
+        push_overlay_capsule(gpu_bonds, p0, p1, rad, col, brightness);
+    }
+
+    let reticle_col = [0.26, 0.94, 0.98, 1.0];
+    for &(pos, elem, is_primary) in &ghost.ghost_atoms {
+        if !is_primary {
+            continue;
+        }
+        // Orient the snap reticle perpendicular to the primary ghost bond when attached to an
+        // existing valence site, or horizontal on the working plane for free-space placement.
+        let mut axis = Vec3::Z;
+        for &(p0, p1, _) in &ghost.ghost_bonds {
+            if (p1 - pos).length_squared() < 1e-4 {
+                axis = (p1 - p0).normalize_or(Vec3::Z);
+                break;
+            }
+            if (p0 - pos).length_squared() < 1e-4 {
+                axis = (p0 - p1).normalize_or(Vec3::Z);
+                break;
+            }
+        }
+        let ref_v = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u = axis.cross(ref_v).normalize_or(Vec3::Y);
+        let sphere_r = (elem.display_radius_angstrom() * 0.92).max(0.42);
+        let ring_r = sphere_r + 0.24;
+        push_gizmo_ring(gizmo_arcs, pos, axis, u, ring_r, 0.055, reticle_col, 1.0);
+    }
+}
+
+/// Appends exact analytical 3D capsule edges, torus rings, machined handle collars, and active
+/// face pull cones for the interactive Box / Cylinder / Sphere crystal fill or carve volume
+/// (`WORLD_OVERLAY_PART`, zero polygonized segments or billboard miter seams).
+fn append_shape_fill_overlays(
+    gpu_bonds: &mut Vec<GpuBond>,
+    gizmo_arcs: &mut Vec<GpuGizmoArc>,
+    sf: &ShapeFillOverlay,
+) {
+    let c = sf.center;
+    let h = Vec3::new(
+        sf.half_extents.x.abs().max(1.5),
+        sf.half_extents.y.abs().max(1.5),
+        sf.half_extents.z.abs().max(1.5),
+    );
+    let max_h = h.max_element();
+    let wire_r = (max_h * 0.016).clamp(0.10, 0.28);
+    let col = match sf.mode {
+        eutactic_cad::ShapeFillMode::SolidCrystal => [0.22, 0.82, 0.92, 1.0],
+        eutactic_cad::ShapeFillMode::HollowShell => [0.24, 0.90, 0.62, 1.0],
+        eutactic_cad::ShapeFillMode::CarveFromSelected => [0.96, 0.42, 0.36, 1.0],
+    };
+
+    match sf.kind {
+        eutactic_cad::ShapeFillKind::Box => {
+            let corners = [
+                c + Vec3::new(-h.x, -h.y, -h.z),
+                c + Vec3::new(h.x, -h.y, -h.z),
+                c + Vec3::new(h.x, h.y, -h.z),
+                c + Vec3::new(-h.x, h.y, -h.z),
+                c + Vec3::new(-h.x, -h.y, h.z),
+                c + Vec3::new(h.x, -h.y, h.z),
+                c + Vec3::new(h.x, h.y, h.z),
+                c + Vec3::new(-h.x, h.y, h.z),
+            ];
+            let edges = [
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ];
+            for (i, j) in edges {
+                push_overlay_capsule(gpu_bonds, corners[i], corners[j], wire_r, col, 0.96);
+            }
+        }
+        eutactic_cad::ShapeFillKind::Cylinder => {
+            let r = h.x.max(h.y);
+            // 3 exact analytical torus rings (top, mid, bottom) — zero polygonization at any zoom.
+            for (z_off, rad_scale, brightness) in [
+                (-h.z, 1.0_f32, 0.96_f32),
+                (0.0, 0.72, 0.84),
+                (h.z, 1.0, 0.96),
+            ] {
+                push_gizmo_ring(
+                    gizmo_arcs,
+                    c + Vec3::new(0.0, 0.0, z_off),
+                    Vec3::Z,
+                    Vec3::X,
+                    r,
+                    wire_r * rad_scale,
+                    col,
+                    brightness,
+                );
+            }
+            for k in 0..4usize {
+                let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
+                let rx = r * ang.cos();
+                let ry = r * ang.sin();
+                push_overlay_capsule(
+                    gpu_bonds,
+                    c + Vec3::new(rx, ry, -h.z),
+                    c + Vec3::new(rx, ry, h.z),
+                    wire_r,
+                    col,
+                    0.94,
+                );
+            }
+        }
+        eutactic_cad::ShapeFillKind::Sphere => {
+            let r = h.x.max(h.y).max(h.z);
+            // 3 exact orthogonal analytical great-circle torus rings (3 GPU instances total).
+            for (ring_axis, ring_ref) in
+                [(Vec3::Z, Vec3::X), (Vec3::Y, Vec3::X), (Vec3::X, Vec3::Y)]
+            {
+                push_gizmo_ring(gizmo_arcs, c, ring_axis, ring_ref, r, wire_r, col, 0.96);
+            }
+        }
+    }
+
+    // Machined analytical collar rings around all 7 ray-pickable handles, plus an outward solid
+    // machined cone indicator on the actively hovered/dragged face handle.
+    let handle_r = (max_h.max(3.0) * 0.085).clamp(0.48, 1.35);
+    let collar_tube = (handle_r * 0.16).clamp(0.06, 0.18);
+    let gold = [0.98, 0.84, 0.24, 1.0];
+    for handle in ShapeFillHandle::ALL {
+        let pos = handle.world_pos(sf);
+        let is_active = sf.active_handle == Some(handle);
+        let h_col = if is_active {
+            gold
+        } else {
+            match handle {
+                ShapeFillHandle::Center => [0.22, 0.86, 0.94, 1.0],
+                ShapeFillHandle::PosX | ShapeFillHandle::NegX => [0.95, 0.38, 0.34, 1.0],
+                ShapeFillHandle::PosY | ShapeFillHandle::NegY => [0.28, 0.88, 0.52, 1.0],
+                ShapeFillHandle::PosZ | ShapeFillHandle::NegZ => [0.34, 0.66, 0.98, 1.0],
+            }
+        };
+        let collar_r = if is_active {
+            handle_r * 1.62
+        } else {
+            handle_r * 1.40
+        };
+        if let Some(outward) = handle.outward_dir() {
+            let ref_v = if outward.z.abs() < 0.9 {
+                Vec3::Z
+            } else {
+                Vec3::X
+            };
+            let u = outward.cross(ref_v).normalize_or(Vec3::Y);
+            push_gizmo_ring(
+                gizmo_arcs,
+                pos,
+                outward,
+                u,
+                collar_r,
+                collar_tube,
+                h_col,
+                if is_active { 1.0 } else { 0.90 },
+            );
+            if is_active {
+                let cone_base = pos + outward * (handle_r * 1.15);
+                let cone_tip = pos + outward * (handle_r * 2.95);
+                let cone_r = (handle_r * 0.62).clamp(0.28, 0.82);
+                push_cone_arrowhead(gpu_bonds, cone_base, cone_tip, cone_r, gold, 1.0);
+            }
+        } else {
+            push_gizmo_ring(
+                gizmo_arcs,
+                pos,
+                Vec3::Z,
+                Vec3::X,
+                collar_r,
+                collar_tube,
+                h_col,
+                if is_active { 1.0 } else { 0.92 },
+            );
+            if is_active {
+                push_gizmo_ring(
+                    gizmo_arcs,
+                    pos,
+                    Vec3::X,
+                    Vec3::Y,
+                    collar_r,
+                    collar_tube,
+                    gold,
+                    1.0,
                 );
             }
         }

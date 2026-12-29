@@ -25,10 +25,12 @@ use crate::camera::OrbitCamera;
 use crate::command_palette::build_command_palette_modal;
 use crate::drc_panel::build_drc_drawer;
 use crate::export_dialog::build_export_modal;
+use crate::freehand_author::{build_viewport_authoring_subbar, build_viewport_marquee_overlay};
 use crate::icons;
 use crate::inspector::build_inspector_pane;
 use crate::new_machine_dialog::build_new_machine_modal;
 use crate::playbook_hud::build_guided_playbook_hud;
+use crate::preferences::WorkspaceProfile;
 use crate::prefs_dialog::build_preferences_modal;
 use crate::renderer::{RenderStyle, TransformGizmoMode, ViewportLens};
 use crate::roundtrip_dialog::build_roundtrip_modal;
@@ -84,6 +86,7 @@ pub fn build_workbench_shell(
     viewport_view: View,
 ) -> View {
     let _dark = ui.dark_mode.get();
+    let _profile = ui.workspace_profile.get();
     let is_drawer_open = ui.drawer_open.get();
     let _scene_rev = ui.scene_rev.get();
 
@@ -97,6 +100,8 @@ pub fn build_workbench_shell(
     let overlay_chip = build_viewport_overlay_chip(state, ui);
     let gizmo_chip = build_viewport_transform_gizmo_chip(state, ui);
     let sim_gizmo_chip = build_viewport_simulate_gizmo_chip(state, ui);
+    let authoring_subbar = build_viewport_authoring_subbar(state, ui);
+    let marquee_overlay = build_viewport_marquee_overlay(state, ui);
     let lens_legend = build_viewport_lens_legend_hud(state, ui);
     let sim_clock_hud = build_viewport_sim_clock_hud(state, ui);
     let part_ctx_menu = build_viewport_part_context_menu(state, ui);
@@ -113,8 +118,10 @@ pub fn build_workbench_shell(
         })
         .children(vec![
             viewport_view,
+            marquee_overlay,
             gizmo_chip,
             sim_gizmo_chip,
+            authoring_subbar,
             overlay_chip,
             lens_legend,
             sim_clock_hud,
@@ -257,22 +264,31 @@ pub fn build_3d_viewport(
                         }
                         st.clear_zoom_anchor();
                         st.drag_distance = 0.0;
-                        if (e.buttons_down & 1) != 0
-                            && !e.modifiers.shift
-                            && e.view_width > 0.0
-                            && e.view_height > 0.0
-                        {
+                        if (e.buttons_down & 1) != 0 && e.view_width > 0.0 && e.view_height > 0.0 {
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
-                            if st.try_begin_sculpt_drag(u, v) {
+                            if st.try_begin_authoring_drag(
+                                u,
+                                v,
+                                e.local_x,
+                                e.local_y,
+                                e.modifiers.shift,
+                            ) {
                                 drop(st);
-                                ui.bump_scene();
+                                ui.bump_hud();
                                 return EventResult::ConsumeAndCapture;
                             }
-                            if st.try_begin_gizmo_drag(u, v) {
-                                drop(st);
-                                ui.bump_scene();
-                                return EventResult::ConsumeAndCapture;
+                            if !e.modifiers.shift {
+                                if st.try_begin_sculpt_drag(u, v) {
+                                    drop(st);
+                                    ui.bump_scene();
+                                    return EventResult::ConsumeAndCapture;
+                                }
+                                if st.try_begin_gizmo_drag(u, v) {
+                                    drop(st);
+                                    ui.bump_scene();
+                                    return EventResult::ConsumeAndCapture;
+                                }
                             }
                         }
                         EventResult::ConsumeAndCapture
@@ -282,6 +298,26 @@ pub fn build_3d_viewport(
                         if e.view_width > 0.0 && e.view_height > 0.0 {
                             st.last_hover_uv =
                                 Some([e.local_x / e.view_width, e.local_y / e.view_height]);
+                        }
+                        if (st.authoring.marquee_dragging
+                            || st.authoring.shape_dragging
+                            || st.authoring.shape_sketching
+                            || st.authoring.draw_drag_from_atom.is_some())
+                            && e.buttons_down != 0
+                        {
+                            let dx = e.local_x - st.last_pos[0];
+                            let dy = e.local_y - st.last_pos[1];
+                            st.drag_distance += dx.hypot(dy);
+                            st.last_pos = [e.local_x, e.local_y];
+                            if e.view_width > 0.0 && e.view_height > 0.0 {
+                                let u = e.local_x / e.view_width;
+                                let v = e.local_y / e.view_height;
+                                if st.update_authoring_drag(u, v, e.local_x, e.local_y) {
+                                    drop(st);
+                                    ui.bump_hud();
+                                    return EventResult::Consume;
+                                }
+                            }
                         }
                         if st.sculpt_dragging && e.buttons_down != 0 {
                             let dx = e.local_x - st.last_pos[0];
@@ -333,7 +369,7 @@ pub fn build_3d_viewport(
                         {
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
-                            if st.update_gizmo_hover(u, v) {
+                            if st.update_authoring_hover(u, v) || st.update_gizmo_hover(u, v) {
                                 drop(st);
                                 ui.bump_hud();
                                 return EventResult::Consume;
@@ -343,6 +379,43 @@ pub fn build_3d_viewport(
                     }
                     ViewportEvent::PointerUp(e) => {
                         let mut st = state.borrow_mut();
+                        let authoring_active = st.authoring.marquee_dragging
+                            || st.authoring.shape_dragging
+                            || st.authoring.shape_sketching
+                            || st.authoring.draw_drag_from_atom.is_some()
+                            || (st.transform_gizmo_mode == TransformGizmoMode::Draw
+                                && !st.right_button_down
+                                && st.drag_distance < 5.0);
+                        if authoring_active && e.view_width > 0.0 && e.view_height > 0.0 {
+                            let was_click = st.drag_distance < 5.0;
+                            let u = e.local_x / e.view_width;
+                            let v = e.local_y / e.view_height;
+                            let now = Instant::now();
+                            let click_pos = [e.local_x, e.local_y];
+                            let is_double_click = was_click
+                                && st.last_left_click.is_some_and(|(prev_t, prev_p)| {
+                                    now.saturating_duration_since(prev_t)
+                                        <= std::time::Duration::from_millis(380)
+                                        && (click_pos[0] - prev_p[0])
+                                            .hypot(click_pos[1] - prev_p[1])
+                                            <= 6.0
+                                });
+                            st.last_left_click = if was_click && !is_double_click {
+                                Some((now, click_pos))
+                            } else {
+                                None
+                            };
+                            st.pointer_down = false;
+                            st.right_button_down = false;
+                            if let Some(msg) =
+                                st.finish_authoring_interaction(u, v, was_click, is_double_click)
+                            {
+                                drop(st);
+                                let _ = ui.toasts.info(msg);
+                                ui.bump_scene();
+                                return EventResult::Consume;
+                            }
+                        }
                         if st.sculpt_dragging {
                             let was_click_only = st.drag_distance < 4.0;
                             st.pointer_down = false;
@@ -561,9 +634,85 @@ fn build_viewport_transform_gizmo_chip(
     }
 
     with_control_size(ControlSize::Small, || {
+        let draw_on = mode == crate::renderer::TransformGizmoMode::Draw;
+        let box_on = mode == crate::renderer::TransformGizmoMode::ShapeFill;
+        let sel_on = mode == crate::renderer::TransformGizmoMode::BoxSelect;
         let move_on = mode == crate::renderer::TransformGizmoMode::Translate;
         let rot_on = mode == crate::renderer::TransformGizmoMode::Rotate;
         let sculpt_on = mode == crate::renderer::TransformGizmoMode::Sculpt;
+
+        let draw_btn = Tooltip::new(
+            "Freehand Draw (A): click atoms or hydrogens to grow, drag atom→atom to bond, or click space to drop an atom",
+        )
+        .trigger(
+            button("Draw")
+                .variant(if draw_on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::PENCIL_DRAW)
+                .active(draw_on)
+                .on_click(clone!([state, ui], move || {
+                    state
+                        .borrow_mut()
+                        .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Draw);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("viewport-gizmo-draw-btn")
+                .no_shrink(),
+        )
+        .build();
+
+        let box_btn = Tooltip::new(
+            "3D Box / Shape Fill (B): drag wireframe handles (or Shift+Drag) and press Enter to fill or carve crystal",
+        )
+        .trigger(
+            button("Box")
+                .variant(if box_on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::BOX_SHAPE)
+                .active(box_on)
+                .on_click(clone!([state, ui], move || {
+                    state
+                        .borrow_mut()
+                        .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::ShapeFill);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("viewport-gizmo-box-btn")
+                .no_shrink(),
+        )
+        .build();
+
+        let select_btn = Tooltip::new(
+            "Box Select (Q): drag a marquee rectangle to select atoms or double-click a molecule",
+        )
+        .trigger(
+            button("Select")
+                .variant(if sel_on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::MARQUEE_SELECT)
+                .active(sel_on)
+                .on_click(clone!([state, ui], move || {
+                    state
+                        .borrow_mut()
+                        .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::BoxSelect);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("viewport-gizmo-select-btn")
+                .no_shrink(),
+        )
+        .build();
+
         let move_btn =
             Tooltip::new("Move Part Gizmo (W): drag X/Y/Z arrows with live clearance readout")
                 .trigger(
@@ -634,7 +783,9 @@ fn build_viewport_transform_gizmo_chip(
         )
         .build();
 
-        let mut items = vec![move_btn, rotate_btn, sculpt_btn];
+        let mut items = vec![
+            draw_btn, box_btn, select_btn, sculpt_btn, move_btn, rotate_btn,
+        ];
 
         if sculpt_on {
             if sculpt_dragging && let Some((disp_a, mobile_n, stretch_pct, step_ms)) = sculpt_hud {
@@ -749,7 +900,10 @@ fn build_viewport_transform_gizmo_chip(
                     format!("Rotate {axis_lbl} {deg:+.1}°")
                 }
                 crate::renderer::TransformGizmoMode::Off
-                | crate::renderer::TransformGizmoMode::Sculpt => String::new(),
+                | crate::renderer::TransformGizmoMode::Sculpt
+                | crate::renderer::TransformGizmoMode::Draw
+                | crate::renderer::TransformGizmoMode::ShapeFill
+                | crate::renderer::TransformGizmoMode::BoxSelect => String::new(),
             };
             items.push(
                 label(delta_txt)
@@ -939,26 +1093,33 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         )
         .build();
 
-        hstack([
-            clearance_btn,
-            drives_btn,
-            reactive_btn,
-            studio_btn,
-            capture_btn,
-        ])
-        .gap(Space::Px(2.0))
-        .align(AlignItems::Center)
-        .padding(Space::Px(3.0))
-        .build()
-        .key("viewport-physics-overlays-chip")
-        .with_style(move |s| {
-            s.position(Position::Absolute)
-                .top(inset)
-                .right(inset)
-                .background(tc.surface.with_alpha(0.90))
-                .corner_radius(lumina::Radius::Sm)
-                .border(1.0, tc.border)
-        })
+        let is_simple = ui.workspace_profile.get_untracked().is_simple();
+        let chip_items = if is_simple {
+            vec![studio_btn, capture_btn]
+        } else {
+            vec![
+                clearance_btn,
+                drives_btn,
+                reactive_btn,
+                studio_btn,
+                capture_btn,
+            ]
+        };
+
+        hstack(chip_items)
+            .gap(Space::Px(2.0))
+            .align(AlignItems::Center)
+            .padding(Space::Px(3.0))
+            .build()
+            .key("viewport-physics-overlays-chip")
+            .with_style(move |s| {
+                s.position(Position::Absolute)
+                    .top(inset)
+                    .right(inset)
+                    .background(tc.surface.with_alpha(0.90))
+                    .corner_radius(lumina::Radius::Sm)
+                    .border(1.0, tc.border)
+            })
     })
 }
 
@@ -1232,6 +1393,34 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }))
             .build();
 
+        let is_simple = ui.workspace_profile.get_untracked().is_simple();
+        let profile_btn = Tooltip::new(if is_simple {
+            "Simple (Beginner) Mode active — click to switch to the full Engineering workbench (all edits preserved)"
+        } else {
+            "Switch to Simple (Beginner) Mode: streamlined Freehand Draw & 3D Box Fill workspace"
+        })
+        .trigger(
+            button(if is_simple { "Simple" } else { "Full" })
+                .variant(if is_simple {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::SIMPLE_MODE)
+                .active(is_simple)
+                .on_click(clone!([state, ui], move || {
+                    let next = if ui.workspace_profile.get_untracked().is_simple() {
+                        WorkspaceProfile::Full
+                    } else {
+                        WorkspaceProfile::Simple
+                    };
+                    ui.set_workspace_profile(next, &state);
+                }))
+                .build()
+                .key("toolbar-profile-toggle-btn"),
+        )
+        .build();
+
         let tc = ThemeContext::current_theme().colors().clone();
         let brand_mark = hstack([
             icon(icons::EMBLEM).size(16.0).color(tc.primary).build(),
@@ -1239,6 +1428,52 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         ])
         .gap(Space::Xs)
         .build();
+
+        if is_simple {
+            let new_empty_btn = Tooltip::new("Start an empty 0-atom freehand canvas")
+                .trigger(
+                    button("Empty")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::PLUS)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui], move || {
+                            ui.start_empty_freehand_canvas(&state);
+                        }))
+                        .build()
+                        .key("toolbar-simple-empty-btn"),
+                )
+                .build();
+            let new_seed_btn = Tooltip::new("Start from a tetrahedral CH₄ molecule seed")
+                .trigger(
+                    button("CH₄ Seed")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui], move || {
+                            ui.start_freehand_seed_canvas(&state);
+                        }))
+                        .build()
+                        .key("toolbar-simple-seed-btn"),
+                )
+                .build();
+            return toolbar(vec![
+                ToolbarItem::custom(brand_mark),
+                ToolbarItem::Separator,
+                ToolbarItem::custom(new_empty_btn),
+                ToolbarItem::custom(new_seed_btn),
+                ToolbarItem::custom(preset_picker),
+                ToolbarItem::custom(style_picker),
+                ToolbarItem::Separator,
+                ToolbarItem::custom(fit_btn),
+                ToolbarItem::custom(relax_btn),
+                ToolbarItem::custom(md_btn),
+                ToolbarItem::Spacer,
+                ToolbarItem::custom(profile_btn),
+                ToolbarItem::custom(prefs_btn),
+                ToolbarItem::custom(theme_btn),
+                ToolbarItem::custom(export_btn),
+            ])
+            .build();
+        }
 
         toolbar(vec![
             ToolbarItem::custom(brand_mark),
@@ -1256,6 +1491,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ToolbarItem::custom(md_btn),
             ToolbarItem::custom(drc_btn),
             ToolbarItem::Spacer,
+            ToolbarItem::custom(profile_btn),
             ToolbarItem::custom(cmd_palette_btn),
             ToolbarItem::custom(prefs_btn),
             ToolbarItem::custom(theme_btn),
@@ -4107,5 +4343,119 @@ mod headless_tests {
                 .unwrap_or_else(|| panic!("missing export control '{key}'"));
             assert!(b.width >= 16.0 && b.height >= 16.0);
         }
+    }
+
+    #[test]
+    fn freehand_to_box_authoring_and_simple_mode_layout_and_workflow() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+
+        // 1. Switch into Simple (Beginner) Mode via WorkbenchUi & verify layout with Draw + Box Fill.
+        ui.set_workspace_profile(WorkspaceProfile::Simple, &state);
+        assert!(ui.workspace_profile.get_untracked().is_simple());
+        assert_eq!(
+            state.borrow().transform_gizmo_mode,
+            TransformGizmoMode::Draw
+        );
+
+        // Verify CH4 Seed keeps Draw mode active idempotently and Box Fill auto-offsets clash-free!
+        ui.start_freehand_seed_canvas(&state);
+        assert_eq!(
+            state.borrow().transform_gizmo_mode,
+            TransformGizmoMode::Draw,
+            "starting CH4 seed while already in Draw mode must not toggle Draw off"
+        );
+        state
+            .borrow_mut()
+            .activate_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
+        assert!(
+            state.borrow().authoring.shape_spec.center_a[0] > 4.0,
+            "Box Fill on non-empty scene must auto-offset beside existing atoms"
+        );
+
+        // Start empty freehand canvas -> drop a Carbon atom (with auto-H -> CH4 = 5 atoms).
+        ui.start_empty_freehand_canvas(&state);
+        assert_eq!(state.borrow().assembly.atoms.len(), 0);
+        {
+            let mut st = state.borrow_mut();
+            let sum = st.apply_direct_edit(&eutactic_core::AtomicEditOp::AddAtom {
+                pos: glam::DVec3::ZERO,
+                element: eutactic_core::Element::C,
+                hybridization: eutactic_core::Hybridization::Unassigned,
+                part_id: 0,
+                bond_to: None,
+                auto_passivate_h: true,
+            });
+            assert_eq!(sum.affected_atoms, 5);
+            st.batch_selected_atoms = (0..5).collect();
+        }
+        // Copy + Paste cluster -> 10 atoms; Split pasted cluster into Part 2!
+        ui.copy_selected_cluster(&state);
+        ui.paste_clipboard_cluster(&state);
+        assert_eq!(state.borrow().assembly.atoms.len(), 10);
+        ui.split_selected_cluster_to_part(&state);
+        assert_eq!(state.borrow().assembly.parts.len(), 2);
+
+        // Switch to 3D Box Fill mode and commit a solid diamond block alongside freehand molecules!
+        {
+            let mut st = state.borrow_mut();
+            st.set_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
+            st.authoring.shape_spec.center_a = [20.0, 0.0, 0.0];
+            st.authoring.shape_spec.half_extents_a = [5.0, 5.0, 4.0];
+        }
+        ui.commit_active_shape_fill(&state);
+        let total_after_box = state.borrow().assembly.atoms.len();
+        assert!(
+            total_after_box > 100,
+            "3D Box Fill should materialize diamond crystal alongside freehand molecules, got {total_after_box}"
+        );
+        assert_eq!(state.borrow().assembly.parts.len(), 3);
+
+        // Verify Simple Mode workbench shell layout with active ShapeFill sub-bar + Builder Inspector.
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("simple mode shell tree");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("simple mode shell layout");
+        for key in [
+            "toolbar-profile-toggle-btn",
+            "toolbar-simple-empty-btn",
+            "viewport-gizmo-draw-btn",
+            "viewport-gizmo-box-btn",
+            "viewport-gizmo-select-btn",
+            "shape-fill-commit-btn",
+            "simple-builder-header-card",
+            "simple-shape-fill-commit-btn",
+            "simple-switch-to-full-btn",
+        ] {
+            let b = tree
+                .find_view_by_key(key)
+                .and_then(|id| tree.get_bounds(id))
+                .unwrap_or_else(|| panic!("Simple Mode widget '{key}' missing layout"));
+            assert!(
+                b.width >= 20.0 && b.height >= 18.0,
+                "{key} collapsed: {b:?}"
+            );
+        }
+
+        // Verify Preferences modal lays out cleanly with the new Workspace Mode selector.
+        let prefs_shell = crate::prefs_dialog::build_preferences_shell(&state, &ui);
+        let mut ptree = ViewTree::new(prefs_shell).expect("prefs shell tree");
+        ptree
+            .compute_layout(580.0, 600.0)
+            .expect("prefs shell layout");
+        let prof_b = ptree
+            .find_view_by_key("prefs-profile-select")
+            .and_then(|id| ptree.get_bounds(id))
+            .expect("prefs-profile-select missing layout");
+        assert!(prof_b.width >= 120.0 && prof_b.height >= 20.0);
+
+        // Switching back to Full Engineering Mode preserves every freehand & box-filled atom!
+        ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+        assert!(!ui.workspace_profile.get_untracked().is_simple());
+        assert_eq!(state.borrow().assembly.atoms.len(), total_after_box);
+        assert_eq!(state.borrow().assembly.parts.len(), 3);
     }
 }
