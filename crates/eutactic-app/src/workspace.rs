@@ -35,7 +35,10 @@ use crate::roundtrip_dialog::build_roundtrip_modal;
 use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 use crate::studio_dialog::build_studio_capture_modal;
-use crate::viewport_hud::{build_viewport_lens_legend_hud, build_viewport_part_context_menu};
+use crate::viewport_hud::{
+    build_viewport_lens_legend_hud, build_viewport_part_context_menu, build_viewport_sim_clock_hud,
+    build_viewport_simulate_gizmo_chip,
+};
 
 const PRESET_LABELS: &[&str] = &[
     PresetKind::HeteroatomicBearing.display_name(),
@@ -93,7 +96,9 @@ pub fn build_workbench_shell(
 
     let overlay_chip = build_viewport_overlay_chip(state, ui);
     let gizmo_chip = build_viewport_transform_gizmo_chip(state, ui);
+    let sim_gizmo_chip = build_viewport_simulate_gizmo_chip(state, ui);
     let lens_legend = build_viewport_lens_legend_hud(state, ui);
+    let sim_clock_hud = build_viewport_sim_clock_hud(state, ui);
     let part_ctx_menu = build_viewport_part_context_menu(state, ui);
     let guided_playbook = build_guided_playbook_hud(state, ui);
     let center_host = View::new()
@@ -109,8 +114,10 @@ pub fn build_workbench_shell(
         .children(vec![
             viewport_view,
             gizmo_chip,
+            sim_gizmo_chip,
             overlay_chip,
             lens_legend,
+            sim_clock_hud,
             guided_playbook,
             part_ctx_menu,
         ]);

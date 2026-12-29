@@ -13,6 +13,8 @@ use eutactic_cad::{PresetKind, PresetParams, build_preset};
 use eutactic_core::BuildBudget;
 
 #[cfg(not(target_arch = "wasm32"))]
+use crate::clock_overlay::stamp_simulation_clock_rgba;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::pathtracer::{StudioCaptureMode, StudioPathTracer};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::renderer::{
@@ -36,6 +38,7 @@ struct HeadlessCaptureCli {
     cut_housing_only: bool,
     ball_and_stick: bool,
     light_mode: bool,
+    clock_fs: Option<f64>,
 }
 
 /// Checks `std::env::args()` for `--render-still` or `--render-turntable`.
@@ -63,6 +66,7 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
     let mut cut_housing_only = true;
     let mut ball_and_stick = false;
     let mut light_mode = false;
+    let mut clock_fs = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -135,6 +139,12 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
             "--cut-all" => cut_housing_only = false,
             "--ball-and-stick" => ball_and_stick = true,
             "--light" => light_mode = true,
+            "--clock-fs" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                    clock_fs = Some(v.max(0.0));
+                    i += 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -159,6 +169,7 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
         cut_housing_only,
         ball_and_stick,
         light_mode,
+        clock_fs,
     })
 }
 
@@ -258,14 +269,22 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
 
     if let Some(ref still_path) = cli.still_out {
         let t0 = web_time::Instant::now();
-        let png = match cli.mode {
+        let (fw, fh, mut rgba) = match cli.mode {
             StudioCaptureMode::PathTraced => {
-                renderer.render_studio_still_png(settings, None, cli.width, cli.height, cli.spp)?
+                let scene = renderer.build_pathtrace_scene(settings);
+                let cfg =
+                    AtomicRenderer::pathtrace_config_for(settings, cli.width, cli.height, cli.spp);
+                let (dev, q) = renderer.device_queue();
+                StudioPathTracer::new(dev, q).render_still_rgba(&scene, renderer.camera, cfg)?
             }
             StudioCaptureMode::StudioShadows | StudioCaptureMode::Interactive => {
-                renderer.capture_view_png(settings, None)?
+                renderer.capture_view_rgba(settings, None)?
             }
         };
+        if let Some(t_fs) = cli.clock_fs {
+            stamp_simulation_clock_rgba(&mut rgba, fw, fh, t_fs, settings.is_dark);
+        }
+        let png = encode_rgba8_png(fw, fh, &rgba)?;
         if let Some(parent) = still_path.parent()
             && !parent.as_os_str().is_empty()
         {

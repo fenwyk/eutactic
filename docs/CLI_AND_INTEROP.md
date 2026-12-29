@@ -144,7 +144,7 @@ eutactic export-pdb --preset heteroatomic-bearing --out ./bearing.pdb
 
 - **`Interactive` (default):** Analytical ray-impostors with baked cavity ambient occlusion (`60–120 fps`, zero shadow pass overhead).
 - **`Studio` (real-time opt-in):** Toggle **`Studio`** in the viewport overlay chip (`View → Studio Shadows (PCF)`) for a `2048×2048` exact analytical-sphere depth shadow map with 9-tap soft PCF shadows, camera-relative 3/4 key lighting, and studio hemisphere fill at `60 fps`.
-- **`Path-Traced Studio` (`F9`):** Progressive multi-bounce WGSL compute path tracer (`<= 6` storage buffers, native & browser WebGPU `wasm32`) using a 3D uniform spatial grid + Amanatides–Woo DDA traversal for soft area-light shadows, dielectric satin global illumination, optical-bench contact shadows, and ACES Filmic tone mapping (`~646 ms` for `1600×1000 × 48 spp` on Apple M4 Metal).
+- **`Path-Traced Studio` (`F9`):** Progressive multi-bounce WGSL compute path tracer (`<= 6` storage buffers, native & browser WebGPU `wasm32`) using a 3D uniform spatial grid + Amanatides–Woo DDA traversal for soft area-light shadows, dielectric satin global illumination, optical-bench contact shadows, and ACES Filmic tone mapping (`~646 ms` for `1600×1000 × 48 spp` on Apple M4 Metal). In `Simulate` or `Trajectory` mode, the **`Simulation clock overlay (fs / ps)`** switch (enabled by default) stamps a crisp anti-aliased bottom-left `fs / ps / ns` timestamp pill onto exported simulation stills and `.apng` / PNG frames.
 
 ### Headless Offscreen GPU CLI (`eutactic-app`)
 
@@ -155,6 +155,12 @@ Render deterministic stills (`.png`) or 360° camera turntables (numbered `frame
 cargo run --release -p eutactic-app -- \
   --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace \
   --width 1600 --height 1000 --spp 48 --render-still ./bearing_studio.png
+
+# Cutaway CO₂ cam filter with burned-in 12.00 ps simulation clock pill
+cargo run --release -p eutactic-app -- \
+  --recipe examples/recipes/co2_cam_filter.eutactic.toml \
+  --cutaway-x 0.50 --pathtrace --spp 48 --clock-fs 12000 \
+  --render-still ./co2_cam_12ps.png
 
 # 36-frame 360° path-traced turntable + lossless APNG (reuses spatial grid across all frames)
 cargo run --release -p eutactic-app -- \

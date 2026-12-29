@@ -124,17 +124,30 @@ impl RenderStyle {
     }
 }
 
-/// 3D torque/thrust directional indicator rendered on actively driven machine joints in `Simulate`.
+/// Explicit visual kind for 3D mechanical actuator & anchor overlays rendered in `Simulate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveOverlayKind {
+    /// Active rotary motor torque arc + axial spindle line.
+    RotaryMotor,
+    /// Active linear prismatic thrust actuator arrow.
+    LinearActuator,
+    /// Anchored housing / fixed part marker (all atoms locked).
+    AnchorPin,
+    /// Element-selective carbon-skeleton anchor marker (C locked, surface H mobile).
+    CarbonLockAnchor,
+}
+
+/// 3D torque/thrust directional or anchor indicator rendered on parts in `Simulate`.
 #[derive(Debug, Clone, Copy)]
 pub struct JointDriveOverlay {
-    /// World-space joint axis origin (Ångströms).
+    /// World-space joint or anchor origin (Ångströms).
     pub origin: Vec3,
-    /// Unit joint axis direction.
+    /// Unit joint or anchor axis direction.
     pub dir: Vec3,
     /// Visual ring/arrow scale radius (Ångströms).
     pub radius: f32,
-    /// `true` = rotary torque arc + tangent arrowhead, `false` = axial linear thrust arrow.
-    pub is_rotational: bool,
+    /// Overlay kind (`RotaryMotor`, `LinearActuator`, `AnchorPin`, `CarbonLockAnchor`).
+    pub kind: DriveOverlayKind,
     /// Sign of active drive torque/velocity (`+1.0` or `-1.0`).
     pub direction_sign: f32,
     /// Normalized effort intensity `[0.0, 1.0]` modulating accent brightness.
@@ -3033,51 +3046,95 @@ fn append_joint_drive_overlay_bonds(gpu_bonds: &mut Vec<GpuBond>, drives: &[Join
         let u = axis.cross(ref_v).normalize_or(Vec3::Y);
         let v = axis.cross(u).normalize_or(Vec3::X);
 
-        if d.is_rotational {
-            // Draw two symmetric 120° smooth torque arcs with solid machined cone arrowheads.
-            let segs = 20usize;
-            let arc_span = 2.0_f32;
-            let head_len = (r * 0.26).clamp(1.5, 5.8);
-            let head_r = (tube_r * 2.65).max(head_len * 0.30);
-            for arc_idx in 0..2 {
-                let base_ang = (arc_idx as f32) * std::f32::consts::PI;
-                for k in 0..segs {
-                    let f0 = (k as f32) / (segs as f32);
-                    let f1 = ((k + 1) as f32) / (segs as f32);
-                    let a0 = base_ang + sign * arc_span * f0;
-                    let a1 = base_ang + sign * arc_span * f1;
-                    let p0 = d.origin + (u * a0.cos() + v * a0.sin()) * r;
-                    let p1 = d.origin + (u * a1.cos() + v * a1.sin()) * r;
+        match d.kind {
+            DriveOverlayKind::RotaryMotor => {
+                // Draw subtle axial spindle reference + two symmetric 120° smooth torque arcs with
+                // solid machined cone arrowheads.
+                let segs = 20usize;
+                let arc_span = 2.0_f32;
+                let head_len = (r * 0.26).clamp(1.5, 5.8);
+                let head_r = (tube_r * 2.65).max(head_len * 0.30);
+                let spindle_col = [col[0], col[1], col[2], 0.55];
+                let sp0 = d.origin - axis * (r * 0.32);
+                let sp1 = d.origin + axis * (r * 0.32);
+                gpu_bonds.push(GpuBond {
+                    a_pos: [sp0.x, sp0.y, sp0.z, (tube_r * 0.45).max(0.08)],
+                    b_pos: [sp1.x, sp1.y, sp1.z, 0.72],
+                    color: spindle_col,
+                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                });
+                for arc_idx in 0..2 {
+                    let base_ang = (arc_idx as f32) * std::f32::consts::PI;
+                    for k in 0..segs {
+                        let f0 = (k as f32) / (segs as f32);
+                        let f1 = ((k + 1) as f32) / (segs as f32);
+                        let a0 = base_ang + sign * arc_span * f0;
+                        let a1 = base_ang + sign * arc_span * f1;
+                        let p0 = d.origin + (u * a0.cos() + v * a0.sin()) * r;
+                        let p1 = d.origin + (u * a1.cos() + v * a1.sin()) * r;
+                        gpu_bonds.push(GpuBond {
+                            a_pos: [p0.x, p0.y, p0.z, tube_r],
+                            b_pos: [p1.x, p1.y, p1.z, 0.98],
+                            color: col,
+                            part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                        });
+                    }
+                    let tip_ang = base_ang + sign * arc_span;
+                    let radial = (u * tip_ang.cos() + v * tip_ang.sin()).normalize_or(u);
+                    let tangent = (axis.cross(radial) * sign).normalize_or(v);
+                    let arc_end = d.origin + radial * r;
+                    let cone_base = arc_end - tangent * (head_len * 0.20);
+                    let cone_tip = cone_base + tangent * head_len;
+                    push_cone_arrowhead(gpu_bonds, cone_base, cone_tip, head_r, col, 1.0);
+                }
+            }
+            DriveOverlayKind::LinearActuator => {
+                // Draw directional axial thrust shaft + solid machined cone arrowhead along `axis * sign`.
+                let dir_s = axis * sign;
+                let head_len = (r * 0.30).clamp(1.6, 6.2);
+                let head_r = (tube_r * 2.75).max(head_len * 0.30);
+                let p0 = d.origin - dir_s * (r * 0.65);
+                let p1 = d.origin + dir_s * (r * 0.85);
+                let shaft_end = p1 - dir_s * (head_len * 0.90);
+                gpu_bonds.push(GpuBond {
+                    a_pos: [p0.x, p0.y, p0.z, tube_r * 1.1],
+                    b_pos: [shaft_end.x, shaft_end.y, shaft_end.z, 1.0],
+                    color: col,
+                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                });
+                push_cone_arrowhead(gpu_bonds, p1 - dir_s * head_len, p1, head_r, col, 1.0);
+            }
+            DriveOverlayKind::AnchorPin | DriveOverlayKind::CarbonLockAnchor => {
+                // Draw an understated machined hexagonal clamp ring + anchor pin marker.
+                let anchor_col = if d.kind == DriveOverlayKind::CarbonLockAnchor {
+                    [0.36, 0.78, 0.88, 0.88]
+                } else {
+                    [0.64, 0.56, 0.92, 0.88]
+                };
+                let pin_r = (r * 0.20).clamp(1.6, 4.2);
+                let pin_tube = (pin_r * 0.14).clamp(0.14, 0.34);
+                let hex_n = 6usize;
+                for k in 0..hex_n {
+                    let a0 = (k as f32) * std::f32::consts::TAU / (hex_n as f32);
+                    let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (hex_n as f32);
+                    let p0 = d.origin + (u * a0.cos() + v * a0.sin()) * pin_r;
+                    let p1 = d.origin + (u * a1.cos() + v * a1.sin()) * pin_r;
                     gpu_bonds.push(GpuBond {
-                        a_pos: [p0.x, p0.y, p0.z, tube_r],
-                        b_pos: [p1.x, p1.y, p1.z, 0.98],
-                        color: col,
+                        a_pos: [p0.x, p0.y, p0.z, pin_tube],
+                        b_pos: [p1.x, p1.y, p1.z, 0.92],
+                        color: anchor_col,
                         part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
                     });
                 }
-                let tip_ang = base_ang + sign * arc_span;
-                let radial = (u * tip_ang.cos() + v * tip_ang.sin()).normalize_or(u);
-                let tangent = (axis.cross(radial) * sign).normalize_or(v);
-                let arc_end = d.origin + radial * r;
-                let cone_base = arc_end - tangent * (head_len * 0.20);
-                let cone_tip = cone_base + tangent * head_len;
-                push_cone_arrowhead(gpu_bonds, cone_base, cone_tip, head_r, col, 1.0);
+                let stem_top = d.origin + axis * (pin_r * 1.25);
+                let stem_bot = d.origin - axis * (pin_r * 0.35);
+                gpu_bonds.push(GpuBond {
+                    a_pos: [stem_bot.x, stem_bot.y, stem_bot.z, pin_tube * 1.15],
+                    b_pos: [stem_top.x, stem_top.y, stem_top.z, 0.95],
+                    color: anchor_col,
+                    part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
+                });
             }
-        } else {
-            // Draw directional axial thrust shaft + solid machined cone arrowhead along `axis * sign`.
-            let dir_s = axis * sign;
-            let head_len = (r * 0.30).clamp(1.6, 6.2);
-            let head_r = (tube_r * 2.75).max(head_len * 0.30);
-            let p0 = d.origin - dir_s * (r * 0.65);
-            let p1 = d.origin + dir_s * (r * 0.85);
-            let shaft_end = p1 - dir_s * (head_len * 0.90);
-            gpu_bonds.push(GpuBond {
-                a_pos: [p0.x, p0.y, p0.z, tube_r * 1.1],
-                b_pos: [shaft_end.x, shaft_end.y, shaft_end.z, 1.0],
-                color: col,
-                part_ids: [WORLD_OVERLAY_PART, WORLD_OVERLAY_PART, 0, 0],
-            });
-            push_cone_arrowhead(gpu_bonds, p1 - dir_s * head_len, p1, head_r, col, 1.0);
         }
     }
 }

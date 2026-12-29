@@ -1166,3 +1166,104 @@ fn e2e_viewport_span_readout_zero_jitter_and_unit_toggle() -> Result<(), TestErr
     }
     Ok(())
 }
+
+/// Real-event E2E test for Slice 2: 1-click viewport Motor, Linear Actuator, Anchor, and
+/// Carbon-Only Lock gizmos on an imported multi-part assembly, 3D overlay emission, live
+/// simulation clock HUD positioning, and the Studio Capture clock-overlay toggle.
+#[test]
+fn e2e_viewport_motor_anchor_gizmos_and_sim_clock_overlay() -> Result<(), TestError> {
+    use crate::renderer::DriveOverlayKind;
+    use crate::state::PartAnchorMode;
+
+    let (mut harness, state, ui) = build_test_workbench_harness(1440, 900)?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(10));
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    // Switch to Simulate mode and verify the top-left Simulate Gizmo bar and bottom-left Clock HUD appear.
+    ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    let gizmo_card = harness.find(&by_key("viewport-sim-gizmo-card"))?.bounds;
+    assert!(
+        gizmo_card.width > 120.0 && gizmo_card.height >= 20.0,
+        "Simulate gizmo bar must lay out cleanly: {gizmo_card:?}"
+    );
+    let clock_card = harness.find(&by_key("viewport-sim-clock-card"))?.bounds;
+    assert!(
+        clock_card.width > 40.0 && clock_card.height >= 16.0,
+        "Simulation clock HUD must lay out cleanly: {clock_card:?}"
+    );
+
+    // Select part 0 (outer housing) and click real `Lock C` button to lock carbons while keeping H mobile.
+    {
+        let mut st = state.borrow_mut();
+        st.selected_part = Some(0);
+    }
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("viewport-sim-lock-c-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        state.borrow().part_anchor_mode(0),
+        PartAnchorMode::CarbonBackboneOnly
+    );
+
+    // Select part 1 (inner rotor) and click real `Motor` button to toggle rotary motor off then back on.
+    {
+        let mut st = state.borrow_mut();
+        st.selected_part = Some(1);
+    }
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let had_rotary = state.borrow().part_has_rotary_motor(1);
+    harness.click(&by_key("viewport-sim-motor-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(state.borrow().part_has_rotary_motor(1), !had_rotary);
+    if had_rotary {
+        // Re-attach the rotary motor via the real button.
+        harness.click(&by_key("viewport-sim-motor-btn"))?;
+        harness.run_until_idle(Duration::from_secs(1))?;
+        assert!(state.borrow().part_has_rotary_motor(1));
+    }
+
+    // Verify 3D overlays emit both RotaryMotor and CarbonLockAnchor markers.
+    let overlays = state.borrow().active_joint_drive_overlays();
+    assert!(
+        overlays
+            .iter()
+            .any(|o| o.kind == DriveOverlayKind::RotaryMotor),
+        "expected 3D RotaryMotor overlay on driven rotor"
+    );
+    assert!(
+        overlays
+            .iter()
+            .any(|o| o.kind == DriveOverlayKind::CarbonLockAnchor),
+        "expected 3D CarbonLockAnchor overlay on carbon-locked housing"
+    );
+
+    // Step simulation and verify clock HUD stays inside viewport bounds.
+    state.borrow_mut().step_machine_sim(50);
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_bounds_inside_viewport(
+        &harness,
+        "viewport-sim-clock-card",
+        1440.0,
+        900.0,
+        "sim-clock",
+    )?;
+
+    // Open Studio Capture modal (`F9`) and verify the Simulation Clock burn-in switch lays out cleanly.
+    ui.studio_open.set(true);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let burn_sw = harness.find(&by_key("studio-burn-clock-switch"))?.bounds;
+    assert!(
+        burn_sw.width > 16.0 && burn_sw.height > 10.0,
+        "studio-burn-clock-switch must be visible in Studio modal: {burn_sw:?}"
+    );
+    assert!(ui.studio_burn_clock.get_untracked());
+    harness.click(&by_key("studio-burn-clock-switch"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!ui.studio_burn_clock.get_untracked());
+    Ok(())
+}

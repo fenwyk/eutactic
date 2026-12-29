@@ -60,11 +60,23 @@ use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
     ApproachConeOverlay, AtomicRenderer, ChemistryZoneOverlay, ClosestPairOverlay,
-    JointDriveOverlay, RenderStyle, SceneDiagnostics, TransformGizmoAxis, TransformGizmoMode,
-    TransformGizmoOverlay, ViewportLens, ViewportSettings,
+    DriveOverlayKind, JointDriveOverlay, RenderStyle, SceneDiagnostics, TransformGizmoAxis,
+    TransformGizmoMode, TransformGizmoOverlay, ViewportLens, ViewportSettings,
 };
 use crate::theme::{DEFAULT_ACCENT_COLOR, format_hex_color, parse_hex_color};
 use crate::worker::{BuildWorker, DesignSweepReport, WorkerPayload};
+
+/// Anchor / freeze state for a part in the 3D viewport and full-atomistic MD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartAnchorMode {
+    /// Part is fully mobile.
+    Free,
+    /// Entire part (all atoms) is rigidly anchored (`AtomFlags::FROZEN`).
+    AllAtoms,
+    /// Carbon skeleton (`Element::C`) is locked while surface passivants (`H`/`F`/`Cl`) stay
+    /// thermally mobile in full-atomistic MD.
+    CarbonBackboneOnly,
+}
 
 /// Top-level studio workflow mode surfaced in the toolbar mode switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -3763,6 +3775,366 @@ impl WorkbenchState {
         }
     }
 
+    /// Classifies a part's current anchor state (`Free`, `AllAtoms`, or `CarbonBackboneOnly`).
+    #[must_use]
+    pub fn part_anchor_mode(&self, part_id: u16) -> PartAnchorMode {
+        let meta_frozen = self
+            .assembly
+            .parts
+            .iter()
+            .find(|p| p.id == part_id)
+            .is_some_and(|p| p.frozen);
+        let mut c_total = 0usize;
+        let mut c_frozen = 0usize;
+        let mut non_c_total = 0usize;
+        let mut non_c_frozen = 0usize;
+        for a in &self.assembly.atoms {
+            if a.part_id != part_id {
+                continue;
+            }
+            let frz = a.flags.contains(eutactic_core::AtomFlags::FROZEN);
+            if a.element == Element::C {
+                c_total += 1;
+                if frz {
+                    c_frozen += 1;
+                }
+            } else {
+                non_c_total += 1;
+                if frz {
+                    non_c_frozen += 1;
+                }
+            }
+        }
+        if c_total > 0 && c_frozen == c_total && non_c_total > 0 && non_c_frozen == 0 {
+            return PartAnchorMode::CarbonBackboneOnly;
+        }
+        if meta_frozen
+            || (c_total + non_c_total > 0 && c_frozen + non_c_frozen == c_total + non_c_total)
+        {
+            PartAnchorMode::AllAtoms
+        } else {
+            PartAnchorMode::Free
+        }
+    }
+
+    /// Returns `true` if `part_id` currently carries a rotary (`Revolute`/`Helical`) mate or drive.
+    #[must_use]
+    pub fn part_has_rotary_motor(&self, part_id: u16) -> bool {
+        self.assembly.mates.iter().any(|m| {
+            m.part_id() == part_id
+                && matches!(
+                    m,
+                    KinematicMate::Revolute { .. } | KinematicMate::Helical { .. }
+                )
+        }) || self.machine_sim.as_ref().is_some_and(|sim| {
+            sim.spec.drives.iter().any(|d| {
+                sim.spec
+                    .joints
+                    .get(d.target_joint())
+                    .is_some_and(|j| j.part_id() == Some(part_id) && j.is_rotational())
+            })
+        })
+    }
+
+    /// Returns `true` if `part_id` currently carries a linear (`Prismatic`) mate or drive.
+    #[must_use]
+    pub fn part_has_linear_actuator(&self, part_id: u16) -> bool {
+        self.assembly
+            .mates
+            .iter()
+            .any(|m| m.part_id() == part_id && matches!(m, KinematicMate::Prismatic { .. }))
+            || self.machine_sim.as_ref().is_some_and(|sim| {
+                sim.spec.drives.iter().any(|d| {
+                    sim.spec
+                        .joints
+                        .get(d.target_joint())
+                        .is_some_and(|j| j.part_id() == Some(part_id) && !j.is_rotational())
+                })
+            })
+    }
+
+    /// Detects the best canonical symmetry axis (`+Z`, `+X`, or `+Y`) and centroid for `part_id`.
+    fn detect_part_principal_axis(&self, part_id: u16) -> (DVec3, DVec3, &'static str) {
+        let posed = self.assembly.posed_positions();
+        let mut pts = Vec::new();
+        for (a, &p) in self.assembly.atoms.iter().zip(posed.iter()) {
+            if a.part_id == part_id {
+                pts.push(p);
+            }
+        }
+        if pts.is_empty() {
+            return (DVec3::ZERO, DVec3::Z, "+Z");
+        }
+        let center = pts.iter().copied().fold(DVec3::ZERO, |acc, p| acc + p) / (pts.len() as f64);
+        let canonical_axes = [
+            (DVec3::Z, DVec3::X, DVec3::Y, "+Z"),
+            (DVec3::X, DVec3::Y, DVec3::Z, "+X"),
+            (DVec3::Y, DVec3::Z, DVec3::X, "+Y"),
+        ];
+        let mut best = canonical_axes[0];
+        let mut best_score = -1.0_f64;
+        for cand in canonical_axes {
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &p in &pts {
+                let rel = p - center;
+                let u = rel.dot(cand.1);
+                let v = rel.dot(cand.2);
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            let su = (max_u - min_u).max(1.0e-6);
+            let sv = (max_v - min_v).max(1.0e-6);
+            let circ = su.min(sv) / su.max(sv);
+            let bonus = if cand.0 == DVec3::Z { 0.05 } else { 0.0 };
+            if circ + bonus > best_score {
+                best_score = circ + bonus;
+                best = cand;
+            }
+        }
+        (center, best.0, best.3)
+    }
+
+    /// Sets `part_id`'s anchor mode (`Free`, `AllAtoms`, or `CarbonBackboneOnly`) across all
+    /// document sources (`Recipe`, `Preset`, and `ImportedStandalone`) with undo support.
+    pub fn set_part_anchor_mode(
+        &mut self,
+        part_id: u16,
+        mode: PartAnchorMode,
+    ) -> Result<(String, Option<String>), String> {
+        let part_idx = self
+            .assembly
+            .parts
+            .iter()
+            .position(|p| p.id == part_id)
+            .ok_or_else(|| "Selected part is no longer present in the assembly.".to_string())?;
+        let part_name = self.assembly.parts[part_idx].name.clone();
+
+        self.push_undo_snapshot();
+        let is_frozen = mode != PartAnchorMode::Free;
+        self.assembly.parts[part_idx].frozen = is_frozen;
+        for a in &mut self.assembly.atoms {
+            if a.part_id != part_id {
+                continue;
+            }
+            let freeze_atom = match mode {
+                PartAnchorMode::Free => false,
+                PartAnchorMode::AllAtoms => true,
+                PartAnchorMode::CarbonBackboneOnly => a.element == Element::C,
+            };
+            if freeze_atom {
+                a.flags = a.flags.with(eutactic_core::AtomFlags::FROZEN);
+            } else {
+                a.flags = a.flags.without(eutactic_core::AtomFlags::FROZEN);
+            }
+        }
+
+        let mut updated_toml = None;
+        if !self.should_edit_assembly_directly()
+            && let Some(rec) = self.active_recipe.as_mut()
+            && let Some(rp) = rec.parts.get_mut(part_idx)
+        {
+            rp.frozen = is_frozen;
+            rp.freeze_elements = match mode {
+                PartAnchorMode::CarbonBackboneOnly => vec![Element::C],
+                PartAnchorMode::Free | PartAnchorMode::AllAtoms => Vec::new(),
+            };
+            updated_toml = rec.to_toml_string().ok();
+        }
+
+        self.view.overlay_joint_drives = true;
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
+        self.gpu_dirty = true;
+        if self.active_mode == WorkbenchMode::Simulate || self.machine_sim.is_some() {
+            self.machine_playing = false;
+            self.machine_sim = None;
+            self.machine_telemetry = None;
+            self.machine_fluid_sites.clear();
+            self.init_machine_sim();
+        }
+
+        let msg = match mode {
+            PartAnchorMode::Free => format!("Unfroze '{part_name}' (all atoms mobile)."),
+            PartAnchorMode::AllAtoms => format!("Anchored '{part_name}' (all atoms locked)."),
+            PartAnchorMode::CarbonBackboneOnly => format!(
+                "Locked carbon skeleton of '{part_name}' (C fixed, surface H thermally mobile)."
+            ),
+        };
+        Ok((msg, updated_toml))
+    }
+
+    /// Attaches or removes a 1-click virtual **Rotary Motor** or **Linear Actuator** directly on
+    /// `part_id`, working seamlessly across Recipes, Presets, and imported `.pdb`/`.mmp` files.
+    pub fn toggle_part_motor(
+        &mut self,
+        part_id: u16,
+        is_rotary: bool,
+    ) -> Result<(String, Option<String>), String> {
+        let part_idx = self
+            .assembly
+            .parts
+            .iter()
+            .position(|p| p.id == part_id)
+            .ok_or_else(|| "Selected part is no longer present in the assembly.".to_string())?;
+        let part_name = self.assembly.parts[part_idx].name.clone();
+
+        let existing_idx = self.assembly.mates.iter().position(|m| {
+            m.part_id() == part_id
+                && if is_rotary {
+                    matches!(
+                        m,
+                        KinematicMate::Revolute { .. } | KinematicMate::Helical { .. }
+                    )
+                } else {
+                    matches!(m, KinematicMate::Prismatic { .. })
+                }
+        });
+
+        let kind_label = if is_rotary {
+            "Rotary Motor"
+        } else {
+            "Linear Actuator"
+        };
+
+        let mate_matches_slug = |m: &eutactic_cad::RecipeMate, slug: &str| match m {
+            eutactic_cad::RecipeMate::Fixed { part, .. }
+            | eutactic_cad::RecipeMate::Revolute { part, .. }
+            | eutactic_cad::RecipeMate::Prismatic { part, .. }
+            | eutactic_cad::RecipeMate::Helical { part, .. } => part == slug,
+        };
+        let joint_matches_slug = |j: &eutactic_cad::RecipeMachineJoint, slug: &str| match j {
+            eutactic_cad::RecipeMachineJoint::RevoluteBearing { part, .. }
+            | eutactic_cad::RecipeMachineJoint::PrismaticSlide { part, .. }
+            | eutactic_cad::RecipeMachineJoint::HelicalScrew { part, .. }
+            | eutactic_cad::RecipeMachineJoint::FreeRigidBody { part, .. }
+            | eutactic_cad::RecipeMachineJoint::CompliantFlexure { part, .. } => part == slug,
+            eutactic_cad::RecipeMachineJoint::GearMesh { .. }
+            | eutactic_cad::RecipeMachineJoint::HardStop { .. } => false,
+        };
+
+        self.push_undo_snapshot();
+        if let Some(m_idx) = existing_idx {
+            self.assembly.mates.remove(m_idx);
+            let mut updated_toml = None;
+            if !self.should_edit_assembly_directly()
+                && let Some(rec) = self.active_recipe.as_mut()
+                && let Some(slug) = rec.parts.get(part_idx).map(|p| p.id.clone())
+            {
+                rec.mates.retain(|m| !mate_matches_slug(m, &slug));
+                if let Some(ref mut mach) = rec.machine {
+                    mach.joints.retain(|j| !joint_matches_slug(j, &slug));
+                }
+                updated_toml = rec.to_toml_string().ok();
+            }
+            self.active_mate_idx = self
+                .active_mate_idx
+                .min(self.assembly.mates.len().saturating_sub(1));
+            self.view.active_mate_idx = self.active_mate_idx;
+            self.machine_playing = false;
+            self.machine_sim = None;
+            self.machine_telemetry = None;
+            self.machine_fluid_sites.clear();
+            self.gpu_dirty = true;
+            if self.active_mode == WorkbenchMode::Simulate {
+                self.init_machine_sim();
+            }
+            return Ok((
+                format!("Removed {kind_label} from '{part_name}'."),
+                updated_toml,
+            ));
+        }
+
+        let (centroid, axis_dir, axis_label) = self.detect_part_principal_axis(part_id);
+        self.assembly.parts[part_idx].frozen = false;
+        for a in &mut self.assembly.atoms {
+            if a.part_id == part_id {
+                a.flags = a.flags.without(eutactic_core::AtomFlags::FROZEN);
+            }
+        }
+
+        let new_mate = if is_rotary {
+            KinematicMate::Revolute {
+                name: format!("{part_name} Rotary Motor"),
+                part_id,
+                axis_origin: centroid,
+                axis_dir,
+                angle_deg: 0.0,
+                min_deg: -180.0,
+                max_deg: 180.0,
+            }
+        } else {
+            KinematicMate::Prismatic {
+                name: format!("{part_name} Linear Actuator"),
+                part_id,
+                axis_dir,
+                offset_angstrom: 0.0,
+                min_angstrom: -12.0,
+                max_angstrom: 12.0,
+            }
+        };
+
+        let new_mate_idx = if let Some(prev) = self
+            .assembly
+            .mates
+            .iter()
+            .position(|m| m.part_id() == part_id)
+        {
+            self.assembly.mates[prev] = new_mate;
+            prev
+        } else {
+            self.assembly.mates.push(new_mate);
+            self.assembly.mates.len().saturating_sub(1)
+        };
+
+        let mut updated_toml = None;
+        if !self.should_edit_assembly_directly()
+            && let Some(rec) = self.active_recipe.as_mut()
+        {
+            if let Some(rp) = rec.parts.get_mut(part_idx) {
+                rp.frozen = false;
+                rp.freeze_elements.clear();
+            }
+            let opts = VisualMateOptions {
+                axis_dir: axis_dir.to_array(),
+                ..VisualMateOptions::default()
+            };
+            let vkind = if is_rotary {
+                VisualMateKind::RevoluteBearing
+            } else {
+                VisualMateKind::PrismaticSlide
+            };
+            let _ = recipe_add_mate_with_options(rec, part_idx, None, vkind, centroid, opts);
+            let slug = rec.parts.get(part_idx).map(|p| p.id.clone());
+            if let Some(ref s) = slug
+                && let Some(ref mach) = rec.machine
+                && !mach.joints.iter().any(|j| joint_matches_slug(j, s))
+            {
+                rec.machine = None;
+            }
+            updated_toml = rec.to_toml_string().ok();
+        }
+
+        self.selected_part = Some(part_id);
+        self.active_mate_idx = new_mate_idx;
+        self.view.active_mate_idx = new_mate_idx;
+        self.view.overlay_joint_drives = true;
+        self.active_mode = WorkbenchMode::Simulate;
+        self.machine_playing = false;
+        self.machine_sim = None;
+        self.machine_telemetry = None;
+        self.machine_fluid_sites.clear();
+        self.geometry_rev = self.geometry_rev.wrapping_add(1);
+        self.gpu_dirty = true;
+        self.init_machine_sim();
+
+        Ok((
+            format!("Attached {axis_label} {kind_label} to '{part_name}'."),
+            updated_toml,
+        ))
+    }
+
     /// Sets the active 3D Part Transform Gizmo or Atomic Sculpt mode (`Off`, `Translate`, `Rotate`, `Sculpt`).
     pub fn set_transform_gizmo_mode(&mut self, mode: TransformGizmoMode) {
         if self.transform_gizmo_mode == mode {
@@ -6647,9 +7019,6 @@ impl WorkbenchState {
         let Some(ref sim) = self.machine_sim else {
             return Vec::new();
         };
-        if sim.drive_scale.abs() < 1e-6 || sim.spec.drives.is_empty() {
-            return Vec::new();
-        }
         let bb = self.assembly.posed_bounds();
         let diag = bb.map_or(40.0_f32, |b| {
             let ext = b.max - b.min;
@@ -6661,111 +7030,215 @@ impl WorkbenchState {
         let intensity = (sim.drive_scale.abs() as f32 / 2.0).clamp(0.25, 1.0);
         let mut overlays = Vec::new();
 
-        for drive in &sim.spec.drives {
-            let j_idx = drive.target_joint();
-            let Some(joint) = sim.spec.joints.get(j_idx) else {
-                continue;
-            };
-            let sign_raw = match drive {
-                eutactic_phys::MachineDriveSpec::ConstantTorque { effort_si, .. } => {
-                    *effort_si * sim.drive_scale
-                }
-                eutactic_phys::MachineDriveSpec::VelocityServo { target_vel_si, .. } => {
-                    *target_vel_si * sim.drive_scale
-                }
-                eutactic_phys::MachineDriveSpec::HarmonicOscillator { amplitude_si, .. } => {
-                    *amplitude_si * sim.drive_scale
-                }
-            };
-            let direction_sign = if sign_raw < 0.0 { -1.0 } else { 1.0 };
+        if sim.drive_scale.abs() >= 1e-6 {
+            for drive in &sim.spec.drives {
+                let j_idx = drive.target_joint();
+                let Some(joint) = sim.spec.joints.get(j_idx) else {
+                    continue;
+                };
+                let sign_raw = match drive {
+                    eutactic_phys::MachineDriveSpec::ConstantTorque { effort_si, .. } => {
+                        *effort_si * sim.drive_scale
+                    }
+                    eutactic_phys::MachineDriveSpec::VelocityServo { target_vel_si, .. } => {
+                        *target_vel_si * sim.drive_scale
+                    }
+                    eutactic_phys::MachineDriveSpec::HarmonicOscillator {
+                        amplitude_si, ..
+                    } => *amplitude_si * sim.drive_scale,
+                };
+                let direction_sign = if sign_raw < 0.0 { -1.0 } else { 1.0 };
 
-            match joint {
-                eutactic_phys::MachineJointSpec::RevoluteBearing {
-                    part_id,
-                    axis_origin_a,
-                    axis_dir,
-                    ..
-                }
-                | eutactic_phys::MachineJointSpec::HelicalScrew {
-                    part_id,
-                    axis_origin_a,
-                    axis_dir,
-                    ..
-                } => {
-                    let dir = Vec3::new(axis_dir[0] as f32, axis_dir[1] as f32, axis_dir[2] as f32)
-                        .normalize_or(Vec3::Z);
-                    let mut origin = Vec3::new(
-                        axis_origin_a[0] as f32,
-                        axis_origin_a[1] as f32,
-                        axis_origin_a[2] as f32,
-                    );
-                    let mut part_max_z = f32::NEG_INFINITY;
-                    let mut part_max_r = 0.0_f32;
-                    for a in &self.assembly.atoms {
-                        if a.part_id == *part_id {
-                            let az = a.pos[2] as f32;
-                            if az > part_max_z {
-                                part_max_z = az;
-                            }
-                            let dx = a.pos[0] as f32 - origin.x;
-                            let dy = a.pos[1] as f32 - origin.y;
-                            let r = dx.hypot(dy);
-                            if r > part_max_r {
-                                part_max_r = r;
+                match joint {
+                    eutactic_phys::MachineJointSpec::RevoluteBearing {
+                        part_id,
+                        axis_origin_a,
+                        axis_dir,
+                        ..
+                    }
+                    | eutactic_phys::MachineJointSpec::HelicalScrew {
+                        part_id,
+                        axis_origin_a,
+                        axis_dir,
+                        ..
+                    } => {
+                        let dir =
+                            Vec3::new(axis_dir[0] as f32, axis_dir[1] as f32, axis_dir[2] as f32)
+                                .normalize_or(Vec3::Z);
+                        let mut origin = Vec3::new(
+                            axis_origin_a[0] as f32,
+                            axis_origin_a[1] as f32,
+                            axis_origin_a[2] as f32,
+                        );
+                        let mut part_max_z = f32::NEG_INFINITY;
+                        let mut part_max_r = 0.0_f32;
+                        for a in &self.assembly.atoms {
+                            if a.part_id == *part_id {
+                                let az = a.pos[2] as f32;
+                                if az > part_max_z {
+                                    part_max_z = az;
+                                }
+                                let dx = a.pos[0] as f32 - origin.x;
+                                let dy = a.pos[1] as f32 - origin.y;
+                                let r = dx.hypot(dy);
+                                if r > part_max_r {
+                                    part_max_r = r;
+                                }
                             }
                         }
-                    }
-                    // Place Z-axis rotary indicator cleanly just above the driven part itself.
-                    if dir.z.abs() > 0.85 {
-                        origin.z = if part_max_z.is_finite() {
-                            part_max_z + 3.5
+                        if dir.z.abs() > 0.85 {
+                            origin.z = if part_max_z.is_finite() {
+                                part_max_z + 3.5
+                            } else {
+                                z_top
+                            };
+                        }
+                        let ring_r = if part_max_r > 3.0 {
+                            (part_max_r * 0.82).clamp(8.0, 30.0)
                         } else {
-                            z_top
+                            (diag * 0.16).clamp(8.0, 26.0)
                         };
+                        overlays.push(JointDriveOverlay {
+                            origin,
+                            dir,
+                            radius: ring_r,
+                            kind: DriveOverlayKind::RotaryMotor,
+                            direction_sign,
+                            intensity,
+                        });
                     }
-                    let ring_r = if part_max_r > 3.0 {
-                        (part_max_r * 0.82).clamp(8.0, 30.0)
-                    } else {
-                        (diag * 0.16).clamp(8.0, 26.0)
-                    };
-                    overlays.push(JointDriveOverlay {
-                        origin,
-                        dir,
-                        radius: ring_r,
-                        is_rotational: true,
-                        direction_sign,
-                        intensity,
-                    });
-                }
-                eutactic_phys::MachineJointSpec::PrismaticSlide {
-                    part_id, axis_dir, ..
-                } => {
-                    let dir = Vec3::new(axis_dir[0] as f32, axis_dir[1] as f32, axis_dir[2] as f32)
+                    eutactic_phys::MachineJointSpec::PrismaticSlide {
+                        part_id, axis_dir, ..
+                    } => {
+                        let dir =
+                            Vec3::new(axis_dir[0] as f32, axis_dir[1] as f32, axis_dir[2] as f32)
+                                .normalize_or(Vec3::Z);
+                        let mut sum = Vec3::ZERO;
+                        let mut cnt = 0usize;
+                        for a in &self.assembly.atoms {
+                            if a.part_id == *part_id {
+                                sum += Vec3::new(a.pos[0] as f32, a.pos[1] as f32, a.pos[2] as f32);
+                                cnt += 1;
+                            }
+                        }
+                        let origin = if cnt > 0 {
+                            sum / (cnt as f32)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        overlays.push(JointDriveOverlay {
+                            origin,
+                            dir,
+                            radius: (diag * 0.22).clamp(8.0, 28.0),
+                            kind: DriveOverlayKind::LinearActuator,
+                            direction_sign,
+                            intensity,
+                        });
+                    }
+                    eutactic_phys::MachineJointSpec::FreeRigidBody {
+                        part_id,
+                        reference_origin_a,
+                        reference_axis,
+                        drive_is_linear,
+                        ..
+                    } => {
+                        let dir = Vec3::new(
+                            reference_axis[0] as f32,
+                            reference_axis[1] as f32,
+                            reference_axis[2] as f32,
+                        )
                         .normalize_or(Vec3::Z);
-                    let mut sum = Vec3::ZERO;
-                    let mut cnt = 0usize;
-                    for a in &self.assembly.atoms {
-                        if a.part_id == *part_id {
-                            sum += Vec3::new(a.pos[0] as f32, a.pos[1] as f32, a.pos[2] as f32);
-                            cnt += 1;
+                        let mut origin = Vec3::new(
+                            reference_origin_a[0] as f32,
+                            reference_origin_a[1] as f32,
+                            reference_origin_a[2] as f32,
+                        );
+                        let mut sum = Vec3::ZERO;
+                        let mut cnt = 0usize;
+                        let mut part_max_z = f32::NEG_INFINITY;
+                        let mut part_max_r = 0.0_f32;
+                        for a in &self.assembly.atoms {
+                            if a.part_id == *part_id {
+                                let p =
+                                    Vec3::new(a.pos[0] as f32, a.pos[1] as f32, a.pos[2] as f32);
+                                sum += p;
+                                cnt += 1;
+                                part_max_z = part_max_z.max(p.z);
+                                part_max_r = part_max_r.max((p.x - origin.x).hypot(p.y - origin.y));
+                            }
+                        }
+                        if *drive_is_linear {
+                            if cnt > 0 {
+                                origin = sum / (cnt as f32);
+                            }
+                            overlays.push(JointDriveOverlay {
+                                origin,
+                                dir,
+                                radius: (diag * 0.22).clamp(8.0, 28.0),
+                                kind: DriveOverlayKind::LinearActuator,
+                                direction_sign,
+                                intensity,
+                            });
+                        } else {
+                            if dir.z.abs() > 0.85 && part_max_z.is_finite() {
+                                origin.z = part_max_z + 3.5;
+                            }
+                            let ring_r = if part_max_r > 3.0 {
+                                (part_max_r * 0.82).clamp(8.0, 30.0)
+                            } else {
+                                (diag * 0.16).clamp(8.0, 26.0)
+                            };
+                            overlays.push(JointDriveOverlay {
+                                origin,
+                                dir,
+                                radius: ring_r,
+                                kind: DriveOverlayKind::RotaryMotor,
+                                direction_sign,
+                                intensity,
+                            });
                         }
                     }
-                    let origin = if cnt > 0 {
-                        sum / (cnt as f32)
-                    } else {
-                        Vec3::ZERO
-                    };
-                    overlays.push(JointDriveOverlay {
-                        origin,
-                        dir,
-                        radius: (diag * 0.22).clamp(8.0, 28.0),
-                        is_rotational: false,
-                        direction_sign,
-                        intensity,
-                    });
+                    _ => {}
                 }
-                _ => {}
             }
+        }
+
+        // Emit subtle machined 3D anchor pin markers on anchored/carbon-locked parts.
+        for pm in &self.assembly.parts {
+            let mode = self.part_anchor_mode(pm.id);
+            if mode == PartAnchorMode::Free {
+                continue;
+            }
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0usize;
+            let mut max_z = f32::NEG_INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for a in &self.assembly.atoms {
+                if a.part_id == pm.id {
+                    let p = Vec3::new(a.pos[0] as f32, a.pos[1] as f32, a.pos[2] as f32);
+                    sum += p;
+                    cnt += 1;
+                    max_z = max_z.max(p.z);
+                    max_x = max_x.max(p.x);
+                }
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let com = sum / (cnt as f32);
+            let origin = Vec3::new(max_x + 2.2, com.y, max_z.min(com.z + 3.0));
+            overlays.push(JointDriveOverlay {
+                origin,
+                dir: Vec3::Z,
+                radius: (diag * 0.14).clamp(6.0, 18.0),
+                kind: if mode == PartAnchorMode::CarbonBackboneOnly {
+                    DriveOverlayKind::CarbonLockAnchor
+                } else {
+                    DriveOverlayKind::AnchorPin
+                },
+                direction_sign: 1.0,
+                intensity: 0.7,
+            });
         }
         overlays
     }
@@ -7759,6 +8232,8 @@ pub struct WorkbenchUiInner {
     pub studio_frames_input: NumberInputState,
     /// Turntable / Simulation APNG playback rate (`10..=30` fps).
     pub studio_fps_input: NumberInputState,
+    /// Burn anti-aliased `fs`/`ps` simulation clock into exported simulation frames & APNG clips.
+    pub studio_burn_clock: Signal<bool>,
     /// Preferences modal open state.
     pub prefs_open: Signal<bool>,
     /// Keyboard Shortcuts directory modal open state.
@@ -8084,6 +8559,7 @@ impl WorkbenchUi {
             studio_spp_input: NumberInputState::new(32.0),
             studio_frames_input: NumberInputState::new(36.0),
             studio_fps_input: NumberInputState::new(24.0),
+            studio_burn_clock: Signal::new(true),
             prefs_open: Signal::new(false),
             shortcuts_open: Signal::new(false),
             prefs_theme_select: SelectState::new(Some(prefs.theme.to_index())),

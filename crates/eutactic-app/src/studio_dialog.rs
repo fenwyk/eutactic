@@ -7,10 +7,11 @@ use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{hstack, label, vstack};
 use lumina_ui::overlay::{Modal, Tooltip};
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, button, dialog_shell, number_input, select_with_state,
+    ButtonVariant, ControlSize, button, dialog_shell, number_input, select_with_state, toggle,
     with_control_size,
 };
 
+use crate::clock_overlay::stamp_simulation_clock_rgba;
 use crate::icons;
 use crate::pathtracer::StudioCaptureMode;
 use crate::platform_io;
@@ -214,6 +215,29 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         rows.push(
             hstack([
                 Tooltip::new(
+                    "Stamp a crisp bottom-left simulation timestamp (fs / ps / ns) onto every captured simulation PNG frame and Animated PNG (.apng) clip.",
+                )
+                .trigger(
+                    label("Simulation clock overlay (fs / ps)")
+                        .caption()
+                        .secondary()
+                        .build(),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                toggle(&ui.studio_burn_clock, "")
+                    .build()
+                    .key("studio-burn-clock-switch"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
+        rows.push(
+            hstack([
+                Tooltip::new(
                     "Capture a deterministic 360° camera orbit as numbered PNGs + lossless Animated PNG (.apng).",
                 )
                 .trigger(
@@ -260,7 +284,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         .subtitle(
             "Progressive WGSL path-traced stills (F9), real-time Studio shadows & lossless APNG animations",
         )
-        .size(560.0, 440.0)
+        .size(560.0, 476.0)
         .body_padding(Space::Md)
         .cancel_label("Close")
         .confirm_label("Render Still (.png)…")
@@ -271,6 +295,21 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
             trigger_still_capture(&state, &ui);
         }))
         .build()
+}
+
+fn active_sim_clock_fs(st: &WorkbenchState) -> Option<f64> {
+    if st.trajectory.as_ref().is_some_and(|t| t.frames.len() > 1) {
+        st.trajectory
+            .as_ref()
+            .and_then(|t| t.frames.get(st.traj_frame))
+            .map(|fr| (fr.step as f64) * 0.5)
+    } else if st.active_mode == WorkbenchMode::Simulate {
+        st.machine_telemetry
+            .as_ref()
+            .map(|tel| tel.time_ps * 1_000.0)
+    } else {
+        None
+    }
 }
 
 /// Captures a single studio still (`.png`) using the modal's active engine & resolution settings.
@@ -287,6 +326,7 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
         .get_untracked()
         .unwrap_or(1);
     let spp = (ui.studio_spp_input.signal().get_untracked().round() as u32).clamp(8, 128);
+    let burn_clock = ui.studio_burn_clock.get_untracked();
 
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -299,6 +339,11 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             } else if mode == StudioCaptureMode::Interactive {
                 view_settings.studio_shadows = false;
             }
+            let still_clock_fs = if burn_clock {
+                active_sim_clock_fs(&st)
+            } else {
+                None
+            };
             let Some(renderer) = st.renderer.as_mut() else {
                 let _ = ui.toasts.error("3D GPU viewport is not initialized yet.");
                 return;
@@ -306,15 +351,33 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             let (vp_w, vp_h) = renderer.dimensions();
             let (w, h) = resolve_capture_dimensions(res_idx, vp_w, vp_h);
             let t0 = web_time::Instant::now();
-            let png_res = match mode {
+            let rgba_res = match mode {
                 StudioCaptureMode::PathTraced => {
-                    renderer.render_studio_still_png(view_settings, None, w, h, spp)
+                    let scene = renderer.build_pathtrace_scene(view_settings);
+                    let cfg = crate::renderer::AtomicRenderer::pathtrace_config_for(
+                        view_settings,
+                        w,
+                        h,
+                        spp,
+                    );
+                    let (dev, q) = renderer.device_queue();
+                    crate::pathtracer::StudioPathTracer::new(dev, q).render_still_rgba(
+                        &scene,
+                        renderer.camera,
+                        cfg,
+                    )
                 }
                 StudioCaptureMode::StudioShadows | StudioCaptureMode::Interactive => {
-                    renderer.capture_view_png(view_settings, None)
+                    renderer.capture_view_rgba(view_settings, None)
                 }
             };
-            png_res.map(|bytes| (slug, w, h, t0.elapsed().as_secs_f64() * 1_000.0, bytes))
+            rgba_res.and_then(|(fw, fh, mut rgba)| {
+                if let Some(t_fs) = still_clock_fs {
+                    stamp_simulation_clock_rgba(&mut rgba, fw, fh, t_fs, view_settings.is_dark);
+                }
+                encode_rgba8_png(fw, fh, &rgba)
+                    .map(|bytes| (slug, fw, fh, t0.elapsed().as_secs_f64() * 1_000.0, bytes))
+            })
         };
 
         match res {
@@ -347,9 +410,14 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
 
     #[cfg(target_arch = "wasm32")]
     {
-        let (dev_q_scene_cam_cfg, slug) = {
+        let (dev_q_scene_cam_cfg, slug, still_clock_fs, is_dark) = {
             let st = state.borrow();
             let slug = st.active_export_slug();
+            let still_clock_fs = if burn_clock {
+                active_sim_clock_fs(&st)
+            } else {
+                None
+            };
             let Some(renderer) = st.renderer.as_ref() else {
                 let _ = ui
                     .toasts
@@ -370,7 +438,12 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
                 },
             );
             let (dev, q) = renderer.device_queue();
-            ((dev, q, scene, renderer.camera, cfg), slug)
+            (
+                (dev, q, scene, renderer.camera, cfg),
+                slug,
+                still_clock_fs,
+                st.view.is_dark,
+            )
         };
         let ui_clone = ui.clone();
         ui.studio_open.set(false);
@@ -381,24 +454,29 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             let (dev, q, scene, cam, cfg) = dev_q_scene_cam_cfg;
             let pt = crate::pathtracer::StudioPathTracer::new(dev, q);
             match pt.render_still_rgba_async(&scene, cam, cfg).await {
-                Ok((w, h, rgba)) => match crate::renderer::encode_rgba8_png(w, h, &rgba) {
-                    Ok(png) => {
-                        let fname = format!("{slug}_studio.png");
-                        match platform_io::save_png_file(&fname, &png) {
-                            Ok(_) => {
-                                let _ = ui_clone
-                                    .toasts
-                                    .success(format!("Downloaded {w}×{h} Studio still ({fname})."));
-                            }
-                            Err(err) => {
-                                let _ = ui_clone.toasts.error(err);
+                Ok((w, h, mut rgba)) => {
+                    if let Some(t_fs) = still_clock_fs {
+                        stamp_simulation_clock_rgba(&mut rgba, w, h, t_fs, is_dark);
+                    }
+                    match crate::renderer::encode_rgba8_png(w, h, &rgba) {
+                        Ok(png) => {
+                            let fname = format!("{slug}_studio.png");
+                            match platform_io::save_png_file(&fname, &png) {
+                                Ok(_) => {
+                                    let _ = ui_clone.toasts.success(format!(
+                                        "Downloaded {w}×{h} Studio still ({fname})."
+                                    ));
+                                }
+                                Err(err) => {
+                                    let _ = ui_clone.toasts.error(err);
+                                }
                             }
                         }
+                        Err(err) => {
+                            let _ = ui_clone.toasts.error(err);
+                        }
                     }
-                    Err(err) => {
-                        let _ = ui_clone.toasts.error(err);
-                    }
-                },
+                }
                 Err(err) => {
                     let _ = ui_clone.toasts.error(err);
                 }
@@ -614,6 +692,7 @@ pub fn trigger_simulation_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
     );
     let frames = (ui.studio_frames_input.signal().get_untracked().round() as u32).clamp(12, 120);
     let fps = (ui.studio_fps_input.signal().get_untracked().round() as u16).clamp(10, 30);
+    let burn_clock = ui.studio_burn_clock.get_untracked();
 
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -668,13 +747,28 @@ pub fn trigger_simulation_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                 let _ = ui.toasts.error("3D GPU viewport is not initialized.");
                 return;
             };
-            let (fw, fh, rgba) = match renderer.capture_view_rgba(view_settings, None) {
+            let (fw, fh, mut rgba) = match renderer.capture_view_rgba(view_settings, None) {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = ui.toasts.error(e);
                     return;
                 }
             };
+            if burn_clock {
+                let time_fs = if traj_len > 1 {
+                    let idx = ((f as usize) * (traj_len - 1))
+                        / ((frames as usize).saturating_sub(1).max(1));
+                    st.trajectory
+                        .as_ref()
+                        .and_then(|t| t.frames.get(idx))
+                        .map_or(0.0, |fr| (fr.step as f64) * 0.5)
+                } else {
+                    st.machine_telemetry
+                        .as_ref()
+                        .map_or(0.0, |tel| tel.time_ps * 1_000.0)
+                };
+                stamp_simulation_clock_rgba(&mut rgba, fw, fh, time_fs, view_settings.is_dark);
+            }
             actual_w = fw;
             actual_h = fh;
             if let Ok(png) = encode_rgba8_png(fw, fh, &rgba) {
@@ -712,7 +806,7 @@ pub fn trigger_simulation_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (state, mode, frames, fps);
+        let _ = (state, mode, frames, fps, burn_clock);
         let _ = ui.toasts.info(
             "Use 'Capture 360° Turntable…' in the browser, or run desktop eutactic-app for live simulation APNG sequences.",
         );

@@ -3,6 +3,7 @@
 pub mod cad_author_panel;
 pub mod camera;
 pub mod chemistry_panel;
+pub mod clock_overlay;
 pub mod command_palette;
 pub mod dfm_panel;
 pub mod drc_panel;
