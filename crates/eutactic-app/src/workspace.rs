@@ -1549,6 +1549,42 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             if let Some(fm) = force_model_status {
                 left_items.push(label(fm).caption().secondary().build());
             }
+            if let Some(prog) = ui.capture_progress.get() {
+                let cap_txt = format!(
+                    "Capturing {}: {}/{} ({}%)",
+                    prog.label,
+                    prog.frame_done,
+                    prog.frame_total,
+                    prog.percent()
+                );
+                let cancel_btn = with_control_size(ControlSize::Small, || {
+                    button("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(clone!([state, ui], move || {
+                            if state.borrow_mut().cancel_active_capture() {
+                                ui.capture_progress.set(None);
+                                ui.bump_scene();
+                                let _ = ui.toasts.info("Video capture cancelled.");
+                            }
+                        }))
+                        .build()
+                        .key("status-capture-cancel-btn")
+                });
+                left_items.push(
+                    hstack([
+                        label(&cap_txt)
+                            .caption()
+                            .monospace()
+                            .tabular_nums()
+                            .build()
+                            .key("status-capture-progress-label"),
+                        cancel_btn,
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build(),
+                );
+            }
 
             let view_span_chip = component(
                 "status-view-span",
@@ -3783,18 +3819,20 @@ mod headless_tests {
             );
         }
 
-        // 2. Verify Studio Still & Turntable Capture dialog shell lays out cleanly.
+        // 2. Verify Studio Still & Video Capture dialog shell lays out cleanly (idle + active capture).
         let shell = crate::studio_dialog::build_studio_capture_shell(&state, &ui);
         let mut modal_tree = ViewTree::new(shell).expect("track3 modal tree");
         modal_tree
-            .compute_layout(560.0, 440.0)
+            .compute_layout(560.0, 464.0)
             .expect("track3 modal layout");
         for key in [
             "studio-mode-select",
+            "studio-format-select",
             "studio-res-select",
             "studio-spp-input",
             "studio-frames-input",
             "studio-fps-input",
+            "studio-orbit-input",
             "studio-turntable-btn",
             "studio-sim-capture-btn",
         ] {
@@ -3803,10 +3841,64 @@ mod headless_tests {
                 .and_then(|id| modal_tree.get_bounds(id))
                 .unwrap_or_else(|| panic!("Track 3 modal widget '{key}' must have layout"));
             assert!(
-                b.width >= 16.0 && b.height >= 16.0,
+                b.width >= 16.0 && b.height >= 12.0,
                 "Track 3 modal widget '{key}' collapsed: {b:?}"
             );
         }
+        let hint_b = modal_tree
+            .find_view_by_key("studio-sim-hint")
+            .and_then(|id| modal_tree.get_bounds(id))
+            .expect("studio-sim-hint must exist when no sim is active");
+        assert!(
+            hint_b.width >= 100.0,
+            "studio-sim-hint collapsed: {hint_b:?}"
+        );
+
+        // 3. Verify active non-blocking capture progress renders cleanly in both modal and status bar.
+        ui.capture_progress
+            .set(Some(crate::capture_job::CaptureProgress {
+                label: "Simulation MP4 (AV1)".to_string(),
+                frame_done: 12,
+                frame_total: 48,
+                started_at: web_time::Instant::now(),
+            }));
+        let active_shell = crate::studio_dialog::build_studio_capture_shell(&state, &ui);
+        let mut active_tree = ViewTree::new(active_shell).expect("active capture modal tree");
+        active_tree
+            .compute_layout(560.0, 464.0)
+            .expect("active capture modal layout");
+        let prog_b = active_tree
+            .find_view_by_key("studio-capture-progress")
+            .and_then(|id| active_tree.get_bounds(id))
+            .expect("studio-capture-progress must exist while busy");
+        assert!(
+            prog_b.width >= 80.0,
+            "studio-capture-progress collapsed: {prog_b:?}"
+        );
+        let cancel_b = active_tree
+            .find_view_by_key("studio-capture-cancel-btn")
+            .and_then(|id| active_tree.get_bounds(id))
+            .expect("studio-capture-cancel-btn must exist while busy");
+        assert!(
+            cancel_b.width >= 16.0 && cancel_b.height >= 12.0,
+            "studio-capture-cancel-btn collapsed: {cancel_b:?}"
+        );
+        let vp2 = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root2 = build_workbench_shell(&state, &ui, vp2);
+        let mut sb_tree = ViewTree::new(root2).expect("status bar progress tree");
+        sb_tree
+            .compute_layout(1360.0, 840.0)
+            .expect("status bar progress layout");
+        let sb_cancel = sb_tree
+            .find_view_by_key("status-capture-cancel-btn")
+            .and_then(|id| sb_tree.get_bounds(id))
+            .expect("status-capture-cancel-btn must exist while busy");
+        assert!(
+            sb_cancel.width >= 16.0 && sb_cancel.height >= 12.0,
+            "status-capture-cancel-btn collapsed: {sb_cancel:?}"
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 pub mod cad_author_panel;
 pub mod camera;
+pub mod capture_job;
 pub mod chemistry_panel;
 pub mod clock_overlay;
 pub mod command_palette;
@@ -15,6 +16,7 @@ pub mod inspector;
 pub mod machine_panel;
 pub mod mechanosynth_panel;
 pub mod menu;
+pub mod mp4_muxer;
 pub mod new_machine_dialog;
 pub mod part_properties_panel;
 pub mod pathtracer;
@@ -34,6 +36,7 @@ pub mod studio_dialog;
 pub mod sweep_panel;
 pub mod theme;
 pub mod traj_panel;
+pub mod video_encoder;
 pub mod viewport_hud;
 pub mod wasm_worker;
 pub mod worker;
@@ -480,6 +483,42 @@ pub fn run() {
                             }
                             for (name, bytes) in take_web_pending_drops() {
                                 ui_render.handle_dropped_file(&name, &bytes, &st_render);
+                            }
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let step_out = {
+                                let mut st = st_render.borrow_mut();
+                                if let Some(mut job) = st.active_capture.take() {
+                                    let out = job.step_one_frame(&mut st);
+                                    if matches!(
+                                        out,
+                                        crate::capture_job::CaptureStepOutcome::InProgress(_)
+                                    ) {
+                                        st.active_capture = Some(job);
+                                    }
+                                    Some(out)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(out) = step_out {
+                                match out {
+                                    crate::capture_job::CaptureStepOutcome::InProgress(prog) => {
+                                        ui_render.capture_progress.set(Some(prog));
+                                        ui_render.bump_hud();
+                                    }
+                                    crate::capture_job::CaptureStepOutcome::Finished(msg) => {
+                                        ui_render.capture_progress.set(None);
+                                        ui_render.bump_scene();
+                                        let _ = ui_render.toasts.success(msg);
+                                    }
+                                    crate::capture_job::CaptureStepOutcome::Failed(err) => {
+                                        ui_render.capture_progress.set(None);
+                                        ui_render.bump_scene();
+                                        let _ = ui_render.toasts.error(err);
+                                    }
+                                }
                             }
                         }
                         let (cmd, scene_changed, sync_hud, toast_msg, open_traj) = {

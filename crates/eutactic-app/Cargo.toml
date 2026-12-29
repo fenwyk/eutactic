@@ -20,6 +20,7 @@ bytemuck.workspace = true
 eutactic-cad = { version = "0.1.0", path = "../eutactic-cad" }
 eutactic-core = { version = "0.1.0", path = "../eutactic-core" }
 eutactic-phys = { version = "0.1.0", path = "../eutactic-phys", features = ["gpu"] }
+flate2 = "1.1"
 glam.workspace = true
 lumina.workspace = true
 lumina-ui.workspace = true
@@ -36,6 +37,7 @@ naga = { version = "31.0.1", features = ["wgsl-in"] }
 lumina-ui = { version = "0.4.0", features = ["test-harness"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rav1e = { version = "0.8", default-features = false, features = ["threading"] }
 rfd = "0.16.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

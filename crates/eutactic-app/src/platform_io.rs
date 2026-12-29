@@ -828,7 +828,44 @@ pub fn save_apng_file(default_name: &str, apng_bytes: &[u8]) -> Result<Option<St
     Ok(Some(default_name.to_owned()))
 }
 
-/// Picks an output directory for deterministic PNG frame sequences + lossless APNG capture.
+/// Saves a rendered MP4 video (`.mp4`) on desktop or downloads it as a Blob on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_mp4_file(default_name: &str, mp4_bytes: &[u8]) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Save MP4 Video (.mp4)")
+        .set_file_name(default_name)
+        .add_filter("MP4 Video", &["mp4"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, mp4_bytes).map_err(|e| format!("Could not write MP4 video: {e}"))?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Downloads a rendered MP4 video via a browser Blob on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_mp4_file(default_name: &str, mp4_bytes: &[u8]) -> Result<Option<String>, String> {
+    download_bytes(default_name, mp4_bytes, "video/mp4")?;
+    Ok(Some(default_name.to_owned()))
+}
+
+/// Picks an output file path for a video or APNG export on desktop.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_video_save_file(
+    title: &str,
+    default_name: &str,
+    filter_label: &str,
+    extensions: &[&str],
+) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(default_name)
+        .add_filter(filter_label, extensions)
+        .save_file()
+}
+
+/// Picks an output directory for deterministic PNG frame sequences.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn pick_capture_folder(title: &str) -> Option<std::path::PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()

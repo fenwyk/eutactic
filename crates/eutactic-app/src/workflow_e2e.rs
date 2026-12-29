@@ -1253,17 +1253,57 @@ fn e2e_viewport_motor_anchor_gizmos_and_sim_clock_overlay() -> Result<(), TestEr
         "sim-clock",
     )?;
 
-    // Open Studio Capture modal (`F9`) and verify the Simulation Clock burn-in switch lays out cleanly.
+    // Open Studio Capture modal (`F9`) and verify the Simulation Clock burn-in switch,
+    // AV1 MP4 format selector, orbit input, and live capture progress lay out cleanly.
     ui.studio_open.set(true);
     harness.run_until_idle(Duration::from_secs(1))?;
-    let burn_sw = harness.find(&by_key("studio-burn-clock-switch"))?.bounds;
-    assert!(
-        burn_sw.width > 16.0 && burn_sw.height > 10.0,
-        "studio-burn-clock-switch must be visible in Studio modal: {burn_sw:?}"
-    );
+    for key in [
+        "studio-mode-select",
+        "studio-format-select",
+        "studio-res-select",
+        "studio-orbit-input",
+        "studio-burn-clock-switch",
+        "studio-turntable-btn",
+        "studio-sim-capture-btn",
+    ] {
+        assert_bounds_inside_viewport(&harness, key, 1440.0, 900.0, "studio-modal")?;
+    }
     assert!(ui.studio_burn_clock.get_untracked());
     harness.click(&by_key("studio-burn-clock-switch"))?;
     harness.run_until_idle(Duration::from_secs(1))?;
     assert!(!ui.studio_burn_clock.get_untracked());
+
+    // Simulate active non-blocking capture progress in both modal and status bar.
+    ui.capture_progress
+        .set(Some(crate::capture_job::CaptureProgress {
+            label: "Simulation MP4 (AV1)".to_string(),
+            frame_done: 18,
+            frame_total: 48,
+            started_at: web_time::Instant::now(),
+        }));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_bounds_inside_viewport(
+        &harness,
+        "studio-capture-progress",
+        1440.0,
+        900.0,
+        "studio-progress",
+    )?;
+    assert_bounds_inside_viewport(
+        &harness,
+        "studio-capture-cancel-btn",
+        1440.0,
+        900.0,
+        "studio-cancel",
+    )?;
+    assert_bounds_inside_viewport(
+        &harness,
+        "status-capture-progress-label",
+        1440.0,
+        900.0,
+        "status-progress",
+    )?;
+    ui.capture_progress.set(None);
+    ui.studio_open.set(false);
     Ok(())
 }

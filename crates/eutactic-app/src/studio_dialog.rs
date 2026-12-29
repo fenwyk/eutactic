@@ -1,28 +1,37 @@
-//! Studio Still (`F9`) & Deterministic Turntable / Simulation Capture modal (`dialog_shell`).
+//! Studio Still (`F9`) & Non-Blocking Turntable / Simulation Video Capture modal (`dialog_shell`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use lumina::{AlignItems, Space, View, clone};
-use lumina_ui::layout::{hstack, label, vstack};
+use lumina_ui::component;
+use lumina_ui::layout::{columns, hstack, label, vstack};
 use lumina_ui::overlay::{Modal, Tooltip};
 use lumina_ui::widgets::{
     ButtonVariant, ControlSize, button, dialog_shell, number_input, select_with_state, toggle,
     with_control_size,
 };
 
+use crate::capture_job::{CaptureJobConfig, CaptureJobKind, detect_sim_capture_source};
 use crate::clock_overlay::stamp_simulation_clock_rgba;
 use crate::icons;
 use crate::pathtracer::StudioCaptureMode;
 use crate::platform_io;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::renderer::{encode_rgba8_apng, encode_rgba8_png};
+use crate::renderer::encode_rgba8_png;
 use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
+use crate::video_encoder::VideoExportFormat;
 
 const CAPTURE_MODE_OPTIONS: &[&str] = &[
     StudioCaptureMode::PathTraced.display_name(),
     StudioCaptureMode::StudioShadows.display_name(),
     StudioCaptureMode::Interactive.display_name(),
+];
+
+const FORMAT_OPTIONS: &[&str] = &[
+    VideoExportFormat::Mp4Av1.display_name(),
+    VideoExportFormat::Apng.display_name(),
+    VideoExportFormat::PngSequence.display_name(),
 ];
 
 const RESOLUTION_OPTIONS: &[&str] = &[
@@ -41,7 +50,7 @@ fn resolve_capture_dimensions(res_idx: usize, vp_w: u32, vp_h: u32) -> (u32, u32
     }
 }
 
-/// Builds the Studio Still & Turntable Capture modal overlay when `ui.studio_open` is `true`.
+/// Builds the Studio Still & Video Capture modal overlay when `ui.studio_open` is `true`.
 pub fn build_studio_capture_modal(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
@@ -65,18 +74,13 @@ pub fn build_studio_capture_modal(
     Some(modal)
 }
 
-/// Builds the inner `dialog_shell` for Studio Still & Turntable Capture (exposed for headless tests).
+/// Builds the inner `dialog_shell` for Studio Still & Video Capture (exposed for headless tests).
 pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let (asm_name, atom_count, can_capture_sim, sim_kind_label) = {
         let st = state.borrow();
-        let (has_anim, kind) = if st.trajectory.as_ref().is_some_and(|t| t.frames.len() > 1) {
-            (true, "Active Trajectory")
-        } else if st.active_mode == WorkbenchMode::Simulate || st.machine_sim.is_some() {
-            (true, "Live Machine Simulation")
-        } else if st.factory_plan.is_some() {
-            (true, "Additive Factory Build")
-        } else {
-            (false, "No active simulation or trajectory")
+        let (has_anim, kind) = match detect_sim_capture_source(&st) {
+            Some((_, lbl)) => (true, lbl),
+            None => (false, "No active simulation or trajectory"),
         };
         (
             st.assembly.name.clone(),
@@ -90,7 +94,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         let mut rows: Vec<View> = Vec::new();
         rows.push(
             label(format!(
-                "Capture publication-ready stills, 360° turntables, or live simulation animations of {} ({} atoms) directly on GPU.",
+                "Capture publication stills, 360° turntables, or live simulation videos of {} ({} atoms) directly on GPU.",
                 asm_name,
                 format_count(atom_count),
             ))
@@ -100,18 +104,37 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         );
 
         rows.push(
-            vstack([
-                Tooltip::new(
-                    "Path-Traced Studio uses progressive multi-bounce WGSL ray tracing with soft area shadows and a bench contact shadow; Studio uses real-time 2048² PCF shadows; Interactive uses fast analytical impostors.",
-                )
-                .trigger(label("Render engine").caption().secondary().build())
-                .build(),
-                select_with_state(CAPTURE_MODE_OPTIONS, &ui.studio_mode_select)
-                    .build()
-                    .key("studio-mode-select")
-                    .fill_width(),
+            columns([
+                vstack([
+                    Tooltip::new(
+                        "Path-Traced Studio uses progressive multi-bounce WGSL ray tracing with soft area shadows; Studio uses real-time 2048² PCF shadows; Interactive uses fast analytical impostors.",
+                    )
+                    .trigger(label("Render engine").caption().secondary().build())
+                    .build(),
+                    select_with_state(CAPTURE_MODE_OPTIONS, &ui.studio_mode_select)
+                        .build()
+                        .key("studio-mode-select")
+                        .fill_width(),
+                ])
+                .gap(Space::Xs)
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                vstack([
+                    Tooltip::new(
+                        "Royalty-free AV1 inside a fast-start MP4 container (plays natively in Chrome, Firefox, Safari/QuickTime on Apple Silicon, VLC, Discord & YouTube), lossless DEFLATE APNG, or a PNG frame folder.",
+                    )
+                    .trigger(label("Video format").caption().secondary().build())
+                    .build(),
+                    select_with_state(FORMAT_OPTIONS, &ui.studio_format_select)
+                        .build()
+                        .key("studio-format-select")
+                        .fill_width(),
+                ])
+                .gap(Space::Xs)
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
             ])
-            .gap(Space::Xs)
+            .gap(Space::Sm)
             .build()
             .fill_width(),
         );
@@ -119,7 +142,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         rows.push(
             vstack([
                 Tooltip::new(
-                    "Output resolution for Path-Traced stills and turntables (Studio/Interactive modes capture at the active viewport resolution).",
+                    "Output pixel resolution for stills, 360° turntables, and simulation videos across all three render engines.",
                 )
                 .trigger(label("Output resolution").caption().secondary().build())
                 .build(),
@@ -134,80 +157,91 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         );
 
         rows.push(
-            hstack([
-                Tooltip::new(
-                    "Monte Carlo samples per pixel for Path-Traced Studio renders (32 spp is clean and fast; 64–128 spp is publication-grade).",
-                )
-                .trigger(
-                    label("Path-trace samples per pixel (spp)")
-                        .caption()
-                        .secondary()
-                        .build(),
-                )
-                .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                number_input(&ui.studio_spp_input)
-                    .key("studio-spp-input")
-                    .range(8.0, 128.0)
-                    .step(8.0)
-                    .precision(0)
-                    .build()
-                    .with_style(|s| s.width(96.0)),
-            ])
-            .gap(Space::Sm)
-            .align(AlignItems::Center)
-            .build()
-            .fill_width(),
-        );
-
-        rows.push(
-            hstack([
-                Tooltip::new(
-                    "Number of deterministic frames captured across a full 360° turntable orbit or simulation clip.",
-                )
-                .trigger(
-                    label("Turntable / clip frame count")
-                        .caption()
-                        .secondary()
-                        .build(),
-                )
-                .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                number_input(&ui.studio_frames_input)
-                    .key("studio-frames-input")
-                    .range(12.0, 120.0)
-                    .step(6.0)
-                    .precision(0)
-                    .build()
-                    .with_style(|s| s.width(96.0)),
-            ])
-            .gap(Space::Sm)
-            .align(AlignItems::Center)
-            .build()
-            .fill_width(),
-        );
-
-        rows.push(
-            hstack([
-                Tooltip::new("Playback frame rate encoded into the lossless Animated PNG (.apng).")
-                    .trigger(
-                        label("Animation playback rate (fps)")
-                            .caption()
-                            .secondary()
-                            .build(),
+            columns([
+                hstack([
+                    Tooltip::new(
+                        "Monte Carlo samples per pixel for Path-Traced Studio renders (24–32 spp is clean and fast; 64–128 spp is publication-grade).",
                     )
+                    .trigger(label("Path-trace spp").caption().secondary().build())
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                number_input(&ui.studio_fps_input)
-                    .key("studio-fps-input")
-                    .range(10.0, 30.0)
-                    .step(2.0)
-                    .precision(0)
+                    number_input(&ui.studio_spp_input)
+                        .key("studio-spp-input")
+                        .range(8.0, 128.0)
+                        .step(8.0)
+                        .precision(0)
+                        .build()
+                        .with_style(|s| s.width(84.0)),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                hstack([
+                    Tooltip::new(
+                        "Total deterministic frames rendered for a 360° turntable or simulation clip (up to 600 frames).",
+                    )
+                    .trigger(label("Clip frames").caption().secondary().build())
                     .build()
-                    .with_style(|s| s.width(96.0)),
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    number_input(&ui.studio_frames_input)
+                        .key("studio-frames-input")
+                        .range(12.0, 600.0)
+                        .step(12.0)
+                        .precision(0)
+                        .build()
+                        .with_style(|s| s.width(84.0)),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
             ])
             .gap(Space::Sm)
-            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
+        rows.push(
+            columns([
+                hstack([
+                    Tooltip::new("Playback frame rate encoded into the exported MP4 or APNG video.")
+                        .trigger(label("Playback rate (fps)").caption().secondary().build())
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    number_input(&ui.studio_fps_input)
+                        .key("studio-fps-input")
+                        .range(10.0, 60.0)
+                        .step(2.0)
+                        .precision(0)
+                        .build()
+                        .with_style(|s| s.width(84.0)),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                hstack([
+                    Tooltip::new(
+                        "Optional smooth camera yaw orbit swept across a simulation capture (0° keeps the camera stationary).",
+                    )
+                    .trigger(label("Sim orbit (°)").caption().secondary().build())
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    number_input(&ui.studio_orbit_input)
+                        .key("studio-orbit-input")
+                        .range(0.0, 360.0)
+                        .step(15.0)
+                        .precision(0)
+                        .build()
+                        .with_style(|s| s.width(84.0)),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            ])
+            .gap(Space::Sm)
             .build()
             .fill_width(),
         );
@@ -215,7 +249,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         rows.push(
             hstack([
                 Tooltip::new(
-                    "Stamp a crisp bottom-left simulation timestamp (fs / ps / ns) onto every captured simulation PNG frame and Animated PNG (.apng) clip.",
+                    "Stamp a crisp bottom-left simulation timestamp (fs / ps / ns) onto every captured simulation frame and video.",
                 )
                 .trigger(
                     label("Simulation clock overlay (fs / ps)")
@@ -235,56 +269,121 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
             .fill_width(),
         );
 
-        rows.push(
-            hstack([
-                Tooltip::new(
-                    "Capture a deterministic 360° camera orbit as numbered PNGs + lossless Animated PNG (.apng).",
-                )
-                .trigger(
-                    button("Capture 360° Turntable…")
-                        .variant(ButtonVariant::Secondary)
-                        .icon(icons::ROTATE_CW)
-                        .on_click(clone!([state, ui], move || {
-                            trigger_turntable_capture(&state, &ui);
-                        }))
+        let action_area = component(
+            "studio-capture-actions",
+            clone!([state, ui], move || {
+                let active_prog = ui.capture_progress.get();
+                let is_busy = active_prog.is_some();
+
+                let mut block: Vec<View> = Vec::new();
+                block.push(
+                    hstack([
+                        Tooltip::new(
+                            "Capture a deterministic 360° camera orbit in the selected video format (non-blocking).",
+                        )
+                        .trigger(
+                            button("Capture 360° Turntable…")
+                                .variant(ButtonVariant::Secondary)
+                                .icon(icons::ROTATE_CW)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui], move || {
+                                    trigger_turntable_capture(&state, &ui);
+                                }))
+                                .build()
+                                .key("studio-turntable-btn")
+                                .with_style(|s| s.flex_grow(1.0)),
+                        )
                         .build()
-                        .key("studio-turntable-btn")
                         .with_style(|s| s.flex_grow(1.0)),
-                )
-                .build()
-                .with_style(|s| s.flex_grow(1.0)),
-                Tooltip::new(format!(
-                    "Capture deterministic frames from {sim_kind_label} as numbered PNGs + lossless Animated PNG (.apng)."
-                ))
-                .trigger(
-                    button("Capture Simulation…")
-                        .variant(ButtonVariant::Ghost)
-                        .icon(icons::FILM)
-                        .disabled(!can_capture_sim)
-                        .on_click(clone!([state, ui], move || {
-                            trigger_simulation_capture(&state, &ui);
-                        }))
+                        Tooltip::new(if can_capture_sim {
+                            format!(
+                                "Capture deterministic frames from {sim_kind_label} in the selected video format."
+                            )
+                        } else {
+                            "Switch to Simulate, Factory, or load/record a Trajectory first to capture a simulation video.".to_string()
+                        })
+                        .trigger(
+                            button("Capture Simulation…")
+                                .variant(if can_capture_sim {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .icon(icons::FILM)
+                                .disabled(!can_capture_sim || is_busy)
+                                .on_click(clone!([state, ui], move || {
+                                    trigger_simulation_capture(&state, &ui);
+                                }))
+                                .build()
+                                .key("studio-sim-capture-btn")
+                                .with_style(|s| s.flex_grow(1.0)),
+                        )
                         .build()
-                        .key("studio-sim-capture-btn")
                         .with_style(|s| s.flex_grow(1.0)),
-                )
-                .build()
-                .with_style(|s| s.flex_grow(1.0)),
-            ])
-            .gap(Space::Xs)
-            .align(AlignItems::Center)
-            .build()
-            .fill_width(),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                );
+
+                if let Some(prog) = active_prog {
+                    let secs = prog.started_at.elapsed().as_secs_f64();
+                    let status_txt = format!(
+                        "{}: frame {} / {} ({}%) · {:.1}s",
+                        prog.label,
+                        prog.frame_done,
+                        prog.frame_total,
+                        prog.percent(),
+                        secs
+                    );
+                    block.push(
+                        hstack([
+                            label(&status_txt)
+                                .caption()
+                                .monospace()
+                                .tabular_nums()
+                                .build()
+                                .key("studio-capture-progress")
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                            button("Cancel Capture")
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(clone!([state, ui], move || {
+                                    if state.borrow_mut().cancel_active_capture() {
+                                        ui.capture_progress.set(None);
+                                        ui.bump_scene();
+                                        let _ = ui.toasts.info("Video capture cancelled.");
+                                    }
+                                }))
+                                .build()
+                                .key("studio-capture-cancel-btn"),
+                        ])
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .build()
+                        .fill_width(),
+                    );
+                } else if !can_capture_sim {
+                    block.push(
+                        label("Switch to Simulate, Factory, or load a Trajectory to capture a simulation video.")
+                            .caption()
+                            .tertiary()
+                            .build()
+                            .key("studio-sim-hint"),
+                    );
+                }
+
+                vstack(block).gap(Space::Xs).build().fill_width()
+            }),
         );
+        rows.push(action_area);
 
         vstack(rows).gap(Space::Sm).build().fill_width()
     });
 
-    dialog_shell("Studio Still & Turntable Capture", body)
-        .subtitle(
-            "Progressive WGSL path-traced stills (F9), real-time Studio shadows & lossless APNG animations",
-        )
-        .size(560.0, 476.0)
+    dialog_shell("Studio Still & Video Capture", body)
+        .subtitle("Path-traced stills (F9), Studio PCF shadows & royalty-free AV1 MP4 / APNG video")
+        .size(560.0, 464.0)
         .body_padding(Space::Md)
         .cancel_label("Close")
         .confirm_label("Render Still (.png)…")
@@ -310,6 +409,66 @@ fn active_sim_clock_fs(st: &WorkbenchState) -> Option<f64> {
     } else {
         None
     }
+}
+
+fn read_capture_job_config(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    kind: CaptureJobKind,
+) -> Result<CaptureJobConfig, String> {
+    let mode = StudioCaptureMode::from_index(
+        ui.studio_mode_select
+            .selected_signal()
+            .get_untracked()
+            .unwrap_or(0),
+    );
+    let format = VideoExportFormat::from_index(
+        ui.studio_format_select
+            .selected_signal()
+            .get_untracked()
+            .unwrap_or(0),
+    );
+    let res_idx = ui
+        .studio_res_select
+        .selected_signal()
+        .get_untracked()
+        .unwrap_or(1);
+    let spp = (ui.studio_spp_input.signal().get_untracked().round() as u32).clamp(8, 128);
+    let frames = (ui.studio_frames_input.signal().get_untracked().round() as u32).clamp(12, 600);
+    let fps = (ui.studio_fps_input.signal().get_untracked().round() as u16).clamp(10, 60);
+    let orbit_deg_total = match kind {
+        CaptureJobKind::Turntable => 360.0,
+        CaptureJobKind::Simulation(_) => ui
+            .studio_orbit_input
+            .signal()
+            .get_untracked()
+            .clamp(0.0, 360.0),
+    };
+    let burn_clock = ui.studio_burn_clock.get_untracked();
+
+    let (slug, vp_w, vp_h) = {
+        let st = state.borrow();
+        let Some(renderer) = st.renderer.as_ref() else {
+            return Err("3D GPU viewport is not initialized yet.".to_string());
+        };
+        let (w, h) = renderer.dimensions();
+        (st.active_export_slug(), w, h)
+    };
+    let (width, height) = resolve_capture_dimensions(res_idx, vp_w, vp_h);
+
+    Ok(CaptureJobConfig {
+        kind,
+        mode,
+        format,
+        width,
+        height,
+        spp,
+        frames,
+        fps,
+        orbit_deg_total,
+        burn_clock,
+        slug,
+    })
 }
 
 /// Captures a single studio still (`.png`) using the modal's active engine & resolution settings.
@@ -368,7 +527,7 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
                     )
                 }
                 StudioCaptureMode::StudioShadows | StudioCaptureMode::Interactive => {
-                    renderer.capture_view_rgba(view_settings, None)
+                    renderer.capture_view_rgba_sized(view_settings, None, Some((w, h)))
                 }
             };
             rgba_res.and_then(|(fw, fh, mut rgba)| {
@@ -485,126 +644,99 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
     }
 }
 
-/// Captures a deterministic 360° camera turntable (`N` PNG frames + lossless Animated PNG `.apng`).
+/// Starts a non-blocking deterministic 360° camera turntable video capture.
 pub fn trigger_turntable_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
-    let mode = StudioCaptureMode::from_index(
-        ui.studio_mode_select
-            .selected_signal()
-            .get_untracked()
-            .unwrap_or(0),
-    );
-    let res_idx = ui
-        .studio_res_select
-        .selected_signal()
-        .get_untracked()
-        .unwrap_or(1);
-    let spp = (ui.studio_spp_input.signal().get_untracked().round() as u32).clamp(8, 128);
-    let frames = (ui.studio_frames_input.signal().get_untracked().round() as u32).clamp(12, 120);
-    let fps = (ui.studio_fps_input.signal().get_untracked().round() as u16).clamp(10, 30);
+    let cfg = match read_capture_job_config(state, ui, CaptureJobKind::Turntable) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = ui.toasts.error(err);
+            return;
+        }
+    };
+    launch_capture_job(state, ui, cfg);
+}
+
+/// Starts a non-blocking deterministic simulation video capture (`Trajectory`, `Simulate`, or `Factory`).
+pub fn trigger_simulation_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let source = {
+        let st = state.borrow();
+        detect_sim_capture_source(&st).map(|(src, _)| src)
+    };
+    let Some(sim_src) = source else {
+        let _ = ui.toasts.error(
+            "Switch to Simulate, Factory, or load/record a Trajectory first to capture a simulation video.",
+        );
+        return;
+    };
+    let cfg = match read_capture_job_config(state, ui, CaptureJobKind::Simulation(sim_src)) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = ui.toasts.error(err);
+            return;
+        }
+    };
+    launch_capture_job(state, ui, cfg);
+}
+
+fn launch_capture_job(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    cfg: CaptureJobConfig,
+) {
+    if ui.capture_progress.get_untracked().is_some() {
+        let _ = ui
+            .toasts
+            .info("A video capture is already running. Cancel it first to start a new one.");
+        return;
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(out_dir) = platform_io::pick_capture_folder("Choose Turntable Output Folder")
-        else {
+        let kind_slug = match cfg.kind {
+            CaptureJobKind::Turntable => "turntable",
+            CaptureJobKind::Simulation(_) => "simulation",
+        };
+        let dest_path = match cfg.format {
+            VideoExportFormat::Mp4Av1 => platform_io::pick_video_save_file(
+                "Save AV1 MP4 Video",
+                &format!("{}_{kind_slug}.mp4", cfg.slug),
+                "MP4 Video (AV1)",
+                &["mp4"],
+            ),
+            VideoExportFormat::Apng => platform_io::pick_video_save_file(
+                "Save Animated PNG (.apng)",
+                &format!("{}_{kind_slug}.apng", cfg.slug),
+                "Animated PNG",
+                &["apng", "png"],
+            ),
+            VideoExportFormat::PngSequence => {
+                platform_io::pick_capture_folder("Choose PNG Frame Sequence Folder")
+            }
+        };
+        let Some(dest_path) = dest_path else {
             return;
         };
-        let res = {
+
+        let start_res = {
             let mut st = state.borrow_mut();
-            let slug = st.active_export_slug();
-            let mut view_settings = st.view;
-            if mode == StudioCaptureMode::StudioShadows {
-                view_settings.studio_shadows = true;
-            } else if mode == StudioCaptureMode::Interactive {
-                view_settings.studio_shadows = false;
+            match crate::capture_job::ActiveCaptureJob::start(&mut st, cfg, dest_path) {
+                Ok(job) => {
+                    let prog = job.progress();
+                    st.active_capture = Some(job);
+                    Ok(prog)
+                }
+                Err(err) => Err(err),
             }
-            let Some(renderer) = st.renderer.as_mut() else {
-                let _ = ui.toasts.error("3D GPU viewport is not initialized yet.");
-                return;
-            };
-            let base_cam = renderer.camera;
-            let (vp_w, vp_h) = renderer.dimensions();
-            let (w, h) = match mode {
-                StudioCaptureMode::PathTraced => {
-                    let (rw, rh) = resolve_capture_dimensions(res_idx, vp_w, vp_h);
-                    // Keep multi-frame path-traced turntables crisp yet fast (<= 1280×800).
-                    (rw.min(1280), rh.min(800))
-                }
-                StudioCaptureMode::StudioShadows | StudioCaptureMode::Interactive => (vp_w, vp_h),
-            };
-            let t0 = web_time::Instant::now();
-            let mut rgba_frames: Vec<Vec<u8>> = Vec::with_capacity(frames as usize);
-            let mut actual_w = w;
-            let mut actual_h = h;
-
-            if mode == StudioCaptureMode::PathTraced {
-                let scene = renderer.build_pathtrace_scene(view_settings);
-                let cfg = crate::renderer::AtomicRenderer::pathtrace_config_for(
-                    view_settings,
-                    w,
-                    h,
-                    spp.min(32),
-                );
-                let (dev, q) = renderer.device_queue();
-                let pt = crate::pathtracer::StudioPathTracer::new(dev, q);
-                for f in 0..frames {
-                    let mut cam = base_cam;
-                    cam.yaw = base_cam.yaw + std::f32::consts::TAU * (f as f32) / (frames as f32);
-                    let (fw, fh, rgba) = match pt.render_still_rgba(&scene, cam, cfg) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = ui.toasts.error(e);
-                            return;
-                        }
-                    };
-                    actual_w = fw;
-                    actual_h = fh;
-                    if let Ok(png) = encode_rgba8_png(fw, fh, &rgba) {
-                        let _ = std::fs::write(out_dir.join(format!("frame_{f:04}.png")), png);
-                    }
-                    rgba_frames.push(rgba);
-                }
-            } else {
-                for f in 0..frames {
-                    let mut cam = base_cam;
-                    cam.yaw = base_cam.yaw + std::f32::consts::TAU * (f as f32) / (frames as f32);
-                    let (fw, fh, rgba) = match renderer.capture_view_rgba(view_settings, Some(cam))
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = ui.toasts.error(e);
-                            return;
-                        }
-                    };
-                    actual_w = fw;
-                    actual_h = fh;
-                    if let Ok(png) = encode_rgba8_png(fw, fh, &rgba) {
-                        let _ = std::fs::write(out_dir.join(format!("frame_{f:04}.png")), png);
-                    }
-                    rgba_frames.push(rgba);
-                }
-            }
-
-            let apng = encode_rgba8_apng(actual_w, actual_h, &rgba_frames, fps);
-            apng.map(|bytes| (slug, actual_w, actual_h, t0.elapsed().as_secs_f64(), bytes))
         };
 
-        match res {
-            Ok((slug, w, h, secs, apng_bytes)) => {
-                let apng_path = out_dir.join(format!("{slug}_turntable.apng"));
-                match std::fs::write(&apng_path, apng_bytes) {
-                    Ok(()) => {
-                        ui.studio_open.set(false);
-                        let _ = ui.toasts.success(format!(
-                            "Captured {frames}-frame {w}×{h} turntable ({secs:.1}s) → {}",
-                            apng_path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        let _ = ui
-                            .toasts
-                            .error(format!("Failed writing turntable APNG: {err}"));
-                    }
-                }
+        match start_res {
+            Ok(prog) => {
+                ui.capture_progress.set(Some(prog));
+                ui.studio_open.set(false);
+                ui.bump_hud();
+                let _ = ui
+                    .toasts
+                    .info("Capturing video… live progress and Cancel are in the status bar.");
             }
             Err(err) => {
                 let _ = ui.toasts.error(err);
@@ -614,59 +746,243 @@ pub fn trigger_turntable_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
 
     #[cfg(target_arch = "wasm32")]
     {
-        let (dev_q_scene_cam_cfg, slug) = {
-            let st = state.borrow();
-            let slug = st.active_export_slug();
-            let Some(renderer) = st.renderer.as_ref() else {
-                let _ = ui
-                    .toasts
-                    .error("3D WebGPU viewport is not initialized yet.");
-                return;
-            };
-            let (vp_w, vp_h) = renderer.dimensions();
-            let (rw, rh) = resolve_capture_dimensions(res_idx, vp_w, vp_h);
-            let scene = renderer.build_pathtrace_scene(st.view);
-            let cfg = crate::renderer::AtomicRenderer::pathtrace_config_for(
-                st.view,
-                rw.min(960),
-                rh.min(640),
-                if mode == StudioCaptureMode::PathTraced {
-                    spp.min(16)
-                } else {
-                    8
-                },
-            );
-            let (dev, q) = renderer.device_queue();
-            ((dev, q, scene, renderer.camera, cfg), slug)
+        launch_wasm_capture_job(state, ui, cfg);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn launch_wasm_capture_job(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    mut cfg: CaptureJobConfig,
+) {
+    use std::cell::Cell;
+
+    use crate::capture_job::{
+        CaptureProgress, advance_state_for_frame, frame_camera, prepare_state_for_capture,
+        yield_browser_frame,
+    };
+    use crate::video_encoder::{WebCodecsMp4Encoder, even_video_dimensions};
+
+    let cancel_flag = Rc::new(Cell::new(false));
+    let (base_cam, view_settings) = {
+        let mut st = state.borrow_mut();
+        if let Err(err) = prepare_state_for_capture(&mut st, cfg.kind) {
+            let _ = ui.toasts.error(err);
+            return;
+        }
+        st.wasm_capture_cancel = Some(Rc::clone(&cancel_flag));
+        let mut vs = st.view;
+        match cfg.mode {
+            StudioCaptureMode::StudioShadows => vs.studio_shadows = true,
+            StudioCaptureMode::Interactive => vs.studio_shadows = false,
+            StudioCaptureMode::PathTraced => {}
+        }
+        let Some(renderer) = st.renderer.as_ref() else {
+            let _ = ui
+                .toasts
+                .error("3D WebGPU viewport is not initialized yet.");
+            return;
         };
-        let ui_clone = ui.clone();
-        ui.studio_open.set(false);
-        let _ = ui.toasts.info(format!(
-            "Rendering {frames}-frame 360° turntable on WebGPU…"
-        ));
-        wasm_bindgen_futures::spawn_local(async move {
-            let (dev, q, scene, base_cam, cfg) = dev_q_scene_cam_cfg;
-            let pt = crate::pathtracer::StudioPathTracer::new(dev, q);
-            let mut rgba_frames = Vec::with_capacity(frames as usize);
-            for f in 0..frames {
-                let mut cam = base_cam;
-                cam.yaw = base_cam.yaw + std::f32::consts::TAU * (f as f32) / (frames as f32);
-                match pt.render_still_rgba_async(&scene, cam, cfg).await {
-                    Ok((_w, _h, rgba)) => rgba_frames.push(rgba),
-                    Err(err) => {
-                        let _ = ui_clone.toasts.error(err);
-                        return;
+        (renderer.camera, vs)
+    };
+
+    // Keep browser captures brisk and well within WebGPU memory budgets.
+    if cfg.mode == StudioCaptureMode::PathTraced {
+        cfg.width = cfg.width.min(960);
+        cfg.height = cfg.height.min(640);
+        cfg.spp = cfg.spp.min(24);
+    }
+    let (ew, eh) = even_video_dimensions(cfg.width, cfg.height);
+    cfg.width = ew;
+    cfg.height = eh;
+
+    let kind_slug = match cfg.kind {
+        CaptureJobKind::Turntable => "turntable",
+        CaptureJobKind::Simulation(_) => "simulation",
+    };
+    let kind_label = match cfg.kind {
+        CaptureJobKind::Turntable => "Turntable",
+        CaptureJobKind::Simulation(_) => "Simulation",
+    };
+    let started_at = web_time::Instant::now();
+    ui.studio_open.set(false);
+    ui.capture_progress.set(Some(CaptureProgress {
+        label: format!("{kind_label} Video"),
+        frame_done: 0,
+        frame_total: cfg.frames,
+        started_at,
+    }));
+    let _ = ui
+        .toasts
+        .info("Capturing video on WebGPU… download will start automatically when complete.");
+
+    let state_clone = Rc::clone(state);
+    let ui_clone = ui.clone();
+
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut webcodecs = if cfg.format == VideoExportFormat::Mp4Av1 {
+            match WebCodecsMp4Encoder::try_new(cfg.width, cfg.height, cfg.fps).await {
+                Ok(enc) => enc,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let use_mp4 = webcodecs.is_some();
+        let mut apng_frames: Vec<Vec<u8>> = if use_mp4 {
+            Vec::new()
+        } else {
+            Vec::with_capacity(cfg.frames as usize)
+        };
+
+        let cached_turntable_scene = if matches!(cfg.kind, CaptureJobKind::Turntable)
+            && cfg.mode == StudioCaptureMode::PathTraced
+        {
+            state_clone
+                .borrow()
+                .renderer
+                .as_ref()
+                .map(|r| r.build_pathtrace_scene(view_settings))
+        } else {
+            None
+        };
+
+        let is_turntable = matches!(cfg.kind, CaptureJobKind::Turntable);
+        for f in 0..cfg.frames {
+            if cancel_flag.get() {
+                if let Some(r) = state_clone.borrow_mut().renderer.as_mut() {
+                    r.camera = base_cam;
+                    r.force_dirty();
+                }
+                ui_clone.capture_progress.set(None);
+                return;
+            }
+
+            let cam = frame_camera(base_cam, f, cfg.frames, cfg.orbit_deg_total, is_turntable);
+            let sim_clock_fs = {
+                let mut st = state_clone.borrow_mut();
+                advance_state_for_frame(&mut st, cfg.kind, f, cfg.frames, view_settings)
+            };
+
+            let rgba_res = match cfg.mode {
+                StudioCaptureMode::PathTraced => {
+                    let prep = {
+                        let st = state_clone.borrow();
+                        st.renderer.as_ref().map(|r| {
+                            let (dev, q) = r.device_queue();
+                            let pt_cfg = crate::renderer::AtomicRenderer::pathtrace_config_for(
+                                view_settings,
+                                cfg.width,
+                                cfg.height,
+                                cfg.spp,
+                            );
+                            let owned_scene = if cached_turntable_scene.is_none() {
+                                Some(r.build_pathtrace_scene(view_settings))
+                            } else {
+                                None
+                            };
+                            (dev, q, pt_cfg, owned_scene)
+                        })
+                    };
+                    match prep {
+                        Some((dev, q, pt_cfg, owned_scene)) => {
+                            let pt = crate::pathtracer::StudioPathTracer::new(dev, q);
+                            if let Some(ref scene) = cached_turntable_scene {
+                                pt.render_still_rgba_async(scene, cam, pt_cfg).await
+                            } else if let Some(ref scene) = owned_scene {
+                                pt.render_still_rgba_async(scene, cam, pt_cfg).await
+                            } else {
+                                Err("Path-trace scene unavailable.".to_string())
+                            }
+                        }
+                        None => Err("3D WebGPU viewport is not initialized.".to_string()),
                     }
                 }
+                StudioCaptureMode::StudioShadows | StudioCaptureMode::Interactive => {
+                    let staged = {
+                        let mut st = state_clone.borrow_mut();
+                        st.renderer.as_mut().map(|r| {
+                            let (dev, _) = r.device_queue();
+                            r.stage_capture_view_rgba(
+                                view_settings,
+                                Some(cam),
+                                Some((cfg.width, cfg.height)),
+                            )
+                            .map(|s| (dev, s))
+                        })
+                    };
+                    match staged {
+                        Some(Ok((dev, (buf, w, h, pbpr, ubpr)))) => {
+                            crate::renderer::AtomicRenderer::readback_staged_rgba_async(
+                                dev, buf, w, h, pbpr, ubpr,
+                            )
+                            .await
+                        }
+                        Some(Err(e)) => Err(e),
+                        None => Err("3D WebGPU viewport is not initialized.".to_string()),
+                    }
+                }
+            };
+
+            let (fw, fh, mut rgba) = match rgba_res {
+                Ok(v) => v,
+                Err(err) => {
+                    state_clone.borrow_mut().wasm_capture_cancel = None;
+                    ui_clone.capture_progress.set(None);
+                    let _ = ui_clone.toasts.error(err);
+                    return;
+                }
+            };
+
+            if cfg.burn_clock
+                && let Some(t_fs) = sim_clock_fs
+            {
+                stamp_simulation_clock_rgba(&mut rgba, fw, fh, t_fs, view_settings.is_dark);
             }
-            match crate::renderer::encode_rgba8_apng(cfg.width, cfg.height, &rgba_frames, fps) {
-                Ok(apng) => {
-                    let fname = format!("{slug}_turntable.apng");
-                    match platform_io::save_apng_file(&fname, &apng) {
+
+            if let Some(ref mut enc) = webcodecs {
+                if let Err(err) = enc.push_rgba_frame(&rgba, fw, fh) {
+                    state_clone.borrow_mut().wasm_capture_cancel = None;
+                    ui_clone.capture_progress.set(None);
+                    let _ = ui_clone.toasts.error(err);
+                    return;
+                }
+            } else {
+                apng_frames.push(rgba);
+            }
+
+            ui_clone.capture_progress.set(Some(CaptureProgress {
+                label: format!("{kind_label} {}", if use_mp4 { "MP4" } else { "APNG" }),
+                frame_done: f + 1,
+                frame_total: cfg.frames,
+                started_at,
+            }));
+            yield_browser_frame().await;
+        }
+
+        {
+            let mut st = state_clone.borrow_mut();
+            st.wasm_capture_cancel = None;
+            if let Some(r) = st.renderer.as_mut() {
+                r.camera = base_cam;
+                r.force_dirty();
+            }
+        }
+        ui_clone.capture_progress.set(None);
+        ui_clone.bump_scene();
+
+        if let Some(enc) = webcodecs {
+            match enc.finish().await {
+                Ok(mp4) => {
+                    let fname = format!("{}_{kind_slug}.mp4", cfg.slug);
+                    let mb = (mp4.len() as f64) / (1024.0 * 1024.0);
+                    match platform_io::save_mp4_file(&fname, &mp4) {
                         Ok(_) => {
-                            let _ = ui_clone
-                                .toasts
-                                .success(format!("Downloaded {frames}-frame turntable ({fname})."));
+                            let _ = ui_clone.toasts.success(format!(
+                                "Downloaded {}-frame MP4 video ({fname}, {mb:.2} MB).",
+                                cfg.frames
+                            ));
                         }
                         Err(err) => {
                             let _ = ui_clone.toasts.error(err);
@@ -677,138 +993,26 @@ pub fn trigger_turntable_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     let _ = ui_clone.toasts.error(err);
                 }
             }
-        });
-    }
-}
-
-/// Captures deterministic frames from the active `Trajectory` or `Machine Sim` playback into
-/// numbered PNGs + lossless Animated PNG (`.apng`).
-pub fn trigger_simulation_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
-    let mode = StudioCaptureMode::from_index(
-        ui.studio_mode_select
-            .selected_signal()
-            .get_untracked()
-            .unwrap_or(1),
-    );
-    let frames = (ui.studio_frames_input.signal().get_untracked().round() as u32).clamp(12, 120);
-    let fps = (ui.studio_fps_input.signal().get_untracked().round() as u16).clamp(10, 30);
-    let burn_clock = ui.studio_burn_clock.get_untracked();
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let Some(out_dir) =
-            platform_io::pick_capture_folder("Choose Simulation Capture Output Folder")
-        else {
-            return;
-        };
-
-        let mut st_guard = state.borrow_mut();
-        let st = &mut *st_guard;
-        let slug = st.active_export_slug();
-        let mut view_settings = st.view;
-        view_settings.studio_shadows = mode != StudioCaptureMode::Interactive;
-
-        let traj_len = st.trajectory.as_ref().map_or(0, |t| t.frames.len());
-        let has_machine = st.machine_sim.is_some() || st.active_mode == WorkbenchMode::Simulate;
-
-        if traj_len <= 1 && !has_machine {
-            let _ = ui.toasts.error(
-                "Run Simulate or load/record a Trajectory first to capture a simulation animation.",
-            );
-            return;
-        }
-        if has_machine && st.machine_sim.is_none() {
-            st.init_machine_sim();
-        }
-
-        let t0 = web_time::Instant::now();
-        let mut rgba_frames: Vec<Vec<u8>> = Vec::with_capacity(frames as usize);
-        let mut actual_w = 0u32;
-        let mut actual_h = 0u32;
-
-        for f in 0..frames {
-            if traj_len > 1 {
-                let idx =
-                    ((f as usize) * (traj_len - 1)) / ((frames as usize).saturating_sub(1).max(1));
-                st.apply_trajectory_frame(idx);
-                let _ = st.tick_and_render();
-            } else if let Some(ref mut sim) = st.machine_sim {
-                let sub = st.machine_substeps_per_frame.max(10);
-                let _ = sim.step_n(sub);
-                st.machine_part_transforms = sim.compute_part_transforms_f32();
-                st.machine_fluid_sites = sim.fluid_site_spheres();
-                st.machine_telemetry = Some(sim.telemetry());
-                if let Some(renderer) = st.renderer.as_mut() {
-                    renderer.update_part_transforms(&st.machine_part_transforms);
-                    renderer.patch_fluid_sites(&st.machine_fluid_sites, view_settings);
-                }
-            }
-            let Some(renderer) = st.renderer.as_mut() else {
-                let _ = ui.toasts.error("3D GPU viewport is not initialized.");
-                return;
-            };
-            let (fw, fh, mut rgba) = match renderer.capture_view_rgba(view_settings, None) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = ui.toasts.error(e);
-                    return;
-                }
-            };
-            if burn_clock {
-                let time_fs = if traj_len > 1 {
-                    let idx = ((f as usize) * (traj_len - 1))
-                        / ((frames as usize).saturating_sub(1).max(1));
-                    st.trajectory
-                        .as_ref()
-                        .and_then(|t| t.frames.get(idx))
-                        .map_or(0.0, |fr| (fr.step as f64) * 0.5)
-                } else {
-                    st.machine_telemetry
-                        .as_ref()
-                        .map_or(0.0, |tel| tel.time_ps * 1_000.0)
-                };
-                stamp_simulation_clock_rgba(&mut rgba, fw, fh, time_fs, view_settings.is_dark);
-            }
-            actual_w = fw;
-            actual_h = fh;
-            if let Ok(png) = encode_rgba8_png(fw, fh, &rgba) {
-                let _ = std::fs::write(out_dir.join(format!("sim_{f:04}.png")), png);
-            }
-            rgba_frames.push(rgba);
-        }
-
-        match encode_rgba8_apng(actual_w, actual_h, &rgba_frames, fps) {
-            Ok(apng) => {
-                let apng_path = out_dir.join(format!("{slug}_simulation.apng"));
-                match std::fs::write(&apng_path, apng) {
-                    Ok(()) => {
-                        let secs = t0.elapsed().as_secs_f64();
-                        drop(st_guard);
-                        ui.studio_open.set(false);
-                        ui.bump_scene();
-                        let _ = ui.toasts.success(format!(
-                            "Captured {frames}-frame simulation ({secs:.1}s) → {}",
-                            apng_path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        let _ = ui
-                            .toasts
-                            .error(format!("Failed writing simulation APNG: {err}"));
+        } else {
+            match crate::renderer::encode_rgba8_apng(cfg.width, cfg.height, &apng_frames, cfg.fps) {
+                Ok(apng) => {
+                    let fname = format!("{}_{kind_slug}.apng", cfg.slug);
+                    match platform_io::save_apng_file(&fname, &apng) {
+                        Ok(_) => {
+                            let _ = ui_clone.toasts.success(format!(
+                                "Downloaded {}-frame compressed APNG ({fname}).",
+                                cfg.frames
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = ui_clone.toasts.error(err);
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                let _ = ui.toasts.error(err);
+                Err(err) => {
+                    let _ = ui_clone.toasts.error(err);
+                }
             }
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (state, mode, frames, fps, burn_clock);
-        let _ = ui.toasts.info(
-            "Use 'Capture 360° Turntable…' in the browser, or run desktop eutactic-app for live simulation APNG sequences.",
-        );
-    }
+    });
 }

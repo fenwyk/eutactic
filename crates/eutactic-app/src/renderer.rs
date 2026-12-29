@@ -574,6 +574,17 @@ pub struct AtomicRenderer {
     fluid_tail_cap: usize,
     /// Number of active live fluid interaction spheres currently uploaded.
     fluid_site_count: u32,
+    /// CPU copy of active live working-fluid spheres so the WGSL path tracer includes gas molecules.
+    cached_fluid_atoms: Vec<GpuAtom>,
+    /// Reusable offscreen color/depth target when capturing `Studio`/`Interactive` frames at a
+    /// resolution different from the live `foreign_viewport` surface.
+    capture_target: Option<(
+        u32,
+        u32,
+        wgpu::Texture,
+        wgpu::TextureView,
+        wgpu::TextureView,
+    )>,
     upload_rev: u64,
     last_render_key: Option<RenderStateKey>,
 }
@@ -984,6 +995,8 @@ impl AtomicRenderer {
             fluid_tail_offset: 0,
             fluid_tail_cap: 0,
             fluid_site_count: 0,
+            cached_fluid_atoms: Vec::new(),
+            capture_target: None,
             upload_rev: 0,
             last_render_key: None,
         }
@@ -1326,6 +1339,7 @@ impl AtomicRenderer {
         self.fluid_tail_offset = self.atom_count;
         self.fluid_tail_cap = self.atom_capacity.saturating_sub(gpu_atoms.len());
         self.fluid_site_count = 0;
+        self.cached_fluid_atoms.clear();
         self.upload_rev = self.upload_rev.wrapping_add(1);
         self.last_render_key = None;
 
@@ -2090,7 +2104,9 @@ impl AtomicRenderer {
         self.surface_atom_count =
             u32::try_from(static_surface_len + workpiece.atoms.len()).unwrap_or(0);
         self.atom_count = u32::try_from(gpu_atoms.len()).unwrap_or(0);
+        self.cached_gpu_atoms = gpu_atoms;
         self.fluid_site_count = 0;
+        self.cached_fluid_atoms.clear();
         self.bond_count = 0;
         self.gizmo_arc_count = 0;
 
@@ -2171,6 +2187,10 @@ impl AtomicRenderer {
             let byte_offset = (static_surf * std::mem::size_of::<GpuAtom>()) as u64;
             self.queue
                 .write_buffer(&self.atom_buf, byte_offset, bytemuck::cast_slice(&wp_gpu));
+            let end_slot = static_surf + wp_gpu.len();
+            if end_slot <= self.cached_gpu_atoms.len() {
+                self.cached_gpu_atoms[static_surf..end_slot].copy_from_slice(&wp_gpu);
+            }
         }
 
         self.factory_prev_wp_len = new_len;
@@ -2234,6 +2254,7 @@ impl AtomicRenderer {
         if sites.is_empty() || self.fluid_tail_cap == 0 {
             if self.fluid_site_count != 0 {
                 self.fluid_site_count = 0;
+                self.cached_fluid_atoms.clear();
                 self.upload_rev = self.upload_rev.wrapping_add(1);
                 self.last_render_key = None;
             }
@@ -2266,6 +2287,7 @@ impl AtomicRenderer {
             bytemuck::cast_slice(&gpu_fluid),
         );
         self.fluid_site_count = u32::try_from(count).unwrap_or(0);
+        self.cached_fluid_atoms = gpu_fluid;
         self.upload_rev = self.upload_rev.wrapping_add(1);
         self.last_render_key = None;
     }
@@ -2399,7 +2421,24 @@ impl AtomicRenderer {
     /// Encodes one 3D impostor frame into a `wgpu::CommandBuffer` for `lumina-ui`'s pre-render hook.
     #[must_use]
     pub fn render(&self, settings: ViewportSettings) -> wgpu::CommandBuffer {
-        let aspect = self.width as f32 / self.height.max(1) as f32;
+        self.render_to_views(
+            settings,
+            self.width,
+            self.height,
+            &self.color_view,
+            &self.depth_view,
+        )
+    }
+
+    fn render_to_views(
+        &self,
+        settings: ViewportSettings,
+        width: u32,
+        height: u32,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+    ) -> wgpu::CommandBuffer {
+        let aspect = width as f32 / height.max(1) as f32;
         let view = self.camera.view_matrix();
         let proj = self.camera.proj_matrix(aspect);
         let vp = proj * view;
@@ -2517,7 +2556,7 @@ impl AtomicRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("eutactic-impostor-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
+                    view: color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
@@ -2526,7 +2565,7 @@ impl AtomicRenderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
+                    view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -2575,6 +2614,11 @@ impl AtomicRenderer {
         (self.width, self.height)
     }
 
+    /// Invalidates the render-state cache so the next tick re-renders the live viewport.
+    pub fn force_dirty(&mut self) {
+        self.last_render_key = None;
+    }
+
     /// Current viewport aspect ratio (`width / height`), clamped safely away from zero.
     #[must_use]
     pub fn viewport_aspect(&self) -> f32 {
@@ -2601,8 +2645,13 @@ impl AtomicRenderer {
         let is_space_fill = settings.render_style == RenderStyle::SpaceFilling;
         let roughness = if is_space_fill { 0.30_f32 } else { 0.18_f32 };
 
-        let mut spheres = Vec::with_capacity(self.cached_gpu_atoms.len());
-        for atom in &self.cached_gpu_atoms {
+        let mut spheres =
+            Vec::with_capacity(self.cached_gpu_atoms.len() + self.cached_fluid_atoms.len());
+        for atom in self
+            .cached_gpu_atoms
+            .iter()
+            .chain(self.cached_fluid_atoms.iter())
+        {
             let r = atom.pos_radius[3];
             if r <= 0.0 {
                 continue;
@@ -2770,26 +2819,96 @@ impl AtomicRenderer {
         encode_rgba8_png(w, h, &rgba)
     }
 
-    /// Renders a single offscreen frame (optionally from an overridden camera viewpoint) and reads
-    /// back raw RGBA8 pixels `(width, height, rgba)`.
+    /// Renders a single offscreen frame (optionally from an overridden camera viewpoint) at the
+    /// active viewport resolution and reads back raw RGBA8 pixels `(width, height, rgba)`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_view_rgba(
         &mut self,
         settings: ViewportSettings,
         camera_override: Option<OrbitCamera>,
     ) -> Result<(u32, u32, Vec<u8>), String> {
-        let width = self.width;
-        let height = self.height;
+        self.capture_view_rgba_sized(settings, camera_override, None)
+    }
+
+    /// Renders a single offscreen frame at an optional target `(width, height)` without disturbing
+    /// the live `foreign_viewport` texture handle, reading back raw RGBA8 pixels.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_view_rgba_sized(
+        &mut self,
+        settings: ViewportSettings,
+        camera_override: Option<OrbitCamera>,
+        target_size: Option<(u32, u32)>,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let (staging, width, height, padded_bpr, unpadded_bpr) =
+            self.stage_capture_view_rgba(settings, camera_override, target_size)?;
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|_| "GPU readback channel closed unexpectedly.".to_string())?
+            .map_err(|e| format!("GPU readback map failed: {e}"))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("GPU readback range failed: {e}"))?;
+        let mut rgba = Vec::with_capacity((unpadded_bpr as usize) * (height as usize));
+        for row in 0..(height as usize) {
+            let start = row * (padded_bpr as usize);
+            let end = start + (unpadded_bpr as usize);
+            if let Some(row_bytes) = mapped.get(start..end) {
+                rgba.extend_from_slice(row_bytes);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        Ok((width, height, rgba))
+    }
+
+    /// Prepares an offscreen render + staging readback buffer for `Studio` / `Interactive` capture
+    /// (shared by native synchronous and `wasm32` async readback paths).
+    pub fn stage_capture_view_rgba(
+        &mut self,
+        settings: ViewportSettings,
+        camera_override: Option<OrbitCamera>,
+        target_size: Option<(u32, u32)>,
+    ) -> Result<(wgpu::Buffer, u32, u32, u32, u32), String> {
+        let (width, height) = match target_size {
+            Some((w, h)) => (w.clamp(64, 3840), h.clamp(64, 2160)),
+            None => (self.width, self.height),
+        };
         if width == 0 || height == 0 {
             return Err("Viewport has zero size; cannot capture snapshot.".to_string());
+        }
+
+        let use_custom = width != self.width || height != self.height;
+        if use_custom {
+            let needs_new = self
+                .capture_target
+                .as_ref()
+                .is_none_or(|(cw, ch, _, _, _)| *cw != width || *ch != height);
+            if needs_new {
+                let (ct, cv, dv) = create_targets(&self.device, width, height);
+                self.capture_target = Some((width, height, ct, cv, dv));
+            }
         }
 
         let saved_cam = self.camera;
         if let Some(cam) = camera_override {
             self.camera = cam;
         }
-        let render_cmd = self.render(settings);
+        let render_cmd = if use_custom && let Some((_, _, _, ref cv, ref dv)) = self.capture_target
+        {
+            self.render_to_views(settings, width, height, cv, dv)
+        } else {
+            self.render_to_views(settings, width, height, &self.color_view, &self.depth_view)
+        };
         self.camera = saved_cam;
+        // Uniform buffer was updated for capture aspect/camera; ensure live viewport re-renders next frame.
+        self.last_render_key = None;
 
         let unpadded_bpr = width
             .checked_mul(4)
@@ -2805,6 +2924,12 @@ impl AtomicRenderer {
             mapped_at_creation: false,
         });
 
+        let src_tex = if use_custom && let Some((_, _, ref ct, _, _)) = self.capture_target {
+            ct
+        } else {
+            &self.color_texture
+        };
+
         let mut copy_enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2812,7 +2937,7 @@ impl AtomicRenderer {
             });
         copy_enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.color_texture,
+                texture: src_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -2833,20 +2958,58 @@ impl AtomicRenderer {
         );
 
         self.queue.submit([render_cmd, copy_enc.finish()]);
+        Ok((staging, width, height, padded_bpr, unpadded_bpr))
+    }
+
+    /// Asynchronously reads back a staged `Studio` / `Interactive` frame on `wasm32` WebGPU.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn readback_staged_rgba_async(
+        device: Arc<wgpu::Device>,
+        staging: wgpu::Buffer,
+        width: u32,
+        height: u32,
+        padded_bpr: u32,
+        unpadded_bpr: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        use std::cell::RefCell;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::rc::Rc;
+        use std::task::{Context, Poll, Waker};
+
+        type Slot = Rc<RefCell<(Option<Result<(), wgpu::BufferAsyncError>>, Option<Waker>)>>;
+        struct MapFuture(Slot);
+        impl Future for MapFuture {
+            type Output = Result<(), wgpu::BufferAsyncError>;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let mut slot = self.0.borrow_mut();
+                if let Some(res) = slot.0.take() {
+                    Poll::Ready(res)
+                } else {
+                    slot.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
 
         let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let slot: Slot = Rc::new(RefCell::new((None, None)));
+        let cb_slot = Rc::clone(&slot);
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
+            let mut s = cb_slot.borrow_mut();
+            s.0 = Some(res);
+            if let Some(waker) = s.1.take() {
+                waker.wake();
+            }
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|_| "GPU readback channel closed unexpectedly.".to_string())?
-            .map_err(|e| format!("GPU readback map failed: {e}"))?;
+        let _ = device.poll(wgpu::PollType::Poll);
+        MapFuture(slot)
+            .await
+            .map_err(|e| format!("WebGPU readback map failed: {e}"))?;
 
         let mapped = slice
             .get_mapped_range()
-            .map_err(|e| format!("GPU readback range failed: {e}"))?;
+            .map_err(|e| format!("WebGPU readback range failed: {e}"))?;
         let mut rgba = Vec::with_capacity((unpadded_bpr as usize) * (height as usize));
         for row in 0..(height as usize) {
             let start = row * (padded_bpr as usize);
@@ -3760,47 +3923,10 @@ fn compute_cutaway_clip_bounds(
     }
 }
 
-/// Encodes an RGBA8 pixel buffer into a spec-compliant PNG image using pure-Rust uncompressed
-/// RFC 1950/1951 stored DEFLATE blocks (zero external dependencies, `unsafe_code = "forbid"`).
+/// Encodes an RGBA8 pixel buffer into a spec-compliant, DEFLATE-compressed PNG image
+/// (pure Rust via `flate2`, `unsafe_code = "forbid"`).
 pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| "PNG dimensions overflow.".to_string())?;
-    if width == 0 || height == 0 || rgba.len() != expected {
-        return Err(format!(
-            "Invalid RGBA buffer length {} for {}x{} image.",
-            rgba.len(),
-            width,
-            height
-        ));
-    }
-
-    let row_bytes = (width as usize) * 4;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..(height as usize) {
-        raw.push(0u8); // Filter type 0 (None)
-        let start = y * row_bytes;
-        raw.extend_from_slice(&rgba[start..start + row_bytes]);
-    }
-
-    // Wrap filtered scanlines in a valid RFC 1950 zlib stream using stored DEFLATE blocks.
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
-    zlib.push(0x78); // CMF: DEFLATE, 32K window
-    zlib.push(0x01); // FLG: FCHECK passes `(0x78*256 + 0x01) % 31 == 0`
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let chunk_len = (raw.len() - offset).min(65_535);
-        let is_final = offset + chunk_len >= raw.len();
-        zlib.push(u8::from(is_final));
-        let len_u16 = u16::try_from(chunk_len).unwrap_or(u16::MAX);
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-        offset += chunk_len;
-    }
-    let adler = adler32(&raw);
-    zlib.extend_from_slice(&adler.to_be_bytes());
+    let zlib = encode_rgba_zlib_compressed(width, height, rgba)?;
 
     let mut out = Vec::with_capacity(zlib.len() + 64);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
@@ -3816,7 +3942,9 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>,
     Ok(out)
 }
 
-fn encode_rgba_zlib_stored(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+fn encode_rgba_zlib_compressed(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -3832,32 +3960,25 @@ fn encode_rgba_zlib_stored(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u
     let row_bytes = (width as usize) * 4;
     let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
     for y in 0..(height as usize) {
-        raw.push(0u8);
         let start = y * row_bytes;
-        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+        let row = &rgba[start..start + row_bytes];
+        // Filter type 1 (Sub) compresses smooth molecular shading 10-30x better than stored blocks.
+        raw.push(1u8);
+        for (x, &b) in row.iter().enumerate() {
+            let left = if x >= 4 { row[x - 4] } else { 0 };
+            raw.push(b.wrapping_sub(left));
+        }
     }
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let chunk_len = (raw.len() - offset).min(65_535);
-        let is_final = offset + chunk_len >= raw.len();
-        zlib.push(u8::from(is_final));
-        let len_u16 = u16::try_from(chunk_len).unwrap_or(u16::MAX);
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-        offset += chunk_len;
-    }
-    let adler = adler32(&raw);
-    zlib.extend_from_slice(&adler.to_be_bytes());
-    Ok(zlib)
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw)
+        .map_err(|e| format!("PNG zlib compression failed: {e}"))?;
+    enc.finish()
+        .map_err(|e| format!("PNG zlib finish failed: {e}"))
 }
 
-/// Encodes a sequence of equal-sized RGBA8 frames into a lossless, browser- and macOS-native
-/// **Animated PNG (APNG)** (`IHDR` + `acTL` + `fcTL` + `IDAT`/`fdAT` + `IEND`, zero external
-/// dependencies, `unsafe_code = "forbid"`).
+/// Encodes a sequence of equal-sized RGBA8 frames into a lossless, DEFLATE-compressed,
+/// browser- and macOS-native **Animated PNG (APNG)** (`IHDR` + `acTL` + `fcTL` + `IDAT`/`fdAT` +
+/// `IEND`, `unsafe_code = "forbid"`).
 pub fn encode_rgba8_apng(
     width: u32,
     height: u32,
@@ -3892,7 +4013,7 @@ pub fn encode_rgba8_apng(
 
     let mut seq_num: u32 = 0;
     for (idx, frame) in frames_rgba.iter().enumerate() {
-        let zlib = encode_rgba_zlib_stored(width, height, frame)?;
+        let zlib = encode_rgba_zlib_compressed(width, height, frame)?;
         let mut fctl = [0u8; 26];
         fctl[0..4].copy_from_slice(&seq_num.to_be_bytes());
         seq_num = seq_num.wrapping_add(1);
@@ -3942,17 +4063,6 @@ fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
         }
     }
     crc
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for &byte in bytes {
-        a = (a + u32::from(byte)) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
 }
 
 #[cfg(test)]

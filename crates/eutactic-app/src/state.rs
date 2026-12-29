@@ -450,6 +450,12 @@ pub struct WorkbenchState {
     pub factory_highlight_sids: Vec<u32>,
     /// Lightweight GPU flag to patch ONLY the growing workpiece tail (`< 0.1 ms`) without rebuilding the workstation.
     pub factory_wp_patch_dirty: bool,
+    /// Non-blocking desktop turntable/simulation video capture job stepped once per pre-render tick.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub active_capture: Option<crate::capture_job::ActiveCaptureJob>,
+    /// Cooperative cancellation flag for an active `wasm32` WebGPU/WebCodecs capture coroutine.
+    #[cfg(target_arch = "wasm32")]
+    pub wasm_capture_cancel: Option<Rc<std::cell::Cell<bool>>>,
     /// Selected M5b reactive scenario (`None` = carve from active assembly).
     pub reactive_scenario: Option<ReactiveScenario>,
     /// Selected M4 arm stiffness scale for M5b boundary spring calibration.
@@ -777,6 +783,10 @@ impl WorkbenchState {
             factory_prev_carousel_rad: 0.0,
             factory_highlight_sids: Vec::new(),
             factory_wp_patch_dirty: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            active_capture: None,
+            #[cfg(target_arch = "wasm32")]
+            wasm_capture_cancel: None,
             reactive_scenario: Some(ReactiveScenario::C2Deposition),
             reactive_arm_scale: ReactiveArmScale::Interactive12nm,
             reactive_backend: ReactiveBackendKind::LammpsAirebo,
@@ -5733,6 +5743,26 @@ impl WorkbenchState {
         active.display_name()
     }
 
+    /// Cancels any active non-blocking turntable or simulation video capture cleanly.
+    pub fn cancel_active_capture(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(job) = self.active_capture.take() {
+                job.cancel(self);
+                return true;
+            }
+            false
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(flag) = self.wasm_capture_cancel.take() {
+                flag.set(true);
+                return true;
+            }
+            false
+        }
+    }
+
     /// Polls the background worker and renders one impostor frame if the renderer is initialized.
     pub fn tick_and_render(&mut self) -> (Option<wgpu::CommandBuffer>, bool) {
         let mut state_changed = false;
@@ -8220,20 +8250,26 @@ pub struct WorkbenchUiInner {
     pub recipe_editor_status: Signal<RecipeCompileStatus>,
     /// Export to LAMMPS modal open state.
     pub export_open: Signal<bool>,
-    /// Studio Still (`F9`) & Turntable Capture modal open state.
+    /// Studio Still (`F9`) & Video Capture modal open state.
     pub studio_open: Signal<bool>,
     /// Studio Capture render engine selector (`0` = Path-Traced, `1` = Studio PCF Shadows, `2` = Interactive).
     pub studio_mode_select: SelectState,
+    /// Studio Capture output video format selector (`0` = MP4 AV1, `1` = APNG, `2` = PNG Sequence).
+    pub studio_format_select: SelectState,
     /// Studio Capture output resolution selector (`0` = Viewport 1×, `1` = HD, `2` = Full HD, `3` = 2×).
     pub studio_res_select: SelectState,
     /// Studio Path-Tracer samples per pixel (`8..=128`).
     pub studio_spp_input: NumberInputState,
-    /// Turntable / Simulation clip frame count (`12..=120`).
+    /// Turntable / Simulation clip frame count (`12..=600`).
     pub studio_frames_input: NumberInputState,
-    /// Turntable / Simulation APNG playback rate (`10..=30` fps).
+    /// Turntable / Simulation video playback rate (`10..=60` fps).
     pub studio_fps_input: NumberInputState,
-    /// Burn anti-aliased `fs`/`ps` simulation clock into exported simulation frames & APNG clips.
+    /// Optional camera orbit angle (`0..=360°`) swept smoothly during simulation video capture.
+    pub studio_orbit_input: NumberInputState,
+    /// Burn anti-aliased `fs`/`ps` simulation clock into exported simulation frames & video clips.
     pub studio_burn_clock: Signal<bool>,
+    /// Live progress snapshot while a non-blocking turntable or simulation capture is running.
+    pub capture_progress: Signal<Option<crate::capture_job::CaptureProgress>>,
     /// Preferences modal open state.
     pub prefs_open: Signal<bool>,
     /// Keyboard Shortcuts directory modal open state.
@@ -8555,11 +8591,14 @@ impl WorkbenchUi {
             export_open: Signal::new(false),
             studio_open: Signal::new(false),
             studio_mode_select: SelectState::new(Some(0)),
+            studio_format_select: SelectState::new(Some(0)),
             studio_res_select: SelectState::new(Some(1)),
             studio_spp_input: NumberInputState::new(32.0),
-            studio_frames_input: NumberInputState::new(36.0),
+            studio_frames_input: NumberInputState::new(48.0),
             studio_fps_input: NumberInputState::new(24.0),
+            studio_orbit_input: NumberInputState::new(0.0),
             studio_burn_clock: Signal::new(true),
+            capture_progress: Signal::new(None),
             prefs_open: Signal::new(false),
             shortcuts_open: Signal::new(false),
             prefs_theme_select: SelectState::new(Some(prefs.theme.to_index())),

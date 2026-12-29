@@ -138,17 +138,18 @@ eutactic export-pdb --preset heteroatomic-bearing --out ./bearing.pdb
 
 ---
 
-## Studio Stills (`F9`), 360° Turntables & Headless GPU Capture
+## Studio Stills (`F9`), 360° Turntables & Simulation Video Capture
 
-`eutactic-app` ships three GPU rendering tiers (all pure Rust + `wgpu 31`, zero external dependencies) plus headless offscreen CLI capture flags for reproducible publication figures and turntable animations:
+`eutactic-app` ships three GPU rendering tiers (all pure Rust + `wgpu 31`, `unsafe_code = "forbid"`) plus non-blocking royalty-free **AV1 `.mp4`** video capture (`rav1e` pure-Rust BSD-2 on desktop, browser WebCodecs `av01` with `vp09` / compressed APNG fallback on `wasm32`, muxed by a pure-Rust fast-start ISO BMFF writer) and headless offscreen CLI capture flags:
 
 - **`Interactive` (default):** Analytical ray-impostors with baked cavity ambient occlusion (`60–120 fps`, zero shadow pass overhead).
 - **`Studio` (real-time opt-in):** Toggle **`Studio`** in the viewport overlay chip (`View → Studio Shadows (PCF)`) for a `2048×2048` exact analytical-sphere depth shadow map with 9-tap soft PCF shadows, camera-relative 3/4 key lighting, and studio hemisphere fill at `60 fps`.
-- **`Path-Traced Studio` (`F9`):** Progressive multi-bounce WGSL compute path tracer (`<= 6` storage buffers, native & browser WebGPU `wasm32`) using a 3D uniform spatial grid + Amanatides–Woo DDA traversal for soft area-light shadows, dielectric satin global illumination, optical-bench contact shadows, and ACES Filmic tone mapping (`~646 ms` for `1600×1000 × 48 spp` on Apple M4 Metal). In `Simulate` or `Trajectory` mode, the **`Simulation clock overlay (fs / ps)`** switch (enabled by default) stamps a crisp anti-aliased bottom-left `fs / ps / ns` timestamp pill onto exported simulation stills and `.apng` / PNG frames.
+- **`Path-Traced Studio` (`F9`):** Progressive multi-bounce WGSL compute path tracer (`<= 6` storage buffers, native & browser WebGPU `wasm32`) using a 3D uniform spatial grid + Amanatides–Woo DDA traversal across posed atoms, bonds, live working-fluid gas molecules, and growing Factory crystals for soft area-light shadows, dielectric satin global illumination, optical-bench contact shadows, and ACES Filmic tone mapping (`~646 ms` for `1600×1000 × 48 spp` on Apple M4 Metal).
+- **Non-Blocking Simulation & Turntable Videos (`F9`):** Switch to **`Simulate`**, **`Factory`**, or load/record a **`Trajectory`** to enable **`Capture Simulation…`** (or use **`Capture 360° Turntable…`** in any mode). Choose **MP4 Video (AV1, `.mp4`)** (default), **Animated PNG (Lossless, `.apng`)**, or **PNG Frame Sequence**, target resolution (`Viewport`, `1280×720`, `1920×1080`, `2560×1600`), up to `600` frames at `10–60 fps`, optional smooth camera orbit (`0–360°`), and the **`Simulation clock overlay (fs / ps)`** burn-in. Progress and **Cancel** appear live in the status bar while the viewport animates.
 
 ### Headless Offscreen GPU CLI (`eutactic-app`)
 
-Render deterministic stills (`.png`) or 360° camera turntables (numbered `frame_XXXX.png` + pure-Rust lossless `turntable.apng`) without opening a GUI window:
+Render deterministic stills (`.png`), 360° camera turntables, or live multibody simulation videos (`.mp4` AV1, `.apng`, or numbered PNG folders) without opening a GUI window:
 
 ```bash
 # 1600x1000 48-spp WGSL path-traced studio still of a cutaway bearing
@@ -156,17 +157,18 @@ cargo run --release -p eutactic-app -- \
   --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace \
   --width 1600 --height 1000 --spp 48 --render-still ./bearing_studio.png
 
-# Cutaway CO₂ cam filter with burned-in 12.00 ps simulation clock pill
+# 960x540 24 fps royalty-free AV1 MP4 simulation video of the CO₂ cam filter with live gas, clock burn-in & 25° orbit
 cargo run --release -p eutactic-app -- \
   --recipe examples/recipes/co2_cam_filter.eutactic.toml \
-  --cutaway-x 0.50 --pathtrace --spp 48 --clock-fs 12000 \
-  --render-still ./co2_cam_12ps.png
+  --cutaway-x 0.50 --studio --width 960 --height 540 \
+  --frames 96 --fps 24 --substeps 30 --orbit-deg 25 \
+  --render-simulation ./co2_cam_sim.mp4
 
-# 36-frame 360° path-traced turntable + lossless APNG (reuses spatial grid across all frames)
+# 36-frame 360° path-traced turntable directly as AV1 MP4 (reuses spatial grid across all frames)
 cargo run --release -p eutactic-app -- \
   --preset orthogonal-gears --pathtrace \
   --width 1280 --height 720 --spp 32 --frames 36 --fps 24 \
-  --render-turntable ./gears_turntable
+  --render-turntable ./gears_turntable.mp4
 
 # Real-time Studio PCF shadow still of a declarative recipe in Ball & Stick style
 cargo run --release -p eutactic-app -- \

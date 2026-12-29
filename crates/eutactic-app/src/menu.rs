@@ -163,7 +163,7 @@ pub fn build_app_menu_bar(
                     ui.export_engineering_package_via_dialog(&state);
                 }))
                 .into(),
-            menu_item("Studio Still & Turntable…")
+            menu_item("Studio Still & Video Capture…")
                 .shortcut(Shortcut::key_only(Key::F9))
                 .action(clone!([state, ui], move || {
                     ui.open_studio_capture_dialog(&state);
