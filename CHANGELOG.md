@@ -4,6 +4,11 @@ All notable changes to `eutactic` will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Upgraded Lumina stack to `0.4.0` & bumped workspace MSRV to Rust `1.96` (`Cargo.toml`, `Cargo.lock`, `crates/eutactic-app/src/theme.rs`)**:
+  - Upgraded `lumina-engine` (`0.3.5` → `0.4.0`), `lumina-ui` (`0.3.5` → `0.4.0`), and `lumina-devtools` (`0.3.1` → `0.4.0`), migrating text shaping to `parley 0.14` / `fontique 0.14` / `harfrust 0.16` / `skrifa 0.50` (removing `cosmic-text`, `fontdb`, and duplicate font-crate versions from the lockfile and WebGPU bundle), multi-page `texture_2d_array` glyph atlases, automatic optical sizing, and interactive `CodeEditor` scrollbars.
+  - Migrated `LatticeTheme` and `apply_theme` in `crates/eutactic-app/src/theme.rs` to `lumina 0.4.0` / `lumina-ui 0.4.0`'s `#[non_exhaustive]` `::build(|t| ...)` / `.with(|t| ...)`, `ShadowPreset::new`, and `PreferenceOverrides::new().with_color_scheme(...)` builders.
+
 ### Added
 - **Publication-Grade Visual Polish, Progressive WGSL Path-Traced Stills (`F9`) & Deterministic Turntable / Simulation Capture (`eutactic-app::{impostors.wgsl, pathtracer.wgsl, pathtracer, renderer, studio_dialog, headless_capture, platform_io, workspace, state, menu, command_palette, shortcuts_dialog, icons, lib}`)**:
   - **Opt-In Real-Time `Studio` PCF Shadow Mode (`impostors.wgsl`, `renderer.rs`, `workspace.rs`, `menu.rs`)**: Added `ViewportSettings::studio_shadows` (`Studio` viewport chip toggle, `View → Studio Shadows (PCF)`, and `⌘K`) rendering a `2048×2048` exact analytical-sphere depth shadow map with 9-tap `textureSampleCompareLevel` soft PCF lookup + optical-bench/sky hemisphere fill when enabled, while completely skipping the shadow pass (`0` extra draw calls, zero frame-time regression) in the `Interactive` default.
