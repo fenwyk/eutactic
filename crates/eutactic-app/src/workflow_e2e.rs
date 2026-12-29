@@ -1097,3 +1097,72 @@ fn e2e_adversarial_external_mechanisms_physics_and_export_gate() {
         assert_eq!(st.assembly.mates.len(), 1);
     }
 }
+
+/// Verifies the live status-bar `View … nm/Å` readout, real-click `nm`/`Å` unit switching,
+/// zero horizontal layout jitter across 3 orders of magnitude of zoom span at desktop (`1440×900`)
+/// and narrow (`960×680`) viewports, and `DocumentSourceKind` safety during camera operations.
+#[test]
+fn e2e_viewport_span_readout_zero_jitter_and_unit_toggle() -> Result<(), TestError> {
+    use crate::state::LengthUnit;
+
+    for &(w, h) in &[(1440u32, 900u32), (960u32, 680u32)] {
+        let (mut harness, state, ui) = build_test_workbench_harness(w, h)?;
+        pump_worker_until_idle(&state, &ui, Duration::from_secs(10));
+        harness.run_until_idle(Duration::from_secs(1))?;
+
+        // Seed initial span (mimicking fitted 6.4 nm assembly) and verify status-bar readout.
+        state.borrow_mut().headless_view_span_a = Some(64.2);
+        ui.bump_view_span();
+        harness.run_until_idle(Duration::from_secs(1))?;
+
+        let span_rect_0 = harness.find(&by_key("status-view-span"))?.bounds;
+        let guide_rect_0 = harness.find(&by_key("status-guide-btn"))?.bounds;
+        let shortcuts_rect_0 = harness.find(&by_key("status-shortcuts-btn"))?.bounds;
+        assert!(
+            span_rect_0.width >= 100.0 && span_rect_0.height > 8.0,
+            "{w}×{h}: status-view-span collapsed: {span_rect_0:?}"
+        );
+        assert_bounds_inside_viewport(
+            &harness,
+            "status-view-span",
+            w as f32,
+            h as f32,
+            "status-bar",
+        )?;
+
+        // Sweep across 3 orders of magnitude of zoom (sub-nanometer close-up to 220 nm overview).
+        for &span_a in &[2.5_f32, 18.4, 145.0, 2_200.0, 64.2] {
+            state.borrow_mut().headless_view_span_a = Some(span_a);
+            ui.bump_view_span();
+            harness.run_until_idle(Duration::from_secs(1))?;
+
+            let span_rect = harness.find(&by_key("status-view-span"))?.bounds;
+            let guide_rect = harness.find(&by_key("status-guide-btn"))?.bounds;
+            let shortcuts_rect = harness.find(&by_key("status-shortcuts-btn"))?.bounds;
+            assert!(
+                (span_rect.width - span_rect_0.width).abs() < 0.01
+                    && (guide_rect.x - guide_rect_0.x).abs() < 0.01
+                    && (shortcuts_rect.x - shortcuts_rect_0.x).abs() < 0.01,
+                "{w}×{h}: status bar jittered at span {span_a} Å: span={span_rect:?} vs {span_rect_0:?}, guide={guide_rect:?} vs {guide_rect_0:?}"
+            );
+        }
+
+        let span_label = harness.find(&by_key("status-view-span-label"))?;
+        assert_eq!(span_label.text.as_deref(), Some("View 6.42 nm"));
+
+        // Click the real `nm` status-bar toggle button to switch to Ångströms and back.
+        assert_eq!(state.borrow().length_unit, LengthUnit::Nanometers);
+        let src_before = state.borrow().document_source_kind();
+        harness.click(&by_role_and_label(Role::Button, "nm"))?;
+        harness.run_until_idle(Duration::from_secs(1))?;
+        assert_eq!(state.borrow().length_unit, LengthUnit::Angstroms);
+        let span_label_a = harness.find(&by_key("status-view-span-label"))?;
+        assert_eq!(span_label_a.text.as_deref(), Some("View 64.2 Å"));
+        assert_eq!(
+            state.borrow().document_source_kind(),
+            src_before,
+            "viewport unit toggle must never mutate DocumentSourceKind"
+        );
+    }
+    Ok(())
+}

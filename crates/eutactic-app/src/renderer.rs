@@ -958,8 +958,11 @@ impl AtomicRenderer {
         let mate_rigid_tfs = assembly.part_rigid_transforms();
         let n = assembly.atoms.len();
         self.scene_bounds = assembly.posed_bounds();
-        if refit_camera && let Some(bb) = self.scene_bounds {
-            self.camera.fit_bounds(bb);
+        if let Some(bb) = self.scene_bounds {
+            self.camera.set_scene_bounds(bb);
+            if refit_camera {
+                self.camera.fit_bounds(bb);
+            }
         }
 
         // Precompute per-atom DRC severity map for fast O(1) coloring.
@@ -1872,12 +1875,15 @@ impl AtomicRenderer {
             });
         }
         self.scene_bounds = bounds;
-        if refit_camera && let Some(bb) = self.scene_bounds {
-            self.camera.fit_bounds(bb);
-            // Frame cleanly through the wide open front bay between hexapod struts 0 & 1 (`yaw = 0.0`)
-            // so the downward tooltip probe and growing crystal are unobstructed from the first frame.
-            self.camera.yaw = 0.0;
-            self.camera.pitch = 0.28;
+        if let Some(bb) = self.scene_bounds {
+            self.camera.set_scene_bounds(bb);
+            if refit_camera {
+                self.camera.fit_bounds(bb);
+                // Frame cleanly through the wide open front bay between hexapod struts 0 & 1 (`yaw = 0.0`)
+                // so the downward tooltip probe and growing crystal are unobstructed from the first frame.
+                self.camera.yaw = 0.0;
+                self.camera.pitch = 0.28;
+            }
         }
 
         let mut visible_parts = vec![true; workstation.parts.len().max(1)];
@@ -2343,7 +2349,7 @@ impl AtomicRenderer {
         let proj = self.camera.proj_matrix(aspect);
         let vp = proj * view;
         let eye = self.camera.eye();
-        let near_plane = (self.camera.distance * 0.01).clamp(0.1, 2.0);
+        let near_plane = self.camera.near_plane();
         let cutaway_active =
             settings.slice_x < 0.999 || settings.slice_y < 0.999 || settings.slice_z < 0.999;
 
@@ -2510,6 +2516,18 @@ impl AtomicRenderer {
         (self.width, self.height)
     }
 
+    /// Current viewport aspect ratio (`width / height`), clamped safely away from zero.
+    #[must_use]
+    pub fn viewport_aspect(&self) -> f32 {
+        self.width as f32 / self.height.max(1) as f32
+    }
+
+    /// Number of atoms currently cached for analytical CPU picking.
+    #[must_use]
+    pub fn cached_atom_count(&self) -> usize {
+        self.cached_positions.len()
+    }
+
     /// Builds a tightly bounded world-space 3D spatial grid snapshot of the active scene
     /// (respecting live part transforms, cutaways, hidden parts, and render style) for the
     /// progressive WGSL studio path tracer.
@@ -2518,7 +2536,7 @@ impl AtomicRenderer {
         &self,
         settings: ViewportSettings,
     ) -> crate::pathtracer::PathTraceScene {
-        let near_plane = (self.camera.distance * 0.01).clamp(0.1, 2.0);
+        let near_plane = self.camera.near_plane();
         let (cmin, cmax) = compute_cutaway_clip_bounds(self.scene_bounds, settings, near_plane);
         let cutaway_active = cmin[3] > 0.5;
         let is_space_fill = settings.render_style == RenderStyle::SpaceFilling;

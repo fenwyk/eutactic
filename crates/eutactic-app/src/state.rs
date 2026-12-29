@@ -181,6 +181,23 @@ impl LengthUnit {
             Self::Angstroms => format!("{:.2} Å", val_a),
         }
     }
+
+    /// Formats a viewport physical vertical span (given in Ångströms) with adaptive precision
+    /// in the active display unit (`nm` or `Å`) for compact status-bar readouts.
+    #[must_use]
+    pub fn format_view_span(self, span_a: f64) -> String {
+        let (val, suffix) = match self {
+            Self::Nanometers => (span_a.abs() * 0.1, "nm"),
+            Self::Angstroms => (span_a.abs(), "Å"),
+        };
+        if val >= 100.0 {
+            format!("{val:.0} {suffix}")
+        } else if val >= 10.0 {
+            format!("{val:.1} {suffix}")
+        } else {
+            format!("{val:.2} {suffix}")
+        }
+    }
 }
 
 /// Active interatomic force model driving interactive strain, FIRE relaxation, PMF, and steric calibration.
@@ -576,6 +593,16 @@ pub struct WorkbenchState {
     pub right_button_down: bool,
     /// Last pointer position in viewport-local logical pixels.
     pub last_pos: [f32; 2],
+    /// Most recent pointer UV `[0, 1]²` inside the 3D viewport for cursor-anchored scroll/pinch zoom.
+    pub last_hover_uv: Option<[f32; 2]>,
+    /// Last plain left-click `(timestamp, local_px)` inside the 3D viewport for double-click focus.
+    pub last_left_click: Option<(Instant, [f32; 2])>,
+    /// Cached 3D zoom-anchor `(timestamp, cursor_uv, world_anchor)` reused across continuous
+    /// trackpad scroll/pinch frames so hovered atoms stay pixel-locked without per-frame picking.
+    pub zoom_gesture_anchor: Option<(Instant, [f32; 2], Vec3)>,
+    /// Optional fallback vertical viewport span in Ångströms used only when no GPU renderer is
+    /// attached (e.g. headless `TestHarness` layout tests).
+    pub headless_view_span_a: Option<f32>,
     /// Cumulative drag distance to distinguish clicks from orbits.
     pub drag_distance: f32,
     /// Rolling FPS measurement.
@@ -814,6 +841,10 @@ impl WorkbenchState {
             pan_mode: false,
             right_button_down: false,
             last_pos: [0.0, 0.0],
+            last_hover_uv: None,
+            last_left_click: None,
+            zoom_gesture_anchor: None,
+            headless_view_span_a: None,
             drag_distance: 0.0,
             fps: 60.0,
             last_frame: now,
@@ -1007,7 +1038,7 @@ impl WorkbenchState {
             renderer.camera.target = Vec3::from_array(bundle.view.camera_target);
             renderer.camera.yaw = bundle.view.camera_yaw;
             renderer.camera.pitch = bundle.view.camera_pitch.clamp(-1.52, 1.52);
-            renderer.camera.distance = bundle.view.camera_distance.clamp(5.0, 2_000.0);
+            renderer.camera.distance = renderer.camera.clamp_distance(bundle.view.camera_distance);
             self.pending_refit = false;
             self.pending_camera_pose = None;
         } else {
@@ -1066,7 +1097,8 @@ impl WorkbenchState {
             renderer.camera.target = Vec3::from_array(bm.target);
             renderer.camera.yaw = bm.yaw;
             renderer.camera.pitch = bm.pitch.clamp(-1.52, 1.52);
-            renderer.camera.distance = bm.distance.clamp(5.0, 2_000.0);
+            renderer.camera.distance = renderer.camera.clamp_distance(bm.distance);
+            self.zoom_gesture_anchor = None;
             return true;
         }
         false
@@ -6170,6 +6202,10 @@ impl WorkbenchState {
                         }
                     }
                 }
+                if self.pending_refit {
+                    state_changed = true;
+                    self.zoom_gesture_anchor = None;
+                }
                 self.gpu_dirty = false;
                 self.pending_refit = false;
                 if !self.machine_part_transforms.is_empty() {
@@ -6835,8 +6871,97 @@ impl WorkbenchState {
         ))
     }
 
+    /// Current visible vertical viewport span at the camera focal plane in Ångströms.
+    #[must_use]
+    pub fn current_view_span_angstrom(&self) -> Option<f32> {
+        self.renderer
+            .as_ref()
+            .map(|r| r.camera.visible_vertical_span())
+            .or(self.headless_view_span_a)
+    }
+
+    /// Invalidates the cached cursor-zoom 3D gesture anchor (called on orbit, pan, fit, or focus).
+    pub fn clear_zoom_anchor(&mut self) {
+        self.zoom_gesture_anchor = None;
+    }
+
+    /// Cursor-anchored 3D zoom for scroll wheel and trackpad pinch gestures.
+    ///
+    /// Anchors to the hovered 3D atom position at gesture start (cached across consecutive frames
+    /// within `250 ms` and `1.5%` viewport UV so continuous trackpad gestures pay zero per-frame
+    /// picking cost), falling back cleanly in O(1) to the camera-facing focal plane through
+    /// `camera.target`.
+    pub fn zoom_viewport_at_cursor(&mut self, factor: f32) {
+        const MAX_PICK_ATOMS_FOR_ZOOM_ANCHOR: usize = 50_000;
+        const GESTURE_CACHE_MS: u64 = 250;
+        const GESTURE_UV_TOL: f32 = 0.015;
+
+        let hover_uv = self.last_hover_uv;
+        let view_settings = self.view;
+        let now = Instant::now();
+
+        let Some([u, v]) = hover_uv else {
+            if let Some(r) = self.renderer.as_mut() {
+                r.camera.zoom_by_factor(factor);
+            }
+            return;
+        };
+
+        let cached_anchor = self
+            .zoom_gesture_anchor
+            .filter(|(ts, [au, av], _)| {
+                now.saturating_duration_since(*ts)
+                    <= std::time::Duration::from_millis(GESTURE_CACHE_MS)
+                    && (u - *au).hypot(v - *av) <= GESTURE_UV_TOL
+            })
+            .map(|(_, _, anchor)| anchor);
+
+        let resolved_anchor = if let Some(anchor) = cached_anchor {
+            Some(anchor)
+        } else if let Some(r) = self.renderer.as_ref() {
+            let atom_anchor = if r.cached_atom_count() <= MAX_PICK_ATOMS_FOR_ZOOM_ANCHOR {
+                r.pick_atom_at_uv(u, v, view_settings)
+                    .and_then(|idx| self.assembly.posed_atom_position(idx))
+                    .map(|p| Vec3::new(p.x as f32, p.y as f32, p.z as f32))
+            } else {
+                None
+            };
+            atom_anchor.or_else(|| r.camera.zoom_anchor_at_uv(u, v, r.viewport_aspect()))
+        } else {
+            None
+        };
+
+        if let Some(r) = self.renderer.as_mut() {
+            if let Some(anchor) = resolved_anchor {
+                r.camera.zoom_toward(anchor, factor);
+                self.zoom_gesture_anchor = Some((now, [u, v], anchor));
+            } else {
+                r.camera.zoom_by_factor(factor);
+            }
+        }
+    }
+
+    /// Re-centers the camera on the double-clicked 3D atom (or view-plane point) and dives in.
+    pub fn focus_double_click_at_uv(&mut self, u: f32, v: f32, picked: Option<usize>) -> bool {
+        self.zoom_gesture_anchor = None;
+        let atom_pos = picked
+            .and_then(|idx| self.assembly.posed_atom_position(idx))
+            .map(|p| Vec3::new(p.x as f32, p.y as f32, p.z as f32));
+        let Some(r) = self.renderer.as_mut() else {
+            return false;
+        };
+        let target_pt = atom_pos.or_else(|| r.camera.zoom_anchor_at_uv(u, v, r.viewport_aspect()));
+        let Some(pt) = target_pt else {
+            return false;
+        };
+        r.camera.target = pt;
+        r.camera.distance = r.camera.clamp_distance(r.camera.distance * 0.45);
+        true
+    }
+
     /// Fits the 3D viewport camera to the active assembly bounds (honoring any authored recipe `[camera]` hint).
     pub fn fit_camera_with_recipe_hint(&mut self) {
+        self.zoom_gesture_anchor = None;
         if let Some(bb) = self.assembly.posed_bounds()
             && let Some(r) = self.renderer.as_mut()
         {
@@ -7537,7 +7662,7 @@ fn apply_recipe_camera_hint(
     if let Some(dist) = hint.distance
         && dist.is_finite()
     {
-        camera.distance = dist.clamp(5.0, 2_000.0);
+        camera.distance = camera.clamp_distance(dist);
     }
     if let Some(t) = hint.target
         && t.iter().all(|v| v.is_finite())
@@ -7674,6 +7799,9 @@ pub struct WorkbenchUiInner {
     pub scene_rev: Signal<u64>,
     /// Revision bumped at low rate for status bar FPS / worker progress.
     pub hud_rev: Signal<u64>,
+    /// Dedicated high-frequency signal for the status-bar viewport span readout so 120 Hz
+    /// trackpad scroll/pinch zoom never rebuilds the Inspector or Simulate panels.
+    pub view_span_rev: Signal<u64>,
     /// Toolbar preset dropdown state.
     pub preset_select: SelectState,
     /// Toolbar molecular representation style dropdown state (`Space-Filling`, `Ball & Stick`, `Covalent Lattice`).
@@ -7978,6 +8106,7 @@ impl WorkbenchUi {
             prefs_scroll: ScrollController::new(0.0, 0.0),
             scene_rev: Signal::new(0),
             hud_rev: Signal::new(0),
+            view_span_rev: Signal::new(0),
             preset_select: SelectState::new(Some(0)),
             style_select: SelectState::new(Some(prefs.default_render_style as usize)),
             lens_select: SelectState::new(Some(0)),
@@ -8559,6 +8688,11 @@ impl WorkbenchUi {
         self.hud_rev.update(|v| *v = v.wrapping_add(1));
     }
 
+    /// Bumps only the status-bar viewport scale readout (`View … nm/Å`) without rebuilding sidebars.
+    pub fn bump_view_span(&self) {
+        self.view_span_rev.update(|v| *v = v.wrapping_add(1));
+    }
+
     /// Sets dark/light appearance, updates `lumina-ui` theme context, and persists.
     pub fn set_dark_mode(&self, enabled: bool, state: &Rc<RefCell<WorkbenchState>>) {
         let next_prefs = {
@@ -8750,6 +8884,7 @@ impl WorkbenchUi {
     /// Fits the 3D viewport camera to the active assembly bounds (honoring any authored recipe `[camera]` hero view).
     pub fn fit_camera(&self, state: &Rc<RefCell<WorkbenchState>>) {
         state.borrow_mut().fit_camera_with_recipe_hint();
+        self.bump_view_span();
     }
 
     /// Opens the embedded Live Recipe Editor bottom drawer tab.

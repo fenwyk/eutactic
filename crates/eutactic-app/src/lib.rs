@@ -455,7 +455,7 @@ pub fn run() {
                         renderer.camera.target = glam::Vec3::from_array(bm.target);
                         renderer.camera.yaw = bm.yaw;
                         renderer.camera.pitch = bm.pitch.clamp(-1.52, 1.52);
-                        renderer.camera.distance = bm.distance.clamp(5.0, 2_000.0);
+                        renderer.camera.distance = renderer.camera.clamp_distance(bm.distance);
                         true
                     } else {
                         false

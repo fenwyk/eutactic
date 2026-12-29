@@ -19,7 +19,9 @@ use lumina_ui::widgets::{
     ButtonVariant, ControlSize, ToolbarItem, button, icon, icon_button, interactive_surface,
     scroll_view, select_with_state, split_view, status_bar, toolbar, with_control_size,
 };
+use web_time::Instant;
 
+use crate::camera::OrbitCamera;
 use crate::command_palette::build_command_palette_modal;
 use crate::drc_panel::build_drc_drawer;
 use crate::export_dialog::build_export_modal;
@@ -28,7 +30,7 @@ use crate::inspector::build_inspector_pane;
 use crate::new_machine_dialog::build_new_machine_modal;
 use crate::playbook_hud::build_guided_playbook_hud;
 use crate::prefs_dialog::build_preferences_modal;
-use crate::renderer::{RenderStyle, ViewportLens};
+use crate::renderer::{RenderStyle, TransformGizmoMode, ViewportLens};
 use crate::roundtrip_dialog::build_roundtrip_modal;
 use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
@@ -242,6 +244,11 @@ pub fn build_3d_viewport(
                         st.right_button_down = (e.buttons_down & 2) != 0;
                         st.pan_mode = e.modifiers.shift || st.right_button_down;
                         st.last_pos = [e.local_x, e.local_y];
+                        if e.view_width > 0.0 && e.view_height > 0.0 {
+                            st.last_hover_uv =
+                                Some([e.local_x / e.view_width, e.local_y / e.view_height]);
+                        }
+                        st.clear_zoom_anchor();
                         st.drag_distance = 0.0;
                         if (e.buttons_down & 1) != 0
                             && !e.modifiers.shift
@@ -265,6 +272,10 @@ pub fn build_3d_viewport(
                     }
                     ViewportEvent::PointerMove(e) => {
                         let mut st = state.borrow_mut();
+                        if e.view_width > 0.0 && e.view_height > 0.0 {
+                            st.last_hover_uv =
+                                Some([e.local_x / e.view_width, e.local_y / e.view_height]);
+                        }
                         if st.sculpt_dragging && e.buttons_down != 0 {
                             let dx = e.local_x - st.last_pos[0];
                             let dy = e.local_y - st.last_pos[1];
@@ -298,6 +309,7 @@ pub fn build_3d_viewport(
                             let dy = e.local_y - st.last_pos[1];
                             st.drag_distance += dx.hypot(dy);
                             st.last_pos = [e.local_x, e.local_y];
+                            st.clear_zoom_anchor();
                             let pan = st.pan_mode || e.modifiers.shift;
                             if let Some(r) = st.renderer.as_mut() {
                                 if pan {
@@ -389,6 +401,27 @@ pub fn build_3d_viewport(
                             let extend_caliper = picked.is_some()
                                 && (e.modifiers.shift || ui.caliper_mode.get_untracked())
                                 || (picked.is_none() && e.modifiers.shift);
+                            let now = Instant::now();
+                            let click_pos = [e.local_x, e.local_y];
+                            let allow_dbl_focus = !extend_caliper
+                                && !ui.caliper_mode.get_untracked()
+                                && st.transform_gizmo_mode != TransformGizmoMode::Sculpt;
+                            let is_double_click = allow_dbl_focus
+                                && st.last_left_click.is_some_and(|(prev_t, prev_p)| {
+                                    now.saturating_duration_since(prev_t)
+                                        <= std::time::Duration::from_millis(380)
+                                        && (click_pos[0] - prev_p[0])
+                                            .hypot(click_pos[1] - prev_p[1])
+                                            <= 6.0
+                                });
+                            if is_double_click {
+                                st.last_left_click = None;
+                                st.focus_double_click_at_uv(u, v, picked);
+                            } else if allow_dbl_focus {
+                                st.last_left_click = Some((now, click_pos));
+                            } else {
+                                st.last_left_click = None;
+                            }
                             st.select_atom_for_caliper(picked, extend_caliper);
                             let picked_elem_idx = picked.and_then(|idx| {
                                 let el = st.assembly.atoms.get(idx)?.element;
@@ -406,22 +439,23 @@ pub fn build_3d_viewport(
                             if let Some(el_idx) = picked_elem_idx {
                                 ui.transmute_select.selected_signal().set(Some(el_idx));
                             }
+                            if is_double_click {
+                                ui.bump_view_span();
+                            }
                             ui.bump_scene();
                         }
                         EventResult::Consume
                     }
                     ViewportEvent::Scroll(e) => {
-                        let mut st = state.borrow_mut();
-                        if let Some(r) = st.renderer.as_mut() {
-                            r.camera.zoom(e.scroll_up_amount());
-                        }
+                        let factor = OrbitCamera::scroll_zoom_factor(e.scroll_up_amount());
+                        state.borrow_mut().zoom_viewport_at_cursor(factor);
+                        ui.bump_view_span();
                         EventResult::Consume
                     }
                     ViewportEvent::Magnify(e) => {
-                        let mut st = state.borrow_mut();
-                        if let Some(r) = st.renderer.as_mut() {
-                            r.camera.zoom_pinch(e.delta);
-                        }
+                        let factor = OrbitCamera::pinch_zoom_factor(e.delta);
+                        state.borrow_mut().zoom_viewport_at_cursor(factor);
+                        ui.bump_view_span();
                         EventResult::Consume
                     }
                     _ => EventResult::Propagate,
@@ -1509,20 +1543,54 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                 left_items.push(label(fm).caption().secondary().build());
             }
 
-            status_bar()
-                .left(left_items)
-                .right(vec![
-                    guide_btn,
-                    shortcuts_btn,
-                    unit_btn,
-                    label(&fps_txt)
-                        .caption()
-                        .secondary()
-                        .monospace()
-                        .tabular_nums()
-                        .build(),
-                ])
-                .build()
+            let view_span_chip = component(
+                "status-view-span",
+                clone!([state, ui], move || {
+                    let _span_rev = ui.view_span_rev.get();
+                    let _scene_rev = ui.scene_rev.get();
+                    let (span_a, active_unit) = {
+                        let st = state.borrow();
+                        (st.current_view_span_angstrom(), st.length_unit)
+                    };
+                    let Some(span_a) = span_a else {
+                        return View::new();
+                    };
+                    let span_txt =
+                        format!("View {}", active_unit.format_view_span(f64::from(span_a)));
+                    Tooltip::new("Visible vertical viewport span at the camera focal plane")
+                        .trigger(
+                            hstack([
+                                spacer().build(),
+                                label(&span_txt)
+                                    .caption()
+                                    .secondary()
+                                    .monospace()
+                                    .tabular_nums()
+                                    .build()
+                                    .key("status-view-span-label"),
+                            ])
+                            .align(AlignItems::Center)
+                            .build()
+                            .with_style(|s| s.width(104.0).flex_shrink(0.0)),
+                        )
+                        .build()
+                }),
+            );
+
+            let right_items = vec![
+                guide_btn,
+                shortcuts_btn,
+                view_span_chip,
+                unit_btn,
+                label(&fps_txt)
+                    .caption()
+                    .secondary()
+                    .monospace()
+                    .tabular_nums()
+                    .build(),
+            ];
+
+            status_bar().left(left_items).right(right_items).build()
         }),
     )
 }
