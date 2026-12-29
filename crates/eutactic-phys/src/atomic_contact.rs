@@ -2003,6 +2003,7 @@ impl AtomicContactEngine {
             let mut f_damp_n = DVec3::ZERO;
             let mut tau_a_damp = DVec3::ZERO;
             let mut tau_b_damp = DVec3::ZERO;
+            let mut n_block_active = 0usize;
 
             for np in &block.pairs {
                 let p_slot = usize::from(np.pair_slot);
@@ -2018,6 +2019,7 @@ impl AtomicContactEngine {
                 let frac = ((r_rep_a - r) / r_rep_a).clamp(0.0, 1.0);
                 let w = frac * frac;
                 if w > 0.0 {
+                    n_block_active += 1;
                     let n_hat = diff / r;
                     let c_pref = block.damp_mass_factor * sqrt_k_char;
                     let ri_m = (pi - com_a) * ANGSTROM_TO_M;
@@ -2030,6 +2032,16 @@ impl AtomicContactEngine {
                     tau_a_damp += ri_m.cross(f_d);
                     tau_b_damp -= rj_m.cross(f_d);
                 }
+            }
+
+            // For N parallel contact springs (K_tot = N*k), per-pair critical damping scales as
+            // C_crit / N = 2*sqrt(M*k) / sqrt(N). Without 1/sqrt(N) normalization, conformal sleeve
+            // bearings with 1,500+ simultaneous pairs become ~40x over-damped molasses.
+            if n_block_active > 1 {
+                let norm = 1.0 / (n_block_active as f64).sqrt();
+                f_damp_n *= norm;
+                tau_a_damp *= norm;
+                tau_b_damp *= norm;
             }
 
             self.wrenches_short[pa].force_damp_n += f_damp_n;

@@ -926,35 +926,57 @@ impl MachineSpec {
         }
 
         // Attach a default velocity servo to the first movable DOF if any exists.
-        // Scale `kp_si` so the servo can deliver its full rated `max_effort_si` (`2.0 nN·nm`)
-        // down to `0.5×` drive without stalling on DFT heteroatomic corrugation barriers, while
-        // bounding `kp_si` against the part's rotational inertia for explicit BAOAB stability.
+        // For standalone rotational bearings, probe peak rigid-contact corrugation torque across
+        // a compact angle grid so tight strained-shell bearings (e.g. S/N/O heteroatomic shells)
+        // automatically receive enough rated effort to spin without stalling while keeping `kp_si`
+        // strictly bounded by rotational inertia for explicit BAOAB stability.
         let mut drives = Vec::new();
         if let Some((idx, j)) = joints.iter().enumerate().find(|(_, j)| j.is_primary_dof()) {
             if j.is_rotational() {
                 let target_vel_si: f64 = 3.0e10; // ~4.8 GHz
-                let max_effort_si: f64 = 2.0e-18; // 2 nN·nm
+                let mut max_effort_si: f64 = 2.0e-18; // 2 nN·nm baseline
                 let inertias = compute_part_inertias(assembly);
+                let (origin_a, axis_dir) = match j {
+                    MachineJointSpec::RevoluteBearing {
+                        axis_origin_a,
+                        axis_dir,
+                        ..
+                    }
+                    | MachineJointSpec::HelicalScrew {
+                        axis_origin_a,
+                        axis_dir,
+                        ..
+                    } => (*axis_origin_a, *axis_dir),
+                    _ => ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                };
                 let i_axis = j
                     .part_id()
                     .and_then(|pid| inertias.get(usize::from(pid)))
-                    .map_or(1.0e-41, |pi| {
-                        let (origin_a, axis_dir) = match j {
-                            MachineJointSpec::RevoluteBearing {
-                                axis_origin_a,
-                                axis_dir,
-                                ..
-                            }
-                            | MachineJointSpec::HelicalScrew {
-                                axis_origin_a,
-                                axis_dir,
-                                ..
-                            } => (*axis_origin_a, *axis_dir),
-                            _ => ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-                        };
-                        pi.moment_about_axis(origin_a, axis_dir)
-                    });
-                let kp_desired = 2.0 * max_effort_si / target_vel_si; // ~1.33e-28 N·m·s/rad
+                    .map_or(1.0e-41, |pi| pi.moment_about_axis(origin_a, axis_dir));
+                let has_gear_mesh = joints
+                    .iter()
+                    .any(|jj| matches!(jj, MachineJointSpec::GearMesh { .. }));
+                let is_full_turn_bearing = assembly.mates.iter().any(|m| match m {
+                    KinematicMate::Revolute {
+                        part_id,
+                        min_deg,
+                        max_deg,
+                        ..
+                    } => Some(*part_id) == j.part_id() && (*max_deg - *min_deg) >= 359.0,
+                    KinematicMate::Helical { part_id, .. } => Some(*part_id) == j.part_id(),
+                    _ => false,
+                });
+                if !has_gear_mesh
+                    && is_full_turn_bearing
+                    && assembly.parts.len() >= 2
+                    && assembly.atoms.len() <= 30_000
+                    && let Some(pid) = j.part_id()
+                    && let Some(peak_tau) =
+                        Self::probe_rotary_corrugation_torque_nm(assembly, pid, origin_a, axis_dir)
+                {
+                    max_effort_si = max_effort_si.max(2.5 * peak_tau).min(2.5e-16);
+                }
+                let kp_desired = 2.0 * max_effort_si / target_vel_si;
                 let kp_stable_max = 0.25 * i_axis / (7.5 * FS_TO_S);
                 let kp_si = kp_desired.min(kp_stable_max).max(1.0e-31);
                 drives.push(MachineDriveSpec::VelocityServo {
@@ -989,6 +1011,75 @@ impl MachineSpec {
         };
         let _ = spec.calibrate_gear_meshes(assembly);
         spec
+    }
+
+    /// Fast 13-angle rigid-contact corrugation torque probe for sizing default rotary servo
+    /// `max_effort_si` on arbitrary imported bearings without magic numbers.
+    fn probe_rotary_corrugation_torque_nm(
+        assembly: &Assembly,
+        part_id: u16,
+        axis_origin_a: [f64; 3],
+        axis_dir: [f64; 3],
+    ) -> Option<f64> {
+        let n_parts = assembly.parts.len();
+        let pid = usize::from(part_id);
+        if pid >= n_parts || n_parts < 2 {
+            return None;
+        }
+        let inertias = compute_part_inertias(assembly);
+        let coms_a: Vec<DVec3> = (0..n_parts)
+            .map(|p| {
+                inertias
+                    .get(p)
+                    .map_or(DVec3::ZERO, |pi| DVec3::from_array(pi.center_of_mass_a))
+            })
+            .collect();
+        let mut movable = vec![false; n_parts];
+        movable[pid] = true;
+        let mut engine =
+            AtomicContactEngine::from_assembly(assembly, n_parts, &coms_a, &movable, false);
+        let mut states: Vec<PartSpatialState> = (0..n_parts)
+            .map(|p| PartSpatialState {
+                transform: RigidTransform::IDENTITY,
+                world_com_a: coms_a[p],
+                linear_vel_ms: DVec3::ZERO,
+                angular_vel_rad_s: DVec3::ZERO,
+            })
+            .collect();
+        let orig = DVec3::from_array(axis_origin_a);
+        let u = DVec3::from_array(axis_dir).normalize_or(DVec3::Z);
+        let rest_com = states[pid].world_com_a;
+        let mut peak_tau = 0.0_f64;
+        for &deg in &[
+            0.5_f64, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 20.0, 35.0, 55.0, 80.0, 110.0, 145.0,
+        ] {
+            let rot = DQuat::from_axis_angle(u, deg.to_radians());
+            let trans = orig - rot * orig;
+            let tf = RigidTransform {
+                rotation: rot,
+                translation: trans,
+            };
+            states[pid].transform = tf;
+            states[pid].world_com_a = tf.rotation * rest_com + tf.translation;
+            let (_, w_short) = engine.evaluate_short_wrenches(&states);
+            let t_s = w_short[pid].torque_cons_nm;
+            let f_s = w_short[pid].force_cons_n;
+            if engine
+                .last_telemetry()
+                .min_contact_dist_a
+                .is_some_and(|d| d < 2.20)
+            {
+                // Hard steric stop / pawl collision encountered: never size a servo to smash a stop.
+                return None;
+            }
+            let (_, w_long) = engine.evaluate_long_wrenches(&states);
+            let t_l = w_long[pid].torque_cons_nm;
+            let f_l = w_long[pid].force_cons_n;
+            let r_com_m = (states[pid].world_com_a - orig) * ANGSTROM_TO_M;
+            let tau_axis = u.dot(t_s + t_l + r_com_m.cross(f_s + f_l));
+            peak_tau = peak_tau.max(tau_axis.abs());
+        }
+        peak_tau.is_finite().then_some(peak_tau)
     }
 
     /// Derives exact physical van der Waals tooth-contact deadbands (`backlash_rad` and
@@ -3575,10 +3666,16 @@ impl MultibodySimulation {
                 continue;
             }
             match drive {
-                MachineDriveSpec::VelocityServo { target_vel_si, .. } => {
+                MachineDriveSpec::VelocityServo {
+                    target_vel_si,
+                    max_effort_si,
+                    ..
+                } => {
                     let sign = if *target_vel_si < 0.0 { -1.0 } else { 1.0 };
                     let mag = (target_vel_si.abs().max(1.0e5) * factor).clamp(1.0e5, 5.0e11);
                     *target_vel_si = sign * mag;
+                    *max_effort_si =
+                        (max_effort_si.abs().max(1.0e-20) * factor).clamp(1.0e-20, 5.0e-16);
                     changed = true;
                 }
                 MachineDriveSpec::ConstantTorque { effort_si, .. } => {
@@ -4726,7 +4823,7 @@ impl MultibodySimulation {
                             let v = self.p[d_t] / self.dofs[d_t].inertia_si;
                             let target_v = *target_vel_si * scale;
                             let raw = (*kp_si) * (target_v - v);
-                            let cap = max_effort_si.abs();
+                            let cap = max_effort_si.abs() * scale.abs().max(1.0);
                             raw.clamp(-cap, cap)
                         }
                         MachineDriveSpec::HarmonicOscillator {
@@ -4759,7 +4856,7 @@ impl MultibodySimulation {
                                 let v_axis = (fb.p_lin * fb.inv_mass_kg).dot(fb.ref_axis);
                                 let target_v = *target_vel_si * scale;
                                 let raw = (*kp_si) * (target_v - v_axis);
-                                let cap = max_effort_si.abs();
+                                let cap = max_effort_si.abs() * scale.abs().max(1.0);
                                 raw.clamp(-cap, cap)
                             }
                             MachineDriveSpec::HarmonicOscillator {
@@ -4787,7 +4884,7 @@ impl MultibodySimulation {
                                 let omega_axis = fb.omega_world().dot(fb.ref_axis);
                                 let target_v = *target_vel_si * scale;
                                 let raw = (*kp_si) * (target_v - omega_axis);
-                                let cap = max_effort_si.abs();
+                                let cap = max_effort_si.abs() * scale.abs().max(1.0);
                                 raw.clamp(-cap, cap)
                             }
                             MachineDriveSpec::HarmonicOscillator {
@@ -7047,6 +7144,120 @@ mod tests {
             tel.first_law_residual < 1.0e-5,
             "Modal Langevin bath heat must conserve First Law < 1e-5, got {:.3e}",
             tel.first_law_residual
+        );
+    }
+
+    #[test]
+    fn tight_conformal_bearing_auto_sizes_servo_and_normalizes_parallel_damping() {
+        // Construct a tight conformal S/N heteroatomic sleeve bearing (inner ring at R=10.5 Å
+        // with 12 Sulfur lobes + C backbone, outer ring at R=13.15 Å with 16 Nitrogen sites)
+        // producing ~100+ simultaneous repulsive pairs and > 2 nN·nm corrugation torque.
+        let mut asm = Assembly::new("Tight Conformal Bearing");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Inner Ring".to_string(),
+            material_summary: "C/S".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        asm.parts.push(PartMeta {
+            id: 1,
+            name: "Outer Ring".to_string(),
+            material_summary: "C/N".to_string(),
+            visible: true,
+            frozen: true,
+        });
+        let mut sid = 1u32;
+        for &z in &[-3.6_f64, -1.2, 1.2, 3.6] {
+            for k in 0..34 {
+                let th = std::f64::consts::TAU * (k as f64) / 34.0;
+                let r = if k % 2 == 0 { 11.20 } else { 10.60 };
+                let el = if k % 2 == 0 { Element::S } else { Element::C };
+                asm.atoms.push(Atom::new(
+                    [(r + 0.12) * th.cos(), (r - 0.12) * th.sin(), z],
+                    el,
+                    Hybridization::Sp3,
+                    0,
+                    sid,
+                ));
+                sid += 1;
+            }
+            for k in 0..46 {
+                let th = std::f64::consts::TAU * (k as f64) / 46.0;
+                let r = if k % 2 == 0 { 13.85 } else { 14.35 };
+                let el = if k % 2 == 0 { Element::N } else { Element::C };
+                let mut a = Atom::new(
+                    [(r + 0.12) * th.cos(), (r - 0.12) * th.sin(), z],
+                    el,
+                    Hybridization::Sp3,
+                    1,
+                    sid,
+                );
+                a.flags = a.flags.with(eutactic_core::AtomFlags::FROZEN);
+                asm.atoms.push(a);
+                sid += 1;
+            }
+        }
+        asm.mates.push(KinematicMate::Revolute {
+            name: "Inner Ring Bearing".to_string(),
+            part_id: 0,
+            axis_origin: DVec3::ZERO,
+            axis_dir: DVec3::Z,
+            angle_deg: 0.0,
+            min_deg: -180.0,
+            max_deg: 180.0,
+        });
+
+        let spec = MachineSpec::from_assembly_mates(&asm);
+        let init_effort = match &spec.drives[0] {
+            MachineDriveSpec::VelocityServo { max_effort_si, .. } => *max_effort_si,
+            other => panic!("expected VelocityServo, got {other:?}"),
+        };
+        assert!(
+            init_effort > 2.0e-18,
+            "corrugation probe should raise max_effort_si above 2 nN·nm baseline, got {init_effort:.3e}"
+        );
+
+        // 1-DOF Atomic Contact with default 1/sqrt(N) damping enabled must spin cleanly.
+        let mut sim_1dof = MultibodySimulation::new(&asm, spec.clone()).expect("1dof");
+        sim_1dof.step_n(1_500).expect("step 1dof");
+        let t1 = sim_1dof.telemetry();
+        assert!(
+            t1.joints[0].position_si.to_degrees() > 30.0,
+            "1-DOF tight bearing stalled: {:.2} deg",
+            t1.joints[0].position_si.to_degrees()
+        );
+        assert!(
+            t1.first_law_residual < 1.0e-3,
+            "1-DOF First-Law drift too large: {:.3e}",
+            t1.first_law_residual
+        );
+
+        // Free 6-DOF Atomic Contact with default 1/sqrt(N) damping enabled must also spin cleanly.
+        let mut sim_6dof =
+            MultibodySimulation::new(&asm, spec.promote_to_free_6dof()).expect("6dof");
+        sim_6dof.step_n(1_500).expect("step 6dof");
+        let t6 = sim_6dof.telemetry();
+        assert!(
+            t6.joints[0].position_si.to_degrees() > 25.0,
+            "Free 6-DOF tight bearing stalled: {:.2} deg",
+            t6.joints[0].position_si.to_degrees()
+        );
+        assert!(
+            t6.first_law_residual < 1.0e-3,
+            "Free 6-DOF First-Law drift too large: {:.3e}",
+            t6.first_law_residual
+        );
+
+        // Scaling a VelocityServo target must also scale its max_effort_si cap.
+        assert!(sim_1dof.scale_joint_drive_target(0, 2.0));
+        let scaled_effort = match &sim_1dof.spec.drives[0] {
+            MachineDriveSpec::VelocityServo { max_effort_si, .. } => *max_effort_si,
+            _ => 0.0,
+        };
+        assert!(
+            (scaled_effort - (init_effort * 2.0).min(5.0e-16)).abs() < 1e-22,
+            "expected scaled max_effort_si, got {scaled_effort:.3e} vs init {init_effort:.3e}"
         );
     }
 }
