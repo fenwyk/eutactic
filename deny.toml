@@ -30,7 +30,12 @@ allow = [
     "MPL-2.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+exceptions = [
+    # rav1e 0.8 declares libfuzzer-sys only under [target.'cfg(fuzzing)'.dependencies];
+    # it is never compiled into normal builds, and NCSA (University of Illinois/NCSA)
+    # is an OSI-approved, FSF-free permissive license.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 [licenses.private]
 ignore = true
