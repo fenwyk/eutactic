@@ -34,6 +34,10 @@ Until now, designing and verifying an atomic mechanism meant bouncing between 4�
 - Press **`S`** (or click **`Sculpt`** in the viewport gizmo chip) for bottom-up **Live-FIRE Atomic Sculpting**: left-click-drag any atom in the camera view plane to pull its bounded `2`-hop covalent neighborhood with real-time `< 2 ms` local-patch FIRE relaxation (using `UFF` or the active `Two-Scale Δ-NN`), `< 50 µs` partial GPU buffer updates, live bond-stretch HUD telemetry, and atomic single-step `⌘Z` Undo. Select any surface atom or passivant to covalently graft any of **8 APM/diamondoid motifs** (*Adamantane Cage*, *Diamantane Cage*, *DCB6Ge Dimer Tooltip*, *Ethynyl Radical Tip*, *Ortho-Benzyne Carrier*, *(5,5) CNT Stub*, *Alkyne Rigid Linker*, *Fluorosilane Anchor*) with staggered clearance optimization + 1-click **Settle Local**, then **Export Part (`.mmp` / `.mol2`)** to reuse custom sculpted tooltips and junctions directly inside `.eutactic.toml` `kind = "import"` assemblies.
 - Open the **`Design Sweep`** bottom drawer tab to map **Atomic DRC**, min inter-part clearance, atom count, and UFF potential energy across `3–11` samples of any `[params]` entry off-thread—rendering an interactive clickable **Clearance Trade Space** bar chart (crimson clash · amber tight · emerald optimal · cyan loose) and one-click **`Apply Optimal`**. Newcomers can toggle the floating **Guided Build Playbook** (`Help → Guided Nanomachine Build Playbook` or **`Guide`** in the status bar), which automatically ticks off live milestones as you design, coat, optimize, and verify.
 
+| Live `Sculpt (S)` Displacer & 8-Motif APM Palette (`60 fps`) | `1600×1000 × 48 spp` WGSL Path-Traced Still (`646 ms`, `F9`) |
+| :---: | :---: |
+| ![Live-FIRE Sculpt (S) bend of a covalently grafted DCB6Ge tooltip tip alongside the open 8-motif Nanomechanics Motif Palette at 60 fps and 0 DRC errors](docs/assets/workflow_sculpt_motif_palette.jpg) | ![1600x1000 48-spp multi-bounce WGSL path-traced studio still of the 10,801-atom Cutaway Heteroatomic Bearing rendered in 646 ms on Apple M4 Metal](docs/assets/studio_pathtrace_bearing.jpg) |
+
 | Live 3D Closest-Pair Clearance Caliper & One-Click `Snap 0.34 nm` (`120 fps`) | Interactive `Design Sweep` Trade-Space Optimizer & Live `Guided Build` Playbook |
 | :---: | :---: |
 | ![Meshing spur gears snapped from 5.69 Å to 3.40 Å along exact closest-atom normal with glowing emerald 3D caliper arch and live Gap 0.340 nm badge](docs/assets/workflow_clearance_beam_snap.png) | ![Interactive Design Sweep clearance column chart (clash/tight/optimal/clean), Apply Optimal button, and floating reactive Guided Build checklist HUD](docs/assets/workflow_design_sweep_playbook.png) |
@@ -132,6 +136,10 @@ cargo run --release -p eutactic-cad --bin eutactic -- inspect-trajectory --input
 
 # Launch workbench with a live-reloading declarative recipe
 cargo run --release -p eutactic-app -- --delta-potential bundled-dft --recipe examples/recipes/sleeve_bearing.eutactic.toml
+
+# Headless GPU publication stills (WGSL path-traced / Studio PCF) & lossless APNG 360° turntables
+cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --width 1600 --height 1000 --spp 48 --render-still ./bearing_studio.png
+cargo run --release -p eutactic-app -- --preset orthogonal-gears --pathtrace --width 1280 --height 720 --spp 32 --frames 36 --fps 24 --render-turntable ./gears_turntable
 ```
 
 </details>

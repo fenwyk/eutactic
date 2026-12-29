@@ -130,3 +130,40 @@ eutactic export-psf --preset heteroatomic-bearing --out ./psf_top
 eutactic export-mmp --preset heteroatomic-bearing --out ./bearing.mmp
 eutactic export-pdb --preset heteroatomic-bearing --out ./bearing.pdb
 ```
+
+---
+
+## Studio Stills (`F9`), 360° Turntables & Headless GPU Capture
+
+`eutactic-app` ships three GPU rendering tiers (all pure Rust + `wgpu 31`, zero external dependencies) plus headless offscreen CLI capture flags for reproducible publication figures and turntable animations:
+
+- **`Interactive` (default):** Analytical ray-impostors with baked cavity ambient occlusion (`60–120 fps`, zero shadow pass overhead).
+- **`Studio` (real-time opt-in):** Toggle **`Studio`** in the viewport overlay chip (`View → Studio Shadows (PCF)`) for a `2048×2048` exact analytical-sphere depth shadow map with 9-tap soft PCF shadows, camera-relative 3/4 key lighting, and studio hemisphere fill at `60 fps`.
+- **`Path-Traced Studio` (`F9`):** Progressive multi-bounce WGSL compute path tracer (`<= 6` storage buffers, native & browser WebGPU `wasm32`) using a 3D uniform spatial grid + Amanatides–Woo DDA traversal for soft area-light shadows, dielectric satin global illumination, optical-bench contact shadows, and ACES Filmic tone mapping (`~646 ms` for `1600×1000 × 48 spp` on Apple M4 Metal).
+
+### Headless Offscreen GPU CLI (`eutactic-app`)
+
+Render deterministic stills (`.png`) or 360° camera turntables (numbered `frame_XXXX.png` + pure-Rust lossless `turntable.apng`) without opening a GUI window:
+
+```bash
+# 1600x1000 48-spp WGSL path-traced studio still of a cutaway bearing
+cargo run --release -p eutactic-app -- \
+  --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace \
+  --width 1600 --height 1000 --spp 48 --render-still ./bearing_studio.png
+
+# 36-frame 360° path-traced turntable + lossless APNG (reuses spatial grid across all frames)
+cargo run --release -p eutactic-app -- \
+  --preset orthogonal-gears --pathtrace \
+  --width 1280 --height 720 --spp 32 --frames 36 --fps 24 \
+  --render-turntable ./gears_turntable
+
+# Real-time Studio PCF shadow still of a declarative recipe in Ball & Stick style
+cargo run --release -p eutactic-app -- \
+  --recipe examples/recipes/molecular_pump.eutactic.toml \
+  --studio --ball-and-stick --width 1920 --height 1080 --render-still ./pump_studio.png
+```
+
+### Browser (`wasm32`) Authoring I/O & Standalone Sculpted Part Reuse
+
+- **Full Browser File I/O & Drag-and-Drop:** Drop `.mmp`, `.pdb`, `.xyz`, `.mol2`, `.data`, `.cif`, `.gro`, `.sdf`, `.eutactic.toml`, `.eutactic`, `.dcd`, `.lammpstrj`, or `.edelta` files straight onto the WebGPU viewport (or use the File / Inspector pickers). All CPU-heavy builds, DRC/DFM checks, and sweeps run off-main-thread inside a COOP/COEP-free dedicated Web Worker (`web/worker.js`), while `>= 1,500`-atom FIRE relaxation, 300 K MD, and `F9` path-traced stills run asynchronously on WebGPU.
+- **Bottom-Up Sculpted Parts → Top-Down Recipes:** Use **`Sculpt (S)`** live-FIRE local dragging and the Inspector **Nanomechanics Motif Palette** (*Adamantane*, *Diamantane*, *DCB6Ge*, *Ethynyl Radical*, *Ortho-Benzyne*, *(5,5) CNT Stub*, *Alkyne Linker*, *Fluorosilane Anchor*) + **Settle Local**, then click **Export Part (`.mmp` / `.mol2`)** to save only the selected sculpted part and reference it inside any `.eutactic.toml` assembly via `kind = "import"` (or embed it with `inline_content` for zero-disk browser recipes).

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>eutactic — Interactive Atomic CAD &amp; 60 fps Atomistic Physics</title>
-  <meta name="description" content="Pure-Rust atomic CAD, 60 fps AIREBO/ORB3-D3 Δ-NN multibody & fluid simulation, Atomic DRC, and zero-install WebGPU workbench for diamondoid nanomechanics." />
+  <meta name="description" content="Pure-Rust atomic CAD, live-FIRE bottom-up sculpting, 60 fps AIREBO/ORB3-D3 Δ-NN multibody & fluid simulation, WGSL path-traced studio stills, Atomic DRC, and zero-install WebGPU workbench." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <script>
     // Preserve 100% backward compatibility for legacy https://fenwyk.github.io/eutactic/?tour=<key> links.
@@ -91,11 +91,17 @@
               data-meta="k₂ = 31.93 N/m · ORB3-D3 Δ-NN · First Law 1.1e-6"
               data-href="./app/?tour=recipe">Auto-Calibrated Flexure</button>
             <button type="button" class="showcase-tab"
-              data-src="./assets/workbench.png"
-              data-alt="Heteroatomic strained-shell bearing cutaway in Lattice Dark workbench"
-              data-title="Heteroatomic Bearing Cutaway"
-              data-meta="10,801 atoms · C/Si/O/S/N/F/H · 0.00% ORB3-D3 PMF parity"
-              data-href="./app/?tour=bearing">Strained-Shell Bearing</button>
+              data-src="./assets/studio_pathtrace_bearing.jpg"
+              data-alt="1600x1000 48-spp WGSL path-traced studio still of the 10,801-atom Cutaway Heteroatomic Bearing"
+              data-title="WGSL Path-Traced Studio Still (F9)"
+              data-meta="1600×1000 × 48 spp in 646 ms · multi-bounce GI &amp; soft area shadows"
+              data-href="./app/?tour=bearing">Path-Traced Still</button>
+            <button type="button" class="showcase-tab"
+              data-src="./assets/workflow_sculpt_motif_palette.jpg"
+              data-alt="Live-FIRE Sculpt (S) drag and 8-motif Nanomechanics Motif Palette grafting a DCB6Ge tooltip"
+              data-title="Sculpt (S) &amp; APM Motif Palette"
+              data-meta="&lt; 2 ms live-FIRE drag · 8 motifs · 0 DRC errors · 60 fps"
+              data-href="./app/?tour=bearing">Sculpt &amp; Motifs</button>
           </div>
           <div class="showcase-viewport">
             <img id="showcase-img" src="./assets/physics_phase4_fluid_pump.jpg" alt="Cutaway molecular piston pump compressing 64 explicit Neon molecules to lift a passive check-valve" />
@@ -314,6 +320,18 @@
               <td>Clausius virial / Ideal-vdW + <code>0.0000 Å</code> dry control</td>
               <td><code>69 fps</code> live cutaway</td>
             </tr>
+            <tr>
+              <td><strong>Live-FIRE <code>Sculpt (S)</code> &amp; 8-Motif Covalent Grafting</strong></td>
+              <td><code>69.9 → 0.014 eV/Å</code> local settle · <strong>0 DRC errors</strong> across all 8 motifs</td>
+              <td>Bounded 2-hop FIRE + <code>ORB3-D3</code> Δ-NN &amp; <code>.eutactic</code> round-trip</td>
+              <td><code>&lt; 2 ms/step</code> · <code>60 fps</code></td>
+            </tr>
+            <tr>
+              <td><strong>WGSL Path-Traced Studio Stills (<code>F9</code>) &amp; Turntables</strong></td>
+              <td><code>1600×1000 × 48 spp</code> multi-bounce GI · 12-frame <code>.apng</code> in <code>0.96 s</code></td>
+              <td>Strict WebGPU <code>naga</code> validation (<code>&lt;= 6</code> storage buffers)</td>
+              <td><code>646–1,001 ms</code> (M4 Metal)</td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -322,13 +340,77 @@
     <div class="section-alt">
       <section class="section">
         <div class="section-header">
-          <div class="section-kicker">Zero-Install WebGPU Showcase</div>
-          <h2>Try 8 interactive scenes directly in your browser.</h2>
+          <div class="section-kicker">Authoring &amp; Studio Presentation</div>
+          <h2>From bottom-up sculpting to publication-grade stills—in desktop and browser.</h2>
           <p>
-            Runs the exact same Rust + <code>wgpu</code> analytical ray-impostor engine compiled to
-            <code>wasm32-unknown-unknown</code>—no install, no server, no Python.
+            Combine code-first parametric recipes with hands-on interactive atomic sculpting, real browser
+            file I/O offloaded to a Web Worker, and built-in WGSL ray-traced studio capture.
           </p>
         </div>
+        <div class="phase-grid">
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/workflow_sculpt_motif_palette.jpg" alt="Live-FIRE Sculpt (S) drag of a grafted DCB6Ge tooltip alongside the 8-motif Nanomechanics Motif Palette" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill">Bottom-Up Sculpting</span>
+              <h3>Live-FIRE <code>Sculpt (S)</code> &amp; Nanomechanics Motif Palette</h3>
+              <p>
+                Grab and pull any surface atom in the view plane with <code>&lt; 2 ms</code> bounded-radius FIRE
+                relaxation (<code>UFF</code> or active <code>Two-Scale Δ-NN</code>) and <code>&lt; 50 µs</code>
+                partial GPU updates. Covalently graft 8 APM/diamondoid motifs (<em>Adamantane</em>,
+                <em>Diamantane</em>, <em>DCB6Ge</em>, <em>Ethynyl Radical</em>, <em>Ortho-Benzyne</em>,
+                <em>(5,5) CNT Stub</em>, <em>Alkyne Linker</em>, <em>Fluorosilane</em>), click
+                <strong>Settle Local</strong>, and <strong>Export Part (<code>.mmp</code> / <code>.mol2</code>)</strong>
+                straight back into parametric recipes.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">&lt; 2 ms local FIRE</span>
+                <span class="metric-chip">8 APM motifs · 0 DRC err</span>
+                <span class="metric-chip">Single-step ⌘Z Undo</span>
+              </div>
+              <a href="./docs/cli-and-interop.html#browser-wasm32-authoring-i-o-standalone-sculpted-part-reuse">Explore sculpting &amp; export →</a>
+            </div>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/studio_pathtrace_stewart.jpg" alt="1600x1000 48-spp WGSL path-traced studio still of the 32,798-atom 6-DOF Stewart Mechanical Arm" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill accent">Studio Capture · F9</span>
+              <h3>Real-Time <code>Studio</code> PCF Shadows &amp; WGSL Path Tracer</h3>
+              <p>
+                Toggle opt-in <strong><code>Studio</code></strong> mode for <code>2048²</code> analytical-sphere
+                cast shadows and hemisphere lighting at <code>60 fps</code> (zero extra draw calls when off).
+                Press <strong><code>F9</code></strong> for progressive multi-bounce WGSL path-traced stills
+                (<code>.png</code>), lossless Animated PNG (<code>.apng</code>) 360° turntables &amp; live
+                simulation clips, or headless CLI batch renders—plus full browser drag-and-drop, Web Worker
+                builds, and async WebGPU FIRE/MD in Chrome, Edge, and Safari.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">646 ms @ 1600×1000 × 48 spp</span>
+                <span class="metric-chip">Lossless APNG turntables</span>
+                <span class="metric-chip">Zero-COOP Web Worker</span>
+              </div>
+              <a href="./docs/cli-and-interop.html#studio-stills-f9-360-turntables-headless-gpu-capture">Read Studio &amp; CLI capture docs →</a>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="section-header">
+        <div class="section-kicker">Zero-Install WebGPU Showcase</div>
+        <h2>Try 8 interactive scenes—or drag-and-drop your own files—in the browser.</h2>
+        <p>
+          Runs the exact same Rust + <code>wgpu</code> engine compiled to <code>wasm32-unknown-unknown</code>
+          with full browser file pickers, drag-and-drop (<code>.mmp</code>, <code>.pdb</code>, <code>.mol2</code>,
+          <code>.xyz</code>, <code>.eutactic.toml</code>, <code>.eutactic</code>), a COOP/COEP-free Web Worker,
+          async WebGPU FIRE/MD, and downloadable <code>F9</code> path-traced stills &amp; APNG turntables.
+        </p>
+      </div>
         <div class="tour-grid">
           <a class="tour-card" href="./app/?tour=pump">
             <span class="tour-num">01 · FLUIDS</span>
@@ -372,27 +454,28 @@
           </a>
         </div>
       </section>
-    </div>
 
-    <section class="section">
-      <div class="section-header">
-        <div class="section-kicker">Native Desktop &amp; CLI</div>
-        <h2>Run locally in one command.</h2>
-        <p>Full Apple Metal / Vulkan / DX12 acceleration, bundled <code>AIREBO</code> &amp; <code>ORB3-D3</code> neural Δ-packs, and headless CI commands.</p>
-      </div>
-      <div class="code-block">
-        <div class="code-head">
-          <span>bash</span>
-          <button type="button" class="copy-btn">Copy</button>
+    <div class="section-alt">
+      <section class="section">
+        <div class="section-header">
+          <div class="section-kicker">Native Desktop &amp; CLI</div>
+          <h2>Run locally in one command.</h2>
+          <p>Full Apple Metal / Vulkan / DX12 acceleration, bundled <code>AIREBO</code> &amp; <code>ORB3-D3</code> neural Δ-packs, and headless CI &amp; GPU studio capture commands.</p>
         </div>
-        <pre><code># Launch the native 3D workbench with bundled 8-element DFT Δ-NN
+        <div class="code-block">
+          <div class="code-head">
+            <span>bash</span>
+            <button type="button" class="copy-btn">Copy</button>
+          </div>
+          <pre><code># Launch the native 3D workbench with bundled 8-element DFT Δ-NN (press S to Sculpt, F9 for Studio Capture)
 cargo run --release -p eutactic-app -- --delta-potential bundled-dft
 
-# Run the molecular piston pump &amp; passive check-valve in the workbench or CLI
-cargo run --release -p eutactic-app -- --recipe examples/recipes/molecular_pump.eutactic.toml
-cargo run --release -p eutactic-cad --bin eutactic -- machine --preset orthogonal-gears --free-6dof --modal-elastic --steps 2000</code></pre>
-      </div>
-    </section>
+# Run 90° orthogonal gears in Free 6-DOF + Modal Elasticity or render a 1600×1000 WGSL path-traced studio still
+cargo run --release -p eutactic-cad --bin eutactic -- machine --preset orthogonal-gears --free-6dof --modal-elastic --steps 2000
+cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --spp 48 --render-still ./bearing.png</code></pre>
+        </div>
+      </section>
+    </div>
   </main>
 
   <footer class="site-footer">

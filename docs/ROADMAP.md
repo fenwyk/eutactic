@@ -119,6 +119,16 @@ See [PHYSICS.md](PHYSICS.md) and [RECIPES.md](RECIPES.md) for the complete techn
 
 ---
 
+## Browser Authoring Parity, Bottom-Up Sculpting & Studio Capture *(Complete)*
+
+Closed the final interactive authoring, browser-compute, and visual presentation gaps while staying strictly focused on diamondoid/CNT nanomechanics and APM:
+
+- **Full `wasm32` Browser File I/O, Web Worker & Async WebGPU Compute:** Unified async `<input type="file">` pickers across all 6 openers, viewport drag-and-drop routing, `inline_content` support for portable `kind = "import"` recipes, COOP/COEP-free dedicated module Web Worker (`web/worker.js`) offloading all CPU builds/checks/sweeps off the main thread, and non-blocking async WebGPU `GpuFireSolver` FIRE & 300 K MD (`60–61 fps` in Chrome/Edge/Safari).
+- **Bottom-Up Interactive Sculpting (`Sculpt (S)`) & Nanomechanics Motif Palette:** Bounded-radius live-FIRE `LocalPatchDisplacer` (`< 2 ms/step` under `UFF` or `Two-Scale Δ-NN`, `< 50 µs` partial GPU atom/bond patching, single-step `⌘Z` Undo), 8-motif APM/diamondoid covalent grafting palette with automatic surface-passivant replacement & 12-orientation staggered clearance optimization + 1-click **Settle Local** (`0` Atomic DRC errors), and standalone **Export Part (`.mmp` / `.mol2`)** for reuse inside `.eutactic.toml` assemblies.
+- **Publication-Grade Visual Polish & Capture (`Studio` / `F9`):** Opt-in real-time `Studio` 2048² analytical-sphere PCF cast shadows + hemisphere fill (`0` overhead in `Interactive` default), on-demand progressive multi-bounce WGSL compute path-traced stills (`646 ms` @ `1600×1000 × 48 spp` on Apple M4 Metal, native + `wasm32`), pure-Rust lossless Animated PNG (`.apng`) 360° turntables & simulation capture, and headless GPU CLI flags (`--render-still`, `--render-turntable`).
+
+---
+
 ## Hardware Ceilings & Explicit Non-Goals
 
 ### Realistic Home-Workstation Envelope (Desktop GPU, 16–32 GB VRAM)
