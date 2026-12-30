@@ -922,19 +922,23 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                                         match extracted {
                                             Ok((part_asm, slug)) => {
                                                 let fname = format!("{slug}.mmp");
-                                                match platform_io::save_mmp_file(&part_asm, &fname)
-                                                {
-                                                    Ok(Some(dest)) => {
-                                                        let _ = ui.toasts.success(format!(
-                                                            "Exported part ({} atoms) to {dest}.",
-                                                            part_asm.atoms.len()
-                                                        ));
-                                                    }
-                                                    Ok(None) => {}
-                                                    Err(err) => {
-                                                        let _ = ui.toasts.error(err);
-                                                    }
-                                                }
+                                                let n_atoms = part_asm.atoms.len();
+                                                let ui = ui.clone();
+                                                platform_io::save_mmp_file(
+                                                    part_asm,
+                                                    &fname,
+                                                    move |res| match res {
+                                                        Ok(Some(dest)) => {
+                                                            let _ = ui.toasts.success(format!(
+                                                                "Exported part ({n_atoms} atoms) to {dest}."
+                                                            ));
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(err) => {
+                                                            let _ = ui.toasts.error(err);
+                                                        }
+                                                    },
+                                                );
                                             }
                                             Err(err) => {
                                                 let _ = ui.toasts.error(err);
@@ -960,19 +964,23 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                                         match extracted {
                                             Ok((part_asm, slug)) => {
                                                 let fname = format!("{slug}.mol2");
-                                                match platform_io::save_mol2_file(&part_asm, &fname)
-                                                {
-                                                    Ok(Some(dest)) => {
-                                                        let _ = ui.toasts.success(format!(
-                                                            "Exported part ({} atoms) to {dest}.",
-                                                            part_asm.atoms.len()
-                                                        ));
-                                                    }
-                                                    Ok(None) => {}
-                                                    Err(err) => {
-                                                        let _ = ui.toasts.error(err);
-                                                    }
-                                                }
+                                                let n_atoms = part_asm.atoms.len();
+                                                let ui = ui.clone();
+                                                platform_io::save_mol2_file(
+                                                    part_asm,
+                                                    &fname,
+                                                    move |res| match res {
+                                                        Ok(Some(dest)) => {
+                                                            let _ = ui.toasts.success(format!(
+                                                                "Exported part ({n_atoms} atoms) to {dest}."
+                                                            ));
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(err) => {
+                                                            let _ = ui.toasts.error(err);
+                                                        }
+                                                    },
+                                                );
                                             }
                                             Err(err) => {
                                                 let _ = ui.toasts.error(err);

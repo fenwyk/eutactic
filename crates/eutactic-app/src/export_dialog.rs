@@ -260,28 +260,31 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             button("SAMSON Bundle (.mol2 + .pdb + .py)…")
                 .variant(ButtonVariant::Secondary)
                 .on_click(clone!([state, ui], move || {
-                    let res = {
+                    let (assembly, slug) = {
                         let st = state.borrow();
-                        let slug = st.active_export_slug();
-                        platform_io::save_samson_bundle_streaming(&st.assembly, &slug)
+                        (st.assembly.clone(), st.active_export_slug())
                     };
-                    match res {
-                        Ok(Some((dest, rep))) => {
-                            state.borrow_mut().export_snapshot = None;
-                            ui.export_open.set(false);
-                            let _ = ui.toasts.success(format!(
-                                "Exported SAMSON bundle ({} atoms · {} bonds · {} parts · {} frozen) to {dest}",
-                                format_count(rep.atoms),
-                                format_count(rep.bonds),
-                                rep.parts,
-                                format_count(rep.frozen_atoms),
-                            ));
+                    let state = Rc::clone(&state);
+                    let ui = ui.clone();
+                    platform_io::save_samson_bundle_streaming(assembly, slug, move |res| {
+                        match res {
+                            Ok(Some((dest, rep))) => {
+                                state.borrow_mut().export_snapshot = None;
+                                ui.export_open.set(false);
+                                let _ = ui.toasts.success(format!(
+                                    "Exported SAMSON bundle ({} atoms · {} bonds · {} parts · {} frozen) to {dest}",
+                                    format_count(rep.atoms),
+                                    format_count(rep.bonds),
+                                    rep.parts,
+                                    format_count(rep.frozen_atoms),
+                                ));
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                let _ = ui.toasts.error(err);
+                            }
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            let _ = ui.toasts.error(err);
-                        }
-                    }
+                    });
                 }))
                 .build()
                 .fill_width()
@@ -293,11 +296,10 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         let gromacs_btn = button("GROMACS (.gro + .top)…")
             .variant(ButtonVariant::Secondary)
             .on_click(clone!([state, ui], move || {
-                let res = {
-                    let st = state.borrow();
-                    platform_io::save_gromacs_streaming(&st.assembly)
-                };
-                match res {
+                let assembly = state.borrow().assembly.clone();
+                let state = Rc::clone(&state);
+                let ui = ui.clone();
+                platform_io::save_gromacs_streaming(assembly, move |res| match res {
                     Ok(Some((dest, rep))) => {
                         state.borrow_mut().export_snapshot = None;
                         ui.export_open.set(false);
@@ -313,7 +315,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     Err(err) => {
                         let _ = ui.toasts.error(err);
                     }
-                }
+                });
             }))
             .build()
             .with_style(|s| s.flex_grow(1.0))
@@ -322,11 +324,10 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         let psf_btn = button("OpenMM / NAMD (.psf + .pdb)…")
             .variant(ButtonVariant::Secondary)
             .on_click(clone!([state, ui], move || {
-                let res = {
-                    let st = state.borrow();
-                    platform_io::save_psf_pdb_streaming(&st.assembly)
-                };
-                match res {
+                let assembly = state.borrow().assembly.clone();
+                let state = Rc::clone(&state);
+                let ui = ui.clone();
+                platform_io::save_psf_pdb_streaming(assembly, move |res| match res {
                     Ok(Some((dest, rep))) => {
                         state.borrow_mut().export_snapshot = None;
                         ui.export_open.set(false);
@@ -342,7 +343,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     Err(err) => {
                         let _ = ui.toasts.error(err);
                     }
-                }
+                });
             }))
             .build()
             .with_style(|s| s.flex_grow(1.0))
@@ -351,12 +352,16 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         let mmp_btn = button("NanoEngineer-1 (.mmp)…")
             .variant(ButtonVariant::Secondary)
             .on_click(clone!([state, ui], move || {
-                let res = {
+                let (assembly, default_name) = {
                     let st = state.borrow();
-                    let default_name = format!("{}.mmp", st.active_export_slug());
-                    platform_io::save_mmp_file(&st.assembly, &default_name)
+                    (
+                        st.assembly.clone(),
+                        format!("{}.mmp", st.active_export_slug()),
+                    )
                 };
-                match res {
+                let state = Rc::clone(&state);
+                let ui = ui.clone();
+                platform_io::save_mmp_file(assembly, &default_name, move |res| match res {
                     Ok(Some(dest)) => {
                         state.borrow_mut().export_snapshot = None;
                         ui.export_open.set(false);
@@ -368,7 +373,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     Err(err) => {
                         let _ = ui.toasts.error(err);
                     }
-                }
+                });
             }))
             .build()
             .with_style(|s| s.flex_grow(1.0))
@@ -377,12 +382,16 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         let pdb_btn = button("PDB with Bonds (.pdb)…")
             .variant(ButtonVariant::Secondary)
             .on_click(clone!([state, ui], move || {
-                let res = {
+                let (assembly, default_name) = {
                     let st = state.borrow();
-                    let default_name = format!("{}.pdb", st.active_export_slug());
-                    platform_io::save_pdb_file(&st.assembly, &default_name)
+                    (
+                        st.assembly.clone(),
+                        format!("{}.pdb", st.active_export_slug()),
+                    )
                 };
-                match res {
+                let state = Rc::clone(&state);
+                let ui = ui.clone();
+                platform_io::save_pdb_file(assembly, &default_name, move |res| match res {
                     Ok(Some(dest)) => {
                         state.borrow_mut().export_snapshot = None;
                         ui.export_open.set(false);
@@ -394,7 +403,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     Err(err) => {
                         let _ = ui.toasts.error(err);
                     }
-                }
+                });
             }))
             .build()
             .with_style(|s| s.flex_grow(1.0))
@@ -483,7 +492,8 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     format!("{slug}.xyz"),
                 )
             };
-            match platform_io::save_extxyz_file(&default_name, &content) {
+            let ui = ui.clone();
+            platform_io::save_extxyz_file(&default_name, content, move |res| match res {
                 Ok(Some(dest)) => {
                     let _ = ui
                         .toasts
@@ -494,7 +504,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 Err(err) => {
                     let _ = ui.toasts.error(err);
                 }
-            }
+            });
         }))
         .build();
 
@@ -552,11 +562,10 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 dump_dcd: ui.export_dump_dcd_toggle.get_untracked(),
             };
             let opts = draft.to_options();
-            let result = {
-                let st = state.borrow();
-                platform_io::save_lammps_deck_streaming(&st.assembly, &opts)
-            };
-            match result {
+            let assembly = state.borrow().assembly.clone();
+            let state = Rc::clone(&state);
+            let ui = ui.clone();
+            platform_io::save_lammps_deck_streaming(assembly, opts, move |result| match result {
                 Ok(Some((dest, rep))) => {
                     state.borrow_mut().export_snapshot = None;
                     ui.export_open.set(false);
@@ -579,7 +588,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 Err(err) => {
                     let _ = ui.toasts.error(err);
                 }
-            }
+            });
         }))
         .build()
 }

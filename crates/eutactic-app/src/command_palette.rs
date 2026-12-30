@@ -913,22 +913,23 @@ fn export_selected_part_cmd(as_mol2: bool, state: &Rc<RefCell<WorkbenchState>>, 
     let extracted = state.borrow().extract_selected_part();
     match extracted {
         Ok((part_asm, slug)) => {
-            let res = if as_mol2 {
-                crate::platform_io::save_mol2_file(&part_asm, &format!("{slug}.mol2"))
-            } else {
-                crate::platform_io::save_mmp_file(&part_asm, &format!("{slug}.mmp"))
-            };
-            match res {
+            let n_atoms = part_asm.atoms.len();
+            let ui_cb = ui.clone();
+            let on_result = move |res: Result<Option<String>, String>| match res {
                 Ok(Some(dest)) => {
-                    let _ = ui.toasts.success(format!(
-                        "Exported part ({} atoms) to {dest}.",
-                        part_asm.atoms.len()
-                    ));
+                    let _ = ui_cb
+                        .toasts
+                        .success(format!("Exported part ({n_atoms} atoms) to {dest}."));
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    let _ = ui.toasts.error(err);
+                    let _ = ui_cb.toasts.error(err);
                 }
+            };
+            if as_mol2 {
+                crate::platform_io::save_mol2_file(part_asm, &format!("{slug}.mol2"), on_result);
+            } else {
+                crate::platform_io::save_mmp_file(part_asm, &format!("{slug}.mmp"), on_result);
             }
         }
         Err(err) => {

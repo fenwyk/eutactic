@@ -529,6 +529,8 @@ pub struct WorkbenchState {
     pub last_build_ms: f64,
     /// Pending toast message emitted by the background worker for the UI thread to show.
     pub pending_toast: Option<(bool, String)>,
+    /// Pending toast message queued by asynchronous UI-thread callbacks (e.g. non-blocking save dialogs).
+    pub async_pending_toast: Rc<RefCell<Option<(bool, String)>>>,
     /// Last build error message (e.g. circuit-breaker or invalid parameter), if any.
     pub build_error: Option<String>,
     /// Active viewport rendering settings (lens, cutaways, selection).
@@ -836,6 +838,7 @@ impl WorkbenchState {
             last_traj_tick: now,
             last_build_ms: build_ms,
             pending_toast: None,
+            async_pending_toast: Rc::new(RefCell::new(None)),
             build_error: None,
             view,
             caliper_atoms: Vec::new(),
@@ -6297,9 +6300,10 @@ impl WorkbenchState {
                     stiffness_npm,
                     r_squared,
                 }) => {
-                    match crate::platform_io::save_json_file(&filename, &json) {
+                    let toast_slot = Rc::clone(&self.async_pending_toast);
+                    crate::platform_io::save_json_file(&filename, json, move |res| match res {
                         Ok(Some(dest)) => {
-                            self.pending_toast = Some((
+                            *toast_slot.borrow_mut() = Some((
                                 false,
                                 format!(
                                     "Exported steric PDK [{model_label}] ({stiffness_npm:.1} N/m, R² = {r_squared:.3}) to {dest}"
@@ -6308,9 +6312,9 @@ impl WorkbenchState {
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            self.pending_toast = Some((true, err));
+                            *toast_slot.borrow_mut() = Some((true, err));
                         }
-                    }
+                    });
                     state_changed = true;
                 }
                 Ok(WorkerPayload::JointPmfMeasured {
@@ -9440,15 +9444,21 @@ impl WorkbenchUi {
                 return;
             }
         };
-        match crate::platform_io::save_theme_file("eutactic.theme.toml", &toml, &json) {
-            Ok(Some(name)) => {
-                let _ = self.toasts.success(format!("Exported theme to {name}."));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                let _ = self.toasts.error(err);
-            }
-        }
+        let ui = self.clone();
+        crate::platform_io::save_theme_file(
+            "eutactic.theme.toml",
+            toml,
+            json,
+            move |res| match res {
+                Ok(Some(name)) => {
+                    let _ = ui.toasts.success(format!("Exported theme to {name}."));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = ui.toasts.error(err);
+                }
+            },
+        );
     }
 
     /// Opens the Preferences modal, capturing a snapshot for Cancel/Escape revert.
@@ -10360,18 +10370,20 @@ impl WorkbenchUi {
             let slug = st.active_export_slug();
             (format!("{slug}.eutactic"), st.export_project_bundle(mode))
         };
-        match crate::platform_io::save_project_file(&default_name, &bundle) {
+        let state = Rc::clone(state);
+        let ui = self.clone();
+        crate::platform_io::save_project_file(&default_name, bundle, move |res| match res {
             Ok(Some(path)) => {
                 state.borrow_mut().active_project_path = Some(path.clone());
-                let _ = self
+                let _ = ui
                     .toasts
                     .success(format!("Saved project bundle to {}", path.display()));
             }
             Ok(None) => {}
             Err(err) => {
-                let _ = self.toasts.error(err);
+                let _ = ui.toasts.error(err);
             }
-        }
+        });
     }
 
     /// Applies a loaded `.eutactic` project bundle into the active workbench.
@@ -10449,52 +10461,51 @@ impl WorkbenchUi {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let folder_name = format!("{}_review_package", state.borrow().active_export_slug());
-            let out_dir = match crate::platform_io::pick_engineering_package_dir(&folder_name) {
-                Ok(Some(dir)) => dir,
-                Ok(None) => return,
-                Err(err) => {
-                    let _ = self.toasts.error(err);
+            let state = Rc::clone(state);
+            let ui = self.clone();
+            crate::platform_io::pick_engineering_package_dir(folder_name, move |out_dir| {
+                let Some(out_dir) = out_dir else {
                     return;
-                }
-            };
+                };
 
-            let (assembly, recipe_opt, machine_spec, png_buffers) = {
-                let mut st = state.borrow_mut();
-                let asm = st.assembly.clone();
-                let rec = st.active_recipe.clone();
-                let (spec, _) = st.resolved_machine_spec();
-                let settings = st.view;
-                let mut snaps: Vec<(&'static str, Vec<u8>)> = Vec::new();
-                if let Some(ref mut renderer) = st.renderer {
-                    if let Ok(persp) = renderer.capture_view_png(settings, None) {
-                        snaps.push(("perspective.png", persp));
+                let (assembly, recipe_opt, machine_spec, png_buffers) = {
+                    let mut st = state.borrow_mut();
+                    let asm = st.assembly.clone();
+                    let rec = st.active_recipe.clone();
+                    let (spec, _) = st.resolved_machine_spec();
+                    let settings = st.view;
+                    let mut snaps: Vec<(&'static str, Vec<u8>)> = Vec::new();
+                    if let Some(ref mut renderer) = st.renderer {
+                        if let Ok(persp) = renderer.capture_view_png(settings, None) {
+                            snaps.push(("perspective.png", persp));
+                        }
+                        let mut top_cam = renderer.camera;
+                        top_cam.yaw = 0.0;
+                        top_cam.pitch = 1.48;
+                        if let Ok(top) = renderer.capture_view_png(settings, Some(top_cam)) {
+                            snaps.push(("top_down.png", top));
+                        }
                     }
-                    let mut top_cam = renderer.camera;
-                    top_cam.yaw = 0.0;
-                    top_cam.pitch = 1.48;
-                    if let Ok(top) = renderer.capture_view_png(settings, Some(top_cam)) {
-                        snaps.push(("top_down.png", top));
-                    }
-                }
-                (asm, rec, spec, snaps)
-            };
+                    (asm, rec, spec, snaps)
+                };
 
-            {
-                let mut st = state.borrow_mut();
-                st.export_snapshot = None;
-                st.worker.submit_engineering_package(
-                    assembly,
-                    recipe_opt,
-                    machine_spec,
-                    png_buffers,
-                    out_dir,
-                );
-            }
-            self.export_open.set(false);
-            let _ = self
-                .toasts
-                .info("Exporting Engineering Review Package in background…");
-            self.bump_scene();
+                {
+                    let mut st = state.borrow_mut();
+                    st.export_snapshot = None;
+                    st.worker.submit_engineering_package(
+                        assembly,
+                        recipe_opt,
+                        machine_spec,
+                        png_buffers,
+                        out_dir,
+                    );
+                }
+                ui.export_open.set(false);
+                let _ = ui
+                    .toasts
+                    .info("Exporting Engineering Review Package in background…");
+                ui.bump_scene();
+            });
         }
 
         #[cfg(target_arch = "wasm32")]

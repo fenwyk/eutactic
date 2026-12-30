@@ -409,44 +409,52 @@ pub fn build_recipe_editor_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
             )
             .build();
 
-        let save_btn = Tooltip::new("Save current recipe source (.eutactic.toml)")
-            .trigger(
-                button("Save…")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::EXPORT)
-                    .on_click(clone!([state, ui], move || {
-                        let source = ui.recipe_editor.snapshot().to_string();
-                        let default_name = state
-                            .borrow()
-                            .active_recipe_path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "assembly.eutactic.toml".to_string());
-                        match platform_io::save_recipe_file(&default_name, &source) {
-                            Ok(Some(saved_path)) => {
-                                let fmt = RecipeFormat::from_path(&saved_path);
-                                let _ = fmt;
-                                {
-                                    let mut st = state.borrow_mut();
-                                    st.last_recipe_fingerprint = Some(recipe_fingerprint(&source));
-                                    st.active_recipe_path = Some(saved_path.clone());
-                                    st.recipe_live_watch = true;
+        let save_btn =
+            Tooltip::new("Save current recipe source (.eutactic.toml)")
+                .trigger(
+                    button("Save…")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::EXPORT)
+                        .on_click(clone!([state, ui], move || {
+                            let source = ui.recipe_editor.snapshot().to_string();
+                            let default_name = state
+                                .borrow()
+                                .active_recipe_path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "assembly.eutactic.toml".to_string());
+                            let state = Rc::clone(&state);
+                            let ui = ui.clone();
+                            let source_for_fp = source.clone();
+                            platform_io::save_recipe_file(&default_name, source, move |res| {
+                                match res {
+                                    Ok(Some(saved_path)) => {
+                                        let fmt = RecipeFormat::from_path(&saved_path);
+                                        let _ = fmt;
+                                        {
+                                            let mut st = state.borrow_mut();
+                                            st.last_recipe_fingerprint =
+                                                Some(recipe_fingerprint(&source_for_fp));
+                                            st.active_recipe_path = Some(saved_path.clone());
+                                            st.recipe_live_watch = true;
+                                        }
+                                        let _ = ui.toasts.success(format!(
+                                            "Saved recipe to {}.",
+                                            saved_path.display()
+                                        ));
+                                        ui.bump_scene();
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        let _ = ui.toasts.error(err);
+                                    }
                                 }
-                                let _ = ui
-                                    .toasts
-                                    .success(format!("Saved recipe to {}.", saved_path.display()));
-                                ui.bump_scene();
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        }
-                    }))
-                    .build(),
-            )
-            .build();
+                            });
+                        }))
+                        .build(),
+                )
+                .build();
 
         hstack([
             label("Template")

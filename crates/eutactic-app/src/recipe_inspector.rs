@@ -137,24 +137,29 @@ pub fn build_recipe_inspector_sections(
                 RecipeFormat::Toml => rec.to_toml_string(),
             };
             match serialized {
-                Ok(text) => match platform_io::save_recipe_file(&default_name, &text) {
-                    Ok(Some(saved_path)) => {
-                        {
-                            let mut st = state.borrow_mut();
-                            st.last_recipe_fingerprint = Some(recipe_fingerprint(&text));
-                            st.active_recipe_path = Some(saved_path.clone());
-                            st.recipe_live_watch = true;
+                Ok(text) => {
+                    let state = Rc::clone(&state);
+                    let ui = ui.clone();
+                    let text_for_fp = text.clone();
+                    platform_io::save_recipe_file(&default_name, text, move |res| match res {
+                        Ok(Some(saved_path)) => {
+                            {
+                                let mut st = state.borrow_mut();
+                                st.last_recipe_fingerprint = Some(recipe_fingerprint(&text_for_fp));
+                                st.active_recipe_path = Some(saved_path.clone());
+                                st.recipe_live_watch = true;
+                            }
+                            let _ = ui
+                                .toasts
+                                .success(format!("Saved recipe to {}.", saved_path.display()));
+                            ui.bump_scene();
                         }
-                        let _ = ui
-                            .toasts
-                            .success(format!("Saved recipe to {}.", saved_path.display()));
-                        ui.bump_scene();
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        let _ = ui.toasts.error(err);
-                    }
-                },
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    });
+                }
                 Err(err) => {
                     let _ = ui.toasts.error(err.to_string());
                 }

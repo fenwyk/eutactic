@@ -1,4 +1,7 @@
-//! Cross-platform file export helpers (native `rfd` dialogs + `wasm32` Blob downloads).
+//! Cross-platform non-blocking file import and export helpers.
+//!
+//! Uses [`lumina::FileDialog`] (`present_*`) sheets/dialogs on desktop targets
+//! and HTML `<input type="file">` / `Blob` downloads on `wasm32`.
 
 use eutactic_core::Assembly;
 use eutactic_phys::{
@@ -9,147 +12,185 @@ use eutactic_phys::{
 
 /// Saves a calibrated M5b reactive sub-box LAMMPS deck (`atoms.data`, `in.lmp`, `coupling.json`).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_reactive_lammps_deck(deck: &ReactiveLammpsDeck) -> Result<Option<String>, String> {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("Export Calibrated Reactive Sub-Box Deck")
-        .pick_folder()
-    else {
-        return Ok(None);
-    };
-    write_reactive_lammps_deck(deck, &dir).map_err(|e| e.to_string())?;
-    Ok(Some(dir.display().to_string()))
+pub fn save_reactive_lammps_deck(
+    deck: ReactiveLammpsDeck,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new().title("Export Calibrated Reactive Sub-Box Deck");
+    lumina::FileDialog::present_open_directory(cfg, move |dir| {
+        let Some(dir) = dir else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = write_reactive_lammps_deck(&deck, &dir)
+            .map(|()| Some(dir.display().to_string()))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads a calibrated M5b reactive sub-box LAMMPS deck via browser Blobs on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_reactive_lammps_deck(deck: &ReactiveLammpsDeck) -> Result<Option<String>, String> {
+pub fn save_reactive_lammps_deck(
+    deck: ReactiveLammpsDeck,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
     let _ = write_reactive_lammps_deck;
-    download_text("atoms.data", &deck.data_file)?;
-    download_text("in.lmp", &deck.input_script)?;
-    download_text("coupling.json", &deck.coupling_json)?;
-    Ok(Some("atoms.data, in.lmp & coupling.json".to_string()))
+    let res = download_text("atoms.data", &deck.data_file)
+        .and_then(|()| download_text("in.lmp", &deck.input_script))
+        .and_then(|()| download_text("coupling.json", &deck.coupling_json))
+        .map(|()| Some("atoms.data, in.lmp & coupling.json".to_string()));
+    on_result(res);
 }
 
 /// Saves a LAMMPS deck (`atoms.data` + `in.lmp`) to a chosen folder on desktop, or triggers
-/// browser downloads on `wasm32`. Returns `Ok(Some(label))` on save, `Ok(None)` if cancelled.
+/// browser downloads on `wasm32`. Delivers `Ok(Some(label))` on save, `Ok(None)` if cancelled.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_lammps_deck(deck: &LammpsDeck) -> Result<Option<String>, String> {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("Export LAMMPS Deck Folder")
-        .pick_folder()
-    else {
-        return Ok(None);
-    };
-    write_lammps_deck(deck, &dir).map_err(|e| e.to_string())?;
-    Ok(Some(dir.display().to_string()))
+pub fn save_lammps_deck(
+    deck: LammpsDeck,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new().title("Export LAMMPS Deck Folder");
+    lumina::FileDialog::present_open_directory(cfg, move |dir| {
+        let Some(dir) = dir else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = write_lammps_deck(&deck, &dir)
+            .map(|()| Some(dir.display().to_string()))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads `atoms.data` and `in.lmp` as browser Blobs on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_lammps_deck(deck: &LammpsDeck) -> Result<Option<String>, String> {
+pub fn save_lammps_deck(
+    deck: LammpsDeck,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
     let _ = write_lammps_deck;
-    download_text("atoms.data", &deck.data_file)?;
-    download_text("in.lmp", &deck.input_script)?;
-    Ok(Some("atoms.data & in.lmp".to_string()))
+    let res = download_text("atoms.data", &deck.data_file)
+        .and_then(|()| download_text("in.lmp", &deck.input_script))
+        .map(|()| Some("atoms.data & in.lmp".to_string()));
+    on_result(res);
 }
 
 /// Streams a LAMMPS deck (`atoms.data` + `in.lmp`) directly to a chosen folder on desktop
 /// (zero multi-GB allocations even for 1M+ atom assemblies), or downloads Blobs on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_lammps_deck_streaming(
-    assembly: &Assembly,
-    opts: &LammpsExportOptions,
-) -> Result<Option<(String, LammpsWriteReport)>, String> {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("Export LAMMPS Deck Folder")
-        .pick_folder()
-    else {
-        return Ok(None);
-    };
-    let rep = write_lammps_deck_streaming(assembly, opts, &dir).map_err(|e| e.to_string())?;
-    Ok(Some((dir.display().to_string(), rep)))
+    assembly: Assembly,
+    opts: LammpsExportOptions,
+    on_result: impl FnOnce(Result<Option<(String, LammpsWriteReport)>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new().title("Export LAMMPS Deck Folder");
+    lumina::FileDialog::present_open_directory(cfg, move |dir| {
+        let Some(dir) = dir else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = write_lammps_deck_streaming(&assembly, &opts, &dir)
+            .map(|rep| Some((dir.display().to_string(), rep)))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads a LAMMPS deck via browser Blobs on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn save_lammps_deck_streaming(
-    assembly: &Assembly,
-    opts: &LammpsExportOptions,
-) -> Result<Option<(String, LammpsWriteReport)>, String> {
+    assembly: Assembly,
+    opts: LammpsExportOptions,
+    on_result: impl FnOnce(Result<Option<(String, LammpsWriteReport)>, String>) + 'static,
+) {
     let _ = write_lammps_deck_streaming;
-    let deck = eutactic_phys::export_lammps_deck(assembly, opts).map_err(|e| e.to_string())?;
-    let counts = eutactic_phys::count_topology_terms(assembly);
-    let data_bytes = deck.data_file.len() as u64;
-    download_text("atoms.data", &deck.data_file)?;
-    download_text("in.lmp", &deck.input_script)?;
-    let (bonds, angles, dihedrals) =
-        if opts.potential == eutactic_phys::LammpsPotential::BondedMolecular {
-            (counts.bonds, counts.angles, counts.dihedrals)
-        } else {
-            (0, 0, 0)
-        };
-    Ok(Some((
-        "atoms.data & in.lmp".to_string(),
-        LammpsWriteReport {
-            atoms: counts.atoms,
-            bonds,
-            angles,
-            dihedrals,
-            species_order: deck.species_order,
-            data_bytes,
-        },
-    )))
+    let res = (|| {
+        let deck =
+            eutactic_phys::export_lammps_deck(&assembly, &opts).map_err(|e| e.to_string())?;
+        let counts = eutactic_phys::count_topology_terms(&assembly);
+        let data_bytes = deck.data_file.len() as u64;
+        download_text("atoms.data", &deck.data_file)?;
+        download_text("in.lmp", &deck.input_script)?;
+        let (bonds, angles, dihedrals) =
+            if opts.potential == eutactic_phys::LammpsPotential::BondedMolecular {
+                (counts.bonds, counts.angles, counts.dihedrals)
+            } else {
+                (0, 0, 0)
+            };
+        Ok(Some((
+            "atoms.data & in.lmp".to_string(),
+            LammpsWriteReport {
+                atoms: counts.atoms,
+                bonds,
+                angles,
+                dihedrals,
+                species_order: deck.species_order,
+                data_bytes,
+            },
+        )))
+    })();
+    on_result(res);
 }
 
 /// Streams a SAMSON handoff bundle (`<slug>.mol2`, `<slug>.pdb`, `<slug>_samson_setup.py`,
 /// and `manifest.json`) to a chosen folder on desktop, or downloads `.mol2` + `.py` on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_samson_bundle_streaming(
-    assembly: &Assembly,
-    slug: &str,
-) -> Result<Option<(String, SamsonExportReport)>, String> {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("Export SAMSON Bundle (.mol2 + .pdb + Python setup)")
-        .pick_folder()
-    else {
-        return Ok(None);
-    };
-    let rep = write_samson_bundle(assembly, slug, &dir).map_err(|e| e.to_string())?;
-    Ok(Some((dir.display().to_string(), rep)))
+    assembly: Assembly,
+    slug: String,
+    on_result: impl FnOnce(Result<Option<(String, SamsonExportReport)>, String>) + 'static,
+) {
+    let cfg =
+        lumina::FileDialogConfig::new().title("Export SAMSON Bundle (.mol2 + .pdb + Python setup)");
+    lumina::FileDialog::present_open_directory(cfg, move |dir| {
+        let Some(dir) = dir else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = write_samson_bundle(&assembly, &slug, &dir)
+            .map(|rep| Some((dir.display().to_string(), rep)))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads SAMSON TRIPOS `.mol2` + Python setup script via browser Blobs on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn save_samson_bundle_streaming(
-    assembly: &Assembly,
-    slug: &str,
-) -> Result<Option<(String, SamsonExportReport)>, String> {
+    assembly: Assembly,
+    slug: String,
+    on_result: impl FnOnce(Result<Option<(String, SamsonExportReport)>, String>) + 'static,
+) {
     let _ = write_samson_bundle;
-    let clean = if slug.trim().is_empty() {
-        "eutactic_assembly"
-    } else {
-        slug.trim()
-    };
-    let mol2_name = format!("{clean}.mol2");
-    let py_name = format!("{clean}_samson_setup.py");
-    let mol2 = eutactic_phys::export_mol2_string(assembly).map_err(|e| e.to_string())?;
-    let py = eutactic_phys::generate_samson_setup_script(assembly, &mol2_name);
-    let frozen_atoms = assembly
-        .atoms
-        .iter()
-        .filter(|a| a.flags.contains(eutactic_core::AtomFlags::FROZEN))
-        .count();
-    let bonds = eutactic_phys::count_topology_terms(assembly).bonds;
-    let rep = SamsonExportReport {
-        atoms: assembly.atoms.len(),
-        bonds,
-        parts: assembly.parts.len().max(1),
-        frozen_atoms,
-        mol2_bytes: mol2.len() as u64,
-    };
-    download_text(&mol2_name, &mol2)?;
-    download_text(&py_name, &py)?;
-    Ok(Some((format!("{mol2_name} & {py_name}"), rep)))
+    let res = (|| {
+        let clean = if slug.trim().is_empty() {
+            "eutactic_assembly"
+        } else {
+            slug.trim()
+        };
+        let mol2_name = format!("{clean}.mol2");
+        let py_name = format!("{clean}_samson_setup.py");
+        let mol2 = eutactic_phys::export_mol2_string(&assembly).map_err(|e| e.to_string())?;
+        let py = eutactic_phys::generate_samson_setup_script(&assembly, &mol2_name);
+        let frozen_atoms = assembly
+            .atoms
+            .iter()
+            .filter(|a| a.flags.contains(eutactic_core::AtomFlags::FROZEN))
+            .count();
+        let bonds = eutactic_phys::count_topology_terms(&assembly).bonds;
+        let rep = SamsonExportReport {
+            atoms: assembly.atoms.len(),
+            bonds,
+            parts: assembly.parts.len().max(1),
+            frozen_atoms,
+            mol2_bytes: mol2.len() as u64,
+        };
+        download_text(&mol2_name, &mol2)?;
+        download_text(&py_name, &py)?;
+        Ok(Some((format!("{mol2_name} & {py_name}"), rep)))
+    })();
+    on_result(res);
 }
 
 /// Opens an external relaxed structure or LAMMPS dump file for round-trip verification.
@@ -157,9 +198,9 @@ pub fn save_samson_bundle_streaming(
 pub fn open_relaxed_structure_file(
     on_result: impl FnOnce(Result<(String, String), String>) + 'static,
 ) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Compare Relaxed Structure (.mol2, .pdb, .xyz, .data, .gro, .lammpstrj)")
-        .add_filter(
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Compare Relaxed Structure (.mol2, .pdb, .xyz, .data, .gro, .lammpstrj)")
+        .filter(lumina::FileFilter::new(
             "Relaxed Structures & Dumps",
             &[
                 "mol2",
@@ -174,9 +215,11 @@ pub fn open_relaxed_structure_file(
                 "sdf",
                 "lammpstrj",
             ],
-        )
-        .pick_file()
-    {
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let name = path.file_name().map_or_else(
             || "relaxed.xyz".to_string(),
             |s| s.to_string_lossy().to_string(),
@@ -185,7 +228,7 @@ pub fn open_relaxed_structure_file(
             Ok(text) => on_result(Ok((name, text))),
             Err(err) => on_result(Err(format!("Could not read relaxed structure: {err}"))),
         }
-    }
+    });
 }
 
 /// Opens an external relaxed structure or LAMMPS dump file via browser file picker on `wasm32`.
@@ -203,185 +246,269 @@ pub fn open_relaxed_structure_file(
 /// or downloads Blobs on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_gromacs_streaming(
-    assembly: &Assembly,
-) -> Result<Option<(String, TopologyExportReport)>, String> {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("Export GROMACS Topology (.gro + .top)")
-        .pick_folder()
-    else {
-        return Ok(None);
-    };
-    let rep = write_gromacs_streaming(assembly, &dir).map_err(|e| e.to_string())?;
-    Ok(Some((dir.display().to_string(), rep)))
+    assembly: Assembly,
+    on_result: impl FnOnce(Result<Option<(String, TopologyExportReport)>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new().title("Export GROMACS Topology (.gro + .top)");
+    lumina::FileDialog::present_open_directory(cfg, move |dir| {
+        let Some(dir) = dir else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = write_gromacs_streaming(&assembly, &dir)
+            .map(|rep| Some((dir.display().to_string(), rep)))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads GROMACS `system.gro` and `topol.top` via browser Blobs on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn save_gromacs_streaming(
-    assembly: &Assembly,
-) -> Result<Option<(String, TopologyExportReport)>, String> {
+    assembly: Assembly,
+    on_result: impl FnOnce(Result<Option<(String, TopologyExportReport)>, String>) + 'static,
+) {
     let _ = write_gromacs_streaming;
-    let (gro, top, rep) =
-        eutactic_phys::export_gromacs_strings(assembly).map_err(|e| e.to_string())?;
-    download_text("system.gro", &gro)?;
-    download_text("topol.top", &top)?;
-    Ok(Some(("system.gro & topol.top".to_string(), rep)))
+    let res = (|| {
+        let (gro, top, rep) =
+            eutactic_phys::export_gromacs_strings(&assembly).map_err(|e| e.to_string())?;
+        download_text("system.gro", &gro)?;
+        download_text("topol.top", &top)?;
+        Ok(Some(("system.gro & topol.top".to_string(), rep)))
+    })();
+    on_result(res);
 }
 
 /// Streams an OpenMM / NAMD X-PLOR (`system.psf` + `system.pdb`) topology directly to a chosen
 /// folder on desktop, or downloads Blobs on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_psf_pdb_streaming(
-    assembly: &Assembly,
-) -> Result<Option<(String, TopologyExportReport)>, String> {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("Export OpenMM / NAMD Topology (.psf + .pdb)")
-        .pick_folder()
-    else {
-        return Ok(None);
-    };
-    let rep = write_psf_pdb_streaming(assembly, &dir).map_err(|e| e.to_string())?;
-    Ok(Some((dir.display().to_string(), rep)))
+    assembly: Assembly,
+    on_result: impl FnOnce(Result<Option<(String, TopologyExportReport)>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new().title("Export OpenMM / NAMD Topology (.psf + .pdb)");
+    lumina::FileDialog::present_open_directory(cfg, move |dir| {
+        let Some(dir) = dir else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = write_psf_pdb_streaming(&assembly, &dir)
+            .map(|rep| Some((dir.display().to_string(), rep)))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads OpenMM / NAMD `system.psf` and `system.pdb` via browser Blobs on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn save_psf_pdb_streaming(
-    assembly: &Assembly,
-) -> Result<Option<(String, TopologyExportReport)>, String> {
+    assembly: Assembly,
+    on_result: impl FnOnce(Result<Option<(String, TopologyExportReport)>, String>) + 'static,
+) {
     let _ = write_psf_pdb_streaming;
-    let (psf, pdb, rep) =
-        eutactic_phys::export_psf_pdb_strings(assembly).map_err(|e| e.to_string())?;
-    download_text("system.psf", &psf)?;
-    download_text("system.pdb", &pdb)?;
-    Ok(Some(("system.psf & system.pdb".to_string(), rep)))
+    let res = (|| {
+        let (psf, pdb, rep) =
+            eutactic_phys::export_psf_pdb_strings(&assembly).map_err(|e| e.to_string())?;
+        download_text("system.psf", &psf)?;
+        download_text("system.pdb", &pdb)?;
+        Ok(Some(("system.psf & system.pdb".to_string(), rep)))
+    })();
+    on_result(res);
 }
 
 /// Saves an Extended XYZ file on desktop or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_extxyz_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export Extended XYZ")
-        .set_file_name(default_name)
-        .add_filter("Extended XYZ", &["xyz", "extxyz"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(Some(path.display().to_string()))
+pub fn save_extxyz_file(
+    default_name: &str,
+    content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Export Extended XYZ")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("Extended XYZ", &["xyz", "extxyz"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = std::fs::write(&path, content)
+            .map(|()| Some(path.display().to_string()))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads an Extended XYZ file via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_extxyz_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
-    download_text(default_name, content)?;
-    Ok(Some(default_name.to_string()))
+pub fn save_extxyz_file(
+    default_name: &str,
+    content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = download_text(default_name, &content).map(|()| Some(default_name.to_string()));
+    on_result(res);
 }
 
 /// Saves a NanoEngineer-1 `.mmp` file on desktop (streaming) or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_mmp_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export NanoEngineer-1 (.mmp)")
-        .set_file_name(default_name)
-        .add_filter("NanoEngineer-1 MMP", &["mmp"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    eutactic_phys::write_mmp_file(assembly, &path).map_err(|e| e.to_string())?;
-    Ok(Some(path.display().to_string()))
+pub fn save_mmp_file(
+    assembly: Assembly,
+    default_name: &str,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Export NanoEngineer-1 (.mmp)")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("NanoEngineer-1 MMP", &["mmp"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = eutactic_phys::write_mmp_file(&assembly, &path)
+            .map(|_| Some(path.display().to_string()))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads a NanoEngineer-1 `.mmp` file via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_mmp_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
-    let content = eutactic_phys::export_mmp_string(assembly).map_err(|e| e.to_string())?;
-    download_text(default_name, &content)?;
-    Ok(Some(default_name.to_string()))
+pub fn save_mmp_file(
+    assembly: Assembly,
+    default_name: &str,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = eutactic_phys::export_mmp_string(&assembly)
+        .map_err(|e| e.to_string())
+        .and_then(|content| download_text(default_name, &content))
+        .map(|()| Some(default_name.to_string()));
+    on_result(res);
 }
 
 /// Saves a standalone bond-preserving Tripos `.mol2` file on desktop or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_mol2_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export Standalone Part (.mol2)")
-        .set_file_name(default_name)
-        .add_filter("Tripos MOL2", &["mol2"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    let content = eutactic_phys::export_mol2_string(assembly).map_err(|e| e.to_string())?;
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(Some(path.display().to_string()))
+pub fn save_mol2_file(
+    assembly: Assembly,
+    default_name: &str,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Export Standalone Part (.mol2)")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("Tripos MOL2", &["mol2"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = eutactic_phys::export_mol2_string(&assembly)
+            .map_err(|e| e.to_string())
+            .and_then(|content| std::fs::write(&path, content).map_err(|e| e.to_string()))
+            .map(|()| Some(path.display().to_string()));
+        on_result(res);
+    });
 }
 
 /// Downloads a standalone bond-preserving Tripos `.mol2` file via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_mol2_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
-    let content = eutactic_phys::export_mol2_string(assembly).map_err(|e| e.to_string())?;
-    download_text(default_name, &content)?;
-    Ok(Some(default_name.to_string()))
+pub fn save_mol2_file(
+    assembly: Assembly,
+    default_name: &str,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = eutactic_phys::export_mol2_string(&assembly)
+        .map_err(|e| e.to_string())
+        .and_then(|content| download_text(default_name, &content))
+        .map(|()| Some(default_name.to_string()));
+    on_result(res);
 }
 
 /// Saves a standalone bond-preserving Hybrid-36 `.pdb` file on desktop or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_pdb_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export Bond-Preserving PDB (.pdb)")
-        .set_file_name(default_name)
-        .add_filter("Protein Data Bank", &["pdb"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    eutactic_phys::write_pdb_file(assembly, &path).map_err(|e| e.to_string())?;
-    Ok(Some(path.display().to_string()))
+pub fn save_pdb_file(
+    assembly: Assembly,
+    default_name: &str,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Export Bond-Preserving PDB (.pdb)")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("Protein Data Bank", &["pdb"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = eutactic_phys::write_pdb_file(&assembly, &path)
+            .map(|_| Some(path.display().to_string()))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads a standalone bond-preserving Hybrid-36 `.pdb` file via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_pdb_file(assembly: &Assembly, default_name: &str) -> Result<Option<String>, String> {
-    let content = eutactic_phys::export_pdb_string(assembly).map_err(|e| e.to_string())?;
-    download_text(default_name, &content)?;
-    Ok(Some(default_name.to_string()))
+pub fn save_pdb_file(
+    assembly: Assembly,
+    default_name: &str,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = eutactic_phys::export_pdb_string(&assembly)
+        .map_err(|e| e.to_string())
+        .and_then(|content| download_text(default_name, &content))
+        .map(|()| Some(default_name.to_string()));
+    on_result(res);
 }
 
 /// Saves a `steric` calibrated PDK JSON file on desktop or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_json_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export steric PDK Calibration JSON")
-        .set_file_name(default_name)
-        .add_filter("JSON", &["json"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(Some(path.display().to_string()))
+pub fn save_json_file(
+    default_name: &str,
+    content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Export steric PDK Calibration JSON")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("JSON", &["json"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = std::fs::write(&path, content)
+            .map(|()| Some(path.display().to_string()))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads a `steric` calibrated PDK JSON file via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_json_file(default_name: &str, content: &str) -> Result<Option<String>, String> {
-    download_text(default_name, content)?;
-    Ok(Some(default_name.to_string()))
+pub fn save_json_file(
+    default_name: &str,
+    content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = download_text(default_name, &content).map(|()| Some(default_name.to_string()));
+    on_result(res);
 }
 
 /// Opens a LAMMPS dump, binary `.dcd`, multi-frame `.gro`, or Extended XYZ trajectory file.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_trajectory_file(on_result: impl FnOnce(Result<(String, Vec<u8>), String>) + 'static) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Open Trajectory (DCD, LAMMPS Dump, GRO, or Extended XYZ)")
-        .add_filter(
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Open Trajectory (DCD, LAMMPS Dump, GRO, or Extended XYZ)")
+        .filter(lumina::FileFilter::new(
             "Trajectories",
             &["dcd", "lammpstrj", "dump", "gro", "xyz", "extxyz", "txt"],
-        )
-        .pick_file()
-    {
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -390,7 +517,7 @@ pub fn open_trajectory_file(on_result: impl FnOnce(Result<(String, Vec<u8>), Str
             Ok(bytes) => on_result(Ok((name, bytes))),
             Err(err) => on_result(Err(format!("Could not read trajectory file: {err}"))),
         }
-    }
+    });
 }
 
 /// Opens a binary `.dcd`, LAMMPS dump, `.gro`, or Extended XYZ trajectory file via browser picker on `wasm32`.
@@ -407,16 +534,21 @@ pub fn open_trajectory_file(on_result: impl FnOnce(Result<(String, Vec<u8>), Str
 pub fn open_recipe_file(
     on_result: impl FnOnce(Result<(std::path::PathBuf, String), String>) + 'static,
 ) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Open Declarative Assembly Recipe")
-        .add_filter("Eutactic Recipe", &["toml", "json"])
-        .pick_file()
-    {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Open Declarative Assembly Recipe")
+        .filter(lumina::FileFilter::new(
+            "Eutactic Recipe",
+            &["toml", "json"],
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         match std::fs::read_to_string(&path) {
             Ok(text) => on_result(Ok((path, text))),
             Err(err) => on_result(Err(format!("Could not read recipe file: {err}"))),
         }
-    }
+    });
 }
 
 /// Opens a declarative `.eutactic.toml` or `.eutactic.json` assembly recipe via browser picker on `wasm32`.
@@ -436,28 +568,38 @@ pub fn open_recipe_file(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_recipe_file(
     default_name: &str,
-    content: &str,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Save Declarative Assembly Recipe")
-        .set_file_name(default_name)
-        .add_filter("Eutactic Recipe (TOML / JSON)", &["toml", "json"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(Some(path))
+    content: String,
+    on_result: impl FnOnce(Result<Option<std::path::PathBuf>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Save Declarative Assembly Recipe")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new(
+            "Eutactic Recipe (TOML / JSON)",
+            &["toml", "json"],
+        ));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = std::fs::write(&path, content)
+            .map(|()| Some(path))
+            .map_err(|e| e.to_string());
+        on_result(res);
+    });
 }
 
 /// Downloads a declarative assembly recipe via browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn save_recipe_file(
     default_name: &str,
-    content: &str,
-) -> Result<Option<std::path::PathBuf>, String> {
-    download_text(default_name, content)?;
-    Ok(Some(std::path::PathBuf::from(default_name)))
+    content: String,
+    on_result: impl FnOnce(Result<Option<std::path::PathBuf>, String>) + 'static,
+) {
+    let res = download_text(default_name, &content)
+        .map(|()| Some(std::path::PathBuf::from(default_name)));
+    on_result(res);
 }
 
 /// Opens a serialized two-scale Δ-potential `.edelta` binary or JSON weight pack.
@@ -465,11 +607,16 @@ pub fn save_recipe_file(
 pub fn open_delta_weights_file(
     on_result: impl FnOnce(Result<(String, Vec<u8>), String>) + 'static,
 ) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Load Two-Scale Δ-NN Weight Pack (.edelta / JSON)")
-        .add_filter("Delta Potential (.edelta / JSON)", &["edelta", "json"])
-        .pick_file()
-    {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Load Two-Scale Δ-NN Weight Pack (.edelta / JSON)")
+        .filter(lumina::FileFilter::new(
+            "Delta Potential (.edelta / JSON)",
+            &["edelta", "json"],
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -478,7 +625,7 @@ pub fn open_delta_weights_file(
             Ok(bytes) => on_result(Ok((name, bytes))),
             Err(err) => on_result(Err(format!("Could not read weight pack: {err}"))),
         }
-    }
+    });
 }
 
 /// Opens a custom `.edelta` binary or JSON Δ-NN weight pack via browser picker on `wasm32`.
@@ -493,22 +640,24 @@ pub fn open_delta_weights_file(
 }
 
 /// Opens an external atomic structure file (`.xyz`, `.pdb`, `.mmp`, `.data`, `.cif`, `.gro`,
-/// `.mol`, `.sdf`, `.mol2`), returning `(display_name, path_or_name, contents)`.
+/// `.mol`, `.sdf`, `.mol2`), delivering `(display_name, path_or_name, contents)`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_structure_file_with_path(
     on_result: impl FnOnce(Result<(String, String, String), String>) + 'static,
 ) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Import Atomic Structure (.xyz, .pdb, .mmp, .data, .cif, .gro, .sdf, .mol2)")
-        .add_filter(
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Import Atomic Structure (.xyz, .pdb, .mmp, .data, .cif, .gro, .sdf, .mol2)")
+        .filter(lumina::FileFilter::new(
             "Atomic Structures",
             &[
                 "xyz", "extxyz", "pdb", "ent", "mmp", "data", "lmpdata", "cif", "mcif", "mmcif",
                 "gro", "mol", "sdf", "mol2",
             ],
-        )
-        .pick_file()
-    {
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -534,7 +683,7 @@ pub fn open_structure_file_with_path(
             }
             Err(err) => on_result(Err(format!("Could not read structure file: {err}"))),
         }
-    }
+    });
 }
 
 /// Opens an external atomic structure file via browser picker on `wasm32`.
@@ -550,7 +699,7 @@ pub fn open_structure_file_with_path(
     );
 }
 
-/// Opens an atomic structure file, returning `(display_name, contents)`.
+/// Opens an atomic structure file, delivering `(display_name, contents)`.
 pub fn open_structure_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
     open_structure_file_with_path(move |res| {
         on_result(res.map(|(name, _path, text)| (name, text)));
@@ -561,30 +710,43 @@ pub fn open_structure_file(on_result: impl FnOnce(Result<(String, String), Strin
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_project_file(
     default_name: &str,
-    bundle: &eutactic_cad::ProjectBundle,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Save Eutactic Project Bundle (.eutactic)")
-        .set_file_name(default_name)
-        .add_filter("Eutactic Project", &["eutactic", "json"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    let json = bundle.to_json_string().map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
-    Ok(Some(path))
+    bundle: eutactic_cad::ProjectBundle,
+    on_result: impl FnOnce(Result<Option<std::path::PathBuf>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Save Eutactic Project Bundle (.eutactic)")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new(
+            "Eutactic Project",
+            &["eutactic", "json"],
+        ));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = bundle
+            .to_json_string()
+            .map_err(|e| e.to_string())
+            .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+            .map(|()| Some(path));
+        on_result(res);
+    });
 }
 
 /// Downloads a unified `.eutactic` project bundle via browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn save_project_file(
     default_name: &str,
-    bundle: &eutactic_cad::ProjectBundle,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let json = bundle.to_json_string().map_err(|e| e.to_string())?;
-    download_text(default_name, &json)?;
-    Ok(Some(std::path::PathBuf::from(default_name)))
+    bundle: eutactic_cad::ProjectBundle,
+    on_result: impl FnOnce(Result<Option<std::path::PathBuf>, String>) + 'static,
+) {
+    let res = bundle
+        .to_json_string()
+        .map_err(|e| e.to_string())
+        .and_then(|json| download_text(default_name, &json))
+        .map(|()| Some(std::path::PathBuf::from(default_name)));
+    on_result(res);
 }
 
 /// Opens a unified `.eutactic` project file (or `.eutactic/` directory bundle).
@@ -592,16 +754,21 @@ pub fn save_project_file(
 pub fn open_project_file(
     on_result: impl FnOnce(Result<(std::path::PathBuf, eutactic_cad::ProjectBundle), String>) + 'static,
 ) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Open Eutactic Project Bundle (.eutactic)")
-        .add_filter("Eutactic Project", &["eutactic", "json"])
-        .pick_file()
-    {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Open Eutactic Project Bundle (.eutactic)")
+        .filter(lumina::FileFilter::new(
+            "Eutactic Project",
+            &["eutactic", "json"],
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         match eutactic_cad::ProjectBundle::read_path(&path) {
             Ok(bundle) => on_result(Ok((path, bundle))),
             Err(err) => on_result(Err(err.to_string())),
         }
-    }
+    });
 }
 
 /// Opens a portable `.eutactic` JSON project bundle via browser picker on `wasm32`.
@@ -621,15 +788,13 @@ pub fn open_project_file(
 /// Picks an output directory for a self-contained Engineering Review Package on desktop.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn pick_engineering_package_dir(
-    default_folder_name: &str,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let Some(parent) = rfd::FileDialog::new()
-        .set_title("Choose Folder for Engineering Review Package")
-        .pick_folder()
-    else {
-        return Ok(None);
-    };
-    Ok(Some(parent.join(default_folder_name)))
+    default_folder_name: String,
+    on_result: impl FnOnce(Option<std::path::PathBuf>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new().title("Choose Folder for Engineering Review Package");
+    lumina::FileDialog::present_open_directory(cfg, move |parent| {
+        on_result(parent.map(|dir| dir.join(&default_folder_name)));
+    });
 }
 
 /// Downloads `REPORT.md` and `report.json` via browser Blobs on `wasm32`.
@@ -646,20 +811,25 @@ pub fn download_engineering_report_web(
     Ok(format!("{md_name} + {json_name}"))
 }
 
-/// Opens a custom Lumina theme file (`.toml` or `.json`), returning `(display_or_path, contents)`.
+/// Opens a custom Lumina theme file (`.toml` or `.json`), delivering `(display_or_path, contents)`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Load Custom Theme File")
-        .add_filter("Lumina Theme (TOML / JSON)", &["toml", "json"])
-        .pick_file()
-    {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Load Custom Theme File")
+        .filter(lumina::FileFilter::new(
+            "Lumina Theme (TOML / JSON)",
+            &["toml", "json"],
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let display_path = path.display().to_string();
         match std::fs::read_to_string(&path) {
             Ok(raw) => on_result(Ok((display_path, raw))),
             Err(err) => on_result(Err(format!("Could not read theme file: {err}"))),
         }
-    }
+    });
 }
 
 /// Opens a custom Lumina theme file via browser `<input type="file">` on `wasm32`.
@@ -763,128 +933,180 @@ fn pick_browser_file_bytes(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_theme_file(
     default_name: &str,
-    toml_content: &str,
-    json_content: &str,
-) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export Current Theme")
-        .set_file_name(default_name)
-        .add_filter("Lumina Theme (TOML)", &["toml"])
-        .add_filter("Lumina Theme (JSON)", &["json"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    let is_json = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let body = if is_json { json_content } else { toml_content };
-    std::fs::write(&path, body).map_err(|e| format!("Could not write theme file: {e}"))?;
-    let name = path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(default_name)
-        .to_owned();
-    Ok(Some(name))
+    toml_content: String,
+    json_content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let default_owned = default_name.to_owned();
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Export Current Theme")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("Lumina Theme (TOML)", &["toml"]))
+        .filter(lumina::FileFilter::new("Lumina Theme (JSON)", &["json"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let body = if is_json { json_content } else { toml_content };
+        match std::fs::write(&path, body) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .map_or(default_owned, str::to_owned);
+                on_result(Ok(Some(name)));
+            }
+            Err(e) => on_result(Err(format!("Could not write theme file: {e}"))),
+        }
+    });
 }
 
 /// Triggers a browser download of the active theme as TOML on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn save_theme_file(
     default_name: &str,
-    toml_content: &str,
-    _json_content: &str,
-) -> Result<Option<String>, String> {
-    download_text(default_name, toml_content)?;
-    Ok(Some(default_name.to_owned()))
+    toml_content: String,
+    _json_content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = download_text(default_name, &toml_content).map(|()| Some(default_name.to_owned()));
+    on_result(res);
 }
 
 /// Saves a rendered PNG image on desktop or downloads it as a Blob on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_png_file(default_name: &str, png_bytes: &[u8]) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Save Studio Still (.png)")
-        .set_file_name(default_name)
-        .add_filter("PNG Image", &["png"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, png_bytes).map_err(|e| format!("Could not write PNG: {e}"))?;
-    Ok(Some(path.display().to_string()))
+pub fn save_png_file(
+    default_name: &str,
+    png_bytes: Vec<u8>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Save Studio Still (.png)")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("PNG Image", &["png"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = std::fs::write(&path, png_bytes)
+            .map(|()| Some(path.display().to_string()))
+            .map_err(|e| format!("Could not write PNG: {e}"));
+        on_result(res);
+    });
 }
 
 /// Downloads a rendered PNG image via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_png_file(default_name: &str, png_bytes: &[u8]) -> Result<Option<String>, String> {
-    download_bytes(default_name, png_bytes, "image/png")?;
-    Ok(Some(default_name.to_owned()))
+pub fn save_png_file(
+    default_name: &str,
+    png_bytes: Vec<u8>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = download_bytes(default_name, &png_bytes, "image/png")
+        .map(|()| Some(default_name.to_owned()));
+    on_result(res);
 }
 
 /// Saves a rendered lossless Animated PNG (`.apng` / `.png`) on desktop or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_apng_file(default_name: &str, apng_bytes: &[u8]) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Save Animated PNG (.apng)")
-        .set_file_name(default_name)
-        .add_filter("Animated PNG", &["apng", "png"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, apng_bytes).map_err(|e| format!("Could not write APNG: {e}"))?;
-    Ok(Some(path.display().to_string()))
+pub fn save_apng_file(
+    default_name: &str,
+    apng_bytes: Vec<u8>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Save Animated PNG (.apng)")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("Animated PNG", &["apng", "png"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = std::fs::write(&path, apng_bytes)
+            .map(|()| Some(path.display().to_string()))
+            .map_err(|e| format!("Could not write APNG: {e}"));
+        on_result(res);
+    });
 }
 
 /// Downloads a rendered lossless Animated PNG via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_apng_file(default_name: &str, apng_bytes: &[u8]) -> Result<Option<String>, String> {
-    download_bytes(default_name, apng_bytes, "image/apng")?;
-    Ok(Some(default_name.to_owned()))
+pub fn save_apng_file(
+    default_name: &str,
+    apng_bytes: Vec<u8>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = download_bytes(default_name, &apng_bytes, "image/apng")
+        .map(|()| Some(default_name.to_owned()));
+    on_result(res);
 }
 
 /// Saves a rendered MP4 video (`.mp4`) on desktop or downloads it as a Blob on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_mp4_file(default_name: &str, mp4_bytes: &[u8]) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Save MP4 Video (.mp4)")
-        .set_file_name(default_name)
-        .add_filter("MP4 Video", &["mp4"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, mp4_bytes).map_err(|e| format!("Could not write MP4 video: {e}"))?;
-    Ok(Some(path.display().to_string()))
+pub fn save_mp4_file(
+    default_name: &str,
+    mp4_bytes: Vec<u8>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Save MP4 Video (.mp4)")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("MP4 Video", &["mp4"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let res = std::fs::write(&path, mp4_bytes)
+            .map(|()| Some(path.display().to_string()))
+            .map_err(|e| format!("Could not write MP4 video: {e}"));
+        on_result(res);
+    });
 }
 
 /// Downloads a rendered MP4 video via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_mp4_file(default_name: &str, mp4_bytes: &[u8]) -> Result<Option<String>, String> {
-    download_bytes(default_name, mp4_bytes, "video/mp4")?;
-    Ok(Some(default_name.to_owned()))
+pub fn save_mp4_file(
+    default_name: &str,
+    mp4_bytes: Vec<u8>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = download_bytes(default_name, &mp4_bytes, "video/mp4")
+        .map(|()| Some(default_name.to_owned()));
+    on_result(res);
 }
 
-/// Picks an output file path for a video or APNG export on desktop.
+/// Picks an output file path for a video or APNG export on desktop via a non-blocking dialog.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn pick_video_save_file(
     title: &str,
     default_name: &str,
-    filter_label: &str,
-    extensions: &[&str],
-) -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new()
-        .set_title(title)
-        .set_file_name(default_name)
-        .add_filter(filter_label, extensions)
-        .save_file()
+    filter_label: &'static str,
+    extensions: &'static [&'static str],
+    on_result: impl FnOnce(Option<std::path::PathBuf>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title(title)
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new(filter_label, extensions));
+    lumina::FileDialog::present_save_file(cfg, on_result);
 }
 
-/// Picks an output directory for deterministic PNG frame sequences.
+/// Picks an output directory for deterministic PNG frame sequences via a non-blocking dialog.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn pick_capture_folder(title: &str) -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new().set_title(title).pick_folder()
+pub fn pick_capture_folder(
+    title: &str,
+    on_result: impl FnOnce(Option<std::path::PathBuf>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new().title(title);
+    lumina::FileDialog::present_open_directory(cfg, on_result);
 }
 
 /// Triggers a browser download of binary bytes with `mime_type` on `wasm32`.

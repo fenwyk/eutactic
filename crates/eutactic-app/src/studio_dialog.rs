@@ -547,7 +547,8 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
                     StudioCaptureMode::Interactive => "viewport",
                 };
                 let fname = format!("{slug}_{suffix}.png");
-                match platform_io::save_png_file(&fname, &png_bytes) {
+                let ui = ui.clone();
+                platform_io::save_png_file(&fname, png_bytes, move |res| match res {
                     Ok(Some(dest)) => {
                         ui.studio_open.set(false);
                         let _ = ui.toasts.success(format!(
@@ -559,7 +560,7 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
                     Err(err) => {
                         let _ = ui.toasts.error(err);
                     }
-                }
+                });
             }
             Err(err) => {
                 let _ = ui.toasts.error(err);
@@ -620,16 +621,18 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
                     match crate::renderer::encode_rgba8_png(w, h, &rgba) {
                         Ok(png) => {
                             let fname = format!("{slug}_studio.png");
-                            match platform_io::save_png_file(&fname, &png) {
+                            let fname_label = fname.clone();
+                            let ui_toast = ui_clone.clone();
+                            platform_io::save_png_file(&fname, png, move |res| match res {
                                 Ok(_) => {
-                                    let _ = ui_clone.toasts.success(format!(
-                                        "Downloaded {w}×{h} Studio still ({fname})."
+                                    let _ = ui_toast.toasts.success(format!(
+                                        "Downloaded {w}×{h} Studio still ({fname_label})."
                                     ));
                                 }
                                 Err(err) => {
-                                    let _ = ui_clone.toasts.error(err);
+                                    let _ = ui_toast.toasts.error(err);
                                 }
-                            }
+                            });
                         }
                         Err(err) => {
                             let _ = ui_clone.toasts.error(err);
@@ -696,50 +699,60 @@ fn launch_capture_job(
             CaptureJobKind::Turntable => "turntable",
             CaptureJobKind::Simulation(_) => "simulation",
         };
-        let dest_path = match cfg.format {
+        let format = cfg.format;
+        let default_mp4 = format!("{}_{kind_slug}.mp4", cfg.slug);
+        let default_apng = format!("{}_{kind_slug}.apng", cfg.slug);
+        let state = Rc::clone(state);
+        let ui = ui.clone();
+        let on_picked = move |dest_path: Option<std::path::PathBuf>| {
+            let Some(dest_path) = dest_path else {
+                return;
+            };
+
+            let start_res = {
+                let mut st = state.borrow_mut();
+                match crate::capture_job::ActiveCaptureJob::start(&mut st, cfg, dest_path) {
+                    Ok(job) => {
+                        let prog = job.progress();
+                        st.active_capture = Some(job);
+                        Ok(prog)
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+
+            match start_res {
+                Ok(prog) => {
+                    ui.capture_progress.set(Some(prog));
+                    ui.studio_open.set(false);
+                    ui.bump_hud();
+                    let _ = ui
+                        .toasts
+                        .info("Capturing video… live progress and Cancel are in the status bar.");
+                }
+                Err(err) => {
+                    let _ = ui.toasts.error(err);
+                }
+            }
+        };
+
+        match format {
             VideoExportFormat::Mp4Av1 => platform_io::pick_video_save_file(
                 "Save AV1 MP4 Video",
-                &format!("{}_{kind_slug}.mp4", cfg.slug),
+                &default_mp4,
                 "MP4 Video (AV1)",
                 &["mp4"],
+                on_picked,
             ),
             VideoExportFormat::Apng => platform_io::pick_video_save_file(
                 "Save Animated PNG (.apng)",
-                &format!("{}_{kind_slug}.apng", cfg.slug),
+                &default_apng,
                 "Animated PNG",
                 &["apng", "png"],
+                on_picked,
             ),
             VideoExportFormat::PngSequence => {
-                platform_io::pick_capture_folder("Choose PNG Frame Sequence Folder")
-            }
-        };
-        let Some(dest_path) = dest_path else {
-            return;
-        };
-
-        let start_res = {
-            let mut st = state.borrow_mut();
-            match crate::capture_job::ActiveCaptureJob::start(&mut st, cfg, dest_path) {
-                Ok(job) => {
-                    let prog = job.progress();
-                    st.active_capture = Some(job);
-                    Ok(prog)
-                }
-                Err(err) => Err(err),
-            }
-        };
-
-        match start_res {
-            Ok(prog) => {
-                ui.capture_progress.set(Some(prog));
-                ui.studio_open.set(false);
-                ui.bump_hud();
-                let _ = ui
-                    .toasts
-                    .info("Capturing video… live progress and Cancel are in the status bar.");
-            }
-            Err(err) => {
-                let _ = ui.toasts.error(err);
+                platform_io::pick_capture_folder("Choose PNG Frame Sequence Folder", on_picked);
             }
         }
     }
@@ -976,18 +989,20 @@ fn launch_wasm_capture_job(
             match enc.finish().await {
                 Ok(mp4) => {
                     let fname = format!("{}_{kind_slug}.mp4", cfg.slug);
+                    let fname_label = fname.clone();
                     let mb = (mp4.len() as f64) / (1024.0 * 1024.0);
-                    match platform_io::save_mp4_file(&fname, &mp4) {
+                    let frames = cfg.frames;
+                    let ui_toast = ui_clone.clone();
+                    platform_io::save_mp4_file(&fname, mp4, move |res| match res {
                         Ok(_) => {
-                            let _ = ui_clone.toasts.success(format!(
-                                "Downloaded {}-frame MP4 video ({fname}, {mb:.2} MB).",
-                                cfg.frames
+                            let _ = ui_toast.toasts.success(format!(
+                                "Downloaded {frames}-frame MP4 video ({fname_label}, {mb:.2} MB)."
                             ));
                         }
                         Err(err) => {
-                            let _ = ui_clone.toasts.error(err);
+                            let _ = ui_toast.toasts.error(err);
                         }
-                    }
+                    });
                 }
                 Err(err) => {
                     let _ = ui_clone.toasts.error(err);
@@ -997,17 +1012,19 @@ fn launch_wasm_capture_job(
             match crate::renderer::encode_rgba8_apng(cfg.width, cfg.height, &apng_frames, cfg.fps) {
                 Ok(apng) => {
                     let fname = format!("{}_{kind_slug}.apng", cfg.slug);
-                    match platform_io::save_apng_file(&fname, &apng) {
+                    let fname_label = fname.clone();
+                    let frames = cfg.frames;
+                    let ui_toast = ui_clone.clone();
+                    platform_io::save_apng_file(&fname, apng, move |res| match res {
                         Ok(_) => {
-                            let _ = ui_clone.toasts.success(format!(
-                                "Downloaded {}-frame compressed APNG ({fname}).",
-                                cfg.frames
+                            let _ = ui_toast.toasts.success(format!(
+                                "Downloaded {frames}-frame compressed APNG ({fname_label})."
                             ));
                         }
                         Err(err) => {
-                            let _ = ui_clone.toasts.error(err);
+                            let _ = ui_toast.toasts.error(err);
                         }
-                    }
+                    });
                 }
                 Err(err) => {
                     let _ = ui_clone.toasts.error(err);

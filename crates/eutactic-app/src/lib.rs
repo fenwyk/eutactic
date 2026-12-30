@@ -675,7 +675,10 @@ pub fn run() {
                         let (cmd, scene_changed, sync_hud, sync_fps, toast_msg, open_traj) = {
                             let mut st = st_render.borrow_mut();
                             let (cmd, changed) = st.tick_and_render();
-                            let toast_msg = st.pending_toast.take();
+                            let toast_msg = st
+                                .pending_toast
+                                .take()
+                                .or_else(|| st.async_pending_toast.borrow_mut().take());
                             let open_traj = std::mem::take(&mut st.pending_open_traj_tab);
                             let now = Instant::now();
                             let (sync_hud, sync_fps) =

@@ -162,17 +162,20 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                         LammpsPotential::Airebo,
                         None,
                     ) {
-                        Ok(deck) => match platform_io::save_reactive_lammps_deck(&deck) {
-                            Ok(Some(dest)) => {
-                                let _ = ui.toasts.success(format!(
-                                    "Exported calibrated reactive sub-box deck to {dest}."
-                                ));
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        },
+                        Ok(deck) => {
+                            let ui = ui.clone();
+                            platform_io::save_reactive_lammps_deck(deck, move |res| match res {
+                                Ok(Some(dest)) => {
+                                    let _ = ui.toasts.success(format!(
+                                        "Exported calibrated reactive sub-box deck to {dest}."
+                                    ));
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
+                            });
+                        }
                         Err(err) => {
                             let _ = ui.toasts.error(err.to_string());
                         }
