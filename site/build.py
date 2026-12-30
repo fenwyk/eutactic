@@ -31,6 +31,12 @@ NAV_GROUPS = [
                 "Phases 1–4, Trust Contract, Δ-NN pair LUTs, 6-DOF DLM, modal elasticity & fluids.",
             ),
             (
+                "NEURAL_SOLVERS.md",
+                "neural-solvers",
+                "Neural Δ-Solvers & Training",
+                "Two-scale ACE-MLP architecture, ORB-v3 + PBE-D3(BJ) & AIREBO training pipelines, single-well constraints & verification gates.",
+            ),
+            (
                 "RECIPES.md",
                 "recipes",
                 "Declarative Recipes",

@@ -182,7 +182,7 @@ Every PR and release check enforces mechanical invariants across synthetic adver
 
 ## Two-Scale Conservative Neural Δ-Solver (Full-Atom GPU MD & FIRE)
 
-When you promote a mechanism from `AtomicContact` to full-atomistic **GPU FIRE (`F`)**, **300 K Langevin MD (`M` / `Atom MD`)**, **`6×6` Stiffness**, or **Kinematic PMF**, `eutactic` runs a pure-Rust + WebGPU **two-scale conservative neural Δ-potential**:
+When you promote a mechanism from `AtomicContact` to full-atomistic **GPU FIRE (`F`)**, **300 K Langevin MD (`M` / `Atom MD`)**, **`6×6` Stiffness**, or **Kinematic PMF**, `eutactic` runs a pure-Rust + WebGPU **two-scale conservative neural Δ-potential** (see [Two-Scale Neural Δ-Solvers & Training Guide](NEURAL_SOLVERS.md) for the full architecture, teacher provenance, constrained Stage-A fitting, and reproducible CUDA/MLX training workflows):
 
 $$E_{\text{total}} = E_{\text{UFF}} + \Delta E_{\text{intra}}(\mathbf{r};\, \text{part}_i = \text{part}_j) + \Delta E_{\text{inter}}(\mathbf{r};\, \text{part}_i \neq \text{part}_j), \qquad \mathbf{F} = -\nabla E_{\text{total}}$$
 
