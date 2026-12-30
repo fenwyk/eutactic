@@ -194,16 +194,16 @@
               <span class="tier-pill">Phase 1 · Inter-Part Potentials</span>
               <h3>Pre-Tabulated AIREBO / ORB3-D3 Pair LUTs &amp; r-RESPA</h3>
               <p>
-                <code>256</code>-knot <code>r²</code>-indexed cubic-Hermite tables unify UFF, bundled <code>AIREBO C/H</code> or
-                <code>ORB3-D3 Hetero-8</code> Δ-NN residuals, and Gasteiger Wolf/DSF electrostatics with zero <code>sqrt()</code>
-                in inner loops and dual-shell symplectic r-RESPA integration.
+                <code>256</code>-knot fused <code>r²</code> cubic-Hermite + Wolf/DSF pair tables with zero <code>sqrt()</code>
+                in inner loops, dual-shell symplectic r-RESPA, exact closed-form stiff operators (<code>O_servo</code>,
+                analytical mesh damping), Kish <code>N_eff</code> contact damping, and a dedicated off-thread simulation worker.
               </p>
               <div class="phase-metrics tabular">
                 <span class="metric-chip">0.019 Å vs. CH.airebo</span>
-                <span class="metric-chip">0.00% ORB3-D3 PMF</span>
-                <span class="metric-chip">60 fps @ 23.9k atoms</span>
+                <span class="metric-chip">0.38 ms/step · 2,396/s</span>
+                <span class="metric-chip">Locked 60 fps off-thread</span>
               </div>
-              <a href="./docs/physics.html#phase-1-pre-tabulated-airebo-orb3-d3-nn-pair-luts-wolf-dsf-r-respa">Read Phase 1 details →</a>
+              <a href="./docs/physics.html#engine-architecture-stiff-operator-hardening-off-thread-execution">Read Engine Architecture →</a>
             </div>
           </article>
 
@@ -331,6 +331,12 @@
               <td><code>69.9 → 0.014 eV/Å</code> local settle · <strong>0 DRC errors</strong> across all 8 motifs</td>
               <td>Bounded 2-hop FIRE + <code>ORB3-D3</code> Δ-NN &amp; <code>.eutactic</code> round-trip</td>
               <td><code>&lt; 2 ms/step</code> · <code>60 fps</code></td>
+            </tr>
+            <tr>
+              <td><strong>Tight Polar Bearing &amp; Off-Thread Worker</strong> (<code>2.8k</code> atoms, <code>1.4k–2.9k</code> pairs)</td>
+              <td><code>1st Law 4.4e-6–1.3e-5</code> · Zero CFL cliff (<code>τ_servo ∈ [0.01, 100] fs</code>)</td>
+              <td>Adversarial CI matrix + 4-archetype FIRE/MD parity (<code>0.068–0.102 Å</code>)</td>
+              <td><code>0.38 ms/step</code> · <code>2,396/s</code> (60 fps)</td>
             </tr>
             <tr>
               <td><strong>WGSL Path-Traced Studio Stills (<code>F9</code>) &amp; Turntables</strong></td>

@@ -114,6 +114,72 @@ Fluidic nanomachines (piston compressors, helical molecular injectors, sorting r
 
 ---
 
+## Engine Architecture, Stiff-Operator Hardening & Off-Thread Execution
+
+To keep arbitrary third-party structures (`.pdb`, `.mmp`, `.mol2`, `.data` — including tight strained-shell polar bearings with `1,400–3,000` simultaneous repulsive contacts) both **thermodynamically exact** (`First Law < 1e-4`, strict `Second Law`) and **interactive at 60 fps**, the simulation stack separates topology, analytical stiff operators, fused contact kernels, and UI rendering across focused modules:
+
+| Module | Responsibility |
+| :--- | :--- |
+| `eutactic-phys::multibody::{mod, spec, joints, drives, integrator, audit}` | Modularized multibody simulator: mate-to-joint compilation & corrugation torque probing (`spec`), exact Jacobi `3×3` principal inertias & DLM 6-DOF / modal runtimes (`joints`), closed-form `VelocityServo` & live joint controls (`drives`), unified r-RESPA/BAOAB stepper (`integrator`), and atomic gear-flank envelope calibration (`audit`). |
+| `eutactic-phys::atomic_contact` | `256`-knot pre-scaled cubic-Hermite `r²` pair LUTs fused with Wolf/DSF electrostatics, rigid-body chord Verlet shells, flat `par_chunks(4096)` `rayon` long-range evaluation, and continuous Kish-$N_{\text{eff}}$ interfacial contact damping. |
+| `eutactic-app::sim_worker` | Dedicated native background simulation thread (`eutactic-sim-worker`) with loan/reclaim ownership, `< 2 µs` latest-frame `SimSnapshot` handoff, non-blocking `MachineUiSnapshot` metadata, and live `ms/step · steps/s` HUD telemetry (`wasm32` falls back cleanly to a `6.0 ms` budget-adaptive frame loop). |
+
+### 1. Symplectic Dual-Shell r-RESPA & Unconditionally Stable Stiff Operators
+
+Every force and control term is partitioned by stiffness so **no stiff or velocity-dependent operator is ever integrated explicitly inside momentum kicks (`B`)**:
+
+```text
+Pure NVE / Non-Servo macro-step (dt_outer):
+  B_long(dt_outer / 2)
+    └─ inner_iters × [ B_short(h/2) → A(h/2) → O_bath(h) [+ O_mesh(h)] → A(h/2) → B_short(h/2) ]
+  evaluate_long_only()
+  B_long(dt_outer / 2)
+  apply_macro_collision_damping(dt_outer)
+
+Active VelocityServo macro-step (dt_outer):
+  snapshot F_long(q₀) into pre-allocated scratch buffers (zero heap allocations per step)
+    └─ inner_iters × [ B_short+long₀(h/2) → A(h/2) → O_bath(h) → O_servo(h) → A(h/2) → B_short+long₀(h/2) ]
+  evaluate_long_only()                                    # long-range shell evaluated ONCE per macro-step
+  trapezoidal closure: p += ½ dt_outer · (F_long(q₁) − F_long(q₀))
+  apply_macro_collision_damping(dt_outer)
+```
+
+- **Exact Closed-Form `VelocityServo` (`O_servo`):** Solves the saturated linear ODE $I\,\dot{v} = \operatorname{clamp}(k_p(v_{\text{target}} - v),\, -f_{\max},\, +f_{\max})$ analytically across both saturated-ramp and exponential-relaxation regimes inside `O`, recording exact work $\Delta W_{\text{drive}} = K_{\text{after}} - K_{\text{before}}$ to machine precision. Eliminates explicit servo CFL cliffs even when $\tau_{\text{servo}} = I/k_p = 0.01\text{ fs} \ll \Delta t$, while a gain-independent kinematic barrier-resolution bound $t_{\text{barrier}} = 1.25\,I |v_{\text{target}}| / f_{\max}$ refines inner substeps only for ultra-lightweight ($I \sim 10^{-43}\text{ kg}\cdot\text{m}^2$) rotors so they climb corrugation barriers without stalling.
+- **Exact Analytical `GearMesh` Damping (`O_mesh`, `IdealizedKinematic`):** Solves relative flank-velocity decay $\dot{\delta}_{\text{new}} = \dot{\delta}\,\exp(-c\,M_{\text{eff}}^{-1}\,\Delta t)$ along the exact epicyclic constraint Jacobian inside `O`, guaranteeing unconditional stability at arbitrary damping stiffness and strict Second-Law compliance ($\Delta Q_{\text{mesh}} \ge 0$).
+- **Zero-Overshoot Atomic Collision Damping (`apply_macro_collision_damping`):** Executed unconditionally once per `AtomicContact` macro-step at true post-`B_long` velocities using global quadratic energy clamping $\alpha = \alpha_{\min}(1 - e^{-1/\alpha_{\min}})$ across all colliding bodies, preventing velocity sign-flip overshoot and enforcing $\Delta Q_{\text{mesh}} = K_{\text{before}} - K_{\text{after}} \ge 0$ to machine precision.
+
+### 2. Fused Polar Contact Kernel & Continuous Kish $N_{\text{eff}}$ Interfacial Damping
+
+- **Fused Hermite + Wolf/DSF Inner Loop:** Both pair LUTs and the shifted-force Wolf/DSF electrostatic table share a matching `256`-knot `r²` grid with pre-scaled knot tangents (`eval_r2_with_wolf`), halving polar table lookups. Non-modal loops exploit the exact central-force torque identity $\boldsymbol{\tau}_b = -\boldsymbol{\tau}_a + (\mathbf{c}_b - \mathbf{c}_a) \times \mathbf{F}$ to cut inner-loop cross products in half, dispatch flat `par_chunks(4096)` across `rayon` cores, and use tight rigid-body chord Verlet skins (`0.85 Å` short / `1.0 Å` long).
+- **Scale-Invariant, Grazing-Continuous Contact Damping:** For $N$ parallel interfacial contact springs ($K_{\text{tot}} = N k$), per-pair critical damping scales as $C_{\text{crit}} / N = 2\sqrt{M k}/\sqrt{N}$, making the ringdown decay rate $\gamma = C_{\text{eff}}/M$ strictly invariant to both bearing length $L$ and shell radius $R$. Instead of dividing by the discontinuous integer active-pair count, `AtomicContactEngine` normalizes by the **continuous Kish effective contact count**:
+
+$$N_{\text{eff}} = \frac{\left(\sum_i w_i\right)^2}{\sum_i w_i^2}, \qquad w_i = \left(\frac{r_{\text{rep}} - r_i}{r_{\text{rep}}}\right)^2$$
+
+  When all active contacts share equal overlap, $N_{\text{eff}} \equiv N$ identically; when grazing atoms barely cross $r_{\text{rep}}$, $w_i \to 0$ keeps $N_{\text{eff}}$ $C^1$-smooth with zero discontinuous damping jumps.
+
+### 3. Dedicated Background Simulation Worker & Live Throughput HUD
+
+On native desktop builds, `WorkbenchState` uses a **loan/reclaim ownership model** with `MachineSimWorker` (`crates/eutactic-app/src/sim_worker.rs`):
+- When live playback starts, `MultibodySimulation` is moved onto a lazily spawned `eutactic-sim-worker` OS thread that steps in adaptive `1–3`-step bursts (`≤ 3.5 ms` per burst for instant responsiveness) and publishes `SimSnapshot` (`part_transforms`, `fluid_sites`, `telemetry`, and rolling `ms/step` / `steps/s`) into an `Arc<Mutex<Option<SimSnapshot>>>` latest-frame slot.
+- On every display frame, `on_pre_render` performs a non-blocking `< 2 µs` swap of the latest snapshot while `MachineUiSnapshot` serves inspector controls and 3D drive overlays without locking the worker — keeping viewport orbiting locked at `60–120 fps` even on `100k+`-atom assemblies.
+- Live temperature, drive-scale, and pacing changes stream directly over the worker command channel; joint edits, `Pause`, `Reset`, `Step +200`, `workflow_e2e`, and headless video capture reclaim exclusive synchronous ownership in `< 4 ms`.
+- The `Machine Sim` **First-Law & Energetics** card surfaces a live tabular `Throughput X.XX ms/step · NNN steps/s` (or `µs/step` below `0.10 ms`) readout so performance regressions are visible immediately.
+
+### 4. Adversarial Invariant, Throughput & Cross-Tier Parity Gates
+
+Every PR and release check enforces mechanical invariants across synthetic adversarial stress mechanisms (`crates/eutactic-phys/tests/physics_gates.rs`) and real multi-part presets/recipes (`crates/eutactic-cad/tests/cross_tier_parity.rs`):
+
+| Automated Verification Gate | What It Proves | Measured Result (Apple M4 Release) |
+| :--- | :--- | :--- |
+| **Cross-Product Matrix (`physics_gates`)** | `(1-DOF, 6-DOF, Modal, Fluid) × (0 K NVE, 300 K BAOAB) × (0×, 1×, 2× drive)` on off-origin tight polar `C/N/O/S/H` bearing | First Law `< 1e-5` (NVE) / `< 1e-4` (driven); strict `ΔQ_mesh > 0` when contacting; zero stall/ejection |
+| **Timestep Convergence & Stiff-Servo Sweep** | `dt` vs. `dt/2` trajectory/energy agreement + `τ_servo ∈ {0.01, 1, 15, 100} fs` at fixed `dt = 25 fs` | Zero splitting drift; flat Verlet rebuilds & `< 1e-4` First Law across `10⁴×` gain sweep |
+| **Ultra-Lightweight Rotor & Near-Overlap Survival** | `16`-atom rotor (`I ~ 1.5e-43 kg·m²`), `min_d ≈ 1.95 Å` high-strain start, and pure atomic-contact gear train | Continuous barrier-climbing spin in 1-DOF & 6-DOF; zero NaN; counter-rotating atomic tooth drive |
+| **Release Throughput & Verlet Gate (CI)** | `2,816`-atom tight polar bearing (`2,957` repulsive pairs) & `10,256`-atom atomic gears | **`967 µs/step`** 1-DOF (`1st Law 4.6e-6`), **`764 µs/step`** 6-DOF (`4.4e-6`), **`302 µs/step`** `10.3k` gears |
+| **Live External PDB Metal Verification** | `large_bearing.pdb` (`2,808` atoms, `C/N/O/S/H`, `1,422` repulsive pairs) on `eutactic-sim-worker` | **`0.38 ms/step · 2,396 steps/s`** (`1st Law 1.3e-5`, `553.1° @ 4.16 GHz`) at locked **`60 fps`** |
+| **4-Archetype Cross-Tier Parity (`cross_tier_parity`)** | `AtomicContact` vs. full-atom FIRE/MD & rigid UFF PMF across diamondoid, heteroatomic, `90°` gears, and fluid recipes | `SleeveBearing` `13.1%` PMF / `0.102 Å` gap; `HeteroatomicBearing` `0.068 Å` gap; `OrthogonalGears` `24.4° → 16.1°`; fluid recipes `8.5e-6–1.6e-5` First Law |
+
+---
+
 ## Two-Scale Conservative Neural Δ-Solver (Full-Atom GPU MD & FIRE)
 
 When you promote a mechanism from `AtomicContact` to full-atomistic **GPU FIRE (`F`)**, **300 K Langevin MD (`M` / `Atom MD`)**, **`6×6` Stiffness**, or **Kinematic PMF**, `eutactic` runs a pure-Rust + WebGPU **two-scale conservative neural Δ-potential**:
