@@ -41,11 +41,11 @@ const RESPA_SHORT_ON_A: f64 = 3.2;
 /// `[3.2, 4.2] Å` (`1.0 Å` wide) splits `U(r) = U_short(r) + U_long(r)` cleanly.
 const RESPA_SHORT_CUT_A: f64 = 4.2;
 
-/// Verlet neighbor-list skin buffer for the fast short-range shell (`r_list_short = 5.3 Å`).
-const VERLET_SKIN_SHORT_A: f64 = 1.1;
+/// Verlet neighbor-list skin buffer for the fast short-range shell (`r_list_short = 5.05 Å`).
+const VERLET_SKIN_SHORT_A: f64 = 0.85;
 
-/// Verlet neighbor-list skin buffer for the slow long-range shell (`r_list_long = r_cut + 1.8 Å`).
-const VERLET_SKIN_LONG_A: f64 = 1.8;
+/// Verlet neighbor-list skin buffer for the slow long-range shell (`r_list_long = r_cut + 1.0 Å`).
+const VERLET_SKIN_LONG_A: f64 = 1.0;
 
 /// Lower radial knot of the `256`-knot cubic-Hermite pair LUT (`Å`); distances below this use an
 /// exact `C¹` linear-tangent soft-core continuation so extreme overlaps stay finite & conservative.
@@ -191,11 +191,10 @@ pub struct Spline1D {
     s_min: f64,
     s_cut: f64,
     inv_h: f64,
-    h: f64,
     /// If `true`, values below `s_min` return `(0.0, 0.0)` (for r-RESPA long-range shells);
     /// if `false`, distances below `s_min` use an exact `C¹` linear-in-`r²` harmonic soft core.
     zero_below_r_min: bool,
-    /// `[U_k (eV), dU_ds_k (eV/Å²)]` at `s_k = s_min + k * h`.
+    /// Pre-scaled Hermite knots `[U_k (eV), m_k = dU_ds_k * h (eV)]` at `s_k = s_min + k * h`.
     knots: Vec<[f64; 2]>,
     /// Equilibrium repulsive onset radius (`Å`, largest `r` where `F(r) > 0`), used for contact
     /// counting and smooth phonon collision damping.
@@ -236,9 +235,9 @@ impl Spline1D {
             if f > 0.0 {
                 repulsive_onset_a = r;
             }
-            // Chain rule: dU/d(r²) = (dU/dr) / (2r) = -F / (2r).
+            // Chain rule: dU/d(r²) = (dU/dr) / (2r) = -F / (2r); pre-scale tangent m_k = dU/ds * h.
             let du_ds = if r > 1.0e-12 { -f / (2.0 * r) } else { 0.0 };
-            knots.push([u, du_ds]);
+            knots.push([u, du_ds * h]);
         }
         // Estimate characteristic wall stiffness just inside repulsive onset (`0.90 * r_rep`).
         let r_probe = (0.90 * repulsive_onset_a).clamp(r_min, r_cut - 0.05);
@@ -250,7 +249,6 @@ impl Spline1D {
             s_min,
             s_cut,
             inv_h,
-            h,
             zero_below_r_min,
             knots,
             repulsive_onset_a,
@@ -270,17 +268,63 @@ impl Spline1D {
             if self.zero_below_r_min {
                 return (0.0, 0.0);
             }
-            let [u0, du_ds0] = self.knots[0];
+            let [u0, m0] = self.knots[0];
+            let du_ds0 = m0 * self.inv_h;
             return (u0 + du_ds0 * (r2 - self.s_min), -2.0 * du_ds0);
         }
         let s = (r2 - self.s_min) * self.inv_h;
         let max_i = self.knots.len() - 2;
         let i = (s as usize).min(max_i);
         let u = (s - (i as f64)).clamp(0.0, 1.0);
-        let [y0, dy0] = self.knots[i];
-        let [y1, dy1] = self.knots[i + 1];
-        let m0 = dy0 * self.h;
-        let m1 = dy1 * self.h;
+        let [y0, m0] = self.knots[i];
+        let [y1, m1] = self.knots[i + 1];
+
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h10 = u3 - 2.0 * u2 + u;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h11 = u3 - u2;
+        let val = h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1;
+
+        let dh00 = 6.0 * u2 - 6.0 * u;
+        let dh10 = 3.0 * u2 - 4.0 * u + 1.0;
+        let dh01 = -6.0 * u2 + 6.0 * u;
+        let dh11 = 3.0 * u2 - 2.0 * u;
+        let dval_ds = (dh00 * y0 + dh10 * m0 + dh01 * y1 + dh11 * m1) * self.inv_h;
+        (val, -2.0 * dval_ds)
+    }
+
+    /// Fused zero-`sqrt` evaluation of `self(r²) + qp * wolf(r²)` sharing a single Hermite basis
+    /// computation when `self` and `wolf` live on the identical `(s_min, s_cut, knots.len())` grid.
+    #[inline]
+    #[must_use]
+    fn eval_r2_with_wolf(&self, wolf: &Self, r2: f64, qp: f64) -> (f64, f64) {
+        if r2 >= self.s_cut {
+            return (0.0, 0.0);
+        }
+        if r2 <= self.s_min {
+            if self.zero_below_r_min {
+                return (0.0, 0.0);
+            }
+            let [u0, m0] = self.knots[0];
+            let [wu0, wm0] = wolf.knots[0];
+            let cu0 = u0 + qp * wu0;
+            let du_ds0 = (m0 + qp * wm0) * self.inv_h;
+            return (cu0 + du_ds0 * (r2 - self.s_min), -2.0 * du_ds0);
+        }
+        let s = (r2 - self.s_min) * self.inv_h;
+        let max_i = self.knots.len() - 2;
+        let i = (s as usize).min(max_i);
+        let u = (s - (i as f64)).clamp(0.0, 1.0);
+        let [sy0, sm0] = self.knots[i];
+        let [sy1, sm1] = self.knots[i + 1];
+        let [wy0, wm0] = wolf.knots[i];
+        let [wy1, wm1] = wolf.knots[i + 1];
+        let y0 = sy0 + qp * wy0;
+        let m0 = sm0 + qp * wm0;
+        let y1 = sy1 + qp * wy1;
+        let m1 = sm1 + qp * wm1;
 
         let u2 = u * u;
         let u3 = u2 * u;
@@ -518,7 +562,7 @@ impl PairForceTable {
 
         let short_cut = RESPA_SHORT_CUT_A.min(effective_r_cut);
         let short_on = RESPA_SHORT_ON_A.min(short_cut - 0.2);
-        let short_wolf_spline = Spline1D::tabulate(LUT_R_MIN_A, short_cut, 128, false, |r| {
+        let short_wolf_spline = Spline1D::tabulate(LUT_R_MIN_A, short_cut, LUT_KNOTS, false, |r| {
             let (u, f) = wolf_dsf_unit_eval(r, effective_r_cut, WOLF_ALPHA_INV_A);
             let (s, ds_dr) = quintic_switch(r, short_on, short_cut);
             (u * s, f * s - u * ds_dr)
@@ -563,6 +607,21 @@ impl PairForceTable {
             .map_or((0.0, 0.0), |sp| sp.eval_r2(r2))
     }
 
+    /// Fused zero-`sqrt` evaluation of short-range pair + optional Wolf/DSF (`|qp| > 1e-4`)
+    /// sharing a single Hermite basis calculation.
+    #[inline]
+    #[must_use]
+    fn eval_short_combined_r2(&self, pair_slot: usize, r2: f64, qp: f64) -> (f64, f64) {
+        let Some(Some(sp)) = self.short_splines.get(pair_slot) else {
+            return (0.0, 0.0);
+        };
+        if qp.abs() > 1.0e-4 {
+            sp.eval_r2_with_wolf(&self.short_wolf_spline, r2, qp)
+        } else {
+            sp.eval_r2(r2)
+        }
+    }
+
     /// Zero-`sqrt` evaluation of the r-RESPA long-range pair `(U_long_eV, F_long / r)`.
     #[inline]
     #[must_use]
@@ -571,6 +630,21 @@ impl PairForceTable {
             .get(pair_slot)
             .and_then(|o| o.as_ref())
             .map_or((0.0, 0.0), |sp| sp.eval_r2(r2))
+    }
+
+    /// Fused zero-`sqrt` evaluation of long-range pair + optional Wolf/DSF (`|qp| > 1e-4`)
+    /// sharing a single Hermite basis calculation.
+    #[inline]
+    #[must_use]
+    fn eval_long_combined_r2(&self, pair_slot: usize, r2: f64, qp: f64) -> (f64, f64) {
+        let Some(Some(sp)) = self.long_splines.get(pair_slot) else {
+            return (0.0, 0.0);
+        };
+        if qp.abs() > 1.0e-4 {
+            sp.eval_r2_with_wolf(&self.long_wolf_spline, r2, qp)
+        } else {
+            sp.eval_r2(r2)
+        }
     }
 
     /// Evaluates the r-RESPA short-range pair `(U_short_eV, F_short_eV_per_A)` (`r <= 4.2 Å`).
@@ -1880,69 +1954,94 @@ impl AtomicContactEngine {
 
             let mut f_cons_ev = DVec3::ZERO;
             let mut tau_a_ev = DVec3::ZERO;
-            let mut tau_b_ev = DVec3::ZERO;
             let shapes_a = &self.part_modal_shapes[pa];
             let shapes_b = &self.part_modal_shapes[pb];
             let has_modal_a = !shapes_a.is_empty();
             let has_modal_b = !shapes_b.is_empty();
-            let rot_a_conj = state_a.transform.rotation.conjugate();
-            let rot_b_conj = state_b.transform.rotation.conjugate();
             let mut qm_a_ev = [0.0_f64; MAX_MODAL_MODES];
             let mut qm_b_ev = [0.0_f64; MAX_MODAL_MODES];
 
-            for np in &block.pairs {
-                let ia = np.ia as usize;
-                let ib = np.ib as usize;
-                let pi = pos_a[ia];
-                let pj = pos_b[ib];
-                let diff = pi - pj;
-                let r2 = diff.length_squared();
-                if r2 >= cut2 || r2 < 1.0e-12 {
-                    continue;
-                }
-                pairs_within += 1;
-                if r2 < min_dist2 {
-                    min_dist2 = r2;
-                }
+            if !has_modal_a && !has_modal_b {
+                for np in &block.pairs {
+                    let ia = np.ia as usize;
+                    let ib = np.ib as usize;
+                    let pi = pos_a[ia];
+                    let pj = pos_b[ib];
+                    let diff = pi - pj;
+                    let r2 = diff.length_squared();
+                    if r2 >= cut2 || r2 < 1.0e-12 {
+                        continue;
+                    }
+                    pairs_within += 1;
+                    if r2 < min_dist2 {
+                        min_dist2 = r2;
+                    }
 
-                // Zero-sqrt `r²`-indexed cubic-Hermite evaluation (`f_over_r = F_r / r`).
-                let p_slot = usize::from(np.pair_slot);
-                let (mut u_ev, mut f_over_r) = self.pair_table.eval_short_slot_r2(p_slot, r2);
-                let qp = f64::from(np.q_prod);
-                if qp.abs() > 1.0e-4 {
-                    let (ug, fg_over_r) = self.pair_table.eval_short_wolf_r2(r2);
-                    u_ev += qp * ug;
-                    f_over_r += qp * fg_over_r;
-                }
+                    let p_slot = usize::from(np.pair_slot);
+                    let (u_ev, f_over_r) =
+                        self.pair_table
+                            .eval_short_combined_r2(p_slot, r2, f64::from(np.q_prod));
+                    total_u_ev += u_ev;
+                    let f_vec_ev = diff * f_over_r;
+                    f_cons_ev += f_vec_ev;
+                    // Central-force torque identity: `-(pj - com_b) × F == -(pi - com_a) × F + (com_b - com_a) × F`.
+                    tau_a_ev += (pi - com_a).cross(f_vec_ev);
 
-                total_u_ev += u_ev;
-                let f_vec_ev = diff * f_over_r;
-                let ri_a = pi - com_a;
-                let rj_a = pj - com_b;
-
-                f_cons_ev += f_vec_ev;
-                tau_a_ev += ri_a.cross(f_vec_ev);
-                tau_b_ev -= rj_a.cross(f_vec_ev);
-                if has_modal_a {
-                    let f_loc_a = rot_a_conj * f_vec_ev;
-                    for (m, phi_m) in shapes_a.iter().enumerate() {
-                        qm_a_ev[m] += phi_m[ia].dot(f_loc_a);
+                    if f_over_r > 0.0 {
+                        let (r_rep_a, _) = self.pair_table.damping_entry(p_slot);
+                        if r2 < r_rep_a * r_rep_a {
+                            active_repulsive += 1;
+                        }
                     }
                 }
-                if has_modal_b {
-                    let f_loc_b = rot_b_conj * (-f_vec_ev);
-                    for (m, phi_m) in shapes_b.iter().enumerate() {
-                        qm_b_ev[m] += phi_m[ib].dot(f_loc_b);
+            } else {
+                let rot_a_conj = state_a.transform.rotation.conjugate();
+                let rot_b_conj = state_b.transform.rotation.conjugate();
+                for np in &block.pairs {
+                    let ia = np.ia as usize;
+                    let ib = np.ib as usize;
+                    let pi = pos_a[ia];
+                    let pj = pos_b[ib];
+                    let diff = pi - pj;
+                    let r2 = diff.length_squared();
+                    if r2 >= cut2 || r2 < 1.0e-12 {
+                        continue;
                     }
-                }
+                    pairs_within += 1;
+                    if r2 < min_dist2 {
+                        min_dist2 = r2;
+                    }
 
-                if f_over_r > 0.0 {
-                    let (r_rep_a, _) = self.pair_table.damping_entry(p_slot);
-                    if r2 < r_rep_a * r_rep_a {
-                        active_repulsive += 1;
+                    let p_slot = usize::from(np.pair_slot);
+                    let (u_ev, f_over_r) =
+                        self.pair_table
+                            .eval_short_combined_r2(p_slot, r2, f64::from(np.q_prod));
+                    total_u_ev += u_ev;
+                    let f_vec_ev = diff * f_over_r;
+                    f_cons_ev += f_vec_ev;
+                    tau_a_ev += (pi - com_a).cross(f_vec_ev);
+                    if has_modal_a {
+                        let f_loc_a = rot_a_conj * f_vec_ev;
+                        for (m, phi_m) in shapes_a.iter().enumerate() {
+                            qm_a_ev[m] += phi_m[ia].dot(f_loc_a);
+                        }
+                    }
+                    if has_modal_b {
+                        let f_loc_b = rot_b_conj * (-f_vec_ev);
+                        for (m, phi_m) in shapes_b.iter().enumerate() {
+                            qm_b_ev[m] += phi_m[ib].dot(f_loc_b);
+                        }
+                    }
+
+                    if f_over_r > 0.0 {
+                        let (r_rep_a, _) = self.pair_table.damping_entry(p_slot);
+                        if r2 < r_rep_a * r_rep_a {
+                            active_repulsive += 1;
+                        }
                     }
                 }
             }
+            let tau_b_ev = -tau_a_ev + (com_b - com_a).cross(f_cons_ev);
 
             let f_cons_n = f_cons_ev * EV_PER_A_TO_N;
             self.wrenches_short[pa].force_cons_n += f_cons_n;
@@ -2140,57 +2239,79 @@ impl AtomicContactEngine {
             let com_b = state_b.world_com_a;
             let has_ma = !shapes_a.is_empty();
             let has_mb = !shapes_b.is_empty();
-            let rot_a_conj = state_a.transform.rotation.conjugate();
-            let rot_b_conj = state_b.transform.rotation.conjugate();
             let mut u_sum = 0.0_f64;
             let mut f_sum = DVec3::ZERO;
             let mut ta_sum = DVec3::ZERO;
-            let mut tb_sum = DVec3::ZERO;
             let mut qma = [0.0_f64; MAX_MODAL_MODES];
             let mut qmb = [0.0_f64; MAX_MODAL_MODES];
             let mut cnt = 0usize;
             let mut md2 = f64::INFINITY;
-            for np in slice {
-                let ia = np.ia as usize;
-                let ib = np.ib as usize;
-                let pi = pos_a[ia];
-                let pj = pos_b[ib];
-                let diff = pi - pj;
-                let r2 = diff.length_squared();
-                if r2 >= cut2 || r2 <= r_min2 {
-                    continue;
-                }
-                cnt += 1;
-                if r2 < md2 {
-                    md2 = r2;
-                }
-                // Zero-sqrt `r²`-indexed cubic-Hermite evaluation (`f_over_r = F_r / r`).
-                let (mut u_ev, mut f_over_r) =
-                    pair_table.eval_long_slot_r2(usize::from(np.pair_slot), r2);
-                let qp = f64::from(np.q_prod);
-                if qp.abs() > 1.0e-4 {
-                    let (ug, fg_over_r) = pair_table.eval_long_wolf_r2(r2);
-                    u_ev += qp * ug;
-                    f_over_r += qp * fg_over_r;
-                }
-                u_sum += u_ev;
-                let f_vec = diff * f_over_r;
-                f_sum += f_vec;
-                ta_sum += (pi - com_a).cross(f_vec);
-                tb_sum -= (pj - com_b).cross(f_vec);
-                if has_ma {
-                    let f_loc_a = rot_a_conj * f_vec;
-                    for (m, phi_m) in shapes_a.iter().enumerate() {
-                        qma[m] += phi_m[ia].dot(f_loc_a);
+            if !has_ma && !has_mb {
+                for np in slice {
+                    let ia = np.ia as usize;
+                    let ib = np.ib as usize;
+                    let pi = pos_a[ia];
+                    let pj = pos_b[ib];
+                    let diff = pi - pj;
+                    let r2 = diff.length_squared();
+                    if r2 >= cut2 || r2 <= r_min2 {
+                        continue;
                     }
+                    cnt += 1;
+                    if r2 < md2 {
+                        md2 = r2;
+                    }
+                    let (u_ev, f_over_r) = pair_table.eval_long_combined_r2(
+                        usize::from(np.pair_slot),
+                        r2,
+                        f64::from(np.q_prod),
+                    );
+                    u_sum += u_ev;
+                    let f_vec = diff * f_over_r;
+                    f_sum += f_vec;
+                    ta_sum += (pi - com_a).cross(f_vec);
                 }
-                if has_mb {
-                    let f_loc_b = rot_b_conj * (-f_vec);
-                    for (m, phi_m) in shapes_b.iter().enumerate() {
-                        qmb[m] += phi_m[ib].dot(f_loc_b);
+            } else {
+                let rot_a_conj = state_a.transform.rotation.conjugate();
+                let rot_b_conj = state_b.transform.rotation.conjugate();
+                for np in slice {
+                    let ia = np.ia as usize;
+                    let ib = np.ib as usize;
+                    let pi = pos_a[ia];
+                    let pj = pos_b[ib];
+                    let diff = pi - pj;
+                    let r2 = diff.length_squared();
+                    if r2 >= cut2 || r2 <= r_min2 {
+                        continue;
+                    }
+                    cnt += 1;
+                    if r2 < md2 {
+                        md2 = r2;
+                    }
+                    let (u_ev, f_over_r) = pair_table.eval_long_combined_r2(
+                        usize::from(np.pair_slot),
+                        r2,
+                        f64::from(np.q_prod),
+                    );
+                    u_sum += u_ev;
+                    let f_vec = diff * f_over_r;
+                    f_sum += f_vec;
+                    ta_sum += (pi - com_a).cross(f_vec);
+                    if has_ma {
+                        let f_loc_a = rot_a_conj * f_vec;
+                        for (m, phi_m) in shapes_a.iter().enumerate() {
+                            qma[m] += phi_m[ia].dot(f_loc_a);
+                        }
+                    }
+                    if has_mb {
+                        let f_loc_b = rot_b_conj * (-f_vec);
+                        for (m, phi_m) in shapes_b.iter().enumerate() {
+                            qmb[m] += phi_m[ib].dot(f_loc_b);
+                        }
                     }
                 }
             }
+            let tb_sum = -ta_sum + (com_b - com_a).cross(f_sum);
             (u_sum, f_sum, ta_sum, tb_sum, qma, qmb, cnt, md2)
         };
 
@@ -2198,7 +2319,67 @@ impl AtomicContactEngine {
         let total_long_pairs: usize = self.long_blocks.iter().map(|b| b.pairs.len()).sum();
 
         #[cfg(not(target_arch = "wasm32"))]
-        if total_long_pairs >= 4096 {
+        if self.long_blocks.len() == 1 && total_long_pairs >= 8192 {
+            // Single-block fast path: flat single-level `par_chunks(4096)` avoids nested rayon
+            // dispatch and intermediate `Vec` allocation on 2-part bearings and gear pairs.
+            let block = &self.long_blocks[0];
+            let pa = block.pa;
+            let pb = block.pb;
+            let pos_a = &self.world_pos[pa];
+            let pos_b = &self.world_pos[pb];
+            let sa = part_states[pa];
+            let sb = part_states[pb];
+            let sha = &self.part_modal_shapes[pa];
+            let shb = &self.part_modal_shapes[pb];
+            let (u_b, f_b, ta_b, tb_b, qma_b, qmb_b, cnt_b, md2_b) = block
+                .pairs
+                .par_chunks(4096)
+                .map(|ch| eval_slice(ch, pos_a, pos_b, sa, sb, sha, shb))
+                .reduce(
+                    || {
+                        (
+                            0.0,
+                            DVec3::ZERO,
+                            DVec3::ZERO,
+                            DVec3::ZERO,
+                            [0.0; MAX_MODAL_MODES],
+                            [0.0; MAX_MODAL_MODES],
+                            0,
+                            f64::INFINITY,
+                        )
+                    },
+                    |a, b| {
+                        let mut qma = a.4;
+                        let mut qmb = a.5;
+                        for m in 0..MAX_MODAL_MODES {
+                            qma[m] += b.4[m];
+                            qmb[m] += b.5[m];
+                        }
+                        (
+                            a.0 + b.0,
+                            a.1 + b.1,
+                            a.2 + b.2,
+                            a.3 + b.3,
+                            qma,
+                            qmb,
+                            a.6 + b.6,
+                            a.7.min(b.7),
+                        )
+                    },
+                );
+            total_u_ev += u_b;
+            pairs_within += cnt_b;
+            min_dist2 = min_dist2.min(md2_b);
+            let f_cons_n = f_b * EV_PER_A_TO_N;
+            self.wrenches_long[pa].force_cons_n += f_cons_n;
+            self.wrenches_long[pa].torque_cons_nm += ta_b * torque_scale;
+            self.wrenches_long[pb].force_cons_n -= f_cons_n;
+            self.wrenches_long[pb].torque_cons_nm += tb_b * torque_scale;
+            for m in 0..MAX_MODAL_MODES {
+                self.modal_q_long_n[pa][m] += qma_b[m] * EV_PER_A_TO_N;
+                self.modal_q_long_n[pb][m] += qmb_b[m] * EV_PER_A_TO_N;
+            }
+        } else if total_long_pairs >= 8192 {
             struct LongBlockAccum {
                 pa: usize,
                 pb: usize,
@@ -2211,7 +2392,7 @@ impl AtomicContactEngine {
                 cnt: usize,
                 md2: f64,
             }
-            // Single-barrier parallel reduction across all blocks & chunks for maximum core scaling.
+            // Parallel reduction across multi-block assemblies with coarse 4096-pair chunks.
             let world_pos = &self.world_pos;
             let modal_shapes = &self.part_modal_shapes;
             let block_results: Vec<LongBlockAccum> = self
@@ -2227,10 +2408,10 @@ impl AtomicContactEngine {
                     let sha = &modal_shapes[pa];
                     let shb = &modal_shapes[pb];
                     let (u_ev, f_ev, ta_ev, tb_ev, qma_ev, qmb_ev, cnt, md2) =
-                        if block.pairs.len() >= 2048 {
+                        if block.pairs.len() >= 8192 {
                             block
                                 .pairs
-                                .par_chunks(1024)
+                                .par_chunks(4096)
                                 .map(|ch| eval_slice(ch, pos_a, pos_b, sa, sb, sha, shb))
                                 .reduce(
                                     || {
@@ -2647,6 +2828,49 @@ mod tests {
             assert!(
                 qf < -0.08,
                 "F in CF4 must be negatively polarized, got {qf:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn fused_wolf_spline_matches_separate_evaluation_to_machine_precision() {
+        let elems = [Element::C, Element::N, Element::O, Element::S, Element::H];
+        let tbl = PairForceTable::build(
+            &elems,
+            AtomicContactPotentialKind::UffWolf,
+            None,
+            ATOMIC_CONTACT_CUTOFF_A,
+        );
+        let slot = species_pair_slot(Element::C, Element::O);
+        let qp = -0.18_f64;
+        for &r in &[1.05, 1.85, 2.55, 3.25, 3.70, 4.15, 4.80, 5.80, 6.45] {
+            let r2 = r * r;
+            let (us_sep, fs_sep) = tbl.eval_short_slot_r2(slot, r2);
+            let (uw_s, fw_s) = tbl.eval_short_wolf_r2(r2);
+            let (us_fused, fs_fused) = tbl.eval_short_combined_r2(slot, r2, qp);
+            let us_ref = us_sep + qp * uw_s;
+            let fs_ref = fs_sep + qp * fw_s;
+            assert!(
+                (us_fused - us_ref).abs() <= 1.0e-12 * us_ref.abs().max(1.0),
+                "short U mismatch at r={r}: {us_fused} vs {us_ref}"
+            );
+            assert!(
+                (fs_fused - fs_ref).abs() <= 1.0e-12 * fs_ref.abs().max(1.0),
+                "short F/r mismatch at r={r}: {fs_fused} vs {fs_ref}"
+            );
+
+            let (ul_sep, fl_sep) = tbl.eval_long_slot_r2(slot, r2);
+            let (uw_l, fw_l) = tbl.eval_long_wolf_r2(r2);
+            let (ul_fused, fl_fused) = tbl.eval_long_combined_r2(slot, r2, qp);
+            let ul_ref = ul_sep + qp * uw_l;
+            let fl_ref = fl_sep + qp * fw_l;
+            assert!(
+                (ul_fused - ul_ref).abs() <= 1.0e-12 * ul_ref.abs().max(1.0),
+                "long U mismatch at r={r}: {ul_fused} vs {ul_ref}"
+            );
+            assert!(
+                (fl_fused - fl_ref).abs() <= 1.0e-12 * fl_ref.abs().max(1.0),
+                "long F/r mismatch at r={r}: {fl_fused} vs {fl_ref}"
             );
         }
     }

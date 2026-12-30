@@ -391,6 +391,8 @@ pub struct WorkbenchState {
     pub pending_auto_play_machine: bool,
     /// Number of BAOAB substeps integrated per display frame during live M11 playback.
     pub machine_substeps_per_frame: usize,
+    /// Smoothed wall-clock cost (`ms/step`) of `machine_sim.step_n` for budget-adaptive frame pacing.
+    pub machine_step_ms_ema: f64,
     /// Latest M11 thermodynamic, First-Law, and per-joint telemetry snapshot.
     pub machine_telemetry: Option<eutactic_phys::MultibodyTelemetry>,
     /// Atomic flank-contact audits for every `GearMesh` in `machine_sim`.
@@ -758,6 +760,7 @@ impl WorkbenchState {
             machine_compliance_cache: None,
             pending_auto_play_machine: false,
             machine_substeps_per_frame: 40,
+            machine_step_ms_ema: 0.0,
             machine_telemetry: None,
             machine_mesh_audits: Vec::new(),
             active_mode: WorkbenchMode::Design,
@@ -6505,20 +6508,39 @@ impl WorkbenchState {
             }
             let max_steps = self.machine_substeps_per_frame.clamp(1, 200);
             if let Some(ref mut sim) = self.machine_sim {
-                // Step in small chunks within a 6.0 ms per-frame wall-clock budget so even
-                // 100k+-atom live AtomicContact assemblies stay locked at smooth 60 fps.
+                // Step in budget-adaptive chunks within a 6.0 ms per-frame wall-clock budget so
+                // heavy AtomicContact assemblies never overrun a frame while fast assemblies batch
+                // cleanly into r-RESPA macro-steps at locked 60 fps.
                 let frame_start = Instant::now();
-                let chunk = 3usize;
+                let budget_ms = 6.0_f64;
                 let mut done = 0usize;
                 let mut step_err = None;
                 while done < max_steps {
-                    let take = chunk.min(max_steps - done);
+                    let elapsed_ms = frame_start.elapsed().as_secs_f64() * 1_000.0;
+                    let remaining_ms = budget_ms - elapsed_ms;
+                    if done > 0 && remaining_ms <= 0.0 {
+                        break;
+                    }
+                    let take = if self.machine_step_ms_ema <= 0.0 {
+                        1
+                    } else {
+                        let fit =
+                            (remaining_ms / self.machine_step_ms_ema).floor().max(1.0) as usize;
+                        fit.min(3).min(max_steps - done)
+                    };
+                    let chunk_start = Instant::now();
                     if let Err(err) = sim.step_n(take) {
                         step_err = Some(err);
                         break;
                     }
+                    let per_step_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0 / (take as f64);
+                    self.machine_step_ms_ema = if self.machine_step_ms_ema <= 0.0 {
+                        per_step_ms
+                    } else {
+                        self.machine_step_ms_ema * 0.75 + per_step_ms * 0.25
+                    };
                     done += take;
-                    if frame_start.elapsed().as_secs_f64() >= 0.006 {
+                    if frame_start.elapsed().as_secs_f64() * 1_000.0 >= budget_ms {
                         break;
                     }
                 }
@@ -6822,6 +6844,7 @@ impl WorkbenchState {
                 self.machine_fluid_sites = sim.fluid_site_spheres();
                 self.machine_telemetry = Some(sim.telemetry());
                 self.machine_sim = Some(sim);
+                self.machine_step_ms_ema = 0.0;
                 self.machine_transforms_dirty = true;
                 if self.view.overlay_joint_drives {
                     self.gpu_dirty = true;
