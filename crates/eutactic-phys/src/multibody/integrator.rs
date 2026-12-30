@@ -1094,8 +1094,51 @@ impl MultibodySimulation {
             };
             max_sub_fs = max_sub_fs.min(fluid_cap);
         }
+        // Physical kinematic barrier-resolution bound for ultra-lightweight rotors (`I ~ 1e-43`):
+        // ensures a single `B(dt_sub/2)` corrugation kick cannot exceed `v_target` and stall the
+        // midpoint `O_servo`, while remaining strictly independent of servo gain `kp_si` (zero CFL
+        // cliff) and leaving normal bearings (`I >= 1e-41`) untouched at `7.5 fs`.
+        if is_atomic && self.drive_scale != 0.0 {
+            for drive in &self.spec.drives {
+                if let MachineDriveSpec::VelocityServo {
+                    target_joint,
+                    target_vel_si,
+                    max_effort_si,
+                    ..
+                } = drive
+                {
+                    let v_tgt = (target_vel_si * self.drive_scale).abs();
+                    let f_cap = max_effort_si.abs() * self.drive_scale.abs().max(1.0);
+                    if v_tgt > 1.0e-12 && f_cap > 1.0e-35 {
+                        let inertia_opt =
+                            self.joint_to_dof
+                                .get(*target_joint)
+                                .and_then(|o| *o)
+                                .map(|d| self.dofs[d].inertia_si)
+                                .or_else(|| {
+                                    self.joint_to_free.get(*target_joint).and_then(|o| *o).map(
+                                        |fi| {
+                                            let fb = &self.free_bodies[fi];
+                                            if fb.drive_is_linear {
+                                                fb.mass_kg
+                                            } else {
+                                                fb.i_prin.min_element()
+                                            }
+                                        },
+                                    )
+                                });
+                        if let Some(inertia) = inertia_opt {
+                            let t_barrier_fs = (1.25 * inertia * v_tgt / f_cap) / FS_TO_S;
+                            if t_barrier_fs < max_sub_fs {
+                                max_sub_fs = max_sub_fs.min(t_barrier_fs.max(0.5));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let substeps = if is_atomic && self.spec.dt_fs > max_sub_fs {
-            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 20.0) as usize
+            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 32.0) as usize
         } else {
             1
         };
@@ -1103,17 +1146,16 @@ impl MultibodySimulation {
         let half_dt = 0.5 * dt_sub_s;
         let kbt = BOLTZMANN_J_PER_K * self.spec.temperature_k.max(0.0);
 
-        let max_macro_steps = if is_atomic {
-            if has_modal {
-                1
-            } else if has_fluid {
-                (20.0 / self.spec.dt_fs).floor().clamp(1.0, 5.0) as usize
-            } else if has_free {
-                (30.0 / self.spec.dt_fs).floor().clamp(1.0, 2.0) as usize
-            } else if self.spec.dt_fs >= 10.0 {
-                (45.0 / self.spec.dt_fs).floor().clamp(1.0, 3.0) as usize
-            } else {
+        let max_macro_steps = if is_atomic && !has_modal {
+            if has_fluid {
+                (12.0 / self.spec.dt_fs).floor().clamp(1.0, 4.0) as usize
+            } else if self.spec.dt_fs < 5.0 {
                 (10.0 / self.spec.dt_fs).floor().clamp(1.0, 2.0) as usize
+            } else {
+                // At `dt_fs >= 5.0`, inner substeps (`<= 7.5 fs` / `<= 5.0 fs` 6-DOF) already
+                // provide up to 4:1–5:1 r-RESPA leverage per step while keeping `dt_outer == dt_fs`
+                // strictly monotonic (preventing accuracy regressions when lowering `dt_fs`).
+                1
             }
         } else {
             1
@@ -1187,7 +1229,8 @@ impl MultibodySimulation {
                 .energy_scale_j
                 .max(e_now.abs())
                 .max(self.drive_work_j.abs())
-                .max(self.bath_heat_j.abs());
+                .max(self.bath_heat_j.abs())
+                .max(self.mesh_damping_heat_j.abs());
         }
 
         // Update optional Stewart 6-DOF workstation slew pose from its driver phase.

@@ -38,6 +38,8 @@ jobs:
         run: cargo test --release --workspace --features eutactic-app/headless
       - name: Verify eutactic-phys --no-default-features builds & passes tests
         run: cargo test --release -p eutactic-phys --no-default-features
+      - name: Run release physics throughput & Verlet efficiency gate
+        run: cargo test --release -p eutactic-phys --test physics_gates -- --ignored --nocapture
       - name: Validate shipped declarative recipes & CLI smoke checks
         run: |
           for recipe in examples/recipes/*.eutactic.toml; do

@@ -6,12 +6,12 @@ use eutactic_core::{Assembly, KinematicMate, RigidTransform};
 use glam::{DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
+use super::ANGSTROM_TO_M;
 use super::audit::{
     GearMeshContactAudit, GearMeshContactProfile, GearMeshContactStatus, audit_gear_mesh_contacts,
     derive_physical_mesh_stiffness_and_damping,
 };
 use super::joints::compute_part_inertias;
-use super::{ANGSTROM_TO_M, FS_TO_S};
 use crate::atomic_contact::{AtomicContactEngine, PartSpatialState};
 use crate::delta_mlp::TwoScaleDeltaPotential;
 use crate::fluid::FluidZoneSpec;
@@ -702,7 +702,6 @@ impl MachineSpec {
             if j.is_rotational() {
                 let target_vel_si: f64 = 3.0e10; // ~4.8 GHz
                 let mut max_effort_si: f64 = 2.0e-18; // 2 nN·nm baseline
-                let inertias = compute_part_inertias(assembly);
                 let (origin_a, axis_dir) = match j {
                     MachineJointSpec::RevoluteBearing {
                         axis_origin_a,
@@ -716,10 +715,6 @@ impl MachineSpec {
                     } => (*axis_origin_a, *axis_dir),
                     _ => ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
                 };
-                let i_axis = j
-                    .part_id()
-                    .and_then(|pid| inertias.get(usize::from(pid)))
-                    .map_or(1.0e-41, |pi| pi.moment_about_axis(origin_a, axis_dir));
                 let has_gear_mesh = joints
                     .iter()
                     .any(|jj| matches!(jj, MachineJointSpec::GearMesh { .. }));
@@ -744,11 +739,10 @@ impl MachineSpec {
                     max_effort_si = max_effort_si.max(2.5 * peak_tau).min(2.5e-16);
                 }
                 let kp_desired = 1.25 * max_effort_si / target_vel_si;
-                // Allow enough proportional gain for the servo to reach full `max_effort_si`
-                // from rest even on small lightweight rotors (`step_n` enforces servo CFL
-                // substepping so explicit BAOAB remains unconditionally stable).
-                let kp_stable_max = 0.45 * i_axis / (0.625 * FS_TO_S);
-                let kp_si = kp_desired.min(kp_stable_max).max(1.0e-31);
+                // `O_servo` is integrated analytically via `solve_exact_velocity_servo` inside
+                // each inner `O` step (zero CFL limit), so even ultra-lightweight rotors receive
+                // their full probed rated effort from rest without an explicit-Euler gain cap.
+                let kp_si = kp_desired.max(1.0e-31);
                 drives.push(MachineDriveSpec::VelocityServo {
                     name: format!("{} Drive", j.name()),
                     target_joint: idx,
