@@ -1788,7 +1788,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .icon(icons::MACHINE)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if st.machine_sim.is_none() {
+                                if !st.has_machine_sim() {
                                     st.init_machine_sim();
                                 }
                                 st.machine_playing = true;
@@ -1846,7 +1846,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .icon(icons::MACHINE)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if st.machine_sim.is_none() {
+                                if !st.has_machine_sim() {
                                     st.init_machine_sim();
                                 }
                                 st.machine_playing = true;
@@ -2151,7 +2151,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .icon(icons::MACHINE)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if st.machine_sim.is_none() {
+                                if !st.has_machine_sim() {
                                     st.init_machine_sim();
                                 }
                                 st.machine_playing = true;

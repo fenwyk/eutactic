@@ -33,6 +33,7 @@ pub mod recipe_inspector;
 pub mod renderer;
 pub mod roundtrip_dialog;
 pub mod shortcuts_dialog;
+pub mod sim_worker;
 pub mod state;
 pub mod studio_dialog;
 pub mod sweep_panel;

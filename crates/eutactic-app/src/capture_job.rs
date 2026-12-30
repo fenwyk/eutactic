@@ -147,6 +147,7 @@ pub fn prepare_state_for_capture(
     kind: CaptureJobKind,
 ) -> Result<(), String> {
     st.machine_playing = false;
+    st.reclaim_machine_sim();
     st.traj_playing = false;
     st.factory_playing = false;
 

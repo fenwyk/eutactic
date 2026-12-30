@@ -376,6 +376,10 @@ pub struct WorkbenchState {
     pub mechanosynth_history: Vec<String>,
     /// Active M11 live coupled BAOAB multibody machine simulator (zero-CPU-rewrite GPU `Mat4` fast path).
     pub machine_sim: Option<eutactic_phys::MultibodySimulation>,
+    /// Dedicated native background simulation thread (loan/reclaim ownership during live playback).
+    pub sim_worker: crate::sim_worker::MachineSimWorker,
+    /// Cached UI-readable metadata snapshot of `machine_sim` while checked out on `sim_worker`.
+    pub machine_ui_snapshot: Option<crate::sim_worker::MachineUiSnapshot>,
     /// Whether live M11 multibody dynamics are actively stepping each render frame.
     pub machine_playing: bool,
     /// When `true`, promotes primary 1-DOF joints into unconstrained 6-DOF `FreeRigidBody`s.
@@ -393,6 +397,8 @@ pub struct WorkbenchState {
     pub machine_substeps_per_frame: usize,
     /// Smoothed wall-clock cost (`ms/step`) of `machine_sim.step_n` for budget-adaptive frame pacing.
     pub machine_step_ms_ema: f64,
+    /// Smoothed wall-clock physics throughput (`steps/s`) surfaced in the Machine Sim HUD.
+    pub machine_steps_per_sec: f64,
     /// Latest M11 thermodynamic, First-Law, and per-joint telemetry snapshot.
     pub machine_telemetry: Option<eutactic_phys::MultibodyTelemetry>,
     /// Atomic flank-contact audits for every `GearMesh` in `machine_sim`.
@@ -753,6 +759,8 @@ impl WorkbenchState {
             mechanosynth_report: None,
             mechanosynth_history: Vec::new(),
             machine_sim: None,
+            sim_worker: crate::sim_worker::MachineSimWorker::new(),
+            machine_ui_snapshot: None,
             machine_playing: false,
             machine_free_6dof: false,
             machine_modal_elastic: false,
@@ -761,6 +769,7 @@ impl WorkbenchState {
             pending_auto_play_machine: false,
             machine_substeps_per_frame: 40,
             machine_step_ms_ema: 0.0,
+            machine_steps_per_sec: 0.0,
             machine_telemetry: None,
             machine_mesh_audits: Vec::new(),
             active_mode: WorkbenchMode::Design,
@@ -1276,7 +1285,7 @@ impl WorkbenchState {
         self.custom_delta_label = Some(label);
         self.force_model = ForceModelKind::CustomDelta;
         self.recompute_active_forces();
-        if self.machine_sim.is_some() {
+        if self.has_machine_sim() {
             self.init_machine_sim();
         }
         Ok(summary)
@@ -1373,6 +1382,7 @@ impl WorkbenchState {
 
         self.assembly.set_mate_scalar(mate_idx, value);
 
+        self.reclaim_machine_sim();
         let mate_transforms = || -> Vec<[[f32; 4]; 4]> {
             self.assembly
                 .part_rigid_transforms()
@@ -1384,6 +1394,7 @@ impl WorkbenchState {
             if sim.sync_from_assembly_mates(&self.assembly) {
                 self.machine_part_transforms = sim.compute_part_transforms_f32();
                 self.machine_telemetry = Some(sim.telemetry());
+                self.refresh_machine_ui_snapshot();
             } else {
                 self.machine_part_transforms = mate_transforms();
             }
@@ -1681,7 +1692,7 @@ impl WorkbenchState {
         self.last_import_summary = Some(summary.clone());
         self.last_import_filename = Some(filename.to_string());
         self.is_standalone_assembly = true;
-        self.machine_sim = None;
+        self.clear_machine_sim();
         self.machine_telemetry = None;
         self.machine_playing = false;
         self.machine_part_transforms.clear();
@@ -2052,7 +2063,7 @@ impl WorkbenchState {
         self.selected_part = Some(0);
         self.active_mate_idx = 0;
         self.view.active_mate_idx = 0;
-        self.machine_sim = None;
+        self.clear_machine_sim();
         self.machine_fluid_sites.clear();
         self.machine_playing = false;
         self.request_rebuild(true);
@@ -2198,7 +2209,7 @@ impl WorkbenchState {
             self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_fluid_sites.clear();
             self.machine_playing = false;
             return Ok((
@@ -2298,7 +2309,7 @@ impl WorkbenchState {
             self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_fluid_sites.clear();
             self.machine_playing = false;
             return Ok((
@@ -2491,7 +2502,7 @@ impl WorkbenchState {
             });
             self.active_mate_idx = 0;
             self.view.active_mate_idx = 0;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_telemetry = None;
             self.machine_playing = false;
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
@@ -2512,7 +2523,7 @@ impl WorkbenchState {
             Ok((desc, toml)) => {
                 self.active_mate_idx = 0;
                 self.view.active_mate_idx = 0;
-                self.machine_sim = None;
+                self.clear_machine_sim();
                 self.request_rebuild_preserving_undo(false);
                 Ok((desc, toml))
             }
@@ -2860,7 +2871,7 @@ impl WorkbenchState {
             self.selected_part = Some(first_new_pid);
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_telemetry = None;
             self.machine_fluid_sites.clear();
             self.machine_playing = false;
@@ -3119,7 +3130,7 @@ impl WorkbenchState {
         self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.gpu_dirty = true;
-        self.machine_sim = None;
+        self.clear_machine_sim();
         self.machine_fluid_sites.clear();
         self.machine_playing = false;
         Ok(desc)
@@ -3191,7 +3202,7 @@ impl WorkbenchState {
                 }
                 self.geometry_rev = self.geometry_rev.wrapping_add(1);
                 self.gpu_dirty = true;
-                self.machine_sim = None;
+                self.clear_machine_sim();
                 self.machine_fluid_sites.clear();
                 self.machine_playing = false;
                 return Ok((
@@ -3222,7 +3233,7 @@ impl WorkbenchState {
                     );
                     self.geometry_rev = self.geometry_rev.wrapping_add(1);
                     self.gpu_dirty = true;
-                    self.machine_sim = None;
+                    self.clear_machine_sim();
                     self.machine_fluid_sites.clear();
                     self.machine_playing = false;
                     return Ok((
@@ -3310,7 +3321,7 @@ impl WorkbenchState {
             self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_fluid_sites.clear();
             self.machine_playing = false;
             return Ok((format!("Deleted {}.", part_meta.name), String::new()));
@@ -3556,7 +3567,7 @@ impl WorkbenchState {
             self.active_mate_idx = new_mate_idx;
             self.view.active_mate_idx = new_mate_idx;
             self.view.show_mate_gizmo = true;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_telemetry = None;
             self.machine_playing = false;
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
@@ -3588,7 +3599,7 @@ impl WorkbenchState {
                 self.active_mate_idx = new_mate_idx;
                 self.view.active_mate_idx = new_mate_idx;
                 self.view.show_mate_gizmo = true;
-                self.machine_sim = None;
+                self.clear_machine_sim();
                 self.request_rebuild_preserving_undo(false);
                 Ok((desc, toml))
             }
@@ -3742,7 +3753,7 @@ impl WorkbenchState {
             self.view.show_mate_gizmo = true;
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_telemetry = None;
             self.machine_fluid_sites.clear();
             self.refresh_pose_and_drc();
@@ -3783,7 +3794,7 @@ impl WorkbenchState {
                 self.active_mate_idx = new_mate_idx;
                 self.view.active_mate_idx = new_mate_idx;
                 self.view.show_mate_gizmo = true;
-                self.machine_sim = None;
+                self.clear_machine_sim();
                 self.request_rebuild_preserving_undo(false);
                 Ok(format!(
                     "Auto-setup bearing: anchored '{outer_name}', added {axis_label} revolute mate on '{rotor_name}'."
@@ -3847,14 +3858,15 @@ impl WorkbenchState {
                     m,
                     KinematicMate::Revolute { .. } | KinematicMate::Helical { .. }
                 )
-        }) || self.machine_sim.as_ref().is_some_and(|sim| {
-            sim.spec.drives.iter().any(|d| {
-                sim.spec
-                    .joints
-                    .get(d.target_joint())
-                    .is_some_and(|j| j.part_id() == Some(part_id) && j.is_rotational())
+        }) || self
+            .machine_spec_and_drive_scale()
+            .is_some_and(|(spec, _)| {
+                spec.drives.iter().any(|d| {
+                    spec.joints
+                        .get(d.target_joint())
+                        .is_some_and(|j| j.part_id() == Some(part_id) && j.is_rotational())
+                })
             })
-        })
     }
 
     /// Returns `true` if `part_id` currently carries a linear (`Prismatic`) mate or drive.
@@ -3864,14 +3876,15 @@ impl WorkbenchState {
             .mates
             .iter()
             .any(|m| m.part_id() == part_id && matches!(m, KinematicMate::Prismatic { .. }))
-            || self.machine_sim.as_ref().is_some_and(|sim| {
-                sim.spec.drives.iter().any(|d| {
-                    sim.spec
-                        .joints
-                        .get(d.target_joint())
-                        .is_some_and(|j| j.part_id() == Some(part_id) && !j.is_rotational())
+            || self
+                .machine_spec_and_drive_scale()
+                .is_some_and(|(spec, _)| {
+                    spec.drives.iter().any(|d| {
+                        spec.joints
+                            .get(d.target_joint())
+                            .is_some_and(|j| j.part_id() == Some(part_id) && !j.is_rotational())
+                    })
                 })
-            })
     }
 
     /// Detects the best canonical symmetry axis (`+Z`, `+X`, or `+Y`) and centroid for `part_id`.
@@ -3968,9 +3981,9 @@ impl WorkbenchState {
         self.view.overlay_joint_drives = true;
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.gpu_dirty = true;
-        if self.active_mode == WorkbenchMode::Simulate || self.machine_sim.is_some() {
+        if self.active_mode == WorkbenchMode::Simulate || self.has_machine_sim() {
             self.machine_playing = false;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_telemetry = None;
             self.machine_fluid_sites.clear();
             self.init_machine_sim();
@@ -4054,7 +4067,7 @@ impl WorkbenchState {
                 .min(self.assembly.mates.len().saturating_sub(1));
             self.view.active_mate_idx = self.active_mate_idx;
             self.machine_playing = false;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_telemetry = None;
             self.machine_fluid_sites.clear();
             self.gpu_dirty = true;
@@ -4143,7 +4156,7 @@ impl WorkbenchState {
         self.view.overlay_joint_drives = true;
         self.active_mode = WorkbenchMode::Simulate;
         self.machine_playing = false;
-        self.machine_sim = None;
+        self.clear_machine_sim();
         self.machine_telemetry = None;
         self.machine_fluid_sites.clear();
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
@@ -4996,7 +5009,7 @@ impl WorkbenchState {
             self.playbook_optimized = true;
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
-            self.machine_sim = None;
+            self.clear_machine_sim();
             self.machine_telemetry = None;
             self.machine_playing = false;
             self.refresh_pose_and_drc();
@@ -5861,7 +5874,7 @@ impl WorkbenchState {
                     self.mechanosynth_preview_parent = None;
                     self.mechanosynth_report = None;
                     self.machine_playing = false;
-                    self.machine_sim = None;
+                    self.clear_machine_sim();
                     self.machine_telemetry = None;
                     self.machine_part_transforms.clear();
                     self.machine_fluid_sites.clear();
@@ -6262,7 +6275,7 @@ impl WorkbenchState {
                     self.factory_wp_patch_dirty = false;
                     self.factory_playing = false;
                     self.machine_playing = false;
-                    self.machine_sim = None;
+                    self.clear_machine_sim();
                     self.machine_fluid_sites.clear();
                     self.traj_playing = false;
                     self.trajectory = None;
@@ -6307,14 +6320,18 @@ impl WorkbenchState {
                     force_model_notice,
                 }) => {
                     self.force_model_notice = force_model_notice;
+                    self.reclaim_machine_sim();
                     let joint_name = if let Some(ref mut sim) = self.machine_sim {
                         sim.set_joint_pmf_amplitude(joint_idx, barrier_mev);
                         self.machine_telemetry = Some(sim.telemetry());
-                        sim.spec
+                        let jn = sim
+                            .spec
                             .joints
                             .get(joint_idx)
                             .map(|j| j.name().to_string())
-                            .unwrap_or_else(|| format!("Joint {}", joint_idx + 1))
+                            .unwrap_or_else(|| format!("Joint {}", joint_idx + 1));
+                        self.refresh_machine_ui_snapshot();
+                        jn
                     } else {
                         format!("Joint {}", joint_idx + 1)
                     };
@@ -6354,9 +6371,12 @@ impl WorkbenchState {
                             *spec,
                             custom_delta,
                         ) {
+                            self.clear_machine_sim();
                             self.machine_mesh_audits = sim.audit_gear_meshes(&self.assembly);
                             self.machine_part_transforms = sim.compute_part_transforms_f32();
                             self.machine_telemetry = Some(sim.telemetry());
+                            self.machine_ui_snapshot =
+                                Some(crate::sim_worker::MachineUiSnapshot::from_sim(&sim));
                             self.machine_sim = Some(sim);
                             self.machine_transforms_dirty = true;
                         }
@@ -6503,14 +6523,40 @@ impl WorkbenchState {
             }
         }
         if self.machine_playing {
-            if self.machine_sim.is_none() {
+            if !self.has_machine_sim() {
                 self.init_machine_sim();
             }
             let max_steps = self.machine_substeps_per_frame.clamp(1, 200);
-            if let Some(ref mut sim) = self.machine_sim {
-                // Step in budget-adaptive chunks within a 6.0 ms per-frame wall-clock budget so
-                // heavy AtomicContact assemblies never overrun a frame while fast assemblies batch
-                // cleanly into r-RESPA macro-steps at locked 60 fps.
+            // On native desktop, check out `MultibodySimulation` onto the dedicated background
+            // worker thread so `on_pre_render` only performs a `< 2 µs` latest-snapshot swap.
+            if let Some(sim) = self.machine_sim.take() {
+                self.machine_ui_snapshot =
+                    Some(crate::sim_worker::MachineUiSnapshot::from_sim(&sim));
+                match self.sim_worker.start(sim, max_steps) {
+                    Ok(()) => {}
+                    Err(sim_back) => {
+                        self.machine_sim = Some(*sim_back);
+                    }
+                }
+            }
+            if self.sim_worker.is_active() {
+                self.sim_worker.set_substeps_per_frame(max_steps);
+                if let Some(snap) = self.sim_worker.take_latest() {
+                    self.machine_part_transforms = snap.part_transforms;
+                    self.machine_fluid_sites = snap.fluid_sites;
+                    self.machine_telemetry = Some(snap.telemetry);
+                    self.machine_step_ms_ema = snap.perf.step_ms_ema;
+                    self.machine_steps_per_sec = snap.perf.steps_per_sec;
+                    self.machine_transforms_dirty = true;
+                    if let Some(err) = snap.error {
+                        self.machine_playing = false;
+                        self.reclaim_machine_sim();
+                        self.pending_toast = Some((true, err));
+                        state_changed = true;
+                    }
+                }
+            } else if let Some(ref mut sim) = self.machine_sim {
+                // `wasm32` / synchronous fallback: budget-adaptive chunks within a 6.0 ms budget.
                 let frame_start = Instant::now();
                 let budget_ms = 6.0_f64;
                 let mut done = 0usize;
@@ -6544,6 +6590,14 @@ impl WorkbenchState {
                         break;
                     }
                 }
+                if done > 0 && self.machine_step_ms_ema > 0.0 {
+                    let inst_sps = (done as f64) * 60.0;
+                    self.machine_steps_per_sec = if self.machine_steps_per_sec <= 0.0 {
+                        inst_sps
+                    } else {
+                        self.machine_steps_per_sec * 0.75 + inst_sps * 0.25
+                    };
+                }
                 if let Some(err) = step_err {
                     self.machine_playing = false;
                     self.pending_toast = Some((true, err.to_string()));
@@ -6555,6 +6609,8 @@ impl WorkbenchState {
                     self.machine_transforms_dirty = true;
                 }
             }
+        } else if self.sim_worker.is_active() {
+            self.reclaim_machine_sim();
         }
         if self.traj_playing
             && let Some(ref traj) = self.trajectory
@@ -6780,10 +6836,64 @@ impl WorkbenchState {
         }
     }
 
+    /// Returns `true` if a multibody simulator is active either locally or on `sim_worker`.
+    #[must_use]
+    pub fn has_machine_sim(&self) -> bool {
+        self.machine_sim.is_some() || self.sim_worker.is_active()
+    }
+
+    /// Returns a read-only `(MachineSpec, drive_scale)` view without reclaiming from `sim_worker`.
+    #[must_use]
+    pub fn machine_spec_and_drive_scale(&self) -> Option<(&eutactic_phys::MachineSpec, f64)> {
+        if let Some(ref sim) = self.machine_sim {
+            Some((&sim.spec, sim.drive_scale))
+        } else {
+            self.machine_ui_snapshot
+                .as_ref()
+                .map(|snap| (&snap.spec, snap.drive_scale))
+        }
+    }
+
+    /// Refreshes the cached UI metadata snapshot from `self.machine_sim` when locally owned.
+    pub fn refresh_machine_ui_snapshot(&mut self) {
+        if let Some(ref sim) = self.machine_sim {
+            self.machine_ui_snapshot = Some(crate::sim_worker::MachineUiSnapshot::from_sim(sim));
+        }
+    }
+
+    /// Reclaims exclusive ownership of `MultibodySimulation` from the background worker thread
+    /// if currently checked out, updating local transforms & telemetry cleanly.
+    pub fn reclaim_machine_sim(&mut self) {
+        if let Some(sim) = self.sim_worker.reclaim() {
+            self.machine_part_transforms = sim.compute_part_transforms_f32();
+            self.machine_fluid_sites = sim.fluid_site_spheres();
+            self.machine_telemetry = Some(sim.telemetry());
+            self.machine_ui_snapshot = Some(crate::sim_worker::MachineUiSnapshot::from_sim(&sim));
+            self.machine_sim = Some(sim);
+            self.machine_transforms_dirty = true;
+        }
+    }
+
+    /// Reclaims `machine_sim` from the background worker if needed and returns a mutable borrow.
+    pub fn ensure_machine_sim_mut(&mut self) -> Option<&mut eutactic_phys::MultibodySimulation> {
+        self.reclaim_machine_sim();
+        self.machine_sim.as_mut()
+    }
+
+    /// Stops any active worker checkout and drops the active multibody simulator cleanly.
+    pub fn clear_machine_sim(&mut self) {
+        let _ = self.sim_worker.reclaim();
+        let _ = self.machine_sim.take();
+        self.machine_ui_snapshot = None;
+        self.machine_step_ms_ema = 0.0;
+        self.machine_steps_per_sec = 0.0;
+    }
+
     /// Initializes (or re-initializes) the M11 coupled BAOAB multibody simulator for the active
     /// assembly, using `[machine]` from the active recipe if present, authored mates on imported
     /// structures, or the calibrated preset spec.
     pub fn init_machine_sim(&mut self) {
+        let _ = self.sim_worker.reclaim();
         let (mut spec, compile_err) = self.resolved_machine_spec();
         if let Some(err) = compile_err {
             self.pending_toast = Some((true, err));
@@ -6843,8 +6953,11 @@ impl WorkbenchState {
                 self.machine_part_transforms = sim.compute_part_transforms_f32();
                 self.machine_fluid_sites = sim.fluid_site_spheres();
                 self.machine_telemetry = Some(sim.telemetry());
+                self.machine_ui_snapshot =
+                    Some(crate::sim_worker::MachineUiSnapshot::from_sim(&sim));
                 self.machine_sim = Some(sim);
                 self.machine_step_ms_ema = 0.0;
+                self.machine_steps_per_sec = 0.0;
                 self.machine_transforms_dirty = true;
                 if self.view.overlay_joint_drives {
                     self.gpu_dirty = true;
@@ -6861,9 +6974,11 @@ impl WorkbenchState {
     /// Re-derives every `GearMesh` backlash deadband in `machine_sim` directly from the real
     /// atomic coordinates of `self.assembly` (eliminating any phantom-gap warnings).
     pub fn calibrate_machine_gear_meshes(&mut self) {
+        self.reclaim_machine_sim();
         if let Some(ref mut sim) = self.machine_sim {
             self.machine_mesh_audits = sim.calibrate_gear_meshes(&self.assembly);
             self.machine_telemetry = Some(sim.telemetry());
+            self.refresh_machine_ui_snapshot();
             self.pending_toast = Some((
                 false,
                 "Calibrated gear-mesh contact deadbands directly from atomic positions."
@@ -6874,12 +6989,26 @@ impl WorkbenchState {
 
     /// Advances the active M11 multibody machine simulation by `n_steps` and pushes GPU transforms.
     pub fn step_machine_sim(&mut self, n_steps: usize) {
+        self.reclaim_machine_sim();
         if self.machine_sim.is_none() {
             self.init_machine_sim();
         }
         if let Some(ref mut sim) = self.machine_sim {
+            let t0 = Instant::now();
             match sim.step_n(n_steps) {
                 Ok(()) => {
+                    if n_steps > 0 {
+                        let elapsed_s = t0.elapsed().as_secs_f64();
+                        let per_step_ms = (elapsed_s * 1_000.0) / (n_steps as f64);
+                        self.machine_step_ms_ema = if self.machine_step_ms_ema <= 0.0 {
+                            per_step_ms
+                        } else {
+                            self.machine_step_ms_ema * 0.75 + per_step_ms * 0.25
+                        };
+                        if elapsed_s > 1.0e-9 {
+                            self.machine_steps_per_sec = (n_steps as f64) / elapsed_s;
+                        }
+                    }
                     self.machine_part_transforms = sim.compute_part_transforms_f32();
                     self.machine_fluid_sites = sim.fluid_site_spheres();
                     self.machine_telemetry = Some(sim.telemetry());
@@ -6896,11 +7025,15 @@ impl WorkbenchState {
     /// Resets the active M11 multibody machine simulation back to `t = 0` rest transforms.
     pub fn reset_machine_sim(&mut self) {
         self.machine_playing = false;
+        self.reclaim_machine_sim();
         if let Some(ref mut sim) = self.machine_sim {
             sim.reset();
             self.machine_part_transforms = sim.compute_part_transforms_f32();
             self.machine_fluid_sites = sim.fluid_site_spheres();
             self.machine_telemetry = Some(sim.telemetry());
+            self.machine_step_ms_ema = 0.0;
+            self.machine_steps_per_sec = 0.0;
+            self.refresh_machine_ui_snapshot();
             self.machine_transforms_dirty = true;
         } else {
             self.init_machine_sim();
@@ -6909,18 +7042,30 @@ impl WorkbenchState {
 
     /// Updates bath temperature (`K`) on the active M11 multibody simulator (`0 K` = pure NVE).
     pub fn set_machine_temperature(&mut self, temp_k: f64) {
+        if self.sim_worker.is_active() {
+            self.sim_worker.set_temperature(temp_k);
+            if let Some(ref mut snap) = self.machine_ui_snapshot {
+                snap.spec.temperature_k = temp_k.max(0.0);
+            }
+            if let Some(ref mut tel) = self.machine_telemetry {
+                tel.temperature_k = temp_k.max(0.0);
+            }
+            return;
+        }
         if self.machine_sim.is_none() {
             self.init_machine_sim();
         }
         if let Some(ref mut sim) = self.machine_sim {
             sim.set_temperature_k(temp_k);
             self.machine_telemetry = Some(sim.telemetry());
+            self.refresh_machine_ui_snapshot();
         }
     }
 
     /// Toggles the live multibody simulator between real-time pairwise `AtomicContact` and
     /// `IdealizedKinematic` analytical couplings.
     pub fn toggle_machine_physics_mode(&mut self) {
+        self.reclaim_machine_sim();
         if self.machine_sim.is_none() {
             self.init_machine_sim();
         }
@@ -6934,11 +7079,13 @@ impl WorkbenchState {
                 if let Some(ref mut sim2) = self.machine_sim {
                     sim2.set_physics_mode(next);
                     self.machine_telemetry = Some(sim2.telemetry());
+                    self.refresh_machine_ui_snapshot();
                 }
                 return;
             }
             sim.set_physics_mode(next);
             self.machine_telemetry = Some(sim.telemetry());
+            self.refresh_machine_ui_snapshot();
         }
     }
 
@@ -6995,6 +7142,7 @@ impl WorkbenchState {
                 "Modal elasticity active (loaded from geometry cache).".to_string(),
             ));
         } else {
+            self.reclaim_machine_sim();
             if self.machine_sim.is_none() {
                 self.init_machine_sim();
             }
@@ -7013,6 +7161,7 @@ impl WorkbenchState {
 
     /// Dispatches background atomistic compliance calibration for every `CompliantFlexure` joint.
     pub fn request_calibrate_machine_compliance(&mut self) {
+        self.reclaim_machine_sim();
         if self.machine_sim.is_none() {
             self.init_machine_sim();
         }
@@ -7031,12 +7180,23 @@ impl WorkbenchState {
 
     /// Updates the global external drive torque / speed multiplier on the M11 simulator.
     pub fn set_machine_drive_scale(&mut self, scale: f64) {
+        if self.sim_worker.is_active() {
+            self.sim_worker.set_drive_scale(scale);
+            if let Some(ref mut snap) = self.machine_ui_snapshot {
+                snap.drive_scale = scale;
+            }
+            if self.view.overlay_joint_drives {
+                self.gpu_dirty = true;
+            }
+            return;
+        }
         if self.machine_sim.is_none() {
             self.init_machine_sim();
         }
         if let Some(ref mut sim) = self.machine_sim {
             sim.drive_scale = scale;
             self.machine_telemetry = Some(sim.telemetry());
+            self.refresh_machine_ui_snapshot();
             if self.view.overlay_joint_drives {
                 self.gpu_dirty = true;
             }
@@ -7062,6 +7222,7 @@ impl WorkbenchState {
     /// Submits a background dynamic swept-envelope DRC audit across a 1,000-step multibody rollout
     /// of the active machine in `Simulate`.
     pub fn request_swept_drc_machine(&mut self) {
+        self.reclaim_machine_sim();
         if self.machine_sim.is_none() {
             self.init_machine_sim();
         }
@@ -7144,7 +7305,7 @@ impl WorkbenchState {
         if !self.view.overlay_joint_drives || self.active_mode != WorkbenchMode::Simulate {
             return Vec::new();
         }
-        let Some(ref sim) = self.machine_sim else {
+        let Some((spec, drive_scale)) = self.machine_spec_and_drive_scale() else {
             return Vec::new();
         };
         let bb = self.assembly.posed_bounds();
@@ -7155,25 +7316,25 @@ impl WorkbenchState {
                 .max(12.0)
         });
         let z_top = bb.map_or(14.0_f32, |b| b.max.z as f32 + 4.0);
-        let intensity = (sim.drive_scale.abs() as f32 / 2.0).clamp(0.25, 1.0);
+        let intensity = (drive_scale.abs() as f32 / 2.0).clamp(0.25, 1.0);
         let mut overlays = Vec::new();
 
-        if sim.drive_scale.abs() >= 1e-6 {
-            for drive in &sim.spec.drives {
+        if drive_scale.abs() >= 1e-6 {
+            for drive in &spec.drives {
                 let j_idx = drive.target_joint();
-                let Some(joint) = sim.spec.joints.get(j_idx) else {
+                let Some(joint) = spec.joints.get(j_idx) else {
                     continue;
                 };
                 let sign_raw = match drive {
                     eutactic_phys::MachineDriveSpec::ConstantTorque { effort_si, .. } => {
-                        *effort_si * sim.drive_scale
+                        *effort_si * drive_scale
                     }
                     eutactic_phys::MachineDriveSpec::VelocityServo { target_vel_si, .. } => {
-                        *target_vel_si * sim.drive_scale
+                        *target_vel_si * drive_scale
                     }
                     eutactic_phys::MachineDriveSpec::HarmonicOscillator {
                         amplitude_si, ..
-                    } => *amplitude_si * sim.drive_scale,
+                    } => *amplitude_si * drive_scale,
                 };
                 let direction_sign = if sign_raw < 0.0 { -1.0 } else { 1.0 };
 
@@ -7681,7 +7842,7 @@ impl WorkbenchState {
         self.factory_scene_mounted = false;
         self.factory_saved_design_assembly = None;
         self.machine_playing = false;
-        self.machine_sim = None;
+        self.clear_machine_sim();
         self.machine_telemetry = None;
         self.machine_part_transforms.clear();
         self.machine_fluid_sites.clear();
@@ -7728,11 +7889,10 @@ impl WorkbenchState {
     /// Measures the real atomistic PMF corrugation barrier (`meV`) for `joint_idx` by sweeping its
     /// corresponding `KinematicMate` on the background worker and writing the barrier straight into `machine_sim`.
     pub fn request_measure_joint_pmf(&mut self, joint_idx: usize) -> Result<(), String> {
-        let Some(ref sim) = self.machine_sim else {
+        let Some((spec, _)) = self.machine_spec_and_drive_scale() else {
             return Err("No active multibody simulation to calibrate.".to_string());
         };
-        let part_id = sim
-            .spec
+        let part_id = spec
             .joints
             .get(joint_idx)
             .and_then(|j| j.part_id())
@@ -7756,10 +7916,10 @@ impl WorkbenchState {
     /// Exports the live `MachineSpec` from `Simulate` back into a clean `[machine]` TOML section.
     /// Returns `(toml_text, updated_active_recipe)`.
     pub fn sync_machine_to_recipe(&mut self) -> Result<(String, bool), String> {
-        let Some(ref sim) = self.machine_sim else {
+        let Some((spec, _)) = self.machine_spec_and_drive_scale() else {
             return Err("No active machine simulation to sync.".to_string());
         };
-        let rm = eutactic_cad::recipe_machine_from_spec(self.active_recipe.as_ref(), &sim.spec);
+        let rm = eutactic_cad::recipe_machine_from_spec(self.active_recipe.as_ref(), spec);
         if let Some(ref mut rec) = self.active_recipe {
             rec.machine = Some(rm);
             let toml = rec.to_toml_string().map_err(|e| e.to_string())?;

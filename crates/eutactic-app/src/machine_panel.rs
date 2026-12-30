@@ -66,7 +66,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         is_workstation_full,
     ) = {
         let mut st = state.borrow_mut();
-        if st.machine_sim.is_none() {
+        if !st.has_machine_sim() {
             st.init_machine_sim();
         }
         let has_dofs = st
@@ -131,10 +131,13 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .disabled(!has_dofs)
             .on_click(clone!([state, ui], move || {
                 let mut st = state.borrow_mut();
-                if st.machine_sim.is_none() {
+                if !st.has_machine_sim() {
                     st.init_machine_sim();
                 }
                 st.machine_playing = !st.machine_playing;
+                if !st.machine_playing {
+                    st.reclaim_machine_sim();
+                }
                 drop(st);
                 ui.bump_scene();
             }))
@@ -514,15 +517,16 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
         joint_driven_flags,
         selected_joint_setup,
         mesh_audits,
+        step_ms_ema,
+        steps_per_sec,
     ) = {
         let mut st = state.borrow_mut();
-        if st.machine_sim.is_none() {
+        if !st.has_machine_sim() {
             st.init_machine_sim();
         }
         let name = st
-            .machine_sim
-            .as_ref()
-            .map_or_else(|| st.assembly.name.clone(), |s| s.spec.name.clone());
+            .machine_spec_and_drive_scale()
+            .map_or_else(|| st.assembly.name.clone(), |(spec, _)| spec.name.clone());
         let tel_joints_len = st.machine_telemetry.as_ref().map_or(0, |t| t.joints.len());
         if tel_joints_len > 0 && st.machine_selected_joint_idx >= tel_joints_len {
             st.machine_selected_joint_idx = 0;
@@ -530,31 +534,59 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
         let sel_row_idx = st.machine_selected_joint_idx;
         let mut driven_flags = Vec::new();
         let mut sel_setup: Option<SelectedJointSetup> = None;
-        if let (Some(sim), Some(tel)) = (st.machine_sim.as_ref(), st.machine_telemetry.as_ref()) {
-            for jt in &tel.joints {
-                driven_flags.push(sim.is_joint_driven(jt.joint_index));
-            }
-            if let Some(jt) = tel.joints.get(sel_row_idx) {
-                let spec_j_idx = jt.joint_index;
-                let part_id = sim.spec.joints.get(spec_j_idx).and_then(|j| j.part_id());
-                let has_mate = part_id.is_some_and(|pid| {
-                    st.assembly
-                        .mates
-                        .iter()
-                        .any(|m| m.part_id() == pid && m.scalar_range().is_some())
-                });
-                sel_setup = Some(SelectedJointSetup {
-                    spec_joint_idx: spec_j_idx,
-                    name: jt.name.clone(),
-                    is_rotational: jt.is_rotational,
-                    is_driven: sim.is_joint_driven(spec_j_idx),
-                    drive_kind: sim.joint_drive_kind(spec_j_idx),
-                    harmonic_freq_ghz: sim.joint_harmonic_freq_ghz(spec_j_idx),
-                    drive_target: sim.joint_drive_target_si(spec_j_idx),
-                    pmf_mev: sim.joint_pmf_amplitude_mev(spec_j_idx),
-                    hard_stop: sim.joint_hard_stop_bounds(spec_j_idx),
-                    has_mate,
-                });
+        if let Some(tel) = st.machine_telemetry.as_ref() {
+            if let Some(sim) = st.machine_sim.as_ref() {
+                for jt in &tel.joints {
+                    driven_flags.push(sim.is_joint_driven(jt.joint_index));
+                }
+                if let Some(jt) = tel.joints.get(sel_row_idx) {
+                    let spec_j_idx = jt.joint_index;
+                    let part_id = sim.spec.joints.get(spec_j_idx).and_then(|j| j.part_id());
+                    let has_mate = part_id.is_some_and(|pid| {
+                        st.assembly
+                            .mates
+                            .iter()
+                            .any(|m| m.part_id() == pid && m.scalar_range().is_some())
+                    });
+                    sel_setup = Some(SelectedJointSetup {
+                        spec_joint_idx: spec_j_idx,
+                        name: jt.name.clone(),
+                        is_rotational: jt.is_rotational,
+                        is_driven: sim.is_joint_driven(spec_j_idx),
+                        drive_kind: sim.joint_drive_kind(spec_j_idx),
+                        harmonic_freq_ghz: sim.joint_harmonic_freq_ghz(spec_j_idx),
+                        drive_target: sim.joint_drive_target_si(spec_j_idx),
+                        pmf_mev: sim.joint_pmf_amplitude_mev(spec_j_idx),
+                        hard_stop: sim.joint_hard_stop_bounds(spec_j_idx),
+                        has_mate,
+                    });
+                }
+            } else if let Some(snap) = st.machine_ui_snapshot.as_ref() {
+                for jt in &tel.joints {
+                    driven_flags.push(snap.joint(jt.joint_index).is_some_and(|m| m.is_driven));
+                }
+                if let Some(jt) = tel.joints.get(sel_row_idx)
+                    && let Some(meta) = snap.joint(jt.joint_index)
+                {
+                    let has_mate = meta.part_id.is_some_and(|pid| {
+                        st.assembly
+                            .mates
+                            .iter()
+                            .any(|m| m.part_id() == pid && m.scalar_range().is_some())
+                    });
+                    sel_setup = Some(SelectedJointSetup {
+                        spec_joint_idx: meta.spec_joint_idx,
+                        name: jt.name.clone(),
+                        is_rotational: jt.is_rotational,
+                        is_driven: meta.is_driven,
+                        drive_kind: meta.drive_kind,
+                        harmonic_freq_ghz: meta.harmonic_freq_ghz,
+                        drive_target: meta.drive_target,
+                        pmf_mev: meta.pmf_mev,
+                        hard_stop: meta.hard_stop,
+                        has_mate,
+                    });
+                }
             }
         }
         (
@@ -571,6 +603,8 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
             driven_flags,
             sel_setup,
             st.machine_mesh_audits.clone(),
+            st.machine_step_ms_ema,
+            st.machine_steps_per_sec,
         )
     };
 
@@ -612,7 +646,8 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
             )
         };
 
-    let law_card = vstack([
+    let throughput_line = crate::sim_worker::format_throughput_line(step_ms_ema, steps_per_sec);
+    let mut law_children: Vec<View> = vec![
         hstack([
             label("First-Law & Energetics")
                 .caption()
@@ -646,19 +681,31 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
             .monospace()
             .tabular_nums()
             .build(),
-    ])
-    .gap(Space::Xs)
-    .padding(Space::Sm)
-    .build()
-    .key("machine-first-law-card")
-    .with_style(move |s| {
-        s.flex(1.1)
-            .min_width(250.0)
-            .overflow(Overflow::Hidden)
-            .background(tc.surface_elevated)
-            .corner_radius(lumina::Radius::Sm)
-            .border(1.0, tc.border)
-    });
+    ];
+    if let Some(tp_line) = throughput_line {
+        law_children.push(
+            label(tp_line)
+                .caption()
+                .secondary()
+                .monospace()
+                .tabular_nums()
+                .build()
+                .key("machine-throughput-readout"),
+        );
+    }
+    let law_card = vstack(law_children)
+        .gap(Space::Xs)
+        .padding(Space::Sm)
+        .build()
+        .key("machine-first-law-card")
+        .with_style(move |s| {
+            s.flex(1.1)
+                .min_width(250.0)
+                .overflow(Overflow::Hidden)
+                .background(tc.surface_elevated)
+                .corner_radius(lumina::Radius::Sm)
+                .border(1.0, tc.border)
+        });
 
     // Card 2: Live Joint Speeds, Angles & Gear Ratio
     let mut joint_children: Vec<View> = Vec::new();
@@ -903,9 +950,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                         })
                         .on_click(clone!([state, ui], move || {
                             let mut st = state.borrow_mut();
-                            if let Some(ref mut sim) = st.machine_sim {
+                            if let Some(sim) = st.ensure_machine_sim_mut() {
                                 sim.set_joint_driven(spec_j_idx, !is_driven);
                                 st.machine_telemetry = Some(sim.telemetry());
+                                st.refresh_machine_ui_snapshot();
                                 st.gpu_dirty = true;
                             }
                             drop(st);
@@ -921,9 +969,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     sim.scale_joint_drive_target(spec_j_idx, 0.5);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                     st.gpu_dirty = true;
                                 }
                                 drop(st);
@@ -935,9 +984,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     sim.scale_joint_drive_target(spec_j_idx, 2.0);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                     st.gpu_dirty = true;
                                 }
                                 drop(st);
@@ -963,12 +1013,13 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     sim.set_joint_pmf_amplitude(
                                         spec_j_idx,
                                         (pmf_mev - 2.0).max(0.0),
                                     );
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                 }
                                 drop(st);
                                 ui.bump_scene();
@@ -979,9 +1030,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     sim.set_joint_pmf_amplitude(spec_j_idx, pmf_mev + 2.0);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                 }
                                 drop(st);
                                 ui.bump_scene();
@@ -1047,9 +1099,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             })
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     let _ = sim.cycle_joint_drive_kind(spec_j_idx);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                     st.gpu_dirty = true;
                                 }
                                 drop(st);
@@ -1067,10 +1120,11 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     let next = (freq_ghz - 2.0).max(1.0);
                                     sim.set_joint_harmonic_freq_ghz(spec_j_idx, next);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                 }
                                 drop(st);
                                 ui.bump_scene();
@@ -1082,9 +1136,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     sim.set_joint_harmonic_freq_ghz(spec_j_idx, freq_ghz + 2.0);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                 }
                                 drop(st);
                                 ui.bump_scene();
@@ -1128,9 +1183,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             })
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     sim.toggle_joint_hard_stop(spec_j_idx);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                 }
                                 drop(st);
                                 ui.bump_scene();
@@ -1147,9 +1203,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     sim.scale_joint_hard_stop_span(spec_j_idx, 0.75);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                 }
                                 drop(st);
                                 ui.bump_scene();
@@ -1161,9 +1218,10 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
                                 let mut st = state.borrow_mut();
-                                if let Some(ref mut sim) = st.machine_sim {
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
                                     sim.scale_joint_hard_stop_span(spec_j_idx, 1.35);
                                     st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
                                 }
                                 drop(st);
                                 ui.bump_scene();
