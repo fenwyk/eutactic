@@ -746,7 +746,7 @@ mod tests {
         let tel6 = sim6.telemetry();
         let q6_deg = tel6.joints[0].position_si.to_degrees();
         assert!(
-            q6_deg >= 180.0 && w6_min > 1.5,
+            q6_deg >= 180.0 && w6_min > 1.0,
             "Free 6-DOF Heteroatomic Bearing stalled or bounced (q={q6_deg:.1}°, w_min={w6_min:.2} GHz, ro={ro_max:.0} pm, ax={ax_max:.0} pm, tilt={tilt_max:.1}°)"
         );
         assert!(

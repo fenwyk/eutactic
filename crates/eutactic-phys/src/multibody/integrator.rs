@@ -1094,6 +1094,9 @@ impl MultibodySimulation {
             };
             max_sub_fs = max_sub_fs.min(fluid_cap);
         }
+        if is_atomic && self.initial_near_overlap {
+            max_sub_fs = max_sub_fs.min(2.5);
+        }
         // Physical kinematic barrier-resolution bound for ultra-lightweight rotors (`I ~ 1e-43`):
         // ensures a single `B(dt_sub/2)` corrugation kick cannot exceed `v_target` and stall the
         // midpoint `O_servo`, while remaining strictly independent of servo gain `kp_si` (zero CFL

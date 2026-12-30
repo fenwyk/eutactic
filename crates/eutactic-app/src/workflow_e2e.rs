@@ -1333,11 +1333,12 @@ fn atom_md_fidelity_ladder_guards_and_tooltip_survive_hud_ticks() -> Result<(), 
         "Atom MD must sit immediately between Modal and Sync on the fidelity ladder: modal={modal_bounds:?}, atom_md={atom_md_bounds:?}, sync={sync_bounds:?}"
     );
 
-    // Hover `Atom MD` and pump repeated 5 Hz HUD + FPS ticks across the 350 ms tooltip delay.
+    // Hover `Atom MD` and pump repeated 5 Hz HUD + FPS ticks across the tooltip delay
+    // (350 ms in `LatticeTheme`, 500 ms in `TestHarness::new`'s default test theme).
     // Previously, `hud_rev` leaked into the workbench root and `machine-controls-bar`, tearing
     // down button ViewIds every 200 ms and resetting tooltip delay timers forever.
     harness.hover(&by_key("machine-driven-md-btn"))?;
-    for _ in 0..4 {
+    for _ in 0..5 {
         std::thread::sleep(Duration::from_millis(120));
         ui.bump_hud();
         ui.bump_fps();

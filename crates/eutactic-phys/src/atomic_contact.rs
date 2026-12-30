@@ -220,6 +220,7 @@ impl Spline1D {
         let inv_h = 1.0 / h;
         let mut knots = Vec::with_capacity(n);
         let mut repulsive_onset_a = r_min;
+        let mut on_pauli_wall = !zero_below_r_min;
         for k in 0..n {
             let s = if k + 1 == n {
                 s_cut
@@ -232,8 +233,12 @@ impl Spline1D {
             } else {
                 eval_fn(r)
             };
-            if f > 0.0 {
-                repulsive_onset_a = r;
+            if on_pauli_wall {
+                if f > 0.0 {
+                    repulsive_onset_a = r;
+                } else {
+                    on_pauli_wall = false;
+                }
             }
             // Chain rule: dU/d(r²) = (dU/dr) / (2r) = -F / (2r); pre-scale tangent m_k = dU/ds * h.
             let du_ds = if r > 1.0e-12 { -f / (2.0 * r) } else { 0.0 };

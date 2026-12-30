@@ -386,13 +386,16 @@ pub struct MultibodySimulation {
     /// Deferred force-refresh flag set by `sync_from_assembly_mates` so interactive slider
     /// scrubbing stays `< 5 µs` per tick and flushes cleanly when stepping resumes.
     forces_dirty: bool,
+    /// Fixed at construction when the initial assembly starts in severe Pauli overlap
+    /// (`min_d < 2.25 Å`), capping micro-substeps to `<= 2.5 fs` without mid-trajectory switching.
+    initial_near_overlap: bool,
 }
 
 impl MultibodySimulation {
     /// Builds and initializes a coupled multibody simulator directly from an [`Assembly`] and
     /// [`MachineSpec`], validating topology, computing exact atomistic inertias, and
     /// auto-selecting the matching bundled Δ-NN inter-part pair table (`AIREBO C/H` or
-    /// `ORB3-D3 Hetero-8`) + Wolf/DSF polar electrostatics.
+    /// `ORB3-D3 Hetero-9 v2`) or `UFF + Wolf/DSF` polar electrostatics.
     pub fn new(assembly: &Assembly, spec: MachineSpec) -> Result<Self, MultibodyError> {
         Self::new_with_delta(assembly, spec, None)
     }
@@ -803,8 +806,14 @@ impl MultibodySimulation {
             fb_long_prev: vec![(DVec3::ZERO, DVec3::ZERO); n_free],
             mp_long_prev: vec![[0.0; crate::stiffness::MAX_MODAL_MODES]; n_modal],
             forces_dirty: false,
+            initial_near_overlap: false,
         };
         sim.evaluate_forces();
+        sim.initial_near_overlap = sim
+            .atomic_contact
+            .last_telemetry()
+            .min_contact_dist_a
+            .is_some_and(|d| d < 2.25);
         let e0 = sim.kinetic_energy_j() + sim.potential_j;
         sim.initial_mech_j = e0;
         sim.energy_scale_j = e0.abs().max(EV_TO_J * 1.0e-3);
