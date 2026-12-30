@@ -10,7 +10,7 @@ use eutactic_cad::{
     RecipeMate, RecipeMotif, RecipePassivantKind, VisualBooleanOp, VisualMateKind,
     VisualMateOptions, VisualPartTemplate,
 };
-use lumina::{AlignItems, Space, View, clone};
+use lumina::{AlignItems, JustifyContent, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::widgets::{ButtonVariant, button, icon_button, number_input, select_with_state};
@@ -253,7 +253,7 @@ pub fn build_visual_cad_and_mate_sections(
         )
         .trigger(
             button("Add")
-                .variant(ButtonVariant::Primary)
+                .variant(ButtonVariant::Secondary)
                 .disabled(is_busy)
                 .on_click(clone!([state, ui], move || {
                     let idx = ui
@@ -600,6 +600,7 @@ pub fn build_visual_cad_and_mate_sections(
                 }))
                 .build()
                 .key("cad-mate-accordion-btn")
+                .with_style(|s| s.justify(JustifyContent::Start))
                 .fill_width(),
         )
         .build()

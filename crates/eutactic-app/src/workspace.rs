@@ -10,6 +10,7 @@ use lumina::{
     AlignItems, CursorStyle, EventResult, ForeignTextureId, JustifyContent, Key, KeyEvent,
     Overflow, Position, Role, Space, View, clone,
 };
+use lumina_ui::Alignment;
 use lumina_ui::component;
 use lumina_ui::layout::{columns, divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::{ToastLayerExt, Tooltip};
@@ -17,7 +18,8 @@ use lumina_ui::prelude::*;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     ButtonVariant, ControlSize, ToolbarItem, button, icon, icon_button, interactive_surface,
-    scroll_view, select_with_state, split_view, status_bar, toolbar, with_control_size,
+    scroll_view, segmented_control_controlled, select_with_state, split_view, status_bar, toolbar,
+    with_control_size,
 };
 use web_time::Instant;
 
@@ -697,160 +699,59 @@ fn build_viewport_transform_gizmo_chip(
             let state = &state;
             let ui = &ui;
             with_control_size(ControlSize::Small, || {
-                let draw_on = mode == crate::renderer::TransformGizmoMode::Draw;
-                let box_on = mode == crate::renderer::TransformGizmoMode::ShapeFill;
-                let sel_on = mode == crate::renderer::TransformGizmoMode::BoxSelect;
                 let move_on = mode == crate::renderer::TransformGizmoMode::Translate;
                 let rot_on = mode == crate::renderer::TransformGizmoMode::Rotate;
-                let sculpt_on = mode == crate::renderer::TransformGizmoMode::Sculpt;
+                let active_tool_idx = match mode {
+                    crate::renderer::TransformGizmoMode::Off => 0,
+                    crate::renderer::TransformGizmoMode::Draw => 1,
+                    crate::renderer::TransformGizmoMode::ShapeFill => 2,
+                    crate::renderer::TransformGizmoMode::BoxSelect => 3,
+                    crate::renderer::TransformGizmoMode::Sculpt => 4,
+                    crate::renderer::TransformGizmoMode::Translate => 5,
+                    crate::renderer::TransformGizmoMode::Rotate => 6,
+                };
+                let tool_seg = segmented_control_controlled(
+                    &[
+                        "Orbit / Pick (Esc)",
+                        "Freehand Draw (A)",
+                        "3D Box / Shape Fill (B)",
+                        "Box Select (Q)",
+                        "Sculpt Atoms (S)",
+                        "Move Part (W)",
+                        "Rotate Part (E)",
+                    ],
+                    Some(active_tool_idx),
+                    clone!([state, ui], move |idx| {
+                        let next = match idx {
+                            1 => crate::renderer::TransformGizmoMode::Draw,
+                            2 => crate::renderer::TransformGizmoMode::ShapeFill,
+                            3 => crate::renderer::TransformGizmoMode::BoxSelect,
+                            4 => crate::renderer::TransformGizmoMode::Sculpt,
+                            5 => crate::renderer::TransformGizmoMode::Translate,
+                            6 => crate::renderer::TransformGizmoMode::Rotate,
+                            _ => crate::renderer::TransformGizmoMode::Off,
+                        };
+                        state.borrow_mut().activate_transform_gizmo_mode(next);
+                        ui.bump_scene();
+                    }),
+                )
+                .icons([
+                    icons::POINTER,
+                    icons::PENCIL_DRAW,
+                    icons::BOX_SHAPE,
+                    icons::MARQUEE_SELECT,
+                    icons::SCULPT,
+                    icons::AXIS,
+                    icons::ROTATE_CW,
+                ])
+                .icon_only(true)
+                .tooltip_placement(Alignment::Bottom)
+                .key("viewport-gizmo-segmented")
+                .label("3D viewport tool")
+                .build()
+                .no_shrink();
 
-                let draw_btn = Tooltip::new(
-                    "Freehand Draw (A): click atoms or hydrogens to grow, drag atom→atom to bond, or click space to drop an atom",
-                )
-                .trigger(
-                    button("Draw")
-                        .variant(if draw_on {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::PENCIL_DRAW)
-                        .active(draw_on)
-                        .on_click(clone!([state, ui], move || {
-                            state.borrow_mut().set_transform_gizmo_mode(
-                                crate::renderer::TransformGizmoMode::Draw,
-                            );
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("viewport-gizmo-draw-btn")
-                        .no_shrink(),
-                )
-                .build();
-
-                let box_btn = Tooltip::new(
-                    "3D Box / Shape Fill (B): drag wireframe handles (or Shift+Drag) and press Enter to fill or carve crystal",
-                )
-                .trigger(
-                    button("Box")
-                        .variant(if box_on {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::BOX_SHAPE)
-                        .active(box_on)
-                        .on_click(clone!([state, ui], move || {
-                            state.borrow_mut().set_transform_gizmo_mode(
-                                crate::renderer::TransformGizmoMode::ShapeFill,
-                            );
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("viewport-gizmo-box-btn")
-                        .no_shrink(),
-                )
-                .build();
-
-                let select_btn = Tooltip::new(
-                    "Box Select (Q): drag a marquee rectangle to select atoms or double-click a molecule",
-                )
-                .trigger(
-                    button("Select")
-                        .variant(if sel_on {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::MARQUEE_SELECT)
-                        .active(sel_on)
-                        .on_click(clone!([state, ui], move || {
-                            state.borrow_mut().set_transform_gizmo_mode(
-                                crate::renderer::TransformGizmoMode::BoxSelect,
-                            );
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("viewport-gizmo-select-btn")
-                        .no_shrink(),
-                )
-                .build();
-
-                let move_btn = Tooltip::new(
-                    "Move Part Gizmo (W): drag X/Y/Z arrows with live clearance readout",
-                )
-                .trigger(
-                    button("Move")
-                        .variant(if move_on {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::AXIS)
-                        .active(move_on)
-                        .on_click(clone!([state, ui], move || {
-                            state.borrow_mut().set_transform_gizmo_mode(
-                                crate::renderer::TransformGizmoMode::Translate,
-                            );
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("viewport-gizmo-move-btn")
-                        .no_shrink(),
-                )
-                .build();
-
-                let rotate_btn = Tooltip::new(
-                    "Rotate Part Gizmo (E): drag X/Y/Z rings with live clearance readout",
-                )
-                .trigger(
-                    button("Rotate")
-                        .variant(if rot_on {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::ROTATE_CW)
-                        .active(rot_on)
-                        .on_click(clone!([state, ui], move || {
-                            state.borrow_mut().set_transform_gizmo_mode(
-                                crate::renderer::TransformGizmoMode::Rotate,
-                            );
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("viewport-gizmo-rotate-btn")
-                        .no_shrink(),
-                )
-                .build();
-
-                let sculpt_btn = Tooltip::new(
-                    "Sculpt Atoms (S): drag any atom in the view plane with live local FIRE relaxation",
-                )
-                .trigger(
-                    button("Sculpt")
-                        .variant(if sculpt_on {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::SCULPT)
-                        .active(sculpt_on)
-                        .on_click(clone!([state, ui], move || {
-                            state
-                                .borrow_mut()
-                                .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("viewport-gizmo-sculpt-btn")
-                        .no_shrink(),
-                )
-                .build();
-
-                let mut items = vec![
-                    draw_btn, box_btn, select_btn, sculpt_btn, move_btn, rotate_btn,
-                ];
+                let mut items = vec![tool_seg];
 
                 if let (true, Some(sel_pid)) = (can_snap && (move_on || rot_on), sel_pid_opt) {
                     let snap_btn = Tooltip::new(
@@ -1134,17 +1035,42 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
     let theme = ThemeContext::current_theme();
     let tc = theme.colors().clone();
     let inset = theme.spacing().sm;
-    let (clr_on, drv_on, rxn_on, studio_on) = {
+    let (clr_on, drv_on, rxn_on, studio_on, render_style, active_mode) = {
         let st = state.borrow();
         (
             st.view.overlay_bearing_clearance,
             st.view.overlay_joint_drives,
             st.view.overlay_reactive_events,
             st.view.studio_shadows,
+            st.view.render_style,
+            st.active_mode,
         )
     };
 
     with_control_size(ControlSize::Small, || {
+        let style_idx = match render_style {
+            RenderStyle::SpaceFilling => 0,
+            RenderStyle::BallAndStick => 1,
+            RenderStyle::CovalentLattice => 2,
+        };
+        let style_seg = segmented_control_controlled(
+            STYLE_LABELS,
+            Some(style_idx),
+            clone!([state, ui], move |idx| {
+                ui.select_render_style(idx, &state);
+            }),
+        )
+        .icons([
+            icons::STYLE_VDW,
+            icons::STYLE_BALL_STICK,
+            icons::STYLE_LATTICE,
+        ])
+        .icon_only(true)
+        .tooltip_placement(Alignment::Bottom)
+        .key("viewport-style-segmented")
+        .label("Atomic render style")
+        .build()
+        .no_shrink();
         let clearance_btn = Tooltip::new(
             "Bearing Clearance Glow: highlight inter-part interface atoms < 4.0 Å (emerald 3.2–3.8 Å, amber 2.6–3.2 Å, red < 2.6 Å)",
         )
@@ -1263,15 +1189,17 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
 
         let is_simple = ui.workspace_profile.get_untracked().is_simple();
         let chip_items = if is_simple {
-            vec![studio_btn, capture_btn]
+            vec![style_seg, studio_btn, capture_btn]
         } else {
-            vec![
-                clearance_btn,
-                drives_btn,
-                reactive_btn,
-                studio_btn,
-                capture_btn,
-            ]
+            match active_mode {
+                WorkbenchMode::Design => vec![style_seg, clearance_btn, studio_btn, capture_btn],
+                WorkbenchMode::Simulate => {
+                    vec![style_seg, clearance_btn, drives_btn, studio_btn, capture_btn]
+                }
+                WorkbenchMode::Place | WorkbenchMode::Factory => {
+                    vec![style_seg, reactive_btn, studio_btn, capture_btn]
+                }
+            }
         };
 
         hstack(chip_items)
@@ -1295,7 +1223,16 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
     let is_dark = ui.dark_mode.get_untracked();
     let is_drawer = ui.drawer_open.get_untracked();
     let active_mode = ui.workbench_mode.get();
-    let (errors, warnings, busy_label, is_relaxed, external_label, factory_mounted) = {
+    let (
+        errors,
+        warnings,
+        busy_label,
+        is_relaxed,
+        external_label,
+        factory_mounted,
+        undo_n,
+        redo_n,
+    ) = {
         let st = state.borrow();
         let ext_lbl = if st.factory_scene_mounted {
             Some("Additive Nanofactory".to_string())
@@ -1324,52 +1261,36 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             st.is_relaxed,
             ext_lbl,
             st.factory_scene_mounted,
+            st.undo_stack.len(),
+            st.redo_stack.len(),
         )
     };
     let is_busy = busy_label.is_some();
 
     with_control_size(ControlSize::Small, || {
-        let tc = ThemeContext::current_theme().colors().clone();
-        let mode_buttons: Vec<View> = WorkbenchMode::ALL
-            .into_iter()
-            .map(|mode| {
-                let is_active = active_mode == mode;
-                Tooltip::new(mode.tooltip())
-                    .trigger(
-                        button(mode.label())
-                            .variant(if is_active {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Ghost
-                            })
-                            .icon(mode.icon())
-                            .active(is_active)
-                            .on_click(clone!([state, ui], move || {
-                                ui.set_workbench_mode(mode, &state);
-                            }))
-                            .build()
-                            .key(mode.widget_key())
-                            .no_shrink(),
-                    )
-                    .build()
-            })
-            .collect();
-        let mode_switcher = hstack(mode_buttons)
-            .gap(Space::Px(2.0))
-            .align(AlignItems::Center)
-            .padding(Space::Px(2.0))
-            .build()
-            .key("workbench-mode-switcher")
-            .no_shrink()
-            .with_style(move |s| {
-                s.background(tc.surface_elevated)
-                    .corner_radius(lumina::Radius::Sm)
-                    .border(1.0, tc.border)
-            });
+        let active_mode_idx = match active_mode {
+            WorkbenchMode::Design => 0,
+            WorkbenchMode::Place => 1,
+            WorkbenchMode::Simulate => 2,
+            WorkbenchMode::Factory => 3,
+        };
+        let mode_switcher = segmented_control_controlled(
+            &["Design", "Place", "Simulate", "Factory"],
+            Some(active_mode_idx),
+            clone!([state, ui], move |idx| {
+                if let Some(&mode) = WorkbenchMode::ALL.get(idx) {
+                    ui.set_workbench_mode(mode, &state);
+                }
+            }),
+        )
+        .key("workbench-mode-switcher")
+        .label("Workbench mode")
+        .build()
+        .no_shrink();
 
         let placeholder_txt = external_label
             .as_deref()
-            .map(|lbl| truncate_toolbar_label(lbl, 24))
+            .map(|lbl| truncate_toolbar_label(lbl, 22))
             .unwrap_or_else(|| "Select preset…".to_string());
         if factory_mounted && ui.preset_select.selected_signal().get_untracked().is_some() {
             ui.preset_select.selected_signal().set(None);
@@ -1382,7 +1303,9 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     ui.select_preset(kind, &state);
                 }
             }))
-            .build();
+            .build()
+            .key("toolbar-preset-select")
+            .with_style(|s| s.min_width(88.0).max_width(168.0));
 
         let open_recipe_btn = Tooltip::new("Open declarative assembly recipe (.toml / .json)")
             .trigger(
@@ -1409,19 +1332,14 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         )
         .build();
 
-        let style_picker = select_with_state(STYLE_LABELS, &ui.style_select)
-            .in_toolbar()
-            .on_change(clone!([state, ui], move |idx, _| {
-                ui.select_render_style(idx, &state);
-            }))
-            .build();
-
         let lens_picker = select_with_state(LENS_LABELS, &ui.lens_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 ui.select_lens(idx, &state);
             }))
-            .build();
+            .build()
+            .key("toolbar-lens-select")
+            .with_style(|s| s.min_width(76.0).max_width(132.0));
 
         let fit_btn = Tooltip::new("Fit camera to assembly (R)")
             .trigger(
@@ -1494,11 +1412,15 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         let drc_label = if busy_label == Some("Rebuilding…") {
             "Rebuilding…".to_string()
         } else if errors > 0 {
-            format!("{errors} DRC Errors")
+            format!(
+                "{} {}",
+                format_count(errors),
+                if errors == 1 { "Error" } else { "Errors" }
+            )
         } else if warnings > 0 {
-            format!("0 Err · {warnings} Warn")
+            format!("{} Warn", format_count(warnings))
         } else {
-            "DRC Clean".to_string()
+            "Clean".to_string()
         };
         let drc_icon = if errors > 0 {
             icons::ALERT_OCTAGON
@@ -1578,22 +1500,22 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .on_click(clone!([state, ui], move || {
                 ui.open_export_dialog(&state);
             }))
-            .build();
+            .build()
+            .key("toolbar-export-btn");
 
         let is_simple = ui.workspace_profile.get_untracked().is_simple();
         let profile_btn = Tooltip::new(if is_simple {
-            "Simple (Beginner) Mode active — click to switch to the full Engineering workbench (all edits preserved)"
+            "Simple (Beginner) Mode active — click to switch to the Pro Engineering workbench (all edits preserved)"
         } else {
             "Switch to Simple (Beginner) Mode: streamlined Freehand Draw & 3D Box Fill workspace"
         })
         .trigger(
-            button(if is_simple { "Simple" } else { "Full" })
+            button(if is_simple { "Simple" } else { "Pro" })
                 .variant(if is_simple {
                     ButtonVariant::Secondary
                 } else {
                     ButtonVariant::Ghost
                 })
-                .icon(icons::SIMPLE_MODE)
                 .active(is_simple)
                 .on_click(clone!([state, ui], move || {
                     let next = if ui.workspace_profile.get_untracked().is_simple() {
@@ -1617,42 +1539,36 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         .build();
 
         if is_simple {
-            let new_empty_btn = Tooltip::new("Start an empty 0-atom freehand canvas")
+            let undo_btn = Tooltip::new("Undo last edit")
                 .trigger(
-                    button("Empty")
-                        .variant(ButtonVariant::Ghost)
-                        .icon(icons::PLUS)
-                        .disabled(is_busy)
+                    icon_button(icons::UNDO, "Undo")
+                        .disabled(undo_n == 0)
                         .on_click(clone!([state, ui], move || {
-                            ui.start_empty_freehand_canvas(&state);
+                            ui.undo_and_sync(&state);
                         }))
                         .build()
-                        .key("toolbar-simple-empty-btn"),
+                        .key("toolbar-simple-undo-btn"),
                 )
                 .build();
-            let new_seed_btn = Tooltip::new("Start from a tetrahedral CH₄ molecule seed")
+            let redo_btn = Tooltip::new("Redo edit")
                 .trigger(
-                    button("CH₄ Seed")
-                        .variant(ButtonVariant::Ghost)
-                        .disabled(is_busy)
+                    icon_button(icons::REDO, "Redo")
+                        .disabled(redo_n == 0)
                         .on_click(clone!([state, ui], move || {
-                            ui.start_freehand_seed_canvas(&state);
+                            ui.redo_and_sync(&state);
                         }))
                         .build()
-                        .key("toolbar-simple-seed-btn"),
+                        .key("toolbar-simple-redo-btn"),
                 )
                 .build();
             return toolbar(vec![
                 ToolbarItem::custom(brand_mark),
                 ToolbarItem::Separator,
-                ToolbarItem::custom(new_empty_btn),
-                ToolbarItem::custom(new_seed_btn),
-                ToolbarItem::custom(preset_picker),
-                ToolbarItem::custom(style_picker),
+                ToolbarItem::custom(undo_btn),
+                ToolbarItem::custom(redo_btn),
                 ToolbarItem::Separator,
+                ToolbarItem::custom(preset_picker),
                 ToolbarItem::custom(fit_btn),
-                ToolbarItem::custom(relax_btn),
-                ToolbarItem::custom(md_btn),
                 ToolbarItem::Spacer,
                 ToolbarItem::custom(profile_btn),
                 ToolbarItem::custom(prefs_btn),
@@ -1664,13 +1580,10 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
 
         toolbar(vec![
             ToolbarItem::custom(brand_mark),
-            ToolbarItem::Separator,
             ToolbarItem::custom(mode_switcher),
-            ToolbarItem::Separator,
             ToolbarItem::custom(preset_picker),
             ToolbarItem::custom(open_recipe_btn),
             ToolbarItem::custom(import_btn),
-            ToolbarItem::custom(style_picker),
             ToolbarItem::custom(lens_picker),
             ToolbarItem::Separator,
             ToolbarItem::custom(fit_btn),
@@ -1944,7 +1857,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
         clone!([state, ui], move || {
             let _scene = ui.scene_rev.get();
 
-            let (atoms, part_count, gap, unit, errors, recipe_status, force_model_status) = {
+            let (atoms, part_count, gap, unit, errors, warnings, recipe_status, force_model_status) = {
                 let st = state.borrow();
                 let r_stat = if st.active_recipe.is_some() {
                     if st.recipe_live_watch && st.active_recipe_path.is_some() {
@@ -1963,6 +1876,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     st.drc.min_inter_part_clearance_angstrom,
                     st.length_unit,
                     st.drc.error_count,
+                    st.drc.warning_count,
                     r_stat,
                     fm_stat,
                 )
@@ -1974,11 +1888,36 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                 None if part_count > 1 => format!("{part_count} parts"),
                 None => "Single-part assembly".to_string(),
             };
-            let drc_txt = if errors == 0 {
-                "DRC clean".to_string()
+            let (drc_txt, drc_icon) = if errors > 0 {
+                (format!("{} Err", format_count(errors)), icons::ALERT_OCTAGON)
+            } else if warnings > 0 {
+                (
+                    format!("{} Warn", format_count(warnings)),
+                    icons::ALERT_TRIANGLE,
+                )
             } else {
-                format!("{errors} DRC errors")
+                ("Clean".to_string(), icons::CHECK_CIRCLE)
             };
+            let status_drc_btn = with_control_size(ControlSize::Small, || {
+                Tooltip::new("Click to inspect Atomic Design Rule Check diagnostics")
+                    .trigger(
+                        button(&drc_txt)
+                            .variant(ButtonVariant::Ghost)
+                            .icon(drc_icon)
+                            .on_click(clone!([state, ui], move || {
+                                if ui.workspace_profile.get_untracked().is_simple() {
+                                    ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+                                }
+                                ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                                ui.drawer_tab.set(0);
+                                ui.drawer_open.set(true);
+                            }))
+                            .build()
+                            .key("status-drc-btn")
+                            .no_shrink(),
+                    )
+                    .build()
+            });
 
             let guide_open = ui.playbook_open.get();
             let guide_btn = with_control_size(ControlSize::Small, || {
@@ -2042,7 +1981,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     .monospace()
                     .tabular_nums()
                     .build(),
-                label(&drc_txt).caption().secondary().build(),
+                status_drc_btn,
             ];
             if let Some(rs) = recipe_status {
                 left_items.push(label(rs).caption().secondary().build());
@@ -2078,12 +2017,14 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             .monospace()
                             .tabular_nums()
                             .build()
-                            .key("status-capture-progress-label"),
+                            .key("status-capture-progress-label")
+                            .no_shrink(),
                         cancel_btn,
                     ])
                     .gap(Space::Xs)
                     .align(AlignItems::Center)
-                    .build(),
+                    .build()
+                    .no_shrink(),
                 );
             }
 
@@ -2844,11 +2785,11 @@ mod headless_tests {
             tree.compute_layout(w, h).expect("mechanosynth layout");
 
             let mode_btn = tree
-                .find_view_by_key("toolbar-mode-place")
+                .find_view_by_key(WorkbenchMode::Place.widget_key())
                 .and_then(|id| tree.get_bounds(id))
-                .expect("toolbar-mode-place must have layout");
+                .expect("Place mode segment must have layout");
             assert!(
-                mode_btn.width >= 32.0 && mode_btn.height >= 20.0,
+                mode_btn.width >= 24.0 && mode_btn.height >= 16.0,
                 "Place mode button collapsed at {w}x{h}: {mode_btn:?}"
             );
 
@@ -2912,11 +2853,11 @@ mod headless_tests {
             tree.compute_layout(w, h).expect("machine sim layout");
 
             let mode_btn = tree
-                .find_view_by_key("toolbar-mode-simulate")
+                .find_view_by_key(WorkbenchMode::Simulate.widget_key())
                 .and_then(|id| tree.get_bounds(id))
-                .expect("toolbar-mode-simulate must have layout");
+                .expect("Simulate mode segment must have layout");
             assert!(
-                mode_btn.width >= 32.0 && mode_btn.height >= 20.0,
+                mode_btn.width >= 24.0 && mode_btn.height >= 16.0,
                 "Simulate mode button collapsed at {w}x{h}: {mode_btn:?}"
             );
 
@@ -4178,7 +4119,7 @@ mod headless_tests {
         let mut tree = ViewTree::new(root1).expect("track2 tree");
         tree.compute_layout(1360.0, 840.0).expect("track2 layout");
         for key in [
-            "viewport-gizmo-sculpt-btn",
+            "viewport-gizmo-segmented",
             "viewport-sculpt-hint-badge",
             "inspector-motif-select",
             "inspector-motif-twist",
@@ -4786,12 +4727,12 @@ mod headless_tests {
             .expect("simple mode shell layout");
         for key in [
             "toolbar-profile-toggle-btn",
-            "toolbar-simple-empty-btn",
-            "viewport-gizmo-draw-btn",
-            "viewport-gizmo-box-btn",
-            "viewport-gizmo-select-btn",
-            "shape-fill-commit-btn",
-            "shape-fill-fit-btn",
+            "toolbar-simple-undo-btn",
+            "viewport-gizmo-segmented",
+            "viewport-style-segmented",
+            "simple-tool-segmented",
+            "simple-shape-kind-segmented",
+            "simple-shape-mode-segmented",
             "simple-builder-header-card",
             "simple-health-badge",
             "shape-wall-input",
@@ -4888,5 +4829,83 @@ mod headless_tests {
             hidden.width < 1.0 && hidden.height < 1.0,
             "cleared file drop overlay should collapse to 0x0, got {hidden:?}"
         );
+    }
+
+    #[test]
+    fn narrow_960x680_toolbar_selects_and_viewport_chips_never_collapse_or_overlap() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.workspace_profile.set(WorkspaceProfile::Full);
+
+        for mode in [
+            TransformGizmoMode::Off,
+            TransformGizmoMode::Draw,
+            TransformGizmoMode::ShapeFill,
+        ] {
+            state.borrow_mut().activate_transform_gizmo_mode(mode);
+            let vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, vp);
+            let mut tree = ViewTree::new(root).expect("narrow shell tree");
+            tree.compute_layout(960.0, 680.0)
+                .expect("narrow shell layout");
+
+            let preset_b = tree
+                .find_view_by_key("toolbar-preset-select")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar-preset-select must have layout");
+            assert!(
+                preset_b.width >= 85.0 && preset_b.height >= 20.0,
+                "preset select collapsed at 960x680 ({mode:?}): {preset_b:?}"
+            );
+
+            let lens_b = tree
+                .find_view_by_key("toolbar-lens-select")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar-lens-select must have layout");
+            assert!(
+                lens_b.width >= 72.0 && lens_b.height >= 20.0,
+                "lens select collapsed at 960x680 ({mode:?}): {lens_b:?}"
+            );
+
+            let export_b = tree
+                .find_view_by_key("toolbar-export-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar-export-btn must have layout");
+            assert!(
+                export_b.x + export_b.width <= 961.0,
+                "toolbar Export button overflowed 960px right edge ({mode:?}): {export_b:?}"
+            );
+
+            let gizmo_b = tree
+                .find_view_by_key("viewport-transform-gizmo-chip")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("viewport-transform-gizmo-chip must have layout");
+            let overlay_b = tree
+                .find_view_by_key("viewport-physics-overlays-chip")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("viewport-physics-overlays-chip must have layout");
+            assert!(
+                gizmo_b.x + gizmo_b.width <= overlay_b.x + 0.5,
+                "top-left gizmo chip ({gizmo_b:?}) overlaps top-right overlay chip ({overlay_b:?}) at 960x680"
+            );
+
+            if matches!(mode, TransformGizmoMode::Draw | TransformGizmoMode::ShapeFill) {
+                let vp_b = tree
+                    .find_view_by_key("eutactic-viewport-host")
+                    .and_then(|id| tree.get_bounds(id))
+                    .expect("viewport host bounds");
+                let sub_b = tree
+                    .find_view_by_key("viewport-authoring-subbar")
+                    .and_then(|id| tree.get_bounds(id))
+                    .expect("authoring subbar bounds");
+                assert!(
+                    sub_b.x + sub_b.width <= vp_b.x + vp_b.width + 1.0,
+                    "authoring subbar ({sub_b:?}) overflows viewport ({vp_b:?}) at 960x680 ({mode:?})"
+                );
+            }
+        }
     }
 }

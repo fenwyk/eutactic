@@ -127,10 +127,10 @@ impl WorkbenchMode {
     #[must_use]
     pub const fn widget_key(self) -> &'static str {
         match self {
-            Self::Design => "toolbar-mode-design",
-            Self::Place => "toolbar-mode-place",
-            Self::Simulate => "toolbar-mode-simulate",
-            Self::Factory => "toolbar-mode-factory",
+            Self::Design => "workbench-mode-switcher-0",
+            Self::Place => "workbench-mode-switcher-1",
+            Self::Simulate => "workbench-mode-switcher-2",
+            Self::Factory => "workbench-mode-switcher-3",
         }
     }
 
@@ -8795,6 +8795,8 @@ pub struct WorkbenchUiInner {
     pub inspector_scroll: ScrollController,
     /// Persistent scroll controller for the Atomic DRC findings list.
     pub drc_scroll: ScrollController,
+    /// Whether repeated DRC warnings/advisories are expanded individually instead of grouped.
+    pub drc_show_all_warnings: Signal<bool>,
     /// Persistent scroll controller for the Atomic DFM hotspot list.
     pub dfm_scroll: ScrollController,
     /// Persistent scroll controller for the Reactive Sub-Box drawer body.
@@ -8803,6 +8805,8 @@ pub struct WorkbenchUiInner {
     pub mechanosynth_scroll: ScrollController,
     /// Persistent scroll controller for the Machine Sim multibody co-simulator drawer body.
     pub machine_scroll: ScrollController,
+    /// Persistent scroll controller for the Machine Sim joint telemetry list.
+    pub machine_joints_scroll: ScrollController,
     /// Persistent scroll controller for the Additive Nanofactory drawer body.
     pub factory_scroll: ScrollController,
     /// Cutaway X/Y/Z normalized sliders (`0.05..=1.0`).
@@ -9090,10 +9094,12 @@ impl WorkbenchUi {
             left_scroll: ScrollController::new(0.0, 0.0),
             inspector_scroll: ScrollController::new(0.0, 0.0),
             drc_scroll: ScrollController::new(0.0, 0.0),
+            drc_show_all_warnings: Signal::new(false),
             dfm_scroll: ScrollController::new(0.0, 0.0),
             reactive_scroll: ScrollController::new(0.0, 0.0),
             mechanosynth_scroll: ScrollController::new(0.0, 0.0),
             machine_scroll: ScrollController::new(0.0, 0.0),
+            machine_joints_scroll: ScrollController::new(0.0, 0.0),
             factory_scroll: ScrollController::new(0.0, 0.0),
             slice_x: Signal::new(1.0),
             slice_y: Signal::new(1.0),
@@ -10078,6 +10084,9 @@ impl WorkbenchUi {
             }
             WorkbenchMode::Simulate => {
                 self.drawer_tab.set(7);
+                if self.drawer_height.get_untracked() < 264.0 {
+                    self.drawer_height.set(264.0);
+                }
                 self.drawer_open.set(true);
                 let mut st = state.borrow_mut();
                 st.unmount_factory_scene_restore_design();

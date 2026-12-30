@@ -2376,7 +2376,11 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     }))
                     .build()
                     .key("cutaway-accordion-btn")
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    .with_style(|s| {
+                        s.flex_grow(1.0)
+                            .min_width(0.0)
+                            .justify(lumina::JustifyContent::Start)
+                    }),
                 button("Reset")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::RESET)

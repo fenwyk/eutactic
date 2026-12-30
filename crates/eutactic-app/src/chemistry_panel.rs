@@ -7,7 +7,7 @@ use std::rc::Rc;
 use eutactic_cad::{
     RecipeGeometry, RecipePassivantKind, VisualDopingPreset, VisualSurfaceZone, recipe_inspect_part,
 };
-use lumina::{AlignItems, Radius, Space, View, clone};
+use lumina::{AlignItems, JustifyContent, Radius, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
@@ -111,6 +111,7 @@ pub fn build_chemistry_weld_and_links_section(
                 }))
                 .build()
                 .key("chem-accordion-btn")
+                .with_style(|s| s.justify(JustifyContent::Start))
                 .fill_width(),
         )
         .build()

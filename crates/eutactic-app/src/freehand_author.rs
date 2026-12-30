@@ -17,7 +17,7 @@ use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     BadgeVariant, ButtonVariant, ControlSize, NumberInputState, badge, button, number_input,
-    select_with_state, toggle, with_control_size,
+    segmented_control_controlled, select_with_state, toggle, with_control_size,
 };
 
 use crate::icons;
@@ -468,6 +468,7 @@ pub fn build_viewport_authoring_subbar(
             let _hud = ui.hud_rev.get();
             let _scene = ui.scene_rev.get();
             let _dark = ui.dark_mode.get();
+            let is_simple = ui.workspace_profile.get().is_simple();
             let tc = ThemeContext::current_theme().colors().clone();
             let inset = ThemeContext::current_theme().spacing().sm;
 
@@ -518,12 +519,84 @@ pub fn build_viewport_authoring_subbar(
                 return View::new().key("viewport-authoring-subbar-hidden");
             }
 
+            // In Simple Mode, all Draw / Box / Select controls live in the expanded Simple Builder
+            // sidebar — only show a compact status pill here when Erase or a Stamp is armed so
+            // there is zero duplicated chrome or competing Primary button.
+            if is_simple {
+                if mode == TransformGizmoMode::Draw && (draw_erase || draw_stamp.is_some()) {
+                    let pill = with_control_size(ControlSize::Small, || {
+                        if draw_erase {
+                            hstack([
+                                badge("Erasing · Click atom or drag bond to cut")
+                                    .variant(BadgeVariant::Warning)
+                                    .build()
+                                    .no_shrink(),
+                                button("Done")
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        st.authoring.draw_erase_mode = false;
+                                        st.gpu_dirty = true;
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("simple-subbar-done-erase-btn")
+                                    .no_shrink(),
+                            ])
+                            .gap(Space::Xs)
+                            .align(AlignItems::Center)
+                            .padding(Space::Px(3.0))
+                            .build()
+                        } else {
+                            let stamp_name = draw_stamp
+                                .map(simple_stamp_short_name)
+                                .unwrap_or("Fragment");
+                            hstack([
+                                badge(format!("Stamp {stamp_name} · Click any H atom"))
+                                    .variant(BadgeVariant::Success)
+                                    .build()
+                                    .no_shrink(),
+                                button("Cancel")
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        st.authoring.draw_fragment_stamp = None;
+                                        st.gpu_dirty = true;
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("simple-subbar-cancel-stamp-btn")
+                                    .no_shrink(),
+                            ])
+                            .gap(Space::Xs)
+                            .align(AlignItems::Center)
+                            .padding(Space::Px(3.0))
+                            .build()
+                        }
+                    });
+                    return View::new()
+                        .key("viewport-authoring-subbar-host")
+                        .with_style(move |s| {
+                            s.position(Position::Absolute)
+                                .top(inset + 38.0)
+                                .left(inset)
+                                .background(tc.surface.with_alpha(0.92))
+                                .corner_radius(Radius::Sm)
+                                .border(1.0, tc.border)
+                        })
+                        .child(pill);
+                }
+                return View::new().key("viewport-authoring-subbar-hidden");
+            }
+
             let card = with_control_size(ControlSize::Small, || match mode {
                 TransformGizmoMode::Draw => {
-                    let mut items: Vec<View> = Vec::new();
+                    let mut row1: Vec<View> = Vec::new();
                     for &(el, sym) in DRAW_ELEMENT_PALETTE {
                         let active = !draw_erase && draw_stamp.is_none() && draw_elem == el;
-                        items.push(
+                        row1.push(
                             Tooltip::new(format!("Place {} atoms", el.display_name()))
                                 .trigger(
                                     button(sym)
@@ -550,41 +623,47 @@ pub fn build_viewport_authoring_subbar(
                                 .build(),
                         );
                     }
-                    items.push(label("·").caption().tertiary().build().no_shrink());
-                    for (ord, lbl, tip) in [
-                        (BondOrder::Single, "1", "Single covalent bond"),
-                        (BondOrder::Double, "2", "Double covalent bond"),
-                        (BondOrder::Triple, "3", "Triple covalent bond"),
-                    ] {
-                        let active = !draw_erase && draw_order == ord;
-                        items.push(
-                            Tooltip::new(tip)
-                                .trigger(
-                                    button(lbl)
-                                        .variant(if active {
-                                            ButtonVariant::Secondary
-                                        } else {
-                                            ButtonVariant::Ghost
-                                        })
-                                        .active(active)
-                                        .on_click(clone!([state, ui], move || {
-                                            {
-                                                let mut st = state.borrow_mut();
-                                                st.authoring.draw_bond_order = ord;
-                                                st.authoring.draw_erase_mode = false;
-                                            }
-                                            ui.bump_hud();
-                                        }))
-                                        .build()
-                                        .key(format!("draw-bond-{lbl}"))
-                                        .no_shrink(),
-                                )
-                                .build(),
-                        );
-                    }
-                    items.push(
+                    let bond_sel = if draw_erase {
+                        None
+                    } else {
+                        Some(match draw_order {
+                            BondOrder::Single | BondOrder::Reconstructed => 0,
+                            BondOrder::Double => 1,
+                            BondOrder::Triple => 2,
+                            BondOrder::Aromatic => 1,
+                        })
+                    };
+                    let bond_seg = Tooltip::new("Covalent bond order (Single / Double / Triple)")
+                        .trigger(
+                            segmented_control_controlled(
+                                &["1", "2", "3"],
+                                bond_sel,
+                                clone!([state, ui], move |idx| {
+                                    let ord = match idx {
+                                        1 => BondOrder::Double,
+                                        2 => BondOrder::Triple,
+                                        _ => BondOrder::Single,
+                                    };
+                                    {
+                                        let mut st = state.borrow_mut();
+                                        st.authoring.draw_bond_order = ord;
+                                        st.authoring.draw_erase_mode = false;
+                                    }
+                                    ui.bump_hud();
+                                }),
+                            )
+                            .key("draw-bond-segmented")
+                            .label("Bond order")
+                            .build()
+                            .no_shrink(),
+                        )
+                        .build();
+                    row1.push(bond_seg);
+
+                    let mut row2: Vec<View> = Vec::new();
+                    row2.push(
                         Tooltip::new(
-                            "Erase hovered atom on click, or drag atom-to-atom to cut a bond (or hold Option+Click)",
+                            "Erase hovered atom on click, or drag atom-to-atom to cut a bond (or hold Alt/Option+Click)",
                         )
                         .trigger(
                             button("Erase")
@@ -613,7 +692,7 @@ pub fn build_viewport_authoring_subbar(
                         )
                         .build(),
                     );
-                    items.push(
+                    row2.push(
                         Tooltip::new("Automatically cap open valences with terminal hydrogens")
                             .trigger(
                                 button("Auto H")
@@ -636,7 +715,7 @@ pub fn build_viewport_authoring_subbar(
                             )
                             .build(),
                     );
-                    items.push(
+                    row2.push(
                         Tooltip::new("Run fast local FIRE settling after each placed atom")
                             .trigger(
                                 button("Auto Relax")
@@ -659,16 +738,16 @@ pub fn build_viewport_authoring_subbar(
                             .build(),
                     );
                     if draw_erase {
-                        items.push(
-                            badge("Click atom to erase · Drag atom→atom to cut bond")
+                        row2.push(
+                            badge("Click atom to erase · Drag to cut bond")
                                 .variant(BadgeVariant::Warning)
                                 .build()
                                 .no_shrink(),
                         );
                     } else if let Some(stamp) = draw_stamp {
-                        items.push(
+                        row2.push(
                             badge(format!(
-                                "Stamp {} · Click any H atom",
+                                "Stamp {} · Click H",
                                 simple_stamp_short_name(stamp)
                             ))
                             .variant(BadgeVariant::Success)
@@ -676,18 +755,26 @@ pub fn build_viewport_authoring_subbar(
                             .no_shrink(),
                         );
                     } else {
-                        items.push(
-                            badge("Click atom/H to grow · Option+Click erases")
+                        row2.push(
+                            badge("Click atom/H to grow")
                                 .variant(BadgeVariant::Info)
                                 .build()
                                 .no_shrink(),
                         );
                     }
-                    hstack(items)
-                        .gap(Space::Px(3.0))
-                        .align(AlignItems::Center)
-                        .padding(Space::Px(3.0))
-                        .build()
+                    vstack([
+                        hstack(row1)
+                            .gap(Space::Px(3.0))
+                            .align(AlignItems::Center)
+                            .build(),
+                        hstack(row2)
+                            .gap(Space::Xs)
+                            .align(AlignItems::Center)
+                            .build(),
+                    ])
+                    .gap(Space::Px(3.0))
+                    .padding(Space::Px(4.0))
+                    .build()
                 }
                 TransformGizmoMode::ShapeFill => {
                     let est = shape_spec.estimate_atoms();
@@ -697,66 +784,61 @@ pub fn build_viewport_authoring_subbar(
                         unit.format_angstrom(shape_spec.half_extents_a[1] * 2.0),
                         unit.format_angstrom(shape_spec.half_extents_a[2] * 2.0),
                     );
-                    let mut items: Vec<View> = Vec::new();
-                    for (idx, lbl) in ShapeFillKind::LABELS.iter().enumerate() {
-                        let k = ShapeFillKind::from_index(idx);
-                        let active = shape_spec.kind == k;
-                        items.push(
-                            button(*lbl)
-                                .variant(if active {
-                                    ButtonVariant::Secondary
-                                } else {
-                                    ButtonVariant::Ghost
-                                })
-                                .active(active)
-                                .on_click(clone!([state, ui], move || {
-                                    {
-                                        let mut st = state.borrow_mut();
-                                        st.authoring.shape_spec.kind = k;
-                                        st.frame_shape_fill_in_view();
-                                    }
-                                    ui.bump_scene();
-                                }))
-                                .build()
-                                .key(format!("shape-kind-{idx}"))
-                                .no_shrink(),
-                        );
-                    }
-                    items.push(label("·").caption().tertiary().build().no_shrink());
-                    for (idx, lbl) in ShapeFillMode::LABELS.iter().enumerate() {
-                        let m = ShapeFillMode::from_index(idx);
-                        let active = shape_spec.mode == m;
-                        items.push(
-                            button(*lbl)
-                                .variant(if active {
-                                    ButtonVariant::Secondary
-                                } else {
-                                    ButtonVariant::Ghost
-                                })
-                                .active(active)
-                                .on_click(clone!([state, ui], move || {
-                                    {
-                                        let mut st = state.borrow_mut();
-                                        st.authoring.shape_spec.mode = m;
-                                        if m == ShapeFillMode::HollowShell {
-                                            let min_h =
-                                                st.authoring.shape_spec.wall_thickness_a + 2.0;
-                                            for h in &mut st.authoring.shape_spec.half_extents_a {
-                                                if *h < min_h {
-                                                    *h = min_h;
-                                                }
-                                            }
+                    let kind_idx = match shape_spec.kind {
+                        ShapeFillKind::Box => 0,
+                        ShapeFillKind::Cylinder => 1,
+                        ShapeFillKind::Sphere => 2,
+                    };
+                    let mode_idx = match shape_spec.mode {
+                        ShapeFillMode::SolidCrystal => 0,
+                        ShapeFillMode::HollowShell => 1,
+                        ShapeFillMode::CarveFromSelected => 2,
+                    };
+                    let kind_seg = segmented_control_controlled(
+                        ShapeFillKind::LABELS,
+                        Some(kind_idx),
+                        clone!([state, ui], move |idx| {
+                            let k = ShapeFillKind::from_index(idx);
+                            {
+                                let mut st = state.borrow_mut();
+                                st.authoring.shape_spec.kind = k;
+                                st.frame_shape_fill_in_view();
+                            }
+                            ui.bump_scene();
+                        }),
+                    )
+                    .key("shape-kind-segmented")
+                    .label("3D shape geometry")
+                    .build()
+                    .no_shrink();
+
+                    let mode_seg = segmented_control_controlled(
+                        &["Solid", "Shell", "Carve"],
+                        Some(mode_idx),
+                        clone!([state, ui], move |idx| {
+                            let m = ShapeFillMode::from_index(idx);
+                            {
+                                let mut st = state.borrow_mut();
+                                st.authoring.shape_spec.mode = m;
+                                if m == ShapeFillMode::HollowShell {
+                                    let min_h = st.authoring.shape_spec.wall_thickness_a + 2.0;
+                                    for h in &mut st.authoring.shape_spec.half_extents_a {
+                                        if *h < min_h {
+                                            *h = min_h;
                                         }
-                                        st.frame_shape_fill_in_view();
                                     }
-                                    ui.bump_scene();
-                                }))
-                                .build()
-                                .key(format!("shape-mode-{idx}"))
-                                .no_shrink(),
-                        );
-                    }
-                    items.push(
+                                }
+                                st.frame_shape_fill_in_view();
+                            }
+                            ui.bump_scene();
+                        }),
+                    )
+                    .key("shape-mode-segmented")
+                    .label("3D shape fill mode")
+                    .build()
+                    .no_shrink();
+
+                    let mut row2: Vec<View> = vec![
                         label(dims)
                             .caption()
                             .monospace()
@@ -764,28 +846,25 @@ pub fn build_viewport_authoring_subbar(
                             .secondary()
                             .build()
                             .no_shrink(),
-                    );
-                    let est_var = if est > 25_000 {
-                        BadgeVariant::Warning
-                    } else {
-                        BadgeVariant::Info
-                    };
-                    items.push(
                         badge(format!("~{} atoms", format_count(est)))
-                            .variant(est_var)
+                            .variant(if est > 25_000 {
+                                BadgeVariant::Warning
+                            } else {
+                                BadgeVariant::Info
+                            })
                             .build()
                             .key("shape-fill-est-badge")
                             .no_shrink(),
-                    );
+                    ];
                     if let Some(h) = active_handle {
-                        items.push(
+                        row2.push(
                             badge(h.label())
                                 .variant(BadgeVariant::Warning)
                                 .build()
                                 .no_shrink(),
                         );
                     }
-                    items.push(
+                    row2.push(
                         Tooltip::new(
                             "Frame the entire 3D shape wireframe and existing atoms in view",
                         )
@@ -808,7 +887,7 @@ pub fn build_viewport_authoring_subbar(
                     } else {
                         "Fill Shape"
                     };
-                    items.push(
+                    row2.push(
                         Tooltip::new(
                             "Materialize passivated crystal atoms inside the 3D wireframe (Enter)",
                         )
@@ -826,11 +905,20 @@ pub fn build_viewport_authoring_subbar(
                         )
                         .build(),
                     );
-                    hstack(items)
-                        .gap(Space::Xs)
-                        .align(AlignItems::Center)
-                        .padding(Space::Px(3.0))
-                        .build()
+
+                    vstack([
+                        hstack([kind_seg, mode_seg])
+                            .gap(Space::Xs)
+                            .align(AlignItems::Center)
+                            .build(),
+                        hstack(row2)
+                            .gap(Space::Xs)
+                            .align(AlignItems::Center)
+                            .build(),
+                    ])
+                    .gap(Space::Px(3.0))
+                    .padding(Space::Px(4.0))
+                    .build()
                 }
                 TransformGizmoMode::BoxSelect => {
                     let mut items: Vec<View> = vec![
@@ -1118,77 +1206,33 @@ pub fn build_simple_inspector_sections(
         });
     sections.push(starter_card);
 
-    // 2. Compact 4-way active-tool switcher (text-only so all 4 labels fit with zero ellipsis)
-    let tool_tabs = hstack([
-        button("Draw")
-            .variant(if mode == TransformGizmoMode::Draw {
-                ButtonVariant::Primary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .on_click(clone!([state, ui], move || {
-                state
-                    .borrow_mut()
-                    .activate_transform_gizmo_mode(TransformGizmoMode::Draw);
-                ui.bump_scene();
-            }))
-            .build()
-            .key("simple-activate-draw-btn")
-            .with_style(|s| s.flex(1.0).min_width(0.0)),
-        button("Box")
-            .variant(if mode == TransformGizmoMode::ShapeFill {
-                ButtonVariant::Primary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .on_click(clone!([state, ui], move || {
-                state
-                    .borrow_mut()
-                    .activate_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
-                ui.bump_scene();
-            }))
-            .build()
-            .key("simple-activate-shape-btn")
-            .with_style(|s| s.flex(1.0).min_width(0.0)),
-        button("Select")
-            .variant(if mode == TransformGizmoMode::BoxSelect {
-                ButtonVariant::Primary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .on_click(clone!([state, ui], move || {
-                state
-                    .borrow_mut()
-                    .activate_transform_gizmo_mode(TransformGizmoMode::BoxSelect);
-                ui.bump_scene();
-            }))
-            .build()
-            .key("simple-activate-select-btn")
-            .with_style(|s| s.flex(1.0).min_width(0.0)),
-        button("Sculpt")
-            .variant(
-                if matches!(
-                    mode,
-                    TransformGizmoMode::Sculpt
-                        | TransformGizmoMode::Translate
-                        | TransformGizmoMode::Rotate
-                ) {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                },
-            )
-            .on_click(clone!([state, ui], move || {
-                state
-                    .borrow_mut()
-                    .activate_transform_gizmo_mode(TransformGizmoMode::Sculpt);
-                ui.bump_scene();
-            }))
-            .build()
-            .key("simple-activate-sculpt-btn")
-            .with_style(|s| s.flex(1.0).min_width(0.0)),
-    ])
-    .gap(Space::Xs)
+    // 2. Compact 4-way active-tool SegmentedControl
+    let tool_sel = match mode {
+        TransformGizmoMode::Draw => Some(0),
+        TransformGizmoMode::ShapeFill => Some(1),
+        TransformGizmoMode::BoxSelect => Some(2),
+        TransformGizmoMode::Sculpt
+        | TransformGizmoMode::Translate
+        | TransformGizmoMode::Rotate => Some(3),
+        TransformGizmoMode::Off => None,
+    };
+    let tool_tabs = segmented_control_controlled(
+        &["Draw", "Box", "Select", "Sculpt"],
+        tool_sel,
+        clone!([state, ui], move |idx| {
+            let next = match idx {
+                1 => TransformGizmoMode::ShapeFill,
+                2 => TransformGizmoMode::BoxSelect,
+                3 => TransformGizmoMode::Sculpt,
+                _ => TransformGizmoMode::Draw,
+            };
+            state.borrow_mut().activate_transform_gizmo_mode(next);
+            ui.bump_scene();
+        }),
+    )
+    .full_width(true)
+    .key("simple-tool-segmented")
+    .label("Simple builder tool")
     .build()
     .fill_width();
     sections.push(tool_tabs);
@@ -1239,74 +1283,60 @@ pub fn build_simple_inspector_sections(
                 .fill_width(),
             );
 
-            let shape_kind_row = hstack(
-                ShapeFillKind::LABELS
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, lbl)| {
-                        let k = ShapeFillKind::from_index(idx);
-                        let active = shape_spec.kind == k;
-                        button(*lbl)
-                            .variant(if active {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Ghost
-                            })
-                            .active(active)
-                            .on_click(clone!([state, ui], move || {
-                                {
-                                    let mut st = state.borrow_mut();
-                                    st.authoring.shape_spec.kind = k;
-                                    st.frame_shape_fill_in_view();
-                                }
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .with_style(|s| s.flex(1.0).min_width(0.0))
-                    })
-                    .collect::<Vec<_>>(),
+            let kind_idx = match shape_spec.kind {
+                ShapeFillKind::Box => 0,
+                ShapeFillKind::Cylinder => 1,
+                ShapeFillKind::Sphere => 2,
+            };
+            let shape_kind_row = segmented_control_controlled(
+                ShapeFillKind::LABELS,
+                Some(kind_idx),
+                clone!([state, ui], move |idx| {
+                    let k = ShapeFillKind::from_index(idx);
+                    {
+                        let mut st = state.borrow_mut();
+                        st.authoring.shape_spec.kind = k;
+                        st.frame_shape_fill_in_view();
+                    }
+                    ui.bump_scene();
+                }),
             )
-            .gap(Space::Xs)
+            .full_width(true)
+            .key("simple-shape-kind-segmented")
+            .label("Shape geometry")
             .build()
             .fill_width();
             sections.push(shape_kind_row);
 
-            let shape_mode_row = hstack(
-                ShapeFillMode::LABELS
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, lbl)| {
-                        let m = ShapeFillMode::from_index(idx);
-                        let active = shape_spec.mode == m;
-                        button(*lbl)
-                            .variant(if active {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Ghost
-                            })
-                            .active(active)
-                            .on_click(clone!([state, ui], move || {
-                                {
-                                    let mut st = state.borrow_mut();
-                                    st.authoring.shape_spec.mode = m;
-                                    if m == ShapeFillMode::HollowShell {
-                                        let min_h = st.authoring.shape_spec.wall_thickness_a + 2.0;
-                                        for h in &mut st.authoring.shape_spec.half_extents_a {
-                                            if *h < min_h {
-                                                *h = min_h;
-                                            }
-                                        }
-                                    }
-                                    st.frame_shape_fill_in_view();
+            let mode_idx = match shape_spec.mode {
+                ShapeFillMode::SolidCrystal => 0,
+                ShapeFillMode::HollowShell => 1,
+                ShapeFillMode::CarveFromSelected => 2,
+            };
+            let shape_mode_row = segmented_control_controlled(
+                &["Solid Fill", "Hollow Shell", "Carve Cut"],
+                Some(mode_idx),
+                clone!([state, ui], move |idx| {
+                    let m = ShapeFillMode::from_index(idx);
+                    {
+                        let mut st = state.borrow_mut();
+                        st.authoring.shape_spec.mode = m;
+                        if m == ShapeFillMode::HollowShell {
+                            let min_h = st.authoring.shape_spec.wall_thickness_a + 2.0;
+                            for h in &mut st.authoring.shape_spec.half_extents_a {
+                                if *h < min_h {
+                                    *h = min_h;
                                 }
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .with_style(|s| s.flex(1.0).min_width(0.0))
-                    })
-                    .collect::<Vec<_>>(),
+                            }
+                        }
+                        st.frame_shape_fill_in_view();
+                    }
+                    ui.bump_scene();
+                }),
             )
-            .gap(Space::Xs)
+            .full_width(true)
+            .key("simple-shape-mode-segmented")
+            .label("Shape fill mode")
             .build()
             .fill_width();
             sections.push(shape_mode_row);
@@ -1532,55 +1562,30 @@ pub fn build_simple_inspector_sections(
                     .wrap()
                     .build(),
             );
+            let sculpt_sel = match mode {
+                TransformGizmoMode::Sculpt => Some(0),
+                TransformGizmoMode::Translate => Some(1),
+                TransformGizmoMode::Rotate => Some(2),
+                _ => None,
+            };
             sections.push(
-                hstack([
-                    button("Sculpt")
-                        .variant(if mode == TransformGizmoMode::Sculpt {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::SCULPT)
-                        .on_click(clone!([state, ui], move || {
-                            state
-                                .borrow_mut()
-                                .activate_transform_gizmo_mode(TransformGizmoMode::Sculpt);
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .with_style(|s| s.flex(1.0).min_width(0.0)),
-                    button("Move")
-                        .variant(if mode == TransformGizmoMode::Translate {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::AXIS)
-                        .on_click(clone!([state, ui], move || {
-                            state
-                                .borrow_mut()
-                                .activate_transform_gizmo_mode(TransformGizmoMode::Translate);
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .with_style(|s| s.flex(1.0).min_width(0.0)),
-                    button("Rotate")
-                        .variant(if mode == TransformGizmoMode::Rotate {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .icon(icons::ROTATE_CW)
-                        .on_click(clone!([state, ui], move || {
-                            state
-                                .borrow_mut()
-                                .activate_transform_gizmo_mode(TransformGizmoMode::Rotate);
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .with_style(|s| s.flex(1.0).min_width(0.0)),
-                ])
-                .gap(Space::Xs)
+                segmented_control_controlled(
+                    &["Sculpt", "Move", "Rotate"],
+                    sculpt_sel,
+                    clone!([state, ui], move |idx| {
+                        let next = match idx {
+                            1 => TransformGizmoMode::Translate,
+                            2 => TransformGizmoMode::Rotate,
+                            _ => TransformGizmoMode::Sculpt,
+                        };
+                        state.borrow_mut().activate_transform_gizmo_mode(next);
+                        ui.bump_scene();
+                    }),
+                )
+                .icons([icons::SCULPT, icons::AXIS, icons::ROTATE_CW])
+                .full_width(true)
+                .key("simple-sculpt-mode-segmented")
+                .label("Sculpt or transform tool")
                 .build()
                 .fill_width(),
             );
@@ -1730,53 +1735,39 @@ pub fn build_simple_inspector_sections(
             sections.push(hstack(elem_row_1).gap(Space::Xs).build().fill_width());
             sections.push(hstack(elem_row_2).gap(Space::Xs).build().fill_width());
 
+            let bond_sel = if draw_erase {
+                None
+            } else {
+                Some(match draw_order {
+                    BondOrder::Single | BondOrder::Reconstructed => 0,
+                    BondOrder::Double => 1,
+                    BondOrder::Triple => 2,
+                    BondOrder::Aromatic => 1,
+                })
+            };
             let bond_row = hstack([
                 label("Bond").caption().secondary().build().no_shrink(),
-                button("Single")
-                    .variant(if !draw_erase && draw_order == BondOrder::Single {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .on_click(clone!([state, ui], move || {
+                segmented_control_controlled(
+                    &["Single", "Double", "Triple"],
+                    bond_sel,
+                    clone!([state, ui], move |idx| {
+                        let ord = match idx {
+                            1 => BondOrder::Double,
+                            2 => BondOrder::Triple,
+                            _ => BondOrder::Single,
+                        };
                         let mut st = state.borrow_mut();
-                        st.authoring.draw_bond_order = BondOrder::Single;
+                        st.authoring.draw_bond_order = ord;
                         st.authoring.draw_erase_mode = false;
                         drop(st);
                         ui.bump_hud();
-                    }))
-                    .build()
-                    .with_style(|s| s.flex(1.0).min_width(0.0)),
-                button("Double")
-                    .variant(if !draw_erase && draw_order == BondOrder::Double {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .on_click(clone!([state, ui], move || {
-                        let mut st = state.borrow_mut();
-                        st.authoring.draw_bond_order = BondOrder::Double;
-                        st.authoring.draw_erase_mode = false;
-                        drop(st);
-                        ui.bump_hud();
-                    }))
-                    .build()
-                    .with_style(|s| s.flex(1.0).min_width(0.0)),
-                button("Triple")
-                    .variant(if !draw_erase && draw_order == BondOrder::Triple {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .on_click(clone!([state, ui], move || {
-                        let mut st = state.borrow_mut();
-                        st.authoring.draw_bond_order = BondOrder::Triple;
-                        st.authoring.draw_erase_mode = false;
-                        drop(st);
-                        ui.bump_hud();
-                    }))
-                    .build()
-                    .with_style(|s| s.flex(1.0).min_width(0.0)),
+                    }),
+                )
+                .full_width(true)
+                .key("simple-bond-order-segmented")
+                .label("Bond order")
+                .build()
+                .with_style(|s| s.flex(1.0).min_width(0.0)),
             ])
             .gap(Space::Xs)
             .align(AlignItems::Center)
@@ -1947,7 +1938,7 @@ pub fn build_simple_inspector_sections(
                 }))
                 .build()
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
-            button("Full Engineering Mode")
+            button("Pro Mode")
                 .variant(ButtonVariant::Ghost)
                 .icon(icons::SETTINGS)
                 .on_click(clone!([state, ui], move || {

@@ -22,7 +22,7 @@ use crate::mechanosynth_panel::build_mechanosynth_tab_body;
 use crate::pmf_panel::build_pmf_tab_body;
 use crate::reactive_panel::build_reactive_tab_body;
 use crate::recipe_editor::build_recipe_editor_tab_body;
-use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi};
+use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 use crate::sweep_panel::build_design_sweep_tab_body;
 use crate::traj_panel::build_trajectory_tab_body;
 
@@ -439,6 +439,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }
         }
 
+        let show_all_warnings = ui.drc_show_all_warnings.get();
         if findings.is_empty() && swept_drc.as_ref().is_none_or(|e| e.findings.is_empty()) {
             rows.push(
                 hstack([
@@ -457,7 +458,74 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 .build(),
             );
         } else {
-            for (row_idx, finding) in findings.into_iter().enumerate() {
+            let mut sorted_findings = findings;
+            sorted_findings.sort_by_key(|f| match f.severity {
+                DrcSeverity::Error => 0u8,
+                DrcSeverity::Warning => 1u8,
+                DrcSeverity::Advisory => 2u8,
+            });
+
+            let mut error_findings: Vec<eutactic_core::DrcFinding> = Vec::new();
+            let mut non_error_buckets: Vec<(
+                DrcSeverity,
+                eutactic_core::DrcRule,
+                Vec<eutactic_core::DrcFinding>,
+            )> = Vec::new();
+            for finding in sorted_findings {
+                if finding.severity == DrcSeverity::Error {
+                    error_findings.push(finding);
+                } else if let Some((_, _, bucket)) = non_error_buckets
+                    .iter_mut()
+                    .find(|(sev, rule, _)| *sev == finding.severity && *rule == finding.rule)
+                {
+                    bucket.push(finding);
+                } else {
+                    non_error_buckets.push((finding.severity, finding.rule, vec![finding]));
+                }
+            }
+
+            let has_grouped_bucket = non_error_buckets.iter().any(|(_, _, b)| b.len() >= 4);
+            let total_non_errors: usize = non_error_buckets.iter().map(|(_, _, b)| b.len()).sum();
+            if show_all_warnings && has_grouped_bucket {
+                let collapse_bar = with_control_size(ControlSize::Small, || {
+                    hstack([
+                        label(if total_non_errors > 200 {
+                            format!(
+                                "Showing first 200 of {} warnings & advisories",
+                                format_count(total_non_errors)
+                            )
+                        } else {
+                            format!(
+                                "Showing all {} warnings & advisories",
+                                format_count(total_non_errors)
+                            )
+                        })
+                        .caption()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        button("Group repeated")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([ui], move || {
+                                ui.drc_show_all_warnings.set(false);
+                            }))
+                            .build()
+                            .key("drc-collapse-warnings-btn")
+                            .no_shrink(),
+                    ])
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
+                    .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+                    .build()
+                    .fill_width()
+                    .with_style(move |s| s.background(tc.surface_elevated))
+                });
+                rows.push(collapse_bar);
+            }
+
+            let mut row_idx = 0usize;
+            let mut push_drc_row = |finding: &eutactic_core::DrcFinding,
+                                    group_count: Option<usize>| {
                 let sev_color = match finding.severity {
                     DrcSeverity::Error => tc.error,
                     DrcSeverity::Warning => tc.warning,
@@ -495,39 +563,46 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         "Focus the camera directly on this over-coordinated atom",
                     ),
                 };
+                let summary_text = if let Some(n) = group_count {
+                    format!("{} findings · first: {}", format_count(n), finding.summary)
+                } else {
+                    finding.summary.clone()
+                };
                 let spoken = format!(
                     "{}: {}. {}",
                     finding.severity.display_name(),
-                    finding.summary,
+                    summary_text,
                     finding.remediation
                 );
 
-                let fix_btn = Tooltip::new(fix_tip)
-                    .trigger(
-                        button(fix_label)
-                            .variant(ButtonVariant::Secondary)
-                            .on_click(clone!([state, ui], move || {
-                                let res =
-                                    state.borrow_mut().auto_fix_drc_finding(rule, primary_atom);
-                                match res {
-                                    Ok(msg) => {
-                                        ui.sync_selected_part_inputs(&state.borrow());
-                                        let _ = ui.toasts.success(msg);
+                let fix_btn = with_control_size(ControlSize::Small, || {
+                    Tooltip::new(fix_tip)
+                        .trigger(
+                            button(fix_label)
+                                .variant(ButtonVariant::Secondary)
+                                .on_click(clone!([state, ui], move || {
+                                    let res =
+                                        state.borrow_mut().auto_fix_drc_finding(rule, primary_atom);
+                                    match res {
+                                        Ok(msg) => {
+                                            ui.sync_selected_part_inputs(&state.borrow());
+                                            let _ = ui.toasts.success(msg);
+                                        }
+                                        Err(err) => {
+                                            let _ = ui.toasts.error(err);
+                                        }
                                     }
-                                    Err(err) => {
-                                        let _ = ui.toasts.error(err);
-                                    }
-                                }
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .key(format!("drc-fix-btn-{row_idx}"))
-                            .with_style(|s| s.min_width(78.0)),
-                    )
-                    .build()
-                    .no_shrink();
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .key(format!("drc-fix-btn-{row_idx}"))
+                                .with_style(|s| s.min_width(78.0)),
+                        )
+                        .build()
+                        .no_shrink()
+                });
 
-                let row_inner = hstack([
+                let mut inner_cells: Vec<View> = vec![
                     lumina_ui::widgets::icon(sev_icon)
                         .size(15.0)
                         .color(sev_color)
@@ -537,21 +612,39 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         .caption()
                         .build()
                         .with_style(|s| s.width(142.0).flex_shrink(0.0)),
-                    label(&finding.summary)
+                ];
+                if let Some(n) = group_count {
+                    inner_cells.push(
+                        badge(format!("×{}", format_count(n)))
+                            .variant(if finding.severity == DrcSeverity::Warning {
+                                BadgeVariant::Warning
+                            } else {
+                                BadgeVariant::Default
+                            })
+                            .build()
+                            .no_shrink(),
+                    );
+                }
+                inner_cells.push(
+                    label(&summary_text)
                         .caption()
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                );
+                inner_cells.push(
                     label(&finding.remediation)
                         .caption()
                         .secondary()
                         .build()
-                        .with_style(|s| s.width(240.0).flex_shrink(0.0)),
-                ])
-                .gap(Space::Sm)
-                .align(AlignItems::Center)
-                .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
-                .build()
-                .fill_width();
+                        .with_style(|s| s.width(220.0).flex_shrink(0.0)),
+                );
+
+                let row_inner = hstack(inner_cells)
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
+                    .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+                    .build()
+                    .fill_width();
 
                 let clickable_row = interactive_surface(row_inner)
                     .key(format!("drc-row-{row_idx}"))
@@ -569,18 +662,56 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0));
 
+                let mut outer_items = vec![clickable_row];
+                if group_count.is_some() {
+                    let expand_btn = with_control_size(ControlSize::Small, || {
+                        button("Show all")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([ui], move || {
+                                ui.drc_show_all_warnings.set(true);
+                            }))
+                            .build()
+                            .key(format!("drc-expand-group-{row_idx}"))
+                            .no_shrink()
+                    });
+                    outer_items.push(expand_btn);
+                }
+                outer_items.push(fix_btn);
+
                 rows.push(
-                    hstack([clickable_row, fix_btn])
+                    hstack(outer_items)
                         .gap(Space::Sm)
                         .align(AlignItems::Center)
                         .padding_edges(Space::Px(0.0), Space::Md, Space::Px(0.0), Space::Px(0.0))
                         .build()
                         .fill_width(),
                 );
+                row_idx += 1;
+            };
+
+            for finding in &error_findings {
+                push_drc_row(finding, None);
+            }
+
+            let mut expanded_non_error_count = 0usize;
+            for (_, _, bucket) in &non_error_buckets {
+                if !show_all_warnings && bucket.len() >= 4 {
+                    if let Some(first) = bucket.first() {
+                        push_drc_row(first, Some(bucket.len()));
+                    }
+                } else {
+                    for finding in bucket {
+                        if show_all_warnings && expanded_non_error_count >= 200 {
+                            break;
+                        }
+                        push_drc_row(finding, None);
+                        expanded_non_error_count += 1;
+                    }
+                }
             }
         }
 
-        let list_view = scroll_view(vstack(rows).gap(Space::Px(1.0)).build().fill_width())
+        let list_view = scroll_view(vstack(rows).gap(Space::Xs).build().fill_width())
             .controller(&ui.drc_scroll)
             .key_prefix("drc-scroll")
             .fill()

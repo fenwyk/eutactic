@@ -301,3 +301,23 @@ pub const SPLIT_PART: IconSource = IconSource::Svg(
 pub const MORE_VERTICAL: IconSource = IconSource::Svg(
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>"##,
 );
+
+/// Standard pointer cursor icon for Orbit / Pick viewport mode.
+pub const POINTER: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l14 9-6.5 1.6L10 20 5 3z"/></svg>"##,
+);
+
+/// Space-filling van der Waals overlapping spheres render style icon.
+pub const STYLE_VDW: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9.5" cy="10" r="5.5"/><circle cx="15.5" cy="14.5" r="5"/></svg>"##,
+);
+
+/// Ball-and-stick atomic render style icon.
+pub const STYLE_BALL_STICK: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="7" r="3"/><circle cx="12" cy="17" r="3"/><line x1="9.6" y1="8.4" x2="14.4" y2="8.4"/><line x1="8.3" y1="9.7" x2="10.7" y2="14.3"/><line x1="15.7" y1="9.7" x2="13.3" y2="14.3"/></svg>"##,
+);
+
+/// Covalent wireframe lattice render style icon.
+pub const STYLE_LATTICE: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 20 7.5 20 16.5 12 21 4 16.5 4 7.5"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="4" y1="7.5" x2="20" y2="16.5"/><line x1="20" y1="7.5" x2="4" y2="16.5"/></svg>"##,
+);

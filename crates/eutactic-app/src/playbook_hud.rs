@@ -122,7 +122,7 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 .fill_width();
 
                 let go_1 = button("New")
-                    .variant(ButtonVariant::Ghost)
+                    .variant(ButtonVariant::Secondary)
                     .on_click(clone!([state, ui], move || {
                         ui.open_new_machine_dialog(&state);
                     }))
@@ -130,15 +130,28 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     .no_shrink();
 
                 let go_2 = button("Focus")
-                    .variant(ButtonVariant::Ghost)
+                    .variant(ButtonVariant::Secondary)
                     .on_click(clone!([state, ui], move || {
-                        {
+                        let focused = {
                             let mut st = state.borrow_mut();
-                            let pid = st.assembly.parts.get(1).map_or(0, |p| p.id);
-                            st.selected_part = Some(pid);
-                            st.playbook_picked_3d = true;
-                            st.focus_part(pid);
-                            ui.sync_selected_part_inputs(&st);
+                            let pid_opt = st
+                                .assembly
+                                .parts
+                                .get(1)
+                                .or_else(|| st.assembly.parts.first())
+                                .map(|p| p.id);
+                            if let Some(pid) = pid_opt {
+                                st.selected_part = Some(pid);
+                                st.playbook_picked_3d = true;
+                                st.focus_part(pid);
+                                ui.sync_selected_part_inputs(&st);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !focused {
+                            let _ = ui.toasts.info("Add a part or atom first before focusing.");
                         }
                         ui.bump_scene();
                     }))
@@ -146,8 +159,32 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     .no_shrink();
 
                 let go_3 = button("Coat")
-                    .variant(ButtonVariant::Ghost)
+                    .variant(ButtonVariant::Secondary)
                     .on_click(clone!([state, ui], move || {
+                        let needs_fork = {
+                            let mut st = state.borrow_mut();
+                            if st.selected_part.is_none()
+                                && let Some(first) = st.assembly.parts.first()
+                            {
+                                st.selected_part = Some(first.id);
+                                ui.sync_selected_part_inputs(&st);
+                            }
+                            st.active_recipe.is_none() && !st.assembly.parts.is_empty()
+                        };
+                        if needs_fork {
+                            let res = state.borrow_mut().fork_preset_as_editable_recipe();
+                            if let Ok((name, toml)) = res {
+                                ui.preset_select.selected_signal().set(None);
+                                ui.sync_recipe_editor_text(&toml);
+                                if let Some(ref rec) = state.borrow().active_recipe {
+                                    ui.sync_recipe_param_inputs(rec);
+                                }
+                                ui.sync_selected_part_inputs(&state.borrow());
+                                let _ = ui.toasts.info(format!(
+                                    "Forked '{name}' as an editable recipe for surface coating."
+                                ));
+                            }
+                        }
                         ui.sec_chemistry_open.set(true);
                         ui.sync_chemistry_preview(&state);
                         ui.bump_scene();
@@ -156,7 +193,7 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     .no_shrink();
 
                 let go_4 = button("Sweep")
-                    .variant(ButtonVariant::Ghost)
+                    .variant(ButtonVariant::Secondary)
                     .on_click(clone!([state, ui], move || {
                         ui.set_workbench_mode(WorkbenchMode::Design, &state);
                         ui.drawer_open.set(true);
@@ -169,7 +206,7 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     .no_shrink();
 
                 let go_5 = button("Relax")
-                    .variant(ButtonVariant::Ghost)
+                    .variant(ButtonVariant::Secondary)
                     .on_click(clone!([state, ui], move || {
                         state.borrow_mut().request_relax();
                         ui.bump_scene();

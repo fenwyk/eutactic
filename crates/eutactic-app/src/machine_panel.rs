@@ -337,7 +337,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         st.params =
                             PresetParams::PlanetaryReducer(PlanetaryReducerParams::full_scale());
                         st.request_rebuild(true);
+                        let params = st.params;
                         drop(st);
+                        ui.sync_inspector_from_params(params);
                         if let Some(idx) = PresetKind::ALL
                             .iter()
                             .position(|&k| k == PresetKind::PlanetaryReducer)
@@ -427,7 +429,9 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                         st.params =
                             PresetParams::StewartWorkstation(StewartWorkstationParams::default());
                         st.request_rebuild(true);
+                        let params = st.params;
                         drop(st);
+                        ui.sync_inspector_from_params(params);
                         if let Some(idx) = PresetKind::ALL
                             .iter()
                             .position(|&k| k == PresetKind::StewartWorkstation)
@@ -442,7 +446,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 )
                 .build();
 
-        hstack([
+        let row_primary = hstack([
             play_btn,
             step_btn,
             reset_btn,
@@ -452,6 +456,13 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             modal_btn,
             driven_md_btn,
             sync_recipe_btn,
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build()
+        .fill_width();
+
+        let row_secondary = hstack([
             temp_sel,
             drive_sel,
             spacer().build(),
@@ -462,10 +473,16 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         ])
         .gap(Space::Xs)
         .align(AlignItems::Center)
-        .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
         .build()
-        .key("machine-controls-bar")
-        .no_shrink()
+        .fill_width();
+
+        vstack([row_primary, row_secondary])
+            .gap(Space::Xs)
+            .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+            .build()
+            .key("machine-controls-bar")
+            .fill_width()
+            .no_shrink()
     });
 
     let body = component(
@@ -840,7 +857,8 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
             });
             joint_children.push(ex_row);
         } else {
-            for (row_idx, j) in tel.joints.iter().take(4).enumerate() {
+            let mut joint_list_rows: Vec<View> = Vec::with_capacity(tel.joints.len());
+            for (row_idx, j) in tel.joints.iter().enumerate() {
                 let is_sel = row_idx == selected_joint_idx;
                 let is_driven = joint_driven_flags.get(row_idx).copied().unwrap_or(false);
                 let val_str = if j.is_free_6dof {
@@ -932,7 +950,7 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                     .build()
                     .fill_width();
 
-                joint_children.push(
+                joint_list_rows.push(
                     interactive_surface(row_inner)
                         .key(format!("machine-joint-row-{row_idx}"))
                         .role(Role::Button)
@@ -943,6 +961,21 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                         }))
                         .build(),
                 );
+            }
+            if tel.joints.len() > 4 {
+                let joints_scroller = scroll_view(
+                    vstack(joint_list_rows)
+                        .gap(Space::Xs)
+                        .build()
+                        .fill_width(),
+                )
+                .controller(&ui.machine_joints_scroll)
+                .key_prefix("machine-joints-scroll")
+                .build()
+                .with_style(|s| s.width_percent(100.0).max_height(112.0));
+                joint_children.push(joints_scroller);
+            } else {
+                joint_children.extend(joint_list_rows);
             }
 
             if let Some(ref setup) = selected_joint_setup {
@@ -958,62 +991,84 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                 let has_mate = setup.has_mate;
                 let setup_strip = with_control_size(ControlSize::Small, || {
                     let mut items: Vec<View> = Vec::new();
-                    let toggle_btn = button(if is_driven { "Driven" } else { "Free" })
-                        .variant(if is_driven {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .on_click(clone!([state, ui], move || {
-                            let mut st = state.borrow_mut();
-                            if let Some(sim) = st.ensure_machine_sim_mut() {
-                                sim.set_joint_driven(spec_j_idx, !is_driven);
-                                st.machine_telemetry = Some(sim.telemetry());
-                                st.refresh_machine_ui_snapshot();
-                                st.gpu_dirty = true;
-                            }
-                            drop(st);
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("machine-joint-drive-toggle")
-                        .no_shrink();
+                    let toggle_btn = Tooltip::new(if is_driven {
+                        "Disable external motor drive on this joint so it coasts freely"
+                    } else {
+                        "Enable external motor drive on this joint"
+                    })
+                    .trigger(
+                        button(if is_driven { "Drive: On" } else { "Drive: Off" })
+                            .variant(if is_driven {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(sim) = st.ensure_machine_sim_mut() {
+                                    sim.set_joint_driven(spec_j_idx, !is_driven);
+                                    st.machine_telemetry = Some(sim.telemetry());
+                                    st.refresh_machine_ui_snapshot();
+                                    st.gpu_dirty = true;
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("machine-joint-drive-toggle")
+                            .no_shrink(),
+                    )
+                    .build();
                     items.push(toggle_btn);
 
                     if let Some((val, unit_str)) = drive_target {
-                        let slow_btn = button("−")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if let Some(sim) = st.ensure_machine_sim_mut() {
-                                    sim.scale_joint_drive_target(spec_j_idx, 0.5);
-                                    st.machine_telemetry = Some(sim.telemetry());
-                                    st.refresh_machine_ui_snapshot();
-                                    st.gpu_dirty = true;
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .no_shrink();
-                        let fast_btn = button("+")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if let Some(sim) = st.ensure_machine_sim_mut() {
-                                    sim.scale_joint_drive_target(spec_j_idx, 2.0);
-                                    st.machine_telemetry = Some(sim.telemetry());
-                                    st.refresh_machine_ui_snapshot();
-                                    st.gpu_dirty = true;
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .no_shrink();
+                        let slow_btn = Tooltip::new("Halve target drive rate (0.5×)")
+                            .trigger(
+                                button("−")
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        if let Some(sim) = st.ensure_machine_sim_mut() {
+                                            sim.scale_joint_drive_target(spec_j_idx, 0.5);
+                                            st.machine_telemetry = Some(sim.telemetry());
+                                            st.refresh_machine_ui_snapshot();
+                                            st.gpu_dirty = true;
+                                        }
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .no_shrink(),
+                            )
+                            .build();
+                        let fast_btn = Tooltip::new("Double target drive rate (2×)")
+                            .trigger(
+                                button("+")
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        if let Some(sim) = st.ensure_machine_sim_mut() {
+                                            sim.scale_joint_drive_target(spec_j_idx, 2.0);
+                                            st.machine_telemetry = Some(sim.telemetry());
+                                            st.refresh_machine_ui_snapshot();
+                                            st.gpu_dirty = true;
+                                        }
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .no_shrink(),
+                            )
+                            .build();
+                        let target_txt = if is_rot && unit_str == "rad/s" {
+                            let ghz = val / (std::f64::consts::TAU * 1.0e9);
+                            format!("{ghz:.2} GHz")
+                        } else {
+                            format!("{val:.1e} {unit_str}")
+                        };
                         items.push(slow_btn);
                         items.push(
-                            label(format!("{val:.1e} {unit_str}"))
+                            label(target_txt)
                                 .caption()
                                 .secondary()
                                 .monospace()
@@ -1025,37 +1080,45 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                     }
 
                     if let Some(pmf_mev) = pmf_opt {
-                        let pmf_down = button("−")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if let Some(sim) = st.ensure_machine_sim_mut() {
-                                    sim.set_joint_pmf_amplitude(
-                                        spec_j_idx,
-                                        (pmf_mev - 2.0).max(0.0),
-                                    );
-                                    st.machine_telemetry = Some(sim.telemetry());
-                                    st.refresh_machine_ui_snapshot();
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .no_shrink();
-                        let pmf_up = button("+")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if let Some(sim) = st.ensure_machine_sim_mut() {
-                                    sim.set_joint_pmf_amplitude(spec_j_idx, pmf_mev + 2.0);
-                                    st.machine_telemetry = Some(sim.telemetry());
-                                    st.refresh_machine_ui_snapshot();
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .no_shrink();
+                        let pmf_down = Tooltip::new("Decrease bearing corrugation barrier by 2 meV")
+                            .trigger(
+                                button("−")
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        if let Some(sim) = st.ensure_machine_sim_mut() {
+                                            sim.set_joint_pmf_amplitude(
+                                                spec_j_idx,
+                                                (pmf_mev - 2.0).max(0.0),
+                                            );
+                                            st.machine_telemetry = Some(sim.telemetry());
+                                            st.refresh_machine_ui_snapshot();
+                                        }
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .no_shrink(),
+                            )
+                            .build();
+                        let pmf_up = Tooltip::new("Increase bearing corrugation barrier by 2 meV")
+                            .trigger(
+                                button("+")
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        if let Some(sim) = st.ensure_machine_sim_mut() {
+                                            sim.set_joint_pmf_amplitude(spec_j_idx, pmf_mev + 2.0);
+                                            st.machine_telemetry = Some(sim.telemetry());
+                                            st.refresh_machine_ui_snapshot();
+                                        }
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .no_shrink(),
+                            )
+                            .build();
                         items.push(
                             label(format!("PMF {pmf_mev:.1} meV"))
                                 .caption()
@@ -1132,37 +1195,48 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                     w_items.push(mode_btn);
 
                     if let Some(freq_ghz) = harmonic_freq_ghz {
-                        let f_down = button("−")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if let Some(sim) = st.ensure_machine_sim_mut() {
-                                    let next = (freq_ghz - 2.0).max(1.0);
-                                    sim.set_joint_harmonic_freq_ghz(spec_j_idx, next);
-                                    st.machine_telemetry = Some(sim.telemetry());
-                                    st.refresh_machine_ui_snapshot();
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .key("machine-joint-freq-down")
-                            .no_shrink();
-                        let f_up = button("+")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if let Some(sim) = st.ensure_machine_sim_mut() {
-                                    sim.set_joint_harmonic_freq_ghz(spec_j_idx, freq_ghz + 2.0);
-                                    st.machine_telemetry = Some(sim.telemetry());
-                                    st.refresh_machine_ui_snapshot();
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .key("machine-joint-freq-up")
-                            .no_shrink();
+                        let f_down = Tooltip::new("Decrease harmonic frequency by 2 GHz")
+                            .trigger(
+                                button("−")
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        if let Some(sim) = st.ensure_machine_sim_mut() {
+                                            let next = (freq_ghz - 2.0).max(1.0);
+                                            sim.set_joint_harmonic_freq_ghz(spec_j_idx, next);
+                                            st.machine_telemetry = Some(sim.telemetry());
+                                            st.refresh_machine_ui_snapshot();
+                                        }
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("machine-joint-freq-down")
+                                    .no_shrink(),
+                            )
+                            .build();
+                        let f_up = Tooltip::new("Increase harmonic frequency by 2 GHz")
+                            .trigger(
+                                button("+")
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        if let Some(sim) = st.ensure_machine_sim_mut() {
+                                            sim.set_joint_harmonic_freq_ghz(
+                                                spec_j_idx,
+                                                freq_ghz + 2.0,
+                                            );
+                                            st.machine_telemetry = Some(sim.telemetry());
+                                            st.refresh_machine_ui_snapshot();
+                                        }
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("machine-joint-freq-up")
+                                    .no_shrink(),
+                            )
+                            .build();
                         w_items.push(f_down);
                         w_items.push(
                             label(format!("{freq_ghz:.1} GHz"))
@@ -1215,36 +1289,44 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                     w_items.push(stop_btn);
 
                     if hard_stop.is_some() {
-                        let s_tight = button("−")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if let Some(sim) = st.ensure_machine_sim_mut() {
-                                    sim.scale_joint_hard_stop_span(spec_j_idx, 0.75);
-                                    st.machine_telemetry = Some(sim.telemetry());
-                                    st.refresh_machine_ui_snapshot();
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .key("machine-joint-hardstop-tighten")
-                            .no_shrink();
-                        let s_wide = button("+")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if let Some(sim) = st.ensure_machine_sim_mut() {
-                                    sim.scale_joint_hard_stop_span(spec_j_idx, 1.35);
-                                    st.machine_telemetry = Some(sim.telemetry());
-                                    st.refresh_machine_ui_snapshot();
-                                }
-                                drop(st);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .key("machine-joint-hardstop-widen")
-                            .no_shrink();
+                        let s_tight = Tooltip::new("Tighten travel stop span (0.75×)")
+                            .trigger(
+                                button("−")
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        if let Some(sim) = st.ensure_machine_sim_mut() {
+                                            sim.scale_joint_hard_stop_span(spec_j_idx, 0.75);
+                                            st.machine_telemetry = Some(sim.telemetry());
+                                            st.refresh_machine_ui_snapshot();
+                                        }
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("machine-joint-hardstop-tighten")
+                                    .no_shrink(),
+                            )
+                            .build();
+                        let s_wide = Tooltip::new("Widen travel stop span (1.35×)")
+                            .trigger(
+                                button("+")
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        if let Some(sim) = st.ensure_machine_sim_mut() {
+                                            sim.scale_joint_hard_stop_span(spec_j_idx, 1.35);
+                                            st.machine_telemetry = Some(sim.telemetry());
+                                            st.refresh_machine_ui_snapshot();
+                                        }
+                                        drop(st);
+                                        ui.bump_scene();
+                                    }))
+                                    .build()
+                                    .key("machine-joint-hardstop-widen")
+                                    .no_shrink(),
+                            )
+                            .build();
                         w_items.push(s_tight);
                         w_items.push(s_wide);
                     }

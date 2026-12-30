@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{EditablePartGeometry, VisualPartTemplate, recipe_inspect_part};
-use lumina::{AlignItems, Radius, Space, View, clone};
+use lumina::{AlignItems, JustifyContent, Radius, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
@@ -92,7 +92,7 @@ pub fn build_selected_part_properties_section(
                 }))
                 .build()
                 .key("part-props-accordion-btn")
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0).justify(JustifyContent::Start)),
             Tooltip::new("Duplicate selected part with a clean clearance offset")
                 .trigger(
                     icon_button(icons::COPY, "Duplicate Part")
