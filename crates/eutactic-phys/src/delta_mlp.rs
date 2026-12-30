@@ -30,12 +30,18 @@ pub const EDELTA_MAGIC: &[u8; 8] = b"EDELTA01";
 pub const BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON: &str =
     include_str!("../../../training/models/twoscale_airebo_ch_v1.json");
 
-/// Bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) DFT-class two-scale Δ-potential
-/// (`orb-v3-conservative-inf-omat` + PBE-D3(BJ) minus UFF, compact mixed `f16`/`f32` `.edelta`,
-/// `280.7 KB`, MIT OR Apache-2.0).
+/// Bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) DFT-class two-scale Δ-potential v2
+/// (`orb-v3-conservative-inf-omat` + PBE-D3(BJ) minus UFF, physically constrained `inter_pair`
+/// with monotonic Pauli repulsive walls and bounded non-bonded vdW wells, compact mixed
+/// `f16`/`f32` `.edelta`, `280.6 KB`, MIT OR Apache-2.0).
+#[cfg(feature = "bundled-dft-hetero")]
+pub const BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V2_EDELTA: &[u8] =
+    include_bytes!("../../../training/models/twoscale_orb3_d3_hetero9_v2.edelta");
+
+/// Compatibility alias pointing to [`BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V2_EDELTA`].
 #[cfg(feature = "bundled-dft-hetero")]
 pub const BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V1_EDELTA: &[u8] =
-    include_bytes!("../../../training/models/twoscale_orb3_d3_hetero9_v1.edelta");
+    BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V2_EDELTA;
 
 /// Provenance and model-card metadata embedded inside every serialized Δ-potential pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1324,13 +1330,19 @@ impl TwoScaleDeltaPotential {
     }
 
     /// Parses and validates the bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) DFT-class
-    /// two-scale Δ-potential (`orb-v3-conservative-inf-omat` + PBE-D3(BJ) minus UFF).
+    /// two-scale Δ-potential v2 (`orb-v3-conservative-inf-omat` + PBE-D3(BJ) minus UFF).
     ///
-    /// Stored as a compact `280.7 KB` mixed `f16`/`f32` `.edelta` binary pack, available on
-    /// native desktop and `wasm32` targets without filesystem access.
+    /// Stored as a compact `280.6 KB` mixed `f16`/`f32` `.edelta` binary pack with physically
+    /// constrained repulsive walls and vdW well depths, available on native desktop and `wasm32`.
+    #[cfg(feature = "bundled-dft-hetero")]
+    pub fn bundled_orb3_d3_hetero9_v2() -> Result<Self, DeltaPotentialError> {
+        Self::from_edelta_bytes(BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V2_EDELTA)
+    }
+
+    /// Compatibility alias returning [`Self::bundled_orb3_d3_hetero9_v2`].
     #[cfg(feature = "bundled-dft-hetero")]
     pub fn bundled_orb3_d3_hetero9_v1() -> Result<Self, DeltaPotentialError> {
-        Self::from_edelta_bytes(BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V1_EDELTA)
+        Self::bundled_orb3_d3_hetero9_v2()
     }
 
     /// Loads and validates a [`TwoScaleDeltaPotential`] from disk, auto-detecting compact
@@ -1955,7 +1967,7 @@ mod tests {
     fn edelta_binary_roundtrip_and_bundled_dft_hetero_load() {
         #[cfg(feature = "bundled-dft-hetero")]
         {
-            let dft = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+            let dft = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v2()
                 .expect("bundled 9-element DFT .edelta pack must load");
             assert_eq!(dft.intra.species.len(), 9);
             assert_eq!(dft.intra.descriptor_dim(), 252);

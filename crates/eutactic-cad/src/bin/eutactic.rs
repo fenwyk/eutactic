@@ -904,7 +904,7 @@ fn load_cli_delta_potential(spec: &str) -> Result<TwoScaleDeltaPotential, String
         TwoScaleDeltaPotential::bundled_airebo_ch_v1()
             .map_err(|err| format!("Failed to load bundled AIREBO delta potential: {err}"))
     } else if spec.eq_ignore_ascii_case("bundled-dft") || spec.eq_ignore_ascii_case("dft") {
-        TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+        TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v2()
             .map_err(|err| format!("Failed to load bundled DFT 9-element delta potential: {err}"))
     } else {
         TwoScaleDeltaPotential::from_file(spec)

@@ -109,7 +109,7 @@ fn cached_bundled_dft() -> Option<Arc<TwoScaleDeltaPotential>> {
     WORKER_DFT_PACK.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {
-            *guard = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+            *guard = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v2()
                 .ok()
                 .map(Arc::new);
         }

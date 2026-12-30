@@ -560,7 +560,7 @@ mod tests {
         )
         .expect("heteroatomic bearing build");
         let delta =
-            TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1().expect("bundled ORB3-D3 delta");
+            TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v2().expect("bundled ORB3-D3 delta");
         let samples = 36usize;
         let pmf_ref = compute_mate_pmf_with_delta(&out.assembly, 0, samples, 0, &delta)
             .expect("pmf_with_delta")
@@ -609,7 +609,7 @@ mod tests {
         );
         assert_eq!(
             eng_auto.resolved_potential_kind(),
-            AtomicContactPotentialKind::UffWolf
+            AtomicContactPotentialKind::Orb3D3HeteroDelta
         );
 
         let eval_barrier_ev = |eng: &mut AtomicContactEngine| -> (f64, Vec<f64>) {
@@ -797,5 +797,77 @@ mod tests {
             let gap = out.drc.min_inter_part_clearance_angstrom.unwrap_or(0.0);
             assert!(gap >= 2.6, "Tight clearance {gap:.2} Å on params {p:?}");
         }
+    }
+
+    #[test]
+    fn orb3_v2_passes_sleeve_bearing_repulsive_wall_falsification() {
+        use eutactic_core::RigidTransform;
+        use eutactic_phys::{
+            AtomicContactEngine, AtomicContactPotentialKind, EV_TO_J, PartSpatialState,
+        };
+
+        use crate::presets::{PresetParams, SleeveBearingParams, build_preset};
+
+        let out = build_preset(
+            &PresetParams::SleeveBearing(SleeveBearingParams::default()),
+            &BuildBudget::default(),
+        )
+        .expect("sleeve bearing build");
+        let asm = &out.assembly;
+        let num_parts = asm.parts.len();
+        let coms: Vec<DVec3> = (0..num_parts)
+            .map(|pid| {
+                let mut sum = DVec3::ZERO;
+                let mut cnt = 0usize;
+                for a in &asm.atoms {
+                    if usize::from(a.part_id) == pid {
+                        sum += DVec3::from_array(a.pos);
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    sum / cnt as f64
+                } else {
+                    DVec3::ZERO
+                }
+            })
+            .collect();
+        let movable = vec![true; num_parts];
+
+        let eval_radial_wall_ev = |kind: AtomicContactPotentialKind| -> f64 {
+            let mut eng = AtomicContactEngine::from_assembly_with_potential(
+                asm, num_parts, &coms, &movable, false, kind, None,
+            );
+            let s0: Vec<PartSpatialState> = (0..num_parts)
+                .map(|pid| PartSpatialState {
+                    transform: RigidTransform::IDENTITY,
+                    world_com_a: coms[pid],
+                    linear_vel_ms: DVec3::ZERO,
+                    angular_vel_rad_s: DVec3::ZERO,
+                })
+                .collect();
+            let (u0_j, _) = eng.evaluate_wrenches(&s0);
+            let mut s1 = s0;
+            let shift = RigidTransform {
+                rotation: DQuat::IDENTITY,
+                translation: DVec3::new(1.5, 0.0, 0.0),
+            };
+            s1[1].transform = shift;
+            s1[1].world_com_a = shift.transform_point(coms[1]);
+            let (u1_j, _) = eng.evaluate_wrenches(&s1);
+            (u1_j - u0_j) / EV_TO_J
+        };
+
+        let du_uff = eval_radial_wall_ev(AtomicContactPotentialKind::UffWolf);
+        let du_airebo = eval_radial_wall_ev(AtomicContactPotentialKind::AireboChDelta);
+        let du_orb3 = eval_radial_wall_ev(AtomicContactPotentialKind::Orb3D3HeteroDelta);
+        eprintln!(
+            "SleeveBearing 1.5 Å radial wall ΔU: UFF={du_uff:+.3} eV, AIREBO={du_airebo:+.3} eV, ORB3-D3 v2={du_orb3:+.3} eV"
+        );
+        // v1 failed here with -6.97 eV (wrong sign!); v2 must be strictly repulsive (> +1.0 eV).
+        assert!(
+            du_orb3 > 1.0,
+            "ORB3-D3 v2 SleeveBearing 1.5 Å radial push must be strongly repulsive (not adhesive collapse), got {du_orb3:+.3} eV"
+        );
     }
 }

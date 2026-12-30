@@ -3478,7 +3478,7 @@ mod tests {
     #[test]
     #[cfg(all(not(target_arch = "wasm32"), feature = "bundled-dft-hetero"))]
     fn gpu_heteroatomic_9_species_delta_matches_cpu_f64_oracle() {
-        let delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+        let delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v2()
             .expect("bundled 9-species DFT two-scale delta model must load");
         assert_eq!(delta.intra.species.len(), 9);
         assert!(delta.intra.descriptor_dim() > 192);

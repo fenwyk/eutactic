@@ -316,6 +316,30 @@ def label_two_part(calc: ORBCalculator, tmpl: dict, rng: np.random.Generator) ->
             }
         )
 
+    # 2b. Direct short-range Pauli repulsive-wall compression sweeps for training templates
+    #     (prevents linear RBF extrapolation artifacts below equilibrium vdW clearance).
+    if split == "train":
+        min_wall_gap = max(1.65, base_gap - 0.95)
+        wall_gaps = np.linspace(min_wall_gap, max(min_wall_gap + 0.35, base_gap - 0.15), 10)
+        for k, gap in enumerate(wall_gaps):
+            s1 = float(rng.uniform(-0.5 * pmf_span, 0.5 * pmf_span))
+            s2 = float(rng.uniform(-1.2, 1.2))
+            shift = zero_gap_shift + float(gap) * slide_axis + s1 * t1 + s2 * t2
+            pos = assemble(eq_a, eq_b, shift)
+            e, f = eval_single(calc, symbols, pos)
+            frames.append(
+                {
+                    "tag": f"wall_push_{k:02d}",
+                    "positions": pos.tolist(),
+                    "teacher_energy_ev": e,
+                    "teacher_forces_ev_a": f.tolist(),
+                    "teacher_iso_a_energy_ev": ea_eq,
+                    "teacher_iso_a_forces_ev_a": fa_eq.tolist(),
+                    "teacher_iso_b_energy_ev": eb_eq,
+                    "teacher_iso_b_forces_ev_a": fb_eq.tolist(),
+                }
+            )
+
     # 3. 300 K thermalized sliding contact frames (36 frames using exact cached MD iso energies/forces!)
     for k in range(36):
         pa, ea, fa = md_a[k % len(md_a)]
@@ -355,6 +379,86 @@ def label_two_part(calc: ORBCalculator, tmpl: dict, rng: np.random.Generator) ->
     }
 
 
+def label_dimer_sweep(
+    calc: ORBCalculator,
+    tmpl: dict,
+    iso_cache: dict[tuple, tuple[np.ndarray, float, np.ndarray]],
+) -> dict:
+    """
+    Label a rigid 2-molecule radial distance sweep (`r_min -> 7.5 Å`) along `slide_axis`
+    where atom 0 of Part A and atom 0 of Part B are the target exposed species pair.
+    """
+    name = tmpl["name"]
+    split = tmpl["split"]
+    symbols = tmpl["elements"]
+    part_ids = np.asarray(tmpl["part_ids"], dtype=np.int32)
+    pos0 = np.asarray(tmpl["positions"], dtype=np.float64)
+    axis = np.asarray(tmpl.get("slide_axis", [0.0, 0.0, 1.0]), dtype=np.float64)
+    axis = axis / np.linalg.norm(axis)
+    r_min = float(tmpl.get("base_gap", 1.70))
+    r_max = float(tmpl.get("pmf_span", 7.50))
+
+    idx_a = np.nonzero(part_ids == 0)[0]
+    idx_b = np.nonzero(part_ids != 0)[0]
+    sym_a = [symbols[i] for i in idx_a]
+    sym_b = [symbols[i] for i in idx_b]
+
+    # Relax each probe monomer once in isolation (centered at its exposed apex atom 0) and cache.
+    def get_iso(syms: list[str], p_raw: np.ndarray) -> tuple[np.ndarray, float, np.ndarray]:
+        rel = p_raw - p_raw[0:1]
+        key = (tuple(syms), tuple(np.round(rel.reshape(-1), 2)))
+        if key not in iso_cache:
+            eq_p, eq_e, eq_f = relax_structure(calc, syms, rel, max_steps=50, fmax=0.015)
+            # Re-center relaxed monomer so its exposed apex atom 0 stays at the origin.
+            eq_p = eq_p - eq_p[0:1]
+            iso_cache[key] = (eq_p, eq_e, eq_f)
+        return iso_cache[key]
+
+    t0 = time.perf_counter()
+    eq_a, ea_eq, fa_eq = get_iso(sym_a, pos0[idx_a])
+    eq_b, eb_eq, fb_eq = get_iso(sym_b, pos0[idx_b])
+
+    # Dense radial grid on repulsive wall & vdW well + sparser dispersion tail out to r_max.
+    r_wall = np.linspace(r_min, min(r_min + 1.6, 3.8), 9)
+    r_well = np.linspace(r_wall[-1] + 0.25, min(5.2, r_max), 5)
+    r_tail = np.linspace(max(r_well[-1] + 0.5, 5.6), r_max, 4)
+    r_grid = np.concatenate([r_wall, r_well, r_tail])
+
+    frames = []
+    for step, dist in enumerate(r_grid):
+        pos = np.empty_like(pos0)
+        pos[idx_a] = eq_a
+        pos[idx_b] = eq_b + float(dist) * axis[None, :]
+        e, f = eval_single(calc, symbols, pos)
+        frames.append(
+            {
+                "tag": f"dimer_r_{step:02d}_{dist:.2f}",
+                "positions": pos.tolist(),
+                "teacher_energy_ev": e,
+                "teacher_forces_ev_a": f.tolist(),
+                "teacher_iso_a_energy_ev": ea_eq,
+                "teacher_iso_a_forces_ev_a": fa_eq.tolist(),
+                "teacher_iso_b_energy_ev": eb_eq,
+                "teacher_iso_b_forces_ev_a": fb_eq.tolist(),
+            }
+        )
+
+    dt = time.perf_counter() - t0
+    print(
+        f"  [{split:5}] {name:<25} {len(symbols):>3} atoms × {len(frames):>3} frames "
+        f"(dimer r={r_min:.2f}..{r_max:.1f} Å, {dt:4.2f} s)",
+        flush=True,
+    )
+    return {
+        "name": name,
+        "split": split,
+        "teacher": TEACHER_LABEL,
+        "elements": symbols,
+        "part_ids": part_ids.tolist(),
+        "frames": frames,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Label eutactic templates with ORB-v3 + PBE-D3(BJ) on CUDA")
     parser.add_argument("--templates", type=Path, required=True)
@@ -371,6 +475,7 @@ def main() -> None:
     print(f"Loading teacher {TEACHER_LABEL} on {args.device} ({args.precision})...", flush=True)
     calc = build_teacher_calculator(device=args.device, precision=args.precision)
     rng = np.random.default_rng(20261225)
+    iso_cache: dict[tuple, tuple[np.ndarray, float, np.ndarray]] = {}
 
     t_all = time.perf_counter()
     total_envs = 0
@@ -380,7 +485,9 @@ def main() -> None:
         out_path = args.out / f"{tmpl['name']}.json"
         if args.resume and out_path.exists():
             continue
-        if tmpl["kind"] == "slide":
+        if tmpl["kind"] == "dimer_sweep":
+            ds = label_dimer_sweep(calc, tmpl, iso_cache)
+        elif tmpl["kind"] == "slide":
             ds = label_two_part(calc, tmpl, rng)
         else:
             ds = label_single_part(calc, tmpl, rng)

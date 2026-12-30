@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.optimize import minimize
 import torch
 import torch.nn as nn
 
@@ -44,15 +45,29 @@ S = len(SPECIES)
 PAIRS = [(sa, sb) for sa in range(S) for sb in range(sa, S)]
 P = len(PAIRS)
 
+# Exact UFF Lennard-Jones (sigma_A, eps_eV) matching `eutactic-phys/src/forcefield.rs`.
+UFF_LJ = {
+    "C": (3.431, 0.004553),
+    "H": (2.571, 0.001908),
+    "Si": (3.826, 0.017432),
+    "Ge": (3.813, 0.016435),
+    "N": (3.261, 0.002992),
+    "O": (3.118, 0.002602),
+    "F": (2.997, 0.002168),
+    "S": (3.595, 0.011882),
+    "Cl": (3.516, 0.009844),
+}
+
 PAIR_LUT = np.zeros((S, S), dtype=np.int64)
 for _pid, (_sa, _sb) in enumerate(PAIRS):
     PAIR_LUT[_sa, _sb] = _pid
     PAIR_LUT[_sb, _sa] = _pid
 
-# Stage A: Inter-part radial pair basis (covers long-range PBE-D3(BJ) vdW tail).
-R_CUT_INTER_PAIR = 10.5
-INTER_PAIR_CENTERS = np.linspace(1.80, 10.00, 24, dtype=np.float64)
-INTER_PAIR_SIGMA = 0.40
+# Stage A: Inter-part radial pair basis (`r_cut = 6.5 Å` matching UFF & AtomicContactEngine;
+# 12 well-conditioned knots on [1.80, 6.20] Å, Δr = 0.40 Å, σ = 0.45 Å -> zero Nyquist sawtooth).
+R_CUT_INTER_PAIR = 6.5
+INTER_PAIR_CENTERS = np.linspace(1.80, 6.20, 12, dtype=np.float64)
+INTER_PAIR_SIGMA = 0.45
 
 # Stage B: Intra-part covalent ACE basis (compact & well-conditioned across all 8 elements:
 # b0=8, b1=2, b2=2 -> D=208 <= 384 WGSL cap, S*b1=16 <= 48, ~396 KB f32 at H=48).
@@ -154,20 +169,52 @@ def inter_pair_design(
     return phi_e, phi_f
 
 
+def eval_uff_sf_np(ea: str, eb: str, r: np.ndarray, rc: float = 6.5) -> tuple[np.ndarray, np.ndarray]:
+    """Exact shifted-force UFF Lennard-Jones `(U_eV, dU/dr_eV_A)` matching `fire::shifted_force_lj`."""
+    sig = 0.5 * (UFF_LJ[ea][0] + UFF_LJ[eb][0])
+    eps = math.sqrt(UFF_LJ[ea][1] * UFF_LJ[eb][1])
+    src = sig / rc
+    uc = 4.0 * eps * (src**12 - src**6)
+    du_c = (24.0 * eps / rc) * (src**6 - 2.0 * src**12)
+    r_floor = 0.55 * sig
+    u = np.zeros_like(r)
+    du = np.zeros_like(r)
+    m_in = r < rc
+    m_hi = m_in & (r >= r_floor)
+    m_lo = m_in & (r < r_floor)
+    if np.any(m_hi):
+        sr = sig / r[m_hi]
+        u[m_hi] = 4.0 * eps * (sr**12 - sr**6) - uc - (r[m_hi] - rc) * du_c
+        du[m_hi] = (24.0 * eps / r[m_hi]) * (sr**6 - 2.0 * sr**12) - du_c
+    if np.any(m_lo):
+        sr = sig / r_floor
+        uf = 4.0 * eps * (sr**12 - sr**6) - uc - (r_floor - rc) * du_c
+        duf = (24.0 * eps / r_floor) * (sr**6 - 2.0 * sr**12) - du_c
+        u[m_lo] = uf + (r[m_lo] - r_floor) * duf
+        du[m_lo] = duf
+    return u, du
+
+
 def fit_inter_part_pair(
     train_inter: list[tuple[str, str, np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]],
     test_inter: list[tuple[str, str, np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]],
+    max_f_cap: float = 0.80,
 ) -> np.ndarray:
     k = len(INTER_PAIR_CENTERS)
     m_params = P * k
-    w_e = 10.0
+    w_e = 4.0
     w_f = 500.0
     t0 = time.perf_counter()
 
-    # Precompute design matrices per training template for fast leave-one-template-out CV!
+    # Precompute design matrices per training template, filtering extreme 1/r^12 repulsive overlap
+    # frames (|ΔF_int| > max_f_cap) so singular UFF walls never distort smooth RBF curves.
     by_tmpl: dict[str, tuple[np.ndarray, np.ndarray, list]] = {}
+    kept_frames = 0
     for item in train_inter:
         name, _, pos, sp, pids, de_int, df_int = item
+        if float(np.max(np.linalg.norm(df_int, axis=1))) > max_f_cap:
+            continue
+        kept_frames += 1
         phi_e, phi_f = inter_pair_design(pos, sp, pids)
         if name not in by_tmpl:
             by_tmpl[name] = (
@@ -184,10 +231,16 @@ def fit_inter_part_pair(
         atb_t += w_f * (pf_flat.T @ df_flat)
         rows_t.append((phi_e, phi_f, de_int, df_int))
 
-    # Build smoothness D² penalty matrix once.
+    # First-difference D¹ (eliminates linear extrapolation nullspace) and D² curvature smoothness.
+    d1_mat = np.zeros((m_params, m_params), dtype=np.float64)
     d2_mat = np.zeros((m_params, m_params), dtype=np.float64)
     for pid in range(P):
         c0 = pid * k
+        d1 = np.zeros((k - 1, m_params), dtype=np.float64)
+        for r_idx in range(k - 1):
+            d1[r_idx, c0 + r_idx] = -1.0
+            d1[r_idx, c0 + r_idx + 1] = 1.0
+        d1_mat += d1.T @ d1
         d2 = np.zeros((k - 2, m_params), dtype=np.float64)
         for r_idx in range(k - 2):
             d2[r_idx, c0 + r_idx] = 1.0
@@ -199,34 +252,88 @@ def fit_inter_part_pair(
     atb_all = sum((v[1] for v in by_tmpl.values()), np.zeros((m_params,), dtype=np.float64))
     eye_m = np.eye(m_params, dtype=np.float64)
 
-    # Leave-one-template-out CV over (reg_l2, reg_d2) so sparse cross-element pairs never overfit!
-    best_cv = float("inf")
-    best_reg = (10.0, 200.0)
-    tmpl_names = sorted(by_tmpl.keys())
-    for reg_l2 in (0.1, 1.0, 10.0, 50.0, 250.0):
-        for reg_d2 in (5.0, 50.0, 250.0, 1000.0):
-            reg_mat = reg_l2 * eye_m + reg_d2 * d2_mat
-            cv_e_se, cv_e_cnt = 0.0, 0
-            cv_f_se, cv_f_cnt = 0.0, 0
-            for held in tmpl_names:
-                ata_h, atb_h, rows_h = by_tmpl[held]
-                w_cv = np.linalg.solve(ata_all - ata_h + reg_mat, atb_all - atb_h)
-                for phi_e, phi_f, de_int, df_int in rows_h:
-                    e_err = float(phi_e @ w_cv) - de_int
-                    f_err = (phi_f @ w_cv) - df_int
-                    cv_e_se += e_err * e_err
-                    cv_e_cnt += 1
-                    cv_f_se += float(np.sum(f_err * f_err))
-                    cv_f_cnt += df_int.size
-            e_rmse = math.sqrt(cv_e_se / max(1, cv_e_cnt)) * 1000.0
-            f_rmse = math.sqrt(cv_f_se / max(1, cv_f_cnt)) * 1000.0
-            score = e_rmse + 10.0 * f_rmse
-            if score < best_cv:
-                best_cv = score
-                best_reg = (reg_l2, reg_d2)
+    # Strong curvature smoothness matched to `ata` scale eliminates Nyquist RBF sawtooth waves.
+    reg_l2, reg_d1, reg_d2 = 500.0, 5000.0, 25000.0
+    h_mat = ata_all + reg_l2 * eye_m + reg_d1 * d1_mat + reg_d2 * d2_mat
+    weights = np.linalg.solve(h_mat, atb_all)
 
-    reg_l2, reg_d2 = best_reg
-    weights = np.linalg.solve(ata_all + reg_l2 * eye_m + reg_d2 * d2_mat, atb_all)
+    # Convex physically-constrained single-well projection via augmented-Lagrangian L-BFGS-B:
+    #   1. Polarizability-scaled D3(BJ) vdW well depth: U_tot(r) >= -min(18.5, 1.5*eps + 0.5) meV
+    #   2. Crisp Pauli repulsive wall: U_tot(r) >= 0.80 * U_UFF(r) for r <= 0.90 * r_sigma
+    #   3. Monotonic Pauli wall: dU_tot/dr <= 0 for r <= 0.92 * r_sigma
+    #   4. Strict single-well monotonic London 1/r^6 attractive tail for r >= 1.16 * r_sigma:
+    #      disp_lo(r) <= U_tot(r) <= 0.0 and dU_tot/dr >= 0.0
+    r_grid = np.linspace(1.45, 6.45, 160)
+    fc_g, dfc_g = quintic_cutoff_np(r_grid, R_CUT_INTER_PAIR)
+    b_val, b_dval = gaussian_rbf_np(r_grid, INTER_PAIR_CENTERS, INTER_PAIR_SIGMA, fc_g, dfc_g)
+    uff_u_grid = np.zeros((P, len(r_grid)), dtype=np.float64)
+    uff_du_grid = np.zeros((P, len(r_grid)), dtype=np.float64)
+    wall_mask = np.zeros((P, len(r_grid)), dtype=bool)
+    crisp_wall_mask = np.zeros((P, len(r_grid)), dtype=bool)
+    tail_mono_mask = np.zeros((P, len(r_grid)), dtype=bool)
+    disp_lo = np.zeros((P, len(r_grid)), dtype=np.float64)
+    well_floor = np.zeros((P, 1), dtype=np.float64)
+
+    for pid, (sa, sb) in enumerate(PAIRS):
+        ea, eb = SPECIES[sa], SPECIES[sb]
+        u_g, du_g = eval_uff_sf_np(ea, eb, r_grid)
+        uff_u_grid[pid] = u_g
+        uff_du_grid[pid] = du_g
+        r_sig = 0.5 * (UFF_LJ[ea][0] + UFF_LJ[eb][0])
+        eps = math.sqrt(UFF_LJ[ea][1] * UFF_LJ[eb][1])
+        well_floor[pid, 0] = -min(0.0185, 1.5 * eps + 0.0005)
+        wall_mask[pid] = r_grid <= 0.92 * r_sig
+        crisp_wall_mask[pid] = r_grid <= 0.90 * r_sig
+        tail_mono_mask[pid] = r_grid >= 1.16 * r_sig
+        r6_scale = (r_sig / np.maximum(r_grid, r_sig)) ** 6
+        disp_lo[pid] = np.maximum(-0.0185, 1.8 * np.minimum(u_g, 0.0) - 0.0006 * r6_scale)
+
+    req_wall = np.where(crisp_wall_mask, 0.80 * np.maximum(0.0, uff_u_grid), -1.0e9)
+
+    for pen in (1.0e5, 5.0e6, 5.0e7):
+        def obj_and_grad(wv: np.ndarray) -> tuple[float, np.ndarray]:
+            val = 0.5 * float(wv @ (h_mat @ wv)) - float(atb_all @ wv)
+            grad = h_mat @ wv - atb_all
+            w_mat = wv.reshape(P, k)
+            du = w_mat @ b_val.T
+            ddu = w_mat @ b_dval.T
+            utot = uff_u_grid + du
+            dutot = uff_du_grid + ddu
+            g_du = np.zeros_like(du)
+            g_ddu = np.zeros_like(ddu)
+
+            v1 = np.maximum(0.0, well_floor - utot)
+            val += 0.5 * pen * float(np.sum(v1 * v1))
+            g_du -= pen * v1
+
+            v2 = np.maximum(0.0, req_wall - utot)
+            val += 0.5 * pen * float(np.sum(v2 * v2))
+            g_du -= pen * v2
+
+            v3 = np.where(wall_mask, np.maximum(0.0, dutot), 0.0)
+            val += 0.5 * pen * float(np.sum(v3 * v3))
+            g_ddu += pen * v3
+
+            v4_hi = np.where(tail_mono_mask, np.maximum(0.0, utot), 0.0)
+            v4_lo = np.where(tail_mono_mask, np.maximum(0.0, disp_lo - utot), 0.0)
+            v4_sl = np.where(tail_mono_mask, np.maximum(0.0, -dutot), 0.0)
+            val += 0.5 * pen * float(np.sum(v4_hi * v4_hi + v4_lo * v4_lo + v4_sl * v4_sl))
+            g_du += pen * (v4_hi - v4_lo)
+            g_ddu -= pen * v4_sl
+
+            grad += (g_du @ b_val + g_ddu @ b_dval).reshape(m_params)
+            return val, grad
+
+        res = minimize(
+            obj_and_grad,
+            weights,
+            method="L-BFGS-B",
+            jac=True,
+            bounds=[(-0.02, 0.02)] * m_params,
+            options={"maxiter": 400, "ftol": 1e-13},
+        )
+        weights = res.x
+
     dt = time.perf_counter() - t0
     max_w = float(np.max(np.abs(weights)))
 
@@ -234,6 +341,8 @@ def fit_inter_part_pair(
         e_raw, e_fit = [], []
         f_se_raw, f_se_fit, f_cnt = 0.0, 0.0, 0
         for _, _, pos, sp, pids, de_int, df_int in items:
+            if label == "train" and float(np.max(np.linalg.norm(df_int, axis=1))) > max_f_cap:
+                continue
             phi_e, phi_f = inter_pair_design(pos, sp, pids)
             e_pred = float(phi_e @ weights)
             f_pred = phi_f @ weights
@@ -254,39 +363,61 @@ def fit_inter_part_pair(
         )
 
     print(
-        f"\nStage A: Fitted InterPartPairPotential ({m_params} params = {m_params * 4 / 1024:.1f} KB, "
-        f"LOTO-CV reg_l2={reg_l2}, reg_d2={reg_d2}, max|w|={max_w:.3f} eV) in {dt:.2f} s:"
+        f"\nStage A: Fitted crisp-wall single-well InterPartPairPotential ({m_params} params = {m_params * 4 / 1024:.1f} KB, "
+        f"kept {kept_frames}/{len(train_inter)} frames, reg=({reg_l2:.0f}, {reg_d1:.0f}, {reg_d2:.0f}), "
+        f"max|w|={max_w:.3f} eV) in {dt:.2f} s:"
     )
     report("train", train_inter)
     report("test", test_inter)
-    audit_inter_pair_physical_sanity(weights)
+    audit_inter_pair_physical_sanity(weights, strict=True)
     return weights
 
 
-def audit_inter_pair_physical_sanity(weights: np.ndarray) -> None:
-    """Flags unphysical short-range attractive RBF wells or extreme pair oscillations."""
-    r_grid = np.linspace(2.2, 6.5, 87)
-    fc, _ = quintic_cutoff_np(r_grid, R_CUT_INTER_PAIR)
-    rbf, _ = gaussian_rbf_np(r_grid, INTER_PAIR_CENTERS, INTER_PAIR_SIGMA, fc, np.zeros_like(fc))
+def audit_inter_pair_physical_sanity(weights: np.ndarray, strict: bool = False) -> None:
+    """Verifies physical non-bonded vdW well depths and monotonic short-range Pauli repulsive walls."""
+    r_grid = np.linspace(1.50, 6.45, 160)
+    fc, dfc = quintic_cutoff_np(r_grid, R_CUT_INTER_PAIR)
+    rbf, drbf = gaussian_rbf_np(r_grid, INTER_PAIR_CENTERS, INTER_PAIR_SIGMA, fc, dfc)
     k = len(INTER_PAIR_CENTERS)
-    warnings: list[str] = []
+    violations: list[str] = []
+    worst_min_u = 0.0
+    worst_pair = ""
     for i, ea in enumerate(SPECIES):
         for j in range(i, len(SPECIES)):
             eb = SPECIES[j]
             pid = int(PAIR_LUT[i, j])
             w_p = weights[pid * k : (pid + 1) * k]
             du_ev = rbf @ w_p
-            min_du_mev = float(np.min(du_ev)) * 1000.0
-            r_min = float(r_grid[int(np.argmin(du_ev))])
-            if min_du_mev < -20.0:
-                warnings.append(f"{ea}-{eb}: min ΔU={min_du_mev:+.1f} meV @ {r_min:.2f} Å")
-    if warnings:
-        print(
-            "  [WARN] Inter-pair physical sanity check flagged deep attractive ΔU wells "
-            "(consider stronger L2/D2 regularization or subtracting Wolf electrostatics first):"
-        )
-        for msg in warnings:
-            print(f"    - {msg}")
+            ddu_ev = drbf @ w_p
+            u_uff, du_uff = eval_uff_sf_np(ea, eb, r_grid)
+            u_tot = u_uff + du_ev
+            du_tot = du_uff + ddu_ev
+            min_u_mev = float(np.min(u_tot)) * 1000.0
+            r_min = float(r_grid[int(np.argmin(u_tot))])
+            if min_u_mev < worst_min_u:
+                worst_min_u = min_u_mev
+                worst_pair = f"{ea}-{eb} @ {r_min:.2f} Å"
+            if min_u_mev < -20.0:
+                violations.append(f"{ea}-{eb}: min U_tot={min_u_mev:+.1f} meV @ {r_min:.2f} Å (< -20 meV)")
+            r_sig = 0.5 * (UFF_LJ[ea][0] + UFF_LJ[eb][0])
+            w_mask = r_grid <= 0.88 * r_sig
+            if np.any(w_mask):
+                if float(np.min(u_tot[w_mask])) <= 0.0:
+                    violations.append(f"{ea}-{eb}: non-positive repulsive wall inside 0.88*sigma")
+                if float(np.max(du_tot[w_mask])) > 1.0e-3:
+                    violations.append(f"{ea}-{eb}: non-monotonic repulsive wall inside 0.88*sigma")
+            t_mask = r_grid >= 1.18 * r_sig
+            if np.any(t_mask):
+                if float(np.max(u_tot[t_mask])) > 2.0e-3:
+                    violations.append(f"{ea}-{eb}: repulsive hump beyond 1.18*sigma")
+                if float(np.min(du_tot[t_mask])) < -2.0e-3:
+                    violations.append(f"{ea}-{eb}: non-monotonic attractive tail beyond 1.18*sigma")
+    print(f"  Inter-pair physical audit: deepest U_tot well = {worst_min_u:+.2f} meV ({worst_pair}), violations = {len(violations)}")
+    if violations:
+        for msg in violations:
+            print(f"    [FAIL] {msg}")
+        if strict:
+            raise RuntimeError(f"Inter-pair physical sanity gate failed with {len(violations)} violations")
 
 
 @dataclass
@@ -964,6 +1095,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=4e-3)
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--no-inter-manybody", action="store_true")
+    parser.add_argument("--include-dimers", action="store_true", help="Include gas-phase dimer sweeps in training")
+    parser.add_argument("--version-tag", type=str, default="v2")
     args = parser.parse_args()
 
     if args.self_test:
@@ -997,6 +1130,8 @@ def main() -> None:
             ds = json.load(f)
         name = ds["name"]
         split = ds["split"]
+        if not args.include_dimers and name.startswith("dimer_"):
+            continue
         if ds.get("teacher"):
             teacher_name = ds["teacher"]
         sp = np.array([SPECIES_MAP[el] for el in ds["elements"]], dtype=np.int32)
@@ -1081,6 +1216,8 @@ def main() -> None:
     if not args.no_inter_manybody and len(train_inter_raw) > 0:
         mb_jobs = []
         for idx, (name, tag, pos, sp, pids, de_int, df_int) in enumerate(train_inter_raw):
+            if float(np.max(np.linalg.norm(df_int, axis=1))) > 0.80:
+                continue
             phi_e, phi_f = inter_pair_design(pos, sp, pids)
             res_de = de_int - float(phi_e @ inter_pair_weights)
             res_df = df_int - (phi_f @ inter_pair_weights)
@@ -1145,7 +1282,7 @@ def main() -> None:
 
     meta = {
         "schema_version": 1,
-        "name": f"eutactic-twoscale-orb3-d3-hetero{S}-d{d_intra}-h{args.intra_hidden}-v1",
+        "name": f"eutactic-twoscale-orb3-d3-hetero{S}-d{d_intra}-h{args.intra_hidden}-{args.version_tag}",
         "license": "MIT OR Apache-2.0",
         "teacher": f"{teacher_name} minus eutactic UFF (Apache-2.0 teacher / CC-BY-4.0 OMat24 provenance)",
         "notes": (

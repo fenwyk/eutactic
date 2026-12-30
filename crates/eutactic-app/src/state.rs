@@ -718,7 +718,7 @@ impl WorkbenchState {
         let bundled_delta = TwoScaleDeltaPotential::bundled_airebo_ch_v1()
             .ok()
             .map(Arc::new);
-        let bundled_dft_delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+        let bundled_dft_delta = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v2()
             .ok()
             .map(Arc::new);
         let now = Instant::now();

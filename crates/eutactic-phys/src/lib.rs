@@ -28,7 +28,9 @@ pub mod trajectory;
 #[cfg(feature = "bundled-airebo")]
 pub use delta_mlp::BUNDLED_TWOSCALE_AIREBO_CH_V1_JSON;
 #[cfg(feature = "bundled-dft-hetero")]
-pub use delta_mlp::BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V1_EDELTA;
+pub use delta_mlp::{
+    BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V1_EDELTA, BUNDLED_TWOSCALE_ORB3_D3_HETERO9_V2_EDELTA,
+};
 pub use delta_mlp::{
     DELTA_POTENTIAL_SCHEMA_VERSION, DeltaAceMlpPotential, DeltaEvaluation, DeltaPotentialError,
     DeltaPotentialMetadata, EDELTA_MAGIC, InterPartPairPotential, NeighborScope, SpeciesMlp,
@@ -48,7 +50,7 @@ pub use dynamics::{
 pub use atomic_contact::{
     ATOMIC_CONTACT_CUTOFF_A, AtomicContactEngine, AtomicContactPotentialKind,
     AtomicContactTelemetry, PairForceTable, PartSpatialState, PartWrench, Spline1D,
-    compute_gasteiger_charges,
+    compute_contact_wolf_charges, compute_gasteiger_charges, evaluate_inter_part_wolf_dsf,
 };
 pub use extxyz::export_extxyz;
 pub use fire::{

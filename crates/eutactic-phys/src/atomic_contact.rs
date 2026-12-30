@@ -72,9 +72,9 @@ const NUM_SPECIES_PAIRS: usize = NUM_ELEMENTS * (NUM_ELEMENTS + 1) / 2;
 #[serde(rename_all = "snake_case")]
 pub enum AtomicContactPotentialKind {
     /// Automatically selects bundled `AIREBO C/H` Δ-NN for pure `C/H` assemblies, custom loaded
-    /// `.edelta` weights when supplied, and `UFF + Wolf/DSF` polar electrostatics for heteroatomic
-    /// assemblies (avoiding unphysical short-range attractive RBF artifacts in the v1 1,080-weight
-    /// linear `ORB3-D3` inter-pair table; use [`Self::Orb3D3HeteroDelta`] to opt in explicitly).
+    /// `.edelta` weights when supplied, bundled `ORB3-D3 Hetero-9 v2` Δ-NN for heteroatomic
+    /// assemblies (`C, H, Si, Ge, N, O, F, S, Cl`), or `UFF + Wolf/DSF` polar electrostatics for
+    /// other elements (`P, Al, B`).
     #[default]
     AutoDelta,
     /// UFF shifted-force Lennard-Jones + Wolf/DSF polar electrostatics (no Δ-NN pair residual).
@@ -171,7 +171,7 @@ fn bundled_orb3_inter_pair() -> Option<&'static InterPartPairPotential> {
         static CACHE: OnceLock<Option<InterPartPairPotential>> = OnceLock::new();
         CACHE
             .get_or_init(|| {
-                TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1()
+                TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v2()
                     .ok()
                     .map(|m| m.inter_pair)
             })
@@ -450,13 +450,11 @@ impl PairForceTable {
                     && ip.supports_elements(&unique_elems)
                 {
                     (AtomicContactPotentialKind::AireboChDelta, Some(ip))
+                } else if let Some(ip) = bundled_orb3_inter_pair()
+                    && ip.supports_elements(&unique_elems)
+                {
+                    (AtomicContactPotentialKind::Orb3D3HeteroDelta, Some(ip))
                 } else {
-                    // Heteroatomic assemblies default to UFF shifted-force LJ + Gasteiger/Wolf-DSF
-                    // polar electrostatics. The v1 `ORB3-D3` linear `inter_pair` table (1,080 RBF
-                    // weights fit across 7 slab templates without subtracting Wolf electrostatics)
-                    // exhibits unphysical short-range attractive artifacts (e.g. C-H -32.9 meV at
-                    // 2.64 Å and O-C -44.4 meV at 4.25 Å) that collapse 6-DOF bearing walls into
-                    // deep adhesive traps; callers can still select `Orb3D3HeteroDelta` explicitly.
                     (AtomicContactPotentialKind::UffWolf, None)
                 }
             }
@@ -814,6 +812,79 @@ fn wolf_dsf_unit_eval(r: f64, r_cut: f64, alpha: f64) -> (f64, f64) {
     let u_unit = COULOMB_EV_A * (erfc_r / r - erfc_c / r_cut + f_raw_c * (r - r_cut));
     let f_unit = COULOMB_EV_A * (f_raw_r - f_raw_c);
     (u_unit, f_unit)
+}
+
+/// Computes the exact thresholded (`|q| >= 0.08 e`), per-part charge-neutralized Gasteiger partial
+/// charges used by [`AtomicContactEngine`]'s Wolf/DSF polar electrostatics.
+#[must_use]
+pub fn compute_contact_wolf_charges(assembly: &Assembly) -> Vec<f64> {
+    let raw = compute_gasteiger_charges(assembly);
+    let n = assembly.atoms.len();
+    let mut out = vec![0.0_f64; n];
+    let num_parts = assembly.parts.len().max(1);
+    let mut sum_q = vec![0.0_f64; num_parts];
+    let mut count_q = vec![0usize; num_parts];
+    for (i, atom) in assembly.atoms.iter().enumerate() {
+        let pid = usize::from(atom.part_id);
+        let q = raw.get(i).copied().unwrap_or(0.0);
+        if pid < num_parts && q.abs() >= 0.08 {
+            out[i] = q;
+            sum_q[pid] += q;
+            count_q[pid] += 1;
+        }
+    }
+    for (i, atom) in assembly.atoms.iter().enumerate() {
+        let pid = usize::from(atom.part_id);
+        if pid < num_parts && out[i] != 0.0 && count_q[pid] > 0 && sum_q[pid].abs() > 1.0e-12 {
+            out[i] -= sum_q[pid] / (count_q[pid] as f64);
+        }
+    }
+    out
+}
+
+/// Evaluates exact inter-part (`part_ids[i] != part_ids[j]`) shifted-force Wolf/DSF electrostatic
+/// energy (`eV`) and conservative forces (`eV / Å`) for `positions` and partial `charges` (`e`).
+#[must_use]
+pub fn evaluate_inter_part_wolf_dsf(
+    positions: &[DVec3],
+    part_ids: &[u16],
+    charges: &[f64],
+    r_cut: f64,
+) -> (f64, Vec<DVec3>) {
+    let n = positions.len().min(part_ids.len()).min(charges.len());
+    let mut energy_ev = 0.0_f64;
+    let mut forces = vec![DVec3::ZERO; positions.len()];
+    let r_cut2 = r_cut * r_cut;
+    for i in 0..n {
+        let qi = charges[i];
+        if qi == 0.0 {
+            continue;
+        }
+        let pi = positions[i];
+        let pid_i = part_ids[i];
+        for j in (i + 1)..n {
+            if part_ids[j] == pid_i {
+                continue;
+            }
+            let qp = qi * charges[j];
+            if qp.abs() <= 1.0e-8 {
+                continue;
+            }
+            let d = positions[j] - pi;
+            let r2 = d.length_squared();
+            if r2 <= 1.0e-16 || r2 >= r_cut2 {
+                continue;
+            }
+            let r = r2.sqrt();
+            let (u_unit, f_unit) = wolf_dsf_unit_eval(r, r_cut, WOLF_ALPHA_INV_A);
+            energy_ev += qp * u_unit;
+            // `f_unit > 0` is repulsive along `d / r` (pushing `j` away from `i`).
+            let f_on_j = (d / r) * (qp * f_unit);
+            forces[j] += f_on_j;
+            forces[i] -= f_on_j;
+        }
+    }
+    (energy_ev, forces)
 }
 
 /// Precomputed surface-atom record belonging to one assembly part.
@@ -2747,10 +2818,12 @@ mod tests {
             Element::C,
             Element::H,
             Element::Si,
+            Element::Ge,
             Element::N,
             Element::O,
             Element::F,
             Element::S,
+            Element::Cl,
         ];
         let hetero = PairForceTable::build(
             &hetero_elems,
@@ -2758,6 +2831,12 @@ mod tests {
             None,
             ATOMIC_CONTACT_CUTOFF_A,
         );
+        #[cfg(feature = "bundled-dft-hetero")]
+        assert_eq!(
+            hetero.resolved_kind,
+            AtomicContactPotentialKind::Orb3D3HeteroDelta
+        );
+        #[cfg(not(feature = "bundled-dft-hetero"))]
         assert_eq!(hetero.resolved_kind, AtomicContactPotentialKind::UffWolf);
         assert!(
             hetero.eval_pair(Element::C, Element::H, 2.50).0 > 0.01,
@@ -2767,7 +2846,11 @@ mod tests {
             hetero.eval_pair(Element::C, Element::C, 3.00).0 > 0.01,
             "Heteroatomic AutoDelta C-C at 3.00 Å must be repulsive"
         );
-        // Non-bonded vdW well depth across all bearing species must stay physically modest (> -20 meV).
+        assert!(
+            hetero.eval_pair(Element::H, Element::H, 1.50).0 > 1.0,
+            "Heteroatomic AutoDelta H-H at 1.50 Å must have strong Pauli repulsion"
+        );
+        // Non-bonded vdW well depth across all 9 species must stay physically modest (> -20 meV).
         for (i, &ea) in hetero_elems.iter().enumerate() {
             for &eb in &hetero_elems[i..] {
                 let mut u_min = f64::INFINITY;

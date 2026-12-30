@@ -541,7 +541,7 @@ pub fn select_bundled_delta_for_assembly(assembly: &Assembly) -> Option<TwoScale
     }
     if all_hetero9 {
         #[cfg(feature = "bundled-dft-hetero")]
-        if let Ok(d) = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v1() {
+        if let Ok(d) = TwoScaleDeltaPotential::bundled_orb3_d3_hetero9_v2() {
             return Some(d);
         }
     }

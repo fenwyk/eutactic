@@ -30,7 +30,7 @@ Classical `UFF` Lennard-Jones predicts hydrogen–hydrogen steric walls ~`0.15�
    On engine init, `AtomicContactEngine` tabulates `256` knots of the exact $C^1$-continuous inter-part potential per unordered species pair `(e_a ≤ e_b)`:
    $$U_{ab}(r) = U_{\text{UFF-SF}}(r) + \Delta U_{\text{inter\_pair}}(r) + U_{\text{Wolf-DSF}}(r)$$
    - Pure hydrocarbon (`C/H`) assemblies auto-select the bundled **`AIREBO C/H`** `TwoScaleDeltaPotential` (`r_cut = 6.5 Å`).
-   - Heteroatomic/fluorinated assemblies default in `AutoDelta` to `UFF` shifted-force LJ + deterministic Gasteiger–Marsili Wolf/DSF polar electrostatics (avoiding short-range RBF overfitting in the v1 linear `ORB3-D3` `inter_pair` table; explicit `Orb3D3HeteroDelta` and `CustomDelta` remain selectable, and the `ORB3-D3` `intra` ACE-MLP continues powering covalent FIRE/stiffness/MD).
+   - Heteroatomic/fluorinated assemblies (`C, H, Si, Ge, N, O, F, S, Cl`) auto-select the bundled **`ORB3-D3 Hetero-9 v2`** `TwoScaleDeltaPotential` (`278.2 KB` `.edelta`, `r_cut = 6.5 Å` single-well monotonic `inter_pair` with crisp Pauli walls and polarizability-scaled D3(BJ) wells), while `UffWolf` (`UFF` shifted-force LJ + deterministic Gasteiger–Marsili Wolf/DSF polar electrostatics) remains selectable and acts as the fallback for `P, Al, B`.
    - Custom `.edelta` packs drop in automatically via `--delta-potential <file>` or **Load Weights…**.
    - Inner pair loops run with **zero `sqrt()` and zero divisions**, verified to `< 1e-6` analytical vs. central-difference gradient error across every species pair.
 2. **Gasteiger–Marsili Charges & Fennell–Gezelter Wolf/DSF Electrostatics:**
@@ -42,7 +42,7 @@ Classical `UFF` Lennard-Jones predicts hydrogen–hydrogen steric walls ~`0.15�
 
 ### Phase 1 Verified Ground-Truth Parity
 - **`90°` Orthogonal Gears vs. live `lmp_serial CH.airebo`:** H–H flank contact distance matches within **`0.019 Å`** and backlash within **`0.043°`** (`< 1e-4` First-Law NVE conservation, `75–86 µs/step`).
-- **`heteroatomic-bearing` PMF & 6-DOF smoothness:** Redesigned incommensurate `(15,15)` strained-shell journal + covalently welded `[111]` thrust collars achieves a superlubric **`2.31 meV`** `AutoDelta` (`UFF + Wolf/DSF`) PMF barrier with smooth 1-DOF (`±2%` ripple) and Free 6-DOF (`r = 23–115 pm`, `tilt = 1.4°`, `First Law 8.6e-6`) rotation, while explicit `Orb3D3HeteroDelta` matches `compute_mate_pmf_with_delta` to **`0.00%`**.
+- **`heteroatomic-bearing` PMF & 6-DOF smoothness:** Redesigned incommensurate `(15,15)` strained-shell journal + covalently welded `[111]` thrust collars achieves a superlubric **`4.40 meV`** `AutoDelta` (`ORB3-D3 Hetero-9 v2`) PMF barrier (**`0.76%`** match to `compute_mate_pmf_with_delta` `4.43 meV`, and **`2.31 meV`** under `UffWolf`) with smooth 1-DOF (`1×` & `0.5×`) and Free 6-DOF rotation, while passing pure-`C/H` `SleeveBearing` `1.5 Å` repulsive-wall falsification (`+2.731 eV`).
 - **`23.9k`-atom Epicyclic Planetary Reducer:** `4.00:1` exact Willis ratio purely under `AtomicContact` at `130–155 µs/step` (locked `60 fps`).
 - **Adversarial & Cross-Tier Verification Gates (`physics_gates.rs`, `cross_tier_parity.rs`):** Release throughput gate verifies `< 1,500 µs/step` 1-DOF (`960 µs/step` on Apple M4) and `< 2,500 µs/step` Free 6-DOF (`756 µs/step`) on a `2,816`-atom off-origin tight polar `C/N/O/S/H` bearing (`2,957` active repulsive pairs, `1st Law 4.4–4.7e-6`), `303 µs/step` on `10.3k`-atom atomic gears, `0.38 ms/step · 2,396 steps/s` live at locked `60 fps` on `large_bearing.pdb` (`2,808` atoms, `1,422` pairs), and `0.068–0.102 Å` equilibrium clearance / `13.1%` PMF cross-tier parity across diamondoid, heteroatomic, orthogonal-gear, and working-fluid archetypes.
 
@@ -186,14 +186,14 @@ When you promote a mechanism from `AtomicContact` to full-atomistic **GPU FIRE (
 
 $$E_{\text{total}} = E_{\text{UFF}} + \Delta E_{\text{intra}}(\mathbf{r};\, \text{part}_i = \text{part}_j) + \Delta E_{\text{inter}}(\mathbf{r};\, \text{part}_i \neq \text{part}_j), \qquad \mathbf{F} = -\nabla E_{\text{total}}$$
 
-- **Exact `0.000 meV` covalent leakage across sliding interfaces:** Intra-part $E(3)$-equivariant Cartesian $L = 0, 1, 2$ ACE-MLP (`r_cut = 3.2 Å`) corrects covalent bonding and strain strictly within each part, while the dedicated inter-part channel (`r_cut = 10.5 Å`) fits isolated `meV`-scale sliding barriers.
-- **Zero Python / PyTorch / CUDA runtime dependencies:** Embedded directly in native and WebGPU builds (`40.4 KB` `C/H` `AIREBO` pack + `213.5 KB` `.edelta` 8-element `ORB-v3 + PBE-D3(BJ)` pack).
+- **Exact `0.000 meV` covalent leakage across sliding interfaces:** Intra-part $E(3)$-equivariant Cartesian $L = 0, 1, 2$ ACE-MLP (`r_cut = 3.2–4.2 Å`) corrects covalent bonding and strain strictly within each part, while the dedicated inter-part channel (`r_cut = 6.5 Å` for `ORB3-D3 v2`, `10.5 Å` for `AIREBO C/H`) fits isolated `meV`-scale sliding barriers with single-well Pauli-wall monotonicity.
+- **Zero Python / PyTorch / CUDA runtime dependencies:** Embedded directly in native and WebGPU builds (`40.4 KB` `C/H` `AIREBO` pack + `278.2 KB` `.edelta` 9-element `ORB-v3 + PBE-D3(BJ)` `v2` pack).
 
 | Benchmark (vs. live LAMMPS `CH.airebo` / `ORB-v3 + PBE-D3(BJ)`) | Classical `UFF` | `eutactic` Two-Scale Δ-NN | Reference |
 | :--- | ---: | ---: | ---: |
 | Diamondoid sliding slabs PMF barrier (`2.65 Å`, `C/H` `40.4 KB`) | `20.1 meV` | **`47.7 meV`** (`0.01 meV` RMSE) | `47.7 meV` (`AIREBO`) |
 | Unseen coaxial CNT axial PMF barrier (`2.65 Å`, `C/H` `40.4 KB`) | `4.7 meV` | **`14.0 meV`** (`0.01 meV` RMSE) | `14.0 meV` (`AIREBO`) |
-| 8-elem DFT (`213.5 KB`) median `\|ΔF\|` on `sliding_slabs_ch` / `sliding_oh_sh` / `Si` / `Ge` | `1,209` / `1,218` / `507` / `969 meV/Å` | **`70` / `128` / `88` / `95 meV/Å`** (`5.8–17.3×`) | `ORB-v3 + PBE-D3(BJ)` |
-| 8-elem DFT unseen `heldout_cyl_cnt` / 7-elem `heldout_hetero_bearing` median `\|ΔF\|` | `1,086` / `1,261 meV/Å` | **`187` / `637 meV/Å`** (`5.8×` / `2.0×`) | `ORB-v3 + PBE-D3(BJ)` |
-| Single-threaded CPU `f64` inference throughput (`C/H` / 8-elem DFT) | — | **`9.61` / `15.30 µs/atom`** (`104` / `65 atoms/ms`) | — |
-| WGSL WebGPU compute parity vs. `f64` CPU oracle (`C/H` M4 / 8-elem RTX 5090) | — | **`5.74e-6` / `4.61e-6 eV/Å`** | — |
+| 9-elem DFT `v2` (`278.2 KB`) median `\|ΔF\|` on `sliding_slabs_ch` / `sliding_cl_cl` / `Si` / `Ge` | `1,209` / `1,266` / `507` / `969 meV/Å` | **`56` / `86` / `85` / `99 meV/Å`** (`6.0–21.6×`) | `ORB-v3 + PBE-D3(BJ)` |
+| 9-elem DFT `v2` unseen `heldout_cyl_cnt` / `heldout_cl_cnt` / `heldout_hetero_bearing` median `\|ΔF\|` | `1,086` / `1,079` / `1,261 meV/Å` | **`170` / `269` / `539 meV/Å`** (`2.3–6.4×`) | `ORB-v3 + PBE-D3(BJ)` |
+| Single-threaded CPU `f64` inference throughput (`C/H` / 9-elem DFT `v2`) | — | **`9.61` / `16.84 µs/atom`** (`104` / `59 atoms/ms`) | — |
+| WGSL WebGPU compute parity vs. `f64` CPU oracle (`C/H` M4 / 9-elem `v2` RTX 5090) | — | **`5.74e-6` / `4.54e-6 eV/Å`** | — |

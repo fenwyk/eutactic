@@ -25,8 +25,9 @@ use eutactic_core::{
     VolumeExpr, generate_cnt, infer_part_bonds, materialize_crystal, passivate_part, run_drc,
 };
 use eutactic_phys::{
-    DeltaAceMlpPotential, FireConfig, ForceFieldTopology, TwoScaleDeltaPotential, evaluate_forces,
-    evaluate_forces_with_two_scale_delta, relax_fire_cpu,
+    ATOMIC_CONTACT_CUTOFF_A, DeltaAceMlpPotential, FireConfig, ForceFieldTopology,
+    TwoScaleDeltaPotential, compute_contact_wolf_charges, evaluate_forces,
+    evaluate_forces_with_two_scale_delta, evaluate_inter_part_wolf_dsf, relax_fire_cpu,
 };
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,10 @@ struct FinalFrameRecord {
     inter_delta_energy_ev: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inter_delta_forces_ev_a: Option<Vec<[f64; 3]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inter_wolf_energy_ev: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inter_wolf_forces_ev_a: Option<Vec<[f64; 3]>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,10 +113,23 @@ fn main() -> ExitCode {
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("training/data_dft/templates"));
-            match run_export_templates(&out_dir) {
+            match run_export_templates(&out_dir, false) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("export-templates failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("export-v2-templates") => {
+            let out_dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("training/data_dft/templates_9elem_v2"));
+            match run_export_templates(&out_dir, true) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("export-v2-templates failed: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -734,7 +752,7 @@ fn build_ge_doped_diamond(
     Ok(atoms)
 }
 
-fn run_export_templates(out_dir: &Path) -> Result<(), String> {
+fn run_export_templates(out_dir: &Path, include_v2: bool) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir: {e}"))?;
     let budget = BuildBudget::default();
     let mut next_id = 1u32;
@@ -1868,7 +1886,662 @@ fn run_export_templates(out_dir: &Path) -> Result<(), String> {
         )?;
     }
 
-    println!("Exported 30 templates into {}", out_dir.display());
+    if include_v2 {
+        export_v2_dimer_and_bearing_templates(out_dir, &mut next_id, &budget)?;
+    }
+
+    println!("Exported templates into {}", out_dir.display());
+    Ok(())
+}
+
+/// Builds a closed-shell, valence-exact small probe molecule for `el` whose atom `0` is the
+/// target element `el` positioned at `(0, 0, 0)` and sterically exposed along `+Z` (if `flip_z`
+/// is `false`) or `-Z` (if `flip_z` is `true`).
+fn build_exposed_probe_molecule(
+    el: Element,
+    part_id: u16,
+    flip_z: bool,
+    next_id: &mut u32,
+) -> Vec<Atom> {
+    let sgn = if flip_z { -1.0_f64 } else { 1.0_f64 };
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut add = |pos: [f64; 3], element: Element, hyb: Hybridization| -> usize {
+        let idx = atoms.len();
+        let a = Atom::new(
+            [pos[0], pos[1], pos[2] * sgn],
+            element,
+            hyb,
+            part_id,
+            *next_id,
+        );
+        *next_id = next_id.wrapping_add(1);
+        atoms.push(a);
+        idx
+    };
+    let link = |atoms: &mut [Atom], i: usize, j: usize, order: BondOrder| {
+        atoms[i].add_bond(j, order);
+        atoms[j].add_bond(i, order);
+    };
+
+    // Tetrahedral back-cone helper around a central atom at `center` pointing its apex along `+Z`.
+    let add_tripod = |atoms: &mut Vec<Atom>,
+                      next_id: &mut u32,
+                      center_idx: usize,
+                      center_z: f64,
+                      bond_len: f64,
+                      z_dir: f64,
+                      cap_el: Element| {
+        let cos_t = 1.0 / 3.0;
+        let sin_t = (8.0_f64 / 9.0).sqrt();
+        for k in 0..3 {
+            let phi = (k as f64) * (std::f64::consts::TAU / 3.0);
+            let p = [
+                bond_len * sin_t * phi.cos(),
+                bond_len * sin_t * phi.sin(),
+                (center_z + z_dir * bond_len * cos_t) * sgn,
+            ];
+            let idx = atoms.len();
+            let a = Atom::new(
+                p,
+                cap_el,
+                if cap_el == Element::H {
+                    Hybridization::Terminal
+                } else {
+                    Hybridization::Sp3
+                },
+                part_id,
+                *next_id,
+            );
+            *next_id = next_id.wrapping_add(1);
+            atoms.push(a);
+            atoms[center_idx].add_bond(idx, BondOrder::Single);
+            atoms[idx].add_bond(center_idx, BondOrder::Single);
+        }
+    };
+
+    match el {
+        Element::H => {
+            // CH4 with apex H at origin, C behind at z = -1.09 Å.
+            let h0 = add([0.0, 0.0, 0.0], Element::H, Hybridization::Terminal);
+            let c = add([0.0, 0.0, -1.09], Element::C, Hybridization::Sp3);
+            link(&mut atoms, h0, c, BondOrder::Single);
+            add_tripod(&mut atoms, next_id, c, -1.09, 1.09, -1.0, Element::H);
+        }
+        Element::C => {
+            // Planar C2H4 in xy-plane (sp2 C=C) so C is directly exposed along +/-Z with zero H shield.
+            let c0 = add([0.0, 0.0, 0.0], Element::C, Hybridization::Sp2);
+            let c1 = add([1.34, 0.0, 0.0], Element::C, Hybridization::Sp2);
+            let h0 = add([-0.54, 0.93, 0.0], Element::H, Hybridization::Terminal);
+            let h1 = add([-0.54, -0.93, 0.0], Element::H, Hybridization::Terminal);
+            let h2 = add([1.88, 0.93, 0.0], Element::H, Hybridization::Terminal);
+            let h3 = add([1.88, -0.93, 0.0], Element::H, Hybridization::Terminal);
+            link(&mut atoms, c0, c1, BondOrder::Double);
+            link(&mut atoms, c0, h0, BondOrder::Single);
+            link(&mut atoms, c0, h1, BondOrder::Single);
+            link(&mut atoms, c1, h2, BondOrder::Single);
+            link(&mut atoms, c1, h3, BondOrder::Single);
+        }
+        Element::Si => {
+            // SiH4 with 3-H face tilted at z = +0.49 Å, r_xy = 1.39 Å so central Si at z = 0
+            // is closer along Z than any H inside the repulsive wall (d < 2.2 Å).
+            let si = add([0.0, 0.0, 0.0], Element::Si, Hybridization::Sp3);
+            let h_back = add([0.0, 0.0, -1.48], Element::H, Hybridization::Terminal);
+            link(&mut atoms, si, h_back, BondOrder::Single);
+            add_tripod(&mut atoms, next_id, si, 0.0, 1.48, 1.0, Element::H);
+        }
+        Element::Ge => {
+            // GeH4 with Ge at z = 0, single H at -1.53 Å, 3-H tripod at z = +0.51, r_xy = 1.44 Å.
+            let ge = add([0.0, 0.0, 0.0], Element::Ge, Hybridization::Sp3);
+            let h_back = add([0.0, 0.0, -1.53], Element::H, Hybridization::Terminal);
+            link(&mut atoms, ge, h_back, BondOrder::Single);
+            add_tripod(&mut atoms, next_id, ge, 0.0, 1.53, 1.0, Element::H);
+        }
+        Element::N => {
+            // NH3 with N lone pair at origin and 3 H pointing back along -Z.
+            let n0 = add([0.0, 0.0, 0.0], Element::N, Hybridization::Sp3);
+            add_tripod(&mut atoms, next_id, n0, 0.0, 1.01, -1.0, Element::H);
+        }
+        Element::O => {
+            // H2O with O lone pairs at origin and 2 H pointing back along -Z.
+            let o0 = add([0.0, 0.0, 0.0], Element::O, Hybridization::Sp3);
+            let h0 = add([0.76, 0.0, -0.59], Element::H, Hybridization::Terminal);
+            let h1 = add([-0.76, 0.0, -0.59], Element::H, Hybridization::Terminal);
+            link(&mut atoms, o0, h0, BondOrder::Single);
+            link(&mut atoms, o0, h1, BondOrder::Single);
+        }
+        Element::F => {
+            // CH3F with F exposed at origin and C-H3 behind along -Z.
+            let f0 = add([0.0, 0.0, 0.0], Element::F, Hybridization::Sp3);
+            let c = add([0.0, 0.0, -1.38], Element::C, Hybridization::Sp3);
+            link(&mut atoms, f0, c, BondOrder::Single);
+            add_tripod(&mut atoms, next_id, c, -1.38, 1.09, -1.0, Element::H);
+        }
+        Element::S => {
+            // H2S with S lone pairs at origin and 2 H pointing back along -Z.
+            let s0 = add([0.0, 0.0, 0.0], Element::S, Hybridization::Sp3);
+            let h0 = add([0.96, 0.0, -0.94], Element::H, Hybridization::Terminal);
+            let h1 = add([-0.96, 0.0, -0.94], Element::H, Hybridization::Terminal);
+            link(&mut atoms, s0, h0, BondOrder::Single);
+            link(&mut atoms, s0, h1, BondOrder::Single);
+        }
+        Element::Cl => {
+            // CH3Cl with Cl exposed at origin and C-H3 behind along -Z.
+            let cl0 = add([0.0, 0.0, 0.0], Element::Cl, Hybridization::Sp3);
+            let c = add([0.0, 0.0, -1.78], Element::C, Hybridization::Sp3);
+            link(&mut atoms, cl0, c, BondOrder::Single);
+            add_tripod(&mut atoms, next_id, c, -1.78, 1.09, -1.0, Element::H);
+        }
+        _ => {
+            let h0 = add([0.0, 0.0, 0.0], Element::H, Hybridization::Terminal);
+            let c = add([0.0, 0.0, -1.09], Element::C, Hybridization::Sp3);
+            link(&mut atoms, h0, c, BondOrder::Single);
+            add_tripod(&mut atoms, next_id, c, -1.09, 1.09, -1.0, Element::H);
+        }
+    }
+    atoms
+}
+
+/// Builds a closed-shell non-H-bonding functional-group probe (`CH3-O-CH3`, `CH3-S-CH3`, `N(CH3)3`,
+/// `CF4`, `CCl4`) with the heteroatom exposed along `+Z` (or `-Z` if `flip_z`).
+fn build_functional_probe(kind: &str, part_id: u16, flip_z: bool, next_id: &mut u32) -> Vec<Atom> {
+    let sgn = if flip_z { -1.0_f64 } else { 1.0_f64 };
+    let mut atoms: Vec<Atom> = Vec::new();
+    let add = |atoms: &mut Vec<Atom>,
+               next_id: &mut u32,
+               p: [f64; 3],
+               el: Element,
+               hyb: Hybridization|
+     -> usize {
+        let idx = atoms.len();
+        atoms.push(Atom::new(
+            [p[0], p[1], p[2] * sgn],
+            el,
+            hyb,
+            part_id,
+            *next_id,
+        ));
+        *next_id = next_id.wrapping_add(1);
+        idx
+    };
+    let link = |atoms: &mut [Atom], i: usize, j: usize| {
+        atoms[i].add_bond(j, BondOrder::Single);
+        atoms[j].add_bond(i, BondOrder::Single);
+    };
+    let cap_methyl = |atoms: &mut Vec<Atom>, next_id: &mut u32, c_idx: usize, anchor: DVec3| {
+        let c_pos = atoms[c_idx].position();
+        let axis = (c_pos - anchor).normalize_or(DVec3::NEG_Z);
+        let ref_v = if axis.x.abs() < 0.8 {
+            DVec3::X
+        } else {
+            DVec3::Y
+        };
+        let u = axis.cross(ref_v).normalize();
+        let v = axis.cross(u).normalize();
+        for k in 0..3 {
+            let phi = (k as f64) * (std::f64::consts::TAU / 3.0);
+            let dir = (axis * (1.0 / 3.0)
+                + (u * phi.cos() + v * phi.sin()) * (8.0_f64.sqrt() / 3.0))
+                .normalize();
+            let hp = c_pos + dir * 1.09;
+            let idx = atoms.len();
+            atoms.push(Atom::new(
+                [hp.x, hp.y, hp.z],
+                Element::H,
+                Hybridization::Terminal,
+                part_id,
+                *next_id,
+            ));
+            *next_id = next_id.wrapping_add(1);
+            atoms[c_idx].add_bond(idx, BondOrder::Single);
+            atoms[idx].add_bond(c_idx, BondOrder::Single);
+        }
+    };
+
+    match kind {
+        "ether" => {
+            // Dimethyl ether CH3-O-CH3: O exposed at origin, methyls tilted toward -Z.
+            let o = add(
+                &mut atoms,
+                next_id,
+                [0.0, 0.0, 0.0],
+                Element::O,
+                Hybridization::Sp3,
+            );
+            let c1 = add(
+                &mut atoms,
+                next_id,
+                [1.16, 0.0, -0.82],
+                Element::C,
+                Hybridization::Sp3,
+            );
+            let c2 = add(
+                &mut atoms,
+                next_id,
+                [-1.16, 0.0, -0.82],
+                Element::C,
+                Hybridization::Sp3,
+            );
+            link(&mut atoms, o, c1);
+            link(&mut atoms, o, c2);
+            let op = atoms[o].position();
+            cap_methyl(&mut atoms, next_id, c1, op);
+            cap_methyl(&mut atoms, next_id, c2, op);
+        }
+        "thioether" => {
+            // Dimethyl sulfide CH3-S-CH3: S exposed at origin, methyls tilted toward -Z.
+            let s = add(
+                &mut atoms,
+                next_id,
+                [0.0, 0.0, 0.0],
+                Element::S,
+                Hybridization::Sp3,
+            );
+            let c1 = add(
+                &mut atoms,
+                next_id,
+                [1.40, 0.0, -1.16],
+                Element::C,
+                Hybridization::Sp3,
+            );
+            let c2 = add(
+                &mut atoms,
+                next_id,
+                [-1.40, 0.0, -1.16],
+                Element::C,
+                Hybridization::Sp3,
+            );
+            link(&mut atoms, s, c1);
+            link(&mut atoms, s, c2);
+            let sp = atoms[s].position();
+            cap_methyl(&mut atoms, next_id, c1, sp);
+            cap_methyl(&mut atoms, next_id, c2, sp);
+        }
+        "amine" => {
+            // Trimethylamine N(CH3)3: N lone pair exposed at origin, 3 methyls toward -Z.
+            let n0 = add(
+                &mut atoms,
+                next_id,
+                [0.0, 0.0, 0.0],
+                Element::N,
+                Hybridization::Sp3,
+            );
+            let np = atoms[n0].position();
+            for k in 0..3 {
+                let phi = (k as f64) * (std::f64::consts::TAU / 3.0);
+                let c = add(
+                    &mut atoms,
+                    next_id,
+                    [1.38 * phi.cos(), 1.38 * phi.sin(), -0.52],
+                    Element::C,
+                    Hybridization::Sp3,
+                );
+                link(&mut atoms, n0, c);
+                cap_methyl(&mut atoms, next_id, c, np);
+            }
+        }
+        "cf4" => {
+            let f0 = add(
+                &mut atoms,
+                next_id,
+                [0.0, 0.0, 0.0],
+                Element::F,
+                Hybridization::Sp3,
+            );
+            let c = add(
+                &mut atoms,
+                next_id,
+                [0.0, 0.0, -1.35],
+                Element::C,
+                Hybridization::Sp3,
+            );
+            link(&mut atoms, f0, c);
+            let cos_t = 1.0 / 3.0;
+            let sin_t = (8.0_f64 / 9.0).sqrt();
+            for k in 0..3 {
+                let phi = (k as f64) * (std::f64::consts::TAU / 3.0);
+                let fk = add(
+                    &mut atoms,
+                    next_id,
+                    [
+                        1.35 * sin_t * phi.cos(),
+                        1.35 * sin_t * phi.sin(),
+                        -1.35 - 1.35 * cos_t,
+                    ],
+                    Element::F,
+                    Hybridization::Sp3,
+                );
+                link(&mut atoms, c, fk);
+            }
+        }
+        "ccl4" => {
+            let cl0 = add(
+                &mut atoms,
+                next_id,
+                [0.0, 0.0, 0.0],
+                Element::Cl,
+                Hybridization::Sp3,
+            );
+            let c = add(
+                &mut atoms,
+                next_id,
+                [0.0, 0.0, -1.77],
+                Element::C,
+                Hybridization::Sp3,
+            );
+            link(&mut atoms, cl0, c);
+            let cos_t = 1.0 / 3.0;
+            let sin_t = (8.0_f64 / 9.0).sqrt();
+            for k in 0..3 {
+                let phi = (k as f64) * (std::f64::consts::TAU / 3.0);
+                let clk = add(
+                    &mut atoms,
+                    next_id,
+                    [
+                        1.77 * sin_t * phi.cos(),
+                        1.77 * sin_t * phi.sin(),
+                        -1.77 - 1.77 * cos_t,
+                    ],
+                    Element::Cl,
+                    Hybridization::Sp3,
+                );
+                link(&mut atoms, c, clk);
+            }
+        }
+        _ => {
+            return build_exposed_probe_molecule(Element::H, part_id, flip_z, next_id);
+        }
+    }
+    atoms
+}
+
+fn export_v2_dimer_and_bearing_templates(
+    out_dir: &Path,
+    next_id: &mut u32,
+    budget: &BuildBudget,
+) -> Result<(), String> {
+    println!(
+        "Exporting v2 45-pair radial dimer sweeps + functional probes + curved bearing slices..."
+    );
+    let species9 = [
+        Element::C,
+        Element::H,
+        Element::Si,
+        Element::Ge,
+        Element::N,
+        Element::O,
+        Element::F,
+        Element::S,
+        Element::Cl,
+    ];
+
+    // 1. All 45 unordered element pairs via sterically exposed closed-shell dimers.
+    for (i, &ea) in species9.iter().enumerate() {
+        for &eb in &species9[i..] {
+            let name = format!(
+                "dimer_sweep_{}_{}",
+                ea.symbol().to_ascii_lowercase(),
+                eb.symbol().to_ascii_lowercase()
+            );
+            let mut mol_a = build_exposed_probe_molecule(ea, 0, false, next_id);
+            let mut mol_b = build_exposed_probe_molecule(eb, 1, true, next_id);
+            // Slightly rotate B around Z (60°) so identical molecules stagger hydrogens cleanly.
+            let c60 = (std::f64::consts::PI / 3.0).cos();
+            let s60 = (std::f64::consts::PI / 3.0).sin();
+            for a in &mut mol_b {
+                let (x, y) = (a.pos[0], a.pos[1]);
+                a.pos[0] = c60 * x - s60 * y;
+                a.pos[1] = s60 * x + c60 * y;
+            }
+            relax_part_in_place(&mut mol_a);
+            relax_part_in_place(&mut mol_b);
+            // Re-center apex atom 0 at origin after UFF pre-relax.
+            let a0 = mol_a[0].pos;
+            for a in &mut mol_a {
+                a.pos = [a.pos[0] - a0[0], a.pos[1] - a0[1], a.pos[2] - a0[2]];
+            }
+            let b0 = mol_b[0].pos;
+            for a in &mut mol_b {
+                a.pos = [a.pos[0] - b0[0], a.pos[1] - b0[1], a.pos[2] - b0[2]];
+            }
+            let r_vdw = ea.vdw_radius_angstrom() + eb.vdw_radius_angstrom();
+            let r_min = (0.58 * r_vdw).clamp(1.55, 2.35);
+            let asm = assembly_from_two_parts(&name, mol_a, mol_b, DVec3::new(0.0, 0.0, r_vdw));
+            save_template(
+                out_dir,
+                &name,
+                "train",
+                "dimer_sweep",
+                asm,
+                Some([0.0, 0.0, 1.0]),
+                None,
+                7.5,
+                r_min,
+            )?;
+        }
+    }
+
+    // 2. Non-H-bonding functional-group probes vs CH4 (separates nonpolar alkane vdW from H-bonds).
+    for (fname, r_min) in [
+        ("ether", 1.75_f64),
+        ("thioether", 1.95_f64),
+        ("amine", 1.80_f64),
+        ("cf4", 1.70_f64),
+        ("ccl4", 1.95_f64),
+    ] {
+        let name = format!("dimer_{fname}_ch4");
+        let mut mol_a = build_functional_probe(fname, 0, false, next_id);
+        let mut mol_b = build_exposed_probe_molecule(Element::H, 1, true, next_id);
+        relax_part_in_place(&mut mol_a);
+        relax_part_in_place(&mut mol_b);
+        let a0 = mol_a[0].pos;
+        for a in &mut mol_a {
+            a.pos = [a.pos[0] - a0[0], a.pos[1] - a0[1], a.pos[2] - a0[2]];
+        }
+        let b0 = mol_b[0].pos;
+        for a in &mut mol_b {
+            a.pos = [a.pos[0] - b0[0], a.pos[1] - b0[1], a.pos[2] - b0[2]];
+        }
+        let asm = assembly_from_two_parts(&name, mol_a, mol_b, DVec3::new(0.0, 0.0, 3.2));
+        save_template(
+            out_dir,
+            &name,
+            "train",
+            "dimer_sweep",
+            asm,
+            Some([0.0, 0.0, 1.0]),
+            None,
+            7.5,
+            r_min,
+        )?;
+    }
+
+    // 3. Curved strained-shell bearing-slice training templates (distinct geometry from held-out).
+    let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+    let pass_opts = PassivationOptions {
+        reconstruct_100_dimers: false,
+        default_passivant: Passivant::Hydrogen,
+        concave_policy: ConcavePolicy::FillWith(Element::C),
+        ..PassivationOptions::default()
+    };
+
+    // 3a. C/N/O/S/H curved bearing slice (mirrors strained-shell heteroatomic bearing contact).
+    {
+        let vol_a = VolumeExpr::aabb(DVec3::new(-4.0, -3.2, -1.8), DVec3::new(4.0, 3.2, 1.8));
+        let mut part_a = materialize_crystal(&frame, &vol_a, 0, *next_id, budget)
+            .map_err(|e| format!("bearing_slice_cnosh A: {e}"))?;
+        *next_id = next_id.wrapping_add(u32::try_from(part_a.len()).unwrap_or(0));
+        prune_stubs(&mut part_a, 0, 2);
+        infer_part_bonds(&mut part_a, 0);
+        for a in &mut part_a {
+            if a.element == Element::C && a.bond_count() == 2 && a.pos[2] > 0.2 {
+                a.element = Element::O;
+                a.hybridization = Hybridization::Sp3;
+            } else if a.element == Element::C
+                && a.bond_count() == 3
+                && a.pos[0] < 0.0
+                && a.pos[2] > 0.0
+            {
+                a.element = Element::N;
+                a.hybridization = Hybridization::Sp3;
+            }
+        }
+        passivate_part(&mut part_a, 0, &pass_opts, next_id, budget)
+            .map_err(|e| format!("passivate cnosh A: {e}"))?;
+        relax_part_in_place(&mut part_a);
+
+        let mut part_b = materialize_crystal(&frame, &vol_a, 1, *next_id, budget)
+            .map_err(|e| format!("bearing_slice_cnosh B: {e}"))?;
+        *next_id = next_id.wrapping_add(u32::try_from(part_b.len()).unwrap_or(0));
+        prune_stubs(&mut part_b, 1, 2);
+        infer_part_bonds(&mut part_b, 1);
+        for a in &mut part_b {
+            if a.element == Element::C && a.bond_count() == 2 && a.pos[2] < -0.2 {
+                a.element = Element::S;
+                a.hybridization = Hybridization::Sp3;
+                a.pos[2] -= 0.16;
+            } else if a.element == Element::C
+                && a.bond_count() == 3
+                && a.pos[0] > 0.0
+                && a.pos[2] < 0.0
+            {
+                a.element = Element::N;
+                a.hybridization = Hybridization::Sp3;
+            }
+        }
+        passivate_part(&mut part_b, 1, &pass_opts, next_id, budget)
+            .map_err(|e| format!("passivate cnosh B: {e}"))?;
+        relax_part_in_place(&mut part_b);
+
+        let z_max = part_a
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let z_min = part_b
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::INFINITY, f64::min);
+        let asm = assembly_from_two_parts(
+            "bearing_slice_cnosh",
+            part_a,
+            part_b,
+            DVec3::new(0.0, 0.0, (z_max - z_min) + 2.75),
+        );
+        save_template(
+            out_dir,
+            "bearing_slice_cnosh",
+            "train",
+            "slide",
+            asm,
+            Some([0.0, 0.0, 1.0]),
+            Some([1.0, 0.0, 0.0]),
+            3.567,
+            2.75,
+        )?;
+    }
+
+    // 3b. Curved Si/O/F/N bearing slice (diamondoid Si+O-ether housing vs CNT+F rotor).
+    {
+        let vol_a = VolumeExpr::aabb(DVec3::new(-4.0, -3.2, -1.8), DVec3::new(4.0, 3.2, 1.8));
+        let mut part_a = materialize_crystal(&frame, &vol_a, 0, *next_id, budget)
+            .map_err(|e| format!("bearing_slice_sif A: {e}"))?;
+        *next_id = next_id.wrapping_add(u32::try_from(part_a.len()).unwrap_or(0));
+        prune_stubs(&mut part_a, 0, 2);
+        infer_part_bonds(&mut part_a, 0);
+        for (idx, a) in part_a.iter_mut().enumerate() {
+            if a.element == Element::C && a.bond_count() == 4 && idx % 3 == 0 {
+                a.element = Element::Si;
+            } else if a.element == Element::C && a.bond_count() == 2 && a.pos[2] > 0.2 {
+                a.element = Element::O;
+                a.hybridization = Hybridization::Sp3;
+            }
+        }
+        passivate_part(&mut part_a, 0, &pass_opts, next_id, budget)
+            .map_err(|e| format!("passivate sif A: {e}"))?;
+        relax_part_in_place(&mut part_a);
+
+        let mut part_b = build_cnt_part(7, 7, 7.5, 1, next_id, budget)?;
+        // Orient CNT axis along X so curved CNT wall contacts the Z-normal diamondoid surface.
+        for a in &mut part_b {
+            let [x, y, z] = a.pos;
+            a.pos = [z, y, x];
+        }
+        decorate_fluorine_caps(&mut part_b, |_hp, dir| dir.z < -0.2);
+        relax_part_in_place(&mut part_b);
+
+        let z_max = part_a
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let z_min = part_b
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::INFINITY, f64::min);
+        let asm = assembly_from_two_parts(
+            "bearing_slice_sif",
+            part_a,
+            part_b,
+            DVec3::new(0.0, 0.0, (z_max - z_min) + 2.80),
+        );
+        save_template(
+            out_dir,
+            "bearing_slice_sif",
+            "train",
+            "slide",
+            asm,
+            Some([0.0, 0.0, 1.0]),
+            Some([1.0, 0.0, 0.0]),
+            2.46,
+            2.80,
+        )?;
+    }
+
+    // 3c. Pure C/H curved diamondoid vs (7,7) CNT sleeve bearing slice.
+    {
+        let vol_a = VolumeExpr::aabb(DVec3::new(-4.0, -3.2, -1.8), DVec3::new(4.0, 3.2, 1.8));
+        let mut part_a = build_crystal_part(
+            Motif::cubic_diamond(3.567),
+            &vol_a,
+            0,
+            false,
+            Passivant::Hydrogen,
+            Some(Element::C),
+            next_id,
+            budget,
+        )?;
+        relax_part_in_place(&mut part_a);
+        let mut part_b = build_cnt_part(7, 7, 7.5, 1, next_id, budget)?;
+        for a in &mut part_b {
+            let [x, y, z] = a.pos;
+            a.pos = [z, y, x];
+        }
+        relax_part_in_place(&mut part_b);
+        let z_max = part_a
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let z_min = part_b
+            .iter()
+            .map(|a| a.pos[2])
+            .fold(f64::INFINITY, f64::min);
+        let asm = assembly_from_two_parts(
+            "bearing_slice_ch",
+            part_a,
+            part_b,
+            DVec3::new(0.0, 0.0, (z_max - z_min) + 2.70),
+        );
+        save_template(
+            out_dir,
+            "bearing_slice_ch",
+            "train",
+            "slide",
+            asm,
+            Some([0.0, 0.0, 1.0]),
+            Some([1.0, 0.0, 0.0]),
+            2.46,
+            2.70,
+        )?;
+    }
+
     Ok(())
 }
 
@@ -1913,6 +2586,7 @@ fn run_attach_uff(
             }
         }
         let topo = ForceFieldTopology::from_assembly(&asm, &[]);
+        let wolf_charges = compute_contact_wolf_charges(&asm);
         let n = asm.atoms.len();
         let part_ids = &teach.part_ids;
         let idx_a: Vec<usize> = part_ids
@@ -1942,41 +2616,54 @@ fn run_attach_uff(
                 cnt_f += 3;
             }
 
-            let (inter_de, inter_df) = if let (Some(ea), Some(fa), Some(eb), Some(fb)) = (
-                fr.teacher_iso_a_energy_ev,
-                fr.teacher_iso_a_forces_ev_a.as_ref(),
-                fr.teacher_iso_b_energy_ev,
-                fr.teacher_iso_b_forces_ev_a.as_ref(),
-            ) {
-                let pos_sep: Vec<DVec3> = pos
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| if part_ids[i] != 0 { p + far_shift } else { p })
-                    .collect();
-                let uff_sep = evaluate_forces(&topo, &pos_sep);
+            let (inter_de, inter_df, inter_we, inter_wf) =
+                if let (Some(ea), Some(fa), Some(eb), Some(fb)) = (
+                    fr.teacher_iso_a_energy_ev,
+                    fr.teacher_iso_a_forces_ev_a.as_ref(),
+                    fr.teacher_iso_b_energy_ev,
+                    fr.teacher_iso_b_forces_ev_a.as_ref(),
+                ) {
+                    let pos_sep: Vec<DVec3> = pos
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &p)| if part_ids[i] != 0 { p + far_shift } else { p })
+                        .collect();
+                    let uff_sep = evaluate_forces(&topo, &pos_sep);
 
-                let e_int_teach = fr.teacher_energy_ev - ea - eb;
-                let e_int_uff = uff.energy.total_ev - uff_sep.energy.total_ev;
+                    let e_int_teach = fr.teacher_energy_ev - ea - eb;
+                    let e_int_uff = uff.energy.total_ev - uff_sep.energy.total_ev;
 
-                let mut df_int = vec![[0.0_f64; 3]; n];
-                for (loc_i, &glob_i) in idx_a.iter().enumerate() {
-                    let ft_int = DVec3::from_array(fr.teacher_forces_ev_a[glob_i])
-                        - DVec3::from_array(fa[loc_i]);
-                    let fu_int = uff.forces[glob_i] - uff_sep.forces[glob_i];
-                    let d = ft_int - fu_int;
-                    df_int[glob_i] = [d.x, d.y, d.z];
-                }
-                for (loc_i, &glob_i) in idx_b.iter().enumerate() {
-                    let ft_int = DVec3::from_array(fr.teacher_forces_ev_a[glob_i])
-                        - DVec3::from_array(fb[loc_i]);
-                    let fu_int = uff.forces[glob_i] - uff_sep.forces[glob_i];
-                    let d = ft_int - fu_int;
-                    df_int[glob_i] = [d.x, d.y, d.z];
-                }
-                (Some(e_int_teach - e_int_uff), Some(df_int))
-            } else {
-                (None, None)
-            };
+                    let mut df_int = vec![[0.0_f64; 3]; n];
+                    for (loc_i, &glob_i) in idx_a.iter().enumerate() {
+                        let ft_int = DVec3::from_array(fr.teacher_forces_ev_a[glob_i])
+                            - DVec3::from_array(fa[loc_i]);
+                        let fu_int = uff.forces[glob_i] - uff_sep.forces[glob_i];
+                        let d = ft_int - fu_int;
+                        df_int[glob_i] = [d.x, d.y, d.z];
+                    }
+                    for (loc_i, &glob_i) in idx_b.iter().enumerate() {
+                        let ft_int = DVec3::from_array(fr.teacher_forces_ev_a[glob_i])
+                            - DVec3::from_array(fb[loc_i]);
+                        let fu_int = uff.forces[glob_i] - uff_sep.forces[glob_i];
+                        let d = ft_int - fu_int;
+                        df_int[glob_i] = [d.x, d.y, d.z];
+                    }
+                    let (we, wf) = evaluate_inter_part_wolf_dsf(
+                        &pos,
+                        part_ids,
+                        &wolf_charges,
+                        ATOMIC_CONTACT_CUTOFF_A,
+                    );
+                    let wf_arr: Vec<[f64; 3]> = wf.iter().map(|v| [v.x, v.y, v.z]).collect();
+                    (
+                        Some(e_int_teach - e_int_uff),
+                        Some(df_int),
+                        Some(we),
+                        Some(wf_arr),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
 
             records.push(FinalFrameRecord {
                 tag: fr.tag,
@@ -1987,6 +2674,8 @@ fn run_attach_uff(
                 teacher_forces_ev_a: fr.teacher_forces_ev_a,
                 inter_delta_energy_ev: inter_de,
                 inter_delta_forces_ev_a: inter_df,
+                inter_wolf_energy_ev: inter_we,
+                inter_wolf_forces_ev_a: inter_wf,
             });
         }
 
