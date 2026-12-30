@@ -35,8 +35,8 @@ Classical `UFF` Lennard-Jones predicts hydrogen–hydrogen steric walls ~`0.15�
    - Inner pair loops run with **zero `sqrt()` and zero divisions**, verified to `< 1e-6` analytical vs. central-difference gradient error across every species pair.
 2. **Gasteiger–Marsili Charges & Fennell–Gezelter Wolf/DSF Electrostatics:**
    Deterministic 6-iteration topological electronegativity equalization (`compute_gasteiger_charges`) assigns strictly neutral partial charges to polar bonds (`C–F`, `Si–O`, `C–N`, `Si–N`) evaluated through $C^1$-smooth shifted-force Wolf/DSF electrostatics.
-3. **Dual-Shell Symplectic r-RESPA & Exact Rigid-Body Verlet Skin:**
-   Potential energy splits smoothly across a $C^2$ quintic transition (`[3.2, 4.2] Å`) into `U_short(r)` (fast L1-resident Pauli contact substeps `≤ 7.5 fs`) and `U_long(r)` (16-byte cache-aligned parallel `rayon` dispersion/electrostatic macro-steps `≤ 45 fs`), rebuilding neighbor lists only when exact rigid-body chord displacement exceeds `r_skin`.
+3. **Dual-Shell Symplectic r-RESPA, Analytical Stiff Operators & Continuous Kish Damping:**
+   Potential energy splits smoothly across a $C^2$ quintic transition (`[3.2, 4.2] Å`) into `U_short(r)` (fast L1-resident Pauli contact substeps `≤ 7.5 fs`) and `U_long(r)` (16-byte cache-aligned parallel `rayon` dispersion/electrostatic macro-steps), rebuilding neighbor lists only when exact rigid-body chord displacement exceeds `r_skin` (`0.85 Å` short / `1.0 Å` long). All stiff/velocity-dependent operators (`O_bath`, closed-form saturated `O_servo`, analytical `IdealizedKinematic` `GearMesh` damping, and zero-overshoot macro collision damping normalized by the continuous Kish effective contact count $N_{\text{eff}} = (\sum w_i)^2 / \sum w_i^2$) are unconditionally stable with exact machine-precision $\Delta K$ heat/work accounting and run off the UI thread on a dedicated native simulation worker (`sim_worker.rs`) with live `ms/step · steps/s` HUD telemetry.
 
 ![Phase 1 Live AIREBO Δ-NN Atomic Contact on 90° Orthogonal Diamondoid Gears](assets/physics_phase1_airebo.jpg)
 
@@ -44,6 +44,7 @@ Classical `UFF` Lennard-Jones predicts hydrogen–hydrogen steric walls ~`0.15�
 - **`90°` Orthogonal Gears vs. live `lmp_serial CH.airebo`:** H–H flank contact distance matches within **`0.019 Å`** and backlash within **`0.043°`** (`< 1e-4` First-Law NVE conservation, `75–86 µs/step`).
 - **`heteroatomic-bearing` PMF & 6-DOF smoothness:** Redesigned incommensurate `(15,15)` strained-shell journal + covalently welded `[111]` thrust collars achieves a superlubric **`2.31 meV`** `AutoDelta` (`UFF + Wolf/DSF`) PMF barrier with smooth 1-DOF (`±2%` ripple) and Free 6-DOF (`r = 23–115 pm`, `tilt = 1.4°`, `First Law 8.6e-6`) rotation, while explicit `Orb3D3HeteroDelta` matches `compute_mate_pmf_with_delta` to **`0.00%`**.
 - **`23.9k`-atom Epicyclic Planetary Reducer:** `4.00:1` exact Willis ratio purely under `AtomicContact` at `130–155 µs/step` (locked `60 fps`).
+- **Adversarial & Cross-Tier Verification Gates (`physics_gates.rs`, `cross_tier_parity.rs`):** Release throughput gate verifies `< 1,500 µs/step` 1-DOF (`960 µs/step` on Apple M4) and `< 2,500 µs/step` Free 6-DOF (`756 µs/step`) on a `2,816`-atom off-origin tight polar `C/N/O/S/H` bearing (`2,957` active repulsive pairs, `1st Law 4.4–4.7e-6`), `303 µs/step` on `10.3k`-atom atomic gears, `0.38 ms/step · 2,396 steps/s` live at locked `60 fps` on `large_bearing.pdb` (`2,808` atoms, `1,422` pairs), and `0.068–0.102 Å` equilibrium clearance / `13.1%` PMF cross-tier parity across diamondoid, heteroatomic, orthogonal-gear, and working-fluid archetypes.
 
 ---
 
