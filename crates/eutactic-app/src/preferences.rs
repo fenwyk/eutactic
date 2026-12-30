@@ -7,10 +7,143 @@
 //! `%APPDATA%\eutactic\preferences.json` on Windows). On `wasm32`, preferences
 //! live in memory for the current session.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::renderer::RenderStyle;
 use crate::state::{ForceModelKind, LengthUnit};
+
+/// Maximum viewport frame rate on native desktop (prevents unbounded Mailbox GPU spin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameRateLimit {
+    /// Lock presentation to the display's hardware VSync refresh rate (`PresentationMode::Vsync`).
+    Vsync,
+    /// Power-saving 30 fps ceiling.
+    Fps30,
+    /// Standard 60 fps ceiling.
+    Fps60,
+    /// High-refresh 120 fps ceiling.
+    Fps120,
+    /// High-refresh 144 fps ceiling.
+    Fps144,
+    /// Default ultra-smooth 240 fps ceiling (bounds Vulkan/Wayland Mailbox loops).
+    #[default]
+    Fps240,
+    /// Uncapped Mailbox presentation (benchmarking only; may saturate GPU).
+    Unlimited,
+}
+
+impl FrameRateLimit {
+    /// Dropdown selector labels in index order.
+    pub const LABELS: &[&str] = &[
+        "VSync (Display)",
+        "30 fps (Power Saver)",
+        "60 fps",
+        "120 fps",
+        "144 fps",
+        "240 fps (Default)",
+        "Unlimited",
+    ];
+
+    /// Converts a dropdown index into a [`FrameRateLimit`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Vsync,
+            1 => Self::Fps30,
+            2 => Self::Fps60,
+            3 => Self::Fps120,
+            4 => Self::Fps144,
+            6 => Self::Unlimited,
+            _ => Self::Fps240,
+        }
+    }
+
+    /// Dropdown index corresponding to this limit.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Vsync => 0,
+            Self::Fps30 => 1,
+            Self::Fps60 => 2,
+            Self::Fps120 => 3,
+            Self::Fps144 => 4,
+            Self::Fps240 => 5,
+            Self::Unlimited => 6,
+        }
+    }
+
+    /// Plain-language display label.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Vsync => "VSync (Display)",
+            Self::Fps30 => "30 fps",
+            Self::Fps60 => "60 fps",
+            Self::Fps120 => "120 fps",
+            Self::Fps144 => "144 fps",
+            Self::Fps240 => "240 fps",
+            Self::Unlimited => "Unlimited",
+        }
+    }
+
+    /// Returns the numeric FPS cap (`None` for `Unlimited`, or detected display Hz for `Vsync`).
+    #[must_use]
+    pub fn fps_cap(self, display_refresh_hz: Option<f64>) -> Option<f64> {
+        match self {
+            Self::Vsync => Some(display_refresh_hz.unwrap_or(60.0).clamp(30.0, 480.0)),
+            Self::Fps30 => Some(30.0),
+            Self::Fps60 => Some(60.0),
+            Self::Fps120 => Some(120.0),
+            Self::Fps144 => Some(144.0),
+            Self::Fps240 => Some(240.0),
+            Self::Unlimited => None,
+        }
+    }
+
+    /// Minimum frame interval enforced by the native software pacer.
+    ///
+    /// Returns `None` for `Unlimited`, and also returns `None` for `Vsync` when hardware
+    /// `PresentationMode::Vsync` (`Fifo`) is already active on the swapchain.
+    #[must_use]
+    pub fn min_frame_interval(
+        self,
+        display_refresh_hz: Option<f64>,
+        hw_vsync_active: bool,
+    ) -> Option<Duration> {
+        match self {
+            Self::Unlimited => None,
+            Self::Vsync if hw_vsync_active => None,
+            _ => self
+                .fps_cap(display_refresh_hz)
+                .map(|hz| Duration::from_secs_f64(1.0 / hz)),
+        }
+    }
+
+    /// Parses a CLI `--max-fps` argument (`"vsync"`, `"unlimited"`, `"0"`, or integer `10..=1000`).
+    ///
+    /// Returns `(Some(preset), None)` for exact presets, or `(None, Some(custom_fps))` for a custom
+    /// numeric cap.
+    #[must_use]
+    pub fn parse_cli_spec(raw: &str) -> Option<(Option<Self>, Option<u16>)> {
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "vsync" | "display" | "fifo" => Some((Some(Self::Vsync), None)),
+            "unlimited" | "uncapped" | "off" | "none" | "0" => Some((Some(Self::Unlimited), None)),
+            "30" => Some((Some(Self::Fps30), None)),
+            "60" => Some((Some(Self::Fps60), None)),
+            "120" => Some((Some(Self::Fps120), None)),
+            "144" => Some((Some(Self::Fps144), None)),
+            "240" => Some((Some(Self::Fps240), None)),
+            _ => s
+                .parse::<u16>()
+                .ok()
+                .map(|n| (None, Some(n.clamp(10, 1000)))),
+        }
+    }
+}
 
 /// Workspace complexity profile persisted in [`UserPreferences`].
 ///
@@ -245,6 +378,8 @@ pub struct UserPreferences {
     pub cut_housing_only: bool,
     /// Workspace UI complexity profile (`Full` engineering workbench vs. `Simple` beginner sandbox).
     pub workspace_profile: WorkspaceProfile,
+    /// Maximum interactive viewport frame rate (`240 fps` default to avoid unbounded Mailbox spin).
+    pub frame_rate_limit: FrameRateLimit,
 }
 
 impl Default for UserPreferences {
@@ -261,6 +396,7 @@ impl Default for UserPreferences {
             hide_hydrogens: false,
             cut_housing_only: false,
             workspace_profile: WorkspaceProfile::Full,
+            frame_rate_limit: FrameRateLimit::Fps240,
         }
     }
 }
@@ -430,6 +566,7 @@ mod tests {
             hide_hydrogens: true,
             cut_housing_only: true,
             workspace_profile: WorkspaceProfile::Simple,
+            frame_rate_limit: FrameRateLimit::Fps120,
         };
         let json = prefs.to_json_pretty().expect("serialize");
         let parsed = UserPreferences::from_json_str(&json);
@@ -444,6 +581,49 @@ mod tests {
         assert!(parsed.hide_hydrogens);
         assert!(parsed.cut_housing_only);
         assert_eq!(parsed.workspace_profile, WorkspaceProfile::Simple);
+        assert_eq!(parsed.frame_rate_limit, FrameRateLimit::Fps120);
+    }
+
+    #[test]
+    fn frame_rate_limit_defaults_indices_and_cli_parsing() {
+        assert_eq!(FrameRateLimit::default(), FrameRateLimit::Fps240);
+        for idx in 0..FrameRateLimit::LABELS.len() {
+            let lim = FrameRateLimit::from_index(idx);
+            assert_eq!(lim.index(), idx);
+        }
+        assert_eq!(
+            FrameRateLimit::Fps240.min_frame_interval(None, false),
+            Some(Duration::from_secs_f64(1.0 / 240.0))
+        );
+        assert_eq!(
+            FrameRateLimit::Vsync.min_frame_interval(Some(144.0), true),
+            None
+        );
+        assert_eq!(
+            FrameRateLimit::Vsync.min_frame_interval(Some(144.0), false),
+            Some(Duration::from_secs_f64(1.0 / 144.0))
+        );
+        assert_eq!(
+            FrameRateLimit::Unlimited.min_frame_interval(Some(144.0), false),
+            None
+        );
+        assert_eq!(
+            FrameRateLimit::parse_cli_spec("vsync"),
+            Some((Some(FrameRateLimit::Vsync), None))
+        );
+        assert_eq!(
+            FrameRateLimit::parse_cli_spec("240"),
+            Some((Some(FrameRateLimit::Fps240), None))
+        );
+        assert_eq!(
+            FrameRateLimit::parse_cli_spec("165"),
+            Some((None, Some(165)))
+        );
+        assert_eq!(
+            FrameRateLimit::parse_cli_spec("0"),
+            Some((Some(FrameRateLimit::Unlimited), None))
+        );
+        assert_eq!(FrameRateLimit::parse_cli_spec("bogus"), None);
     }
 
     #[test]

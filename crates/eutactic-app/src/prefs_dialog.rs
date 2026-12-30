@@ -13,7 +13,9 @@ use lumina_ui::widgets::{
     toggle, with_control_size,
 };
 
-use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences, WorkspaceProfile};
+use crate::preferences::{
+    FrameRateLimit, MateGizmoMode, ThemeChoice, UserPreferences, WorkspaceProfile,
+};
 use crate::renderer::RenderStyle;
 use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi};
 use crate::theme::format_hex_color;
@@ -256,6 +258,17 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 &ui.prefs_gizmo_select,
                 "prefs-gizmo-select",
             ),
+            select_row(
+                "Frame rate limit",
+                FrameRateLimit::LABELS,
+                &ui.prefs_fps_limit_select,
+                "prefs-fps-limit-select",
+            ),
+            label("Caps active rendering (240 fps default) and idles GPU when stationary. VSync applies hardware FIFO on restart or display refresh immediately.")
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
             toggle_row(
                 "Show cutaway plane frame while slicing",
                 &ui.prefs_cut_frame_toggle,

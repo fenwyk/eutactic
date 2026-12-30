@@ -2045,13 +2045,27 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                 "status-fps-readout",
                 clone!([state, ui], move || {
                     let _fps_rev = ui.fps_rev.get();
-                    let fps = state.borrow().fps;
-                    label(format!("{fps:.0} fps"))
-                        .caption()
-                        .secondary()
-                        .monospace()
-                        .tabular_nums()
-                        .build()
+                    let (fps, idle, cap_label) = {
+                        let st = state.borrow();
+                        (st.fps, st.is_render_idle(), st.effective_frame_rate_label())
+                    };
+                    let text = if idle {
+                        "Idle".to_owned()
+                    } else {
+                        format!("{fps:.0} fps")
+                    };
+                    Tooltip::new(format!(
+                        "Viewport frame rate limit: {cap_label} (change in Preferences ⌘,)"
+                    ))
+                    .trigger(
+                        label(text)
+                            .caption()
+                            .secondary()
+                            .monospace()
+                            .tabular_nums()
+                            .build(),
+                    )
+                    .build()
                 }),
             );
 

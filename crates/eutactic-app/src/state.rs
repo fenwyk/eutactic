@@ -57,7 +57,9 @@ use serde::{Deserialize, Serialize};
 use web_time::{Duration, Instant};
 
 use crate::freehand_author::FreehandAuthorState;
-use crate::preferences::{MateGizmoMode, ThemeChoice, UserPreferences, WorkspaceProfile};
+use crate::preferences::{
+    FrameRateLimit, MateGizmoMode, ThemeChoice, UserPreferences, WorkspaceProfile,
+};
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
     ApproachConeOverlay, AtomicRenderer, ChemistryZoneOverlay, ClosestPairOverlay,
@@ -640,10 +642,17 @@ pub struct WorkbenchState {
     pub fps: f32,
     /// Last rounded FPS value pushed to the status-bar FPS readout.
     pub last_reported_fps: u32,
+    /// Whether the status-bar FPS readout last reported `"Idle"`.
+    pub last_reported_idle: bool,
     /// Last frame timestamp for FPS calculation (`web_time::Instant` for `wasm32`).
     pub last_frame: Instant,
+    /// Last timestamp when a 3D frame rendered or continuous animation/playback was active.
+    pub last_active_frame: Instant,
     /// Last HUD sync timestamp (throttled to ~5 Hz).
     pub last_hud_sync: Instant,
+    /// Optional startup CLI `--max-fps` override (custom numeric cap `10..=1000` fps; cleared if
+    /// the user explicitly saves a new limit in Preferences).
+    pub cli_frame_rate_override: Option<u16>,
     /// Snapshot captured when the Export dialog opens so Cancel/Escape reverts cleanly.
     pub export_snapshot: Option<ExportDraft>,
     /// Active persisted user preferences.
@@ -891,8 +900,11 @@ impl WorkbenchState {
             drag_distance: 0.0,
             fps: 60.0,
             last_reported_fps: 60,
+            last_reported_idle: false,
             last_frame: now,
+            last_active_frame: now,
             last_hud_sync: now,
+            cli_frame_rate_override: None,
             export_snapshot: None,
             preferences: prefs,
             prefs_snapshot: None,
@@ -1161,6 +1173,7 @@ impl WorkbenchState {
     pub fn apply_preferences(&mut self, prefs: UserPreferences, save: bool) {
         let prefs = prefs.sanitized();
         let force_changed = self.force_model != prefs.default_force_model;
+        let limit_changed = self.preferences.frame_rate_limit != prefs.frame_rate_limit;
         self.length_unit = prefs.length_unit;
         self.view.render_style = prefs.default_render_style;
         self.view.cut_housing_only = prefs.cut_housing_only;
@@ -1169,6 +1182,9 @@ impl WorkbenchState {
         self.mate_gizmo_until = None;
         self.view.show_mate_gizmo = prefs.mate_gizmo_mode == MateGizmoMode::Always;
         self.preferences = prefs;
+        if limit_changed {
+            self.cli_frame_rate_override = None;
+        }
         if force_changed {
             self.force_model = self.preferences.default_force_model;
             self.recompute_active_forces();
@@ -5825,6 +5841,54 @@ impl WorkbenchState {
             || capturing
     }
 
+    /// Returns `true` when the viewport needs continuous paced redraws (live playback, background
+    /// workers, pending GPU uploads, or short-lived UI timers) rather than sleeping at idle.
+    #[must_use]
+    pub fn needs_continuous_redraw(&self) -> bool {
+        self.has_live_hud_activity()
+            || self.gpu_dirty
+            || self.machine_transforms_dirty
+            || self.factory_wp_patch_dirty
+            || self.pending_pose_eval_at.is_some()
+            || self.mate_gizmo_until.is_some()
+            || self.pending_toast.is_some()
+            || self.async_pending_toast.borrow().is_some()
+    }
+
+    /// Returns `true` when the viewport has been stationary long enough to display `"Idle"`.
+    #[must_use]
+    pub fn is_render_idle(&self) -> bool {
+        !self.needs_continuous_redraw()
+            && Instant::now().saturating_duration_since(self.last_active_frame)
+                >= Duration::from_millis(500)
+    }
+
+    /// Active minimum frame interval for the native software pacer.
+    #[must_use]
+    pub fn active_frame_interval(
+        &self,
+        display_refresh_hz: Option<f64>,
+        hw_vsync_active: bool,
+    ) -> Option<std::time::Duration> {
+        if let Some(custom_fps) = self.cli_frame_rate_override {
+            let hz = f64::from(custom_fps.clamp(10, 1000));
+            return Some(std::time::Duration::from_secs_f64(1.0 / hz));
+        }
+        self.preferences
+            .frame_rate_limit
+            .min_frame_interval(display_refresh_hz, hw_vsync_active)
+    }
+
+    /// Human-readable label for the active viewport frame-rate limit.
+    #[must_use]
+    pub fn effective_frame_rate_label(&self) -> String {
+        if let Some(custom_fps) = self.cli_frame_rate_override {
+            format!("{custom_fps} fps (CLI)")
+        } else {
+            self.preferences.frame_rate_limit.display_name().to_owned()
+        }
+    }
+
     /// Cancels any active non-blocking turntable or simulation video capture cleanly.
     pub fn cancel_active_capture(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -6646,7 +6710,7 @@ impl WorkbenchState {
         }
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
-        if dt > 1e-4 && dt < 1.0 {
+        if dt > 1e-4 && dt < 0.20 {
             let inst_fps = 1.0 / dt;
             self.fps = self.fps * 0.88 + inst_fps * 0.12;
         }
@@ -6806,6 +6870,10 @@ impl WorkbenchState {
         } else {
             None
         };
+
+        if cmd.is_some() || self.has_live_hud_activity() {
+            self.last_active_frame = now;
+        }
 
         (cmd, state_changed)
     }
@@ -8559,6 +8627,8 @@ pub struct WorkbenchUiInner {
     pub prefs_force_select: SelectState,
     /// Preferences dialog mate axis gizmo mode dropdown state.
     pub prefs_gizmo_select: SelectState,
+    /// Preferences dialog viewport frame-rate limit dropdown state.
+    pub prefs_fps_limit_select: SelectState,
     /// Preferences dialog cutaway boundary frame draft toggle.
     pub prefs_cut_frame_toggle: Signal<bool>,
     /// Preferences dialog hide surface hydrogens draft toggle.
@@ -8912,6 +8982,7 @@ impl WorkbenchUi {
             prefs_style_select: SelectState::new(Some(prefs.default_render_style as usize)),
             prefs_force_select: SelectState::new(Some(prefs.default_force_model.index())),
             prefs_gizmo_select: SelectState::new(Some(prefs.mate_gizmo_mode.index())),
+            prefs_fps_limit_select: SelectState::new(Some(prefs.frame_rate_limit.index())),
             prefs_cut_frame_toggle: Signal::new(prefs.show_cutaway_frame),
             prefs_hide_h_toggle: Signal::new(prefs.hide_hydrogens),
             prefs_cut_housing_toggle: Signal::new(prefs.cut_housing_only),
@@ -9354,6 +9425,9 @@ impl WorkbenchUi {
         self.prefs_gizmo_select
             .selected_signal()
             .set(Some(prefs.mate_gizmo_mode.index()));
+        self.prefs_fps_limit_select
+            .selected_signal()
+            .set(Some(prefs.frame_rate_limit.index()));
         self.prefs_cut_frame_toggle.set(prefs.show_cutaway_frame);
         self.prefs_hide_h_toggle.set(prefs.hide_hydrogens);
         self.prefs_cut_housing_toggle.set(prefs.cut_housing_only);
@@ -9410,6 +9484,12 @@ impl WorkbenchUi {
                 .get_untracked()
                 .unwrap_or(0),
         );
+        let frame_rate_limit = FrameRateLimit::from_index(
+            self.prefs_fps_limit_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(FrameRateLimit::default().index()),
+        );
         UserPreferences {
             theme,
             accent_color,
@@ -9422,6 +9502,7 @@ impl WorkbenchUi {
             hide_hydrogens: self.prefs_hide_h_toggle.get_untracked(),
             cut_housing_only: self.prefs_cut_housing_toggle.get_untracked(),
             workspace_profile,
+            frame_rate_limit,
         }
         .sanitized()
     }
@@ -9524,6 +9605,7 @@ impl WorkbenchUi {
         self.sync_from_preferences(&next, state);
         self.prefs_open.set(false);
         let _ = self.toasts.success("Preferences saved.");
+        self.bump_fps();
         self.bump_scene();
     }
 

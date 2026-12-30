@@ -55,6 +55,8 @@ use std::sync::Arc;
 use lumina::{ForeignTextureId, Key, Modifier, Shortcut, Signal, StandardCommand, clone};
 use web_time::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::preferences::FrameRateLimit;
 use crate::preferences::UserPreferences;
 use crate::renderer::AtomicRenderer;
 use crate::state::{WorkbenchState, WorkbenchUi};
@@ -78,6 +80,27 @@ pub fn run() {
         true,
     )));
     let ui = WorkbenchUi::new_with_preferences(prefs.clone());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(fps_spec) = parse_startup_max_fps_arg() {
+        if let Some((preset, custom)) = FrameRateLimit::parse_cli_spec(&fps_spec) {
+            let mut st = state.borrow_mut();
+            if let Some(lim) = preset {
+                st.preferences.frame_rate_limit = lim;
+                st.cli_frame_rate_override = None;
+                ui.prefs_fps_limit_select
+                    .selected_signal()
+                    .set(Some(lim.index()));
+            } else if let Some(n) = custom {
+                st.cli_frame_rate_override = Some(n);
+            }
+        } else {
+            state.borrow_mut().pending_toast = Some((
+                true,
+                format!("Unrecognized --max-fps '{fps_spec}' (use vsync, unlimited, or 10..1000)."),
+            ));
+        }
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(delta_spec) = parse_startup_delta_arg() {
@@ -280,8 +303,15 @@ pub fn run() {
 
     let app_builder = lumina_ui::app("eutactic — Atomic CAD & Nanomechanics Workbench")
         .size(1360, 840)
-        .min_size(960, 600)
-        .continuous_redraw();
+        .min_size(960, 600);
+    // On `wasm32`, `requestAnimationFrame` is browser-VSynced; on native desktop, avoid
+    // `.continuous_redraw()` so Vulkan/Wayland `Mailbox` never spins unboundedly at 4,000+ fps.
+    // Instead, active animations/workers drive paced redraws and a lightweight 4 Hz interval
+    // polls recipe file watching and deferred timers while idle (~0% GPU).
+    #[cfg(target_arch = "wasm32")]
+    let app_builder = app_builder.continuous_redraw();
+    #[cfg(not(target_arch = "wasm32"))]
+    let app_builder = app_builder.on_interval(std::time::Duration::from_millis(250), || {});
     #[cfg(all(feature = "devtools", not(target_arch = "wasm32")))]
     let app_builder = match std::env::var("LUMINA_DEVTOOLS_PORT")
         .ok()
@@ -622,11 +652,40 @@ pub fn run() {
                     st.pending_refit = !had_pending_cam;
                     view
                 };
+                #[cfg(not(target_arch = "wasm32"))]
+                let (win_handle, display_refresh_hz, hw_vsync_active) = {
+                    let win = ctx.window().cloned();
+                    let refresh_hz = win
+                        .as_ref()
+                        .and_then(|w| w.current_monitor())
+                        .and_then(|m| m.refresh_rate_millihertz())
+                        .map(|mh| f64::from(mh) / 1000.0);
+                    let want_hw_vsync = {
+                        let st = st_slot.borrow();
+                        st.cli_frame_rate_override.is_none()
+                            && st.preferences.frame_rate_limit == FrameRateLimit::Vsync
+                    };
+                    let mut vsync_active = false;
+                    if want_hw_vsync && let Some(renderer) = ctx.renderer() {
+                        renderer.set_presentation_mode(lumina::PresentationMode::Vsync);
+                        vsync_active = true;
+                    }
+                    (win, refresh_hz, vsync_active)
+                };
                 if let Ok(id) = ctx.register_foreign_texture(Arc::new(view)) {
                     id_sig.set(Some(id));
                     let st_render = Rc::clone(&st_slot);
                     let ui_render = ui_clone.clone();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let mut last_paced_at: Option<std::time::Instant> = None;
                     ctx.on_pre_render(move |_device, _queue| {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let min_interval = st_render
+                                .borrow()
+                                .active_frame_interval(display_refresh_hz, hw_vsync_active);
+                            pace_native_frame(&mut last_paced_at, min_interval);
+                        }
                         #[cfg(target_arch = "wasm32")]
                         {
                             if let Some(tour_stop) = take_web_pending_tour() {
@@ -672,7 +731,15 @@ pub fn run() {
                                 }
                             }
                         }
-                        let (cmd, scene_changed, sync_hud, sync_fps, toast_msg, open_traj) = {
+                        let (
+                            cmd,
+                            scene_changed,
+                            sync_hud,
+                            sync_fps,
+                            toast_msg,
+                            open_traj,
+                            needs_next_frame,
+                        ) = {
                             let mut st = st_render.borrow_mut();
                             let (cmd, changed) = st.tick_and_render();
                             let toast_msg = st
@@ -685,16 +752,28 @@ pub fn run() {
                                 if (now - st.last_hud_sync).as_millis() >= 200 {
                                     st.last_hud_sync = now;
                                     let hud = st.has_live_hud_activity();
+                                    let is_idle = st.is_render_idle();
                                     let rounded_fps = st.fps.round().max(0.0) as u32;
-                                    let fps_changed = rounded_fps != st.last_reported_fps;
+                                    let fps_changed = is_idle != st.last_reported_idle
+                                        || (!is_idle && rounded_fps != st.last_reported_fps);
                                     if fps_changed {
+                                        st.last_reported_idle = is_idle;
                                         st.last_reported_fps = rounded_fps;
                                     }
                                     (hud, fps_changed)
                                 } else {
                                     (false, false)
                                 };
-                            (cmd, changed, sync_hud, sync_fps, toast_msg, open_traj)
+                            let needs_next_frame = st.needs_continuous_redraw();
+                            (
+                                cmd,
+                                changed,
+                                sync_hud,
+                                sync_fps,
+                                toast_msg,
+                                open_traj,
+                                needs_next_frame,
+                            )
                         };
                         if let Some((is_err, msg)) = toast_msg {
                             if is_err {
@@ -731,6 +810,12 @@ pub fn run() {
                                 ui_render.bump_fps();
                             }
                         }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if needs_next_frame && let Some(ref win) = win_handle {
+                            win.request_redraw();
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        let _ = needs_next_frame;
                         cmd
                     });
                 }
@@ -753,6 +838,40 @@ pub fn run() {
     if let Err(err) = app_result {
         eprintln!("eutactic-app failed: {err}");
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pace_native_frame(
+    last_paced_at: &mut Option<std::time::Instant>,
+    min_interval: Option<std::time::Duration>,
+) {
+    let Some(interval) = min_interval else {
+        *last_paced_at = None;
+        return;
+    };
+    let now = std::time::Instant::now();
+    if let Some(prev) = *last_paced_at {
+        let target = prev + interval;
+        if now < target {
+            let remaining = target.saturating_duration_since(now);
+            let spin_margin = std::time::Duration::from_micros(500);
+            if remaining > spin_margin {
+                std::thread::sleep(remaining - spin_margin);
+            }
+            while std::time::Instant::now() < target {
+                std::thread::yield_now();
+            }
+        }
+    }
+    *last_paced_at = Some(std::time::Instant::now());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_startup_max_fps_arg() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--max-fps"))
+        .and_then(|w| w.get(1).cloned())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -781,6 +900,7 @@ fn parse_startup_project_arg() -> Option<std::path::PathBuf> {
             || a == "--input"
             || a == "--project"
             || a == "--compare-relaxed"
+            || a == "--max-fps"
         {
             i += 2;
             continue;
@@ -816,7 +936,13 @@ fn parse_startup_input_arg() -> Option<std::path::PathBuf> {
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if a == "--delta-potential" || a == "--recipe" || a == "--input" || a == "--project" {
+        if a == "--delta-potential"
+            || a == "--recipe"
+            || a == "--input"
+            || a == "--project"
+            || a == "--compare-relaxed"
+            || a == "--max-fps"
+        {
             i += 2;
             continue;
         }
@@ -850,7 +976,13 @@ fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if a == "--delta-potential" || a == "--recipe" || a == "--input" || a == "--project" {
+        if a == "--delta-potential"
+            || a == "--recipe"
+            || a == "--input"
+            || a == "--project"
+            || a == "--compare-relaxed"
+            || a == "--max-fps"
+        {
             i += 2;
             continue;
         }
