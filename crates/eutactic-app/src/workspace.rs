@@ -674,18 +674,20 @@ fn build_viewport_transform_gizmo_chip(
             let inset = theme.spacing().sm;
             let _scene = ui.scene_rev.get();
             let _dark = ui.dark_mode.get();
-            let (mode, visible, can_snap, is_busy, sel_pid) = {
+            let (mode, visible, can_snap, is_busy, sel_pid_opt) = {
                 let st = state.borrow();
-                let pid = st
-                    .selected_part
-                    .or_else(|| st.assembly.parts.first().map(|p| p.id))
-                    .unwrap_or(0);
+                let pid_opt = st.selected_part.or_else(|| {
+                    (st.assembly.parts.len() == 1)
+                        .then(|| st.assembly.parts[0].id)
+                });
                 (
                     st.transform_gizmo_mode,
                     st.active_mode == WorkbenchMode::Design && !st.factory_scene_mounted,
-                    st.active_recipe.is_some() && st.assembly.parts.len() > 1,
+                    st.active_recipe.is_some()
+                        && st.assembly.parts.len() > 1
+                        && pid_opt.is_some(),
                     st.worker.is_busy(),
-                    pid,
+                    pid_opt,
                 )
             };
             if !visible {
@@ -850,7 +852,7 @@ fn build_viewport_transform_gizmo_chip(
                     draw_btn, box_btn, select_btn, sculpt_btn, move_btn, rotate_btn,
                 ];
 
-                if can_snap && (move_on || rot_on) {
+                if let (true, Some(sel_pid)) = (can_snap && (move_on || rot_on), sel_pid_opt) {
                     let snap_btn = Tooltip::new(
                         "Snap selected part along exact closest-atom normal to hit 0.34 nm (3.40 Å) vdW sliding contact",
                     )
@@ -903,6 +905,7 @@ fn build_viewport_transform_gizmo_chip(
                             min_clr_a,
                             unit,
                             can_snap,
+                            has_part_target,
                             static_gap_a,
                         ) = {
                             let st = state.borrow();
@@ -914,6 +917,7 @@ fn build_viewport_transform_gizmo_chip(
                                     r.elapsed_ms,
                                 )
                             });
+                            let has_target = st.selected_part.is_some() || st.assembly.parts.len() == 1;
                             (
                                 st.transform_gizmo_mode,
                                 st.gizmo_dragging,
@@ -925,6 +929,7 @@ fn build_viewport_transform_gizmo_chip(
                                 st.gizmo_drag_min_clearance_a,
                                 st.length_unit,
                                 st.active_recipe.is_some() && st.assembly.parts.len() > 1,
+                                has_target,
                                 st.drc.min_inter_part_clearance_angstrom,
                             )
                         };
@@ -934,6 +939,19 @@ fn build_viewport_transform_gizmo_chip(
 
                         with_control_size(ControlSize::Small, || {
                             let mut live_items: Vec<View> = Vec::new();
+                            if (move_on || rot_on) && !has_part_target {
+                                live_items.push(
+                                    badge(if move_on {
+                                        "Click a part to move"
+                                    } else {
+                                        "Click a part to rotate"
+                                    })
+                                    .variant(BadgeVariant::Info)
+                                    .build()
+                                    .key("viewport-gizmo-select-part-hint")
+                                    .no_shrink(),
+                                );
+                            }
                             if sculpt_on {
                                 if sculpt_dragging
                                     && let Some((disp_a, mobile_n, stretch_pct, step_ms)) =
@@ -1501,11 +1519,12 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                             && active_mode == WorkbenchMode::Design
                             && ui.drawer_tab.get_untracked() == 0,
                     )
-                    .on_click(clone!([ui], move || {
-                        if ui.workbench_mode.get_untracked() != WorkbenchMode::Design
-                            || ui.drawer_tab.get_untracked() != 0
-                        {
-                            ui.workbench_mode.set(WorkbenchMode::Design);
+                    .on_click(clone!([state, ui], move || {
+                        if ui.workbench_mode.get_untracked() != WorkbenchMode::Design {
+                            ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                            ui.drawer_tab.set(0);
+                            ui.drawer_open.set(true);
+                        } else if ui.drawer_tab.get_untracked() != 0 {
                             ui.drawer_tab.set(0);
                             ui.drawer_open.set(true);
                         } else {
@@ -1853,40 +1872,23 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
     let scroller = scroll_view(list_inner)
         .controller(&ui.left_scroll)
         .key_prefix("parts-scroll")
-        .build()
-        .with_style(|s| {
-            s.width_percent(100.0)
-                .flex_shrink(1.0)
-                .min_width(0.0)
-                .min_height(0.0)
-        });
-    let empty_deselect = interactive_surface(
-        View::new().with_style(|s| s.width_percent(100.0).height_percent(100.0)),
-    )
-    .key("assembly-empty-space")
-    .role(Role::Button)
-    .label("Clear part selection")
-    .on_click(clone!([state, ui], move || {
-        deselect_part_and_sync(&state, &ui);
-    }))
-    .build()
-    .with_style(|s| {
-        s.width_percent(100.0)
-            .flex_grow(1.0)
-            .min_width(0.0)
-            .min_height(0.0)
-    });
+        .fill()
+        .build();
     let list_wrap = View::new()
         .key("assembly-parts-panel")
-        .with_style(|s| {
+        .with_style(move |s| {
             s.column()
                 .align(AlignItems::Stretch)
+                .background(tc.surface)
                 .width_percent(100.0)
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .min_height(0.0)
                 .overflow(Overflow::Hidden)
         })
+        .on_click(clone!([state, ui], move || {
+            deselect_part_and_sync(&state, &ui);
+        }))
         .on_key_down(clone!([state, ui], move |e: &KeyEvent| {
             let Some(key) = e.key() else {
                 return EventResult::Propagate;
@@ -1897,11 +1899,12 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
             let cur_pos = state
                 .borrow()
                 .selected_part
-                .and_then(|id| part_ids.iter().position(|&p| p == id))
-                .unwrap_or(0);
-            let next_pos = match key {
-                Key::Down => (cur_pos + 1).min(part_ids.len() - 1),
-                Key::Up => cur_pos.saturating_sub(1),
+                .and_then(|id| part_ids.iter().position(|&p| p == id));
+            let next_pos = match (key, cur_pos) {
+                (Key::Down, None) => 0,
+                (Key::Up, None) => part_ids.len() - 1,
+                (Key::Down, Some(c)) => (c + 1).min(part_ids.len() - 1),
+                (Key::Up, Some(c)) => c.saturating_sub(1),
                 _ => return EventResult::Propagate,
             };
             if let Some(&next_id) = part_ids.get(next_pos) {
@@ -1919,8 +1922,7 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
             }
             EventResult::Consume
         }))
-        .child(scroller)
-        .child(empty_deselect);
+        .child(scroller);
 
     vstack([header, divider().build(), list_wrap])
         .gap(Space::Px(0.0))
@@ -3187,9 +3189,10 @@ mod headless_tests {
             assert!(st.active_recipe.as_ref().expect("rec").mates.len() < prev_mates);
         }
 
-        // 2. Enable 3D Part Transform Gizmo and verify live clearance readout + layout invariants.
+        // 2. Enable 3D Part Transform Gizmo on selected Part 1 and verify live clearance readout + layout invariants.
         {
             let mut st = state.borrow_mut();
+            st.selected_part = Some(1);
             st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Translate);
             let overlay = st
                 .active_transform_gizmo_overlay()

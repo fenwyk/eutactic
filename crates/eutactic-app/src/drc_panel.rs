@@ -175,10 +175,10 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 let drc_jump = button("Atomic DRC")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::DRAWER)
-                    .on_click(clone!([ui], move || {
-                        ui.workbench_mode.set(WorkbenchMode::Design);
+                    .on_click(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
                         ui.drawer_tab.set(0);
-                        ui.bump_scene();
+                        ui.drawer_open.set(true);
                     }))
                     .build()
                     .no_shrink();
@@ -206,10 +206,10 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 let drc_jump = button("Atomic DRC")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::DRAWER)
-                    .on_click(clone!([ui], move || {
-                        ui.workbench_mode.set(WorkbenchMode::Design);
+                    .on_click(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
                         ui.drawer_tab.set(0);
-                        ui.bump_scene();
+                        ui.drawer_open.set(true);
                     }))
                     .build()
                     .no_shrink();
@@ -237,10 +237,10 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 let drc_jump = button("Atomic DRC")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::DRAWER)
-                    .on_click(clone!([ui], move || {
-                        ui.workbench_mode.set(WorkbenchMode::Design);
+                    .on_click(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
                         ui.drawer_tab.set(0);
-                        ui.bump_scene();
+                        ui.drawer_open.set(true);
                     }))
                     .build()
                     .no_shrink();

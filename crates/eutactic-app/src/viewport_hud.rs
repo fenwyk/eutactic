@@ -148,31 +148,75 @@ pub fn build_viewport_simulate_gizmo_chip(
         clone!([state, ui], move || {
             let _scene = ui.scene_rev.get();
             let _dark = ui.dark_mode.get();
-            let (visible, pid, part_name, has_rotary, has_linear, anchor_mode, is_busy) = {
+            let (visible, pid_opt, part_name, has_rotary, has_linear, anchor_mode, is_busy) = {
                 let st = state.borrow();
                 let show = st.active_mode == WorkbenchMode::Simulate && !st.factory_scene_mounted;
-                let pid = st
-                    .selected_part
-                    .or_else(|| st.assembly.parts.first().map(|p| p.id));
-                let Some(pid) = pid else {
-                    return View::new().key("viewport-sim-gizmo-hidden");
-                };
-                let name = st.assembly.part_name(pid).to_string();
-                (
-                    show,
-                    pid,
-                    name,
-                    st.part_has_rotary_motor(pid),
-                    st.part_has_linear_actuator(pid),
-                    st.part_anchor_mode(pid),
-                    st.worker.is_busy(),
-                )
+                let pid_opt = st.selected_part.or_else(|| {
+                    (st.assembly.parts.len() == 1).then(|| st.assembly.parts[0].id)
+                });
+                if let Some(pid) = pid_opt {
+                    let name = st.assembly.part_name(pid).to_string();
+                    (
+                        show,
+                        Some(pid),
+                        name,
+                        st.part_has_rotary_motor(pid),
+                        st.part_has_linear_actuator(pid),
+                        st.part_anchor_mode(pid),
+                        st.worker.is_busy(),
+                    )
+                } else {
+                    (
+                        show && !st.assembly.parts.is_empty(),
+                        None,
+                        String::new(),
+                        false,
+                        false,
+                        PartAnchorMode::Free,
+                        st.worker.is_busy(),
+                    )
+                }
             };
             if !visible {
                 return View::new().key("viewport-sim-gizmo-hidden");
             }
 
             let tc = ThemeContext::current_theme().colors().clone();
+            let Some(pid) = pid_opt else {
+                let hint_card = with_control_size(ControlSize::Small, || {
+                    hstack([
+                        lumina_ui::widgets::icon(icons::CROSSHAIR)
+                            .size(13.0)
+                            .color(tc.text_secondary)
+                            .build()
+                            .no_shrink(),
+                        label("Select a part to add a motor or anchor")
+                            .caption()
+                            .secondary()
+                            .build()
+                            .no_shrink(),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
+                    .build()
+                    .key("viewport-sim-select-hint")
+                    .with_style(move |s| {
+                        s.background(tc.surface.with_alpha(0.92))
+                            .border(1.0, tc.border)
+                            .corner_radius(Radius::Sm)
+                    })
+                });
+                return View::new()
+                    .with_style(|s| s.position(Position::Absolute).top(8.0).left(8.0))
+                    .child(hint_card);
+            };
+            let short_part_name = if part_name.chars().count() > 20 {
+                let head: String = part_name.chars().take(19).collect();
+                format!("{}…", head.trim_end())
+            } else {
+                part_name.clone()
+            };
             let is_anchored = anchor_mode == PartAnchorMode::AllAtoms;
             let is_c_locked = anchor_mode == PartAnchorMode::CarbonBackboneOnly;
 
@@ -322,7 +366,14 @@ pub fn build_viewport_simulate_gizmo_chip(
                 )
                 .build();
 
-                hstack([rotary_btn, linear_btn, anchor_btn, c_lock_btn])
+                let target_lbl = label(short_part_name)
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.padding_left(Space::Xs).padding_right(Space::Xs))
+                    .no_shrink();
+
+                hstack([target_lbl, rotary_btn, linear_btn, anchor_btn, c_lock_btn])
                     .gap(Space::Xs)
                     .align(AlignItems::Center)
                     .padding_edges(Space::Xs, Space::Xs, Space::Xs, Space::Xs)
@@ -525,6 +576,7 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
         return View::new().key("viewport-part-ctx-hidden");
     };
     let _scene = ui.scene_rev.get();
+    let is_simple = ui.workspace_profile.get().is_simple();
     let tc = ThemeContext::current_theme().colors().clone();
     let (
         part_name,
@@ -660,7 +712,7 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                         {
                             let mut st = state.borrow_mut();
                             st.selected_part = Some(part_id);
-                            st.set_transform_gizmo_mode(TransformGizmoMode::Translate);
+                            st.activate_transform_gizmo_mode(TransformGizmoMode::Translate);
                         }
                         ui.close_part_context_menu();
                         ui.bump_scene();
@@ -674,7 +726,7 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                         {
                             let mut st = state.borrow_mut();
                             st.selected_part = Some(part_id);
-                            st.set_transform_gizmo_mode(TransformGizmoMode::Rotate);
+                            st.activate_transform_gizmo_mode(TransformGizmoMode::Rotate);
                         }
                         ui.close_part_context_menu();
                         ui.bump_scene();
@@ -687,135 +739,137 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
             .fill_width(),
         );
 
-        rows.push(divider().build());
-        rows.push(menu_row_view(
-            button(if has_rotary {
-                "Remove Rotary Motor"
-            } else {
-                "Attach Rotary Motor"
-            })
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::ROTATE_CW)
-            .disabled(is_busy)
-            .on_click(clone!([state, ui], move || {
-                ui.close_part_context_menu();
-                let res = state.borrow_mut().toggle_part_motor(part_id, true);
-                match res {
-                    Ok((desc, toml)) => {
-                        if let Some(t) = toml {
-                            ui.sync_recipe_editor_text(&t);
-                        }
-                        let _ = ui.toasts.success(desc);
-                    }
-                    Err(err) => {
-                        let _ = ui.toasts.error(err);
-                    }
-                }
-                ui.bump_scene();
-            }))
-            .build()
-            .key("ctx-rotary-motor-btn"),
-        ));
-        rows.push(menu_row_view(
-            button(if has_linear {
-                "Remove Linear Actuator"
-            } else {
-                "Attach Linear Actuator"
-            })
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::SLIDE_ARROW)
-            .disabled(is_busy)
-            .on_click(clone!([state, ui], move || {
-                ui.close_part_context_menu();
-                let res = state.borrow_mut().toggle_part_motor(part_id, false);
-                match res {
-                    Ok((desc, toml)) => {
-                        if let Some(t) = toml {
-                            ui.sync_recipe_editor_text(&t);
-                        }
-                        let _ = ui.toasts.success(desc);
-                    }
-                    Err(err) => {
-                        let _ = ui.toasts.error(err);
-                    }
-                }
-                ui.bump_scene();
-            }))
-            .build()
-            .key("ctx-linear-actuator-btn"),
-        ));
-        let is_anchored = anchor_mode == PartAnchorMode::AllAtoms;
-        let is_c_locked = anchor_mode == PartAnchorMode::CarbonBackboneOnly;
-        rows.push(menu_row_view(
-            button(if is_anchored {
-                "Unfreeze Anchor"
-            } else {
-                "Freeze Anchor (All Atoms)"
-            })
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::PIN)
-            .disabled(is_busy)
-            .on_click(clone!([state, ui], move || {
-                ui.close_part_context_menu();
-                let next = if is_anchored {
-                    PartAnchorMode::Free
+        if !is_simple {
+            rows.push(divider().build());
+            rows.push(menu_row_view(
+                button(if has_rotary {
+                    "Remove Rotary Motor"
                 } else {
-                    PartAnchorMode::AllAtoms
-                };
-                let res = state.borrow_mut().set_part_anchor_mode(part_id, next);
-                match res {
-                    Ok((desc, toml)) => {
-                        if let Some(t) = toml {
-                            ui.sync_recipe_editor_text(&t);
+                    "Attach Rotary Motor"
+                })
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::ROTATE_CW)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    ui.close_part_context_menu();
+                    let res = state.borrow_mut().toggle_part_motor(part_id, true);
+                    match res {
+                        Ok((desc, toml)) => {
+                            if let Some(t) = toml {
+                                ui.sync_recipe_editor_text(&t);
+                            }
+                            let _ = ui.toasts.success(desc);
                         }
-                        let _ = ui.toasts.success(desc);
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
                     }
-                    Err(err) => {
-                        let _ = ui.toasts.error(err);
-                    }
-                }
-                ui.bump_scene();
-            }))
-            .build()
-            .key("ctx-anchor-all-btn"),
-        ));
-        rows.push(menu_row_view(
-            button(if is_c_locked {
-                "Unlock Carbon Skeleton"
-            } else {
-                "Lock Carbons Only (H Mobile)"
-            })
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::LOCK)
-            .disabled(is_busy)
-            .on_click(clone!([state, ui], move || {
-                ui.close_part_context_menu();
-                let next = if is_c_locked {
-                    PartAnchorMode::Free
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("ctx-rotary-motor-btn"),
+            ));
+            rows.push(menu_row_view(
+                button(if has_linear {
+                    "Remove Linear Actuator"
                 } else {
-                    PartAnchorMode::CarbonBackboneOnly
-                };
-                let res = state.borrow_mut().set_part_anchor_mode(part_id, next);
-                match res {
-                    Ok((desc, toml)) => {
-                        if let Some(t) = toml {
-                            ui.sync_recipe_editor_text(&t);
+                    "Attach Linear Actuator"
+                })
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::SLIDE_ARROW)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    ui.close_part_context_menu();
+                    let res = state.borrow_mut().toggle_part_motor(part_id, false);
+                    match res {
+                        Ok((desc, toml)) => {
+                            if let Some(t) = toml {
+                                ui.sync_recipe_editor_text(&t);
+                            }
+                            let _ = ui.toasts.success(desc);
                         }
-                        let _ = ui.toasts.success(desc);
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
                     }
-                    Err(err) => {
-                        let _ = ui.toasts.error(err);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("ctx-linear-actuator-btn"),
+            ));
+            let is_anchored = anchor_mode == PartAnchorMode::AllAtoms;
+            let is_c_locked = anchor_mode == PartAnchorMode::CarbonBackboneOnly;
+            rows.push(menu_row_view(
+                button(if is_anchored {
+                    "Unfreeze Anchor"
+                } else {
+                    "Freeze Anchor (All Atoms)"
+                })
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::PIN)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    ui.close_part_context_menu();
+                    let next = if is_anchored {
+                        PartAnchorMode::Free
+                    } else {
+                        PartAnchorMode::AllAtoms
+                    };
+                    let res = state.borrow_mut().set_part_anchor_mode(part_id, next);
+                    match res {
+                        Ok((desc, toml)) => {
+                            if let Some(t) = toml {
+                                ui.sync_recipe_editor_text(&t);
+                            }
+                            let _ = ui.toasts.success(desc);
+                        }
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
                     }
-                }
-                ui.bump_scene();
-            }))
-            .build()
-            .key("ctx-lock-carbons-btn"),
-        ));
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("ctx-anchor-all-btn"),
+            ));
+            rows.push(menu_row_view(
+                button(if is_c_locked {
+                    "Unlock Carbon Skeleton"
+                } else {
+                    "Lock Carbons Only (H Mobile)"
+                })
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::LOCK)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    ui.close_part_context_menu();
+                    let next = if is_c_locked {
+                        PartAnchorMode::Free
+                    } else {
+                        PartAnchorMode::CarbonBackboneOnly
+                    };
+                    let res = state.borrow_mut().set_part_anchor_mode(part_id, next);
+                    match res {
+                        Ok((desc, toml)) => {
+                            if let Some(t) = toml {
+                                ui.sync_recipe_editor_text(&t);
+                            }
+                            let _ = ui.toasts.success(desc);
+                        }
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    }
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("ctx-lock-carbons-btn"),
+            ));
+        }
 
         if has_recipe {
             rows.push(divider().build());
-            if part_count > 1 {
+            if part_count > 1 && !is_simple {
                 rows.push(menu_row_view(
                     button("Snap to 0.34 nm")
                         .variant(ButtonVariant::Ghost)
@@ -866,7 +920,7 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                     }))
                     .build(),
             ));
-            if is_crystal {
+            if is_crystal && !is_simple {
                 rows.push(menu_row_view(
                     button("Auto-Fit CNT (0.34 nm)")
                         .variant(ButtonVariant::Ghost)

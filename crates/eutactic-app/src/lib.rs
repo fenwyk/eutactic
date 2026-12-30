@@ -351,23 +351,13 @@ pub fn run() {
                 if ui.any_modal_open() {
                     return false;
                 }
-                let undone = state.borrow_mut().undo_direct_edit();
-                if undone {
-                    let _ = ui.toasts.info("Reverted last atomic edit.");
-                    ui.bump_scene();
-                }
-                undone
+                ui.undo_and_sync(&state)
             }
             StandardCommand::Redo => {
                 if ui.any_modal_open() {
                     return false;
                 }
-                let redone = state.borrow_mut().redo_direct_edit();
-                if redone {
-                    let _ = ui.toasts.info("Re-applied atomic edit.");
-                    ui.bump_scene();
-                }
-                redone
+                ui.redo_and_sync(&state)
             }
             StandardCommand::Copy => {
                 if ui.any_modal_open() {
@@ -404,11 +394,7 @@ pub fn run() {
                 if ui.any_modal_open() {
                     return;
                 }
-                let undone = state.borrow_mut().undo_direct_edit();
-                if undone {
-                    let _ = ui.toasts.info("Reverted last atomic edit.");
-                    ui.bump_scene();
-                }
+                ui.undo_and_sync(&state);
             }),
         )
         .shortcut(
@@ -418,18 +404,26 @@ pub fn run() {
                 if ui.any_modal_open() {
                     return;
                 }
-                let redone = state.borrow_mut().redo_direct_edit();
-                if redone {
-                    let _ = ui.toasts.info("Re-applied atomic edit.");
-                    ui.bump_scene();
+                ui.redo_and_sync(&state);
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Space),
+            "Play or Pause Active Simulation / Trajectory",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
                 }
+                let _ = ui.toggle_playback_space(&state);
             }),
         )
         .shortcut(
             Shortcut::key_only(Key::W),
             "Toggle 3D Move Part Gizmo",
             clone!([state, ui], move || {
-                if ui.any_modal_open() {
+                if ui.any_modal_open()
+                    || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
+                {
                     return;
                 }
                 state
@@ -442,7 +436,9 @@ pub fn run() {
             Shortcut::key_only(Key::E),
             "Toggle 3D Rotate Part Gizmo",
             clone!([state, ui], move || {
-                if ui.any_modal_open() {
+                if ui.any_modal_open()
+                    || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
+                {
                     return;
                 }
                 state
@@ -455,7 +451,9 @@ pub fn run() {
             Shortcut::key_only(Key::S),
             "Toggle 3D Sculpt / Live FIRE Displacer Mode",
             clone!([state, ui], move || {
-                if ui.any_modal_open() {
+                if ui.any_modal_open()
+                    || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
+                {
                     return;
                 }
                 state
@@ -468,7 +466,9 @@ pub fn run() {
             Shortcut::key_only(Key::A),
             "Toggle Freehand Atom & Bond Draw Mode",
             clone!([state, ui], move || {
-                if ui.any_modal_open() {
+                if ui.any_modal_open()
+                    || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
+                {
                     return;
                 }
                 state
@@ -481,7 +481,9 @@ pub fn run() {
             Shortcut::key_only(Key::B),
             "Toggle 3D Box / Shape Crystal Fill Mode",
             clone!([state, ui], move || {
-                if ui.any_modal_open() {
+                if ui.any_modal_open()
+                    || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
+                {
                     return;
                 }
                 state
@@ -494,7 +496,9 @@ pub fn run() {
             Shortcut::key_only(Key::Q),
             "Toggle 2D Drag Box / Marquee Selection Mode",
             clone!([state, ui], move || {
-                if ui.any_modal_open() {
+                if ui.any_modal_open()
+                    || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
+                {
                     return;
                 }
                 state
@@ -507,7 +511,9 @@ pub fn run() {
             Shortcut::key_only(Key::Enter),
             "Commit Active 3D Box / Shape Fill",
             clone!([state, ui], move || {
-                if ui.any_modal_open() {
+                if ui.any_modal_open()
+                    || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
+                {
                     return;
                 }
                 let is_shape = state.borrow().transform_gizmo_mode
@@ -598,24 +604,39 @@ pub fn run() {
                     ui.shortcuts_open.set(false);
                     return;
                 }
+                if ui.playbook_open.get_untracked() {
+                    ui.playbook_open.set(false);
+                    return;
+                }
                 let had_sel = {
                     let mut st = state.borrow_mut();
-                    let had_gizmo =
-                        st.transform_gizmo_mode != crate::renderer::TransformGizmoMode::Off;
-                    if had_gizmo {
-                        st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Off);
-                    }
-                    let any_atom = !st.caliper_atoms.is_empty() || st.view.selected_atom.is_some();
-                    if any_atom {
-                        st.clear_caliper();
-                    }
-                    let had_part = if !had_gizmo && !any_atom && st.selected_part.is_some() {
-                        st.deselect_part();
+                    let had_submode = st.authoring.draw_fragment_stamp.is_some()
+                        || st.authoring.draw_erase_mode;
+                    if had_submode {
+                        st.authoring.draw_fragment_stamp = None;
+                        st.authoring.draw_erase_mode = false;
+                        st.gpu_dirty = true;
                         true
                     } else {
-                        false
-                    };
-                    any_atom || had_gizmo || had_part
+                        let had_gizmo =
+                            st.transform_gizmo_mode != crate::renderer::TransformGizmoMode::Off;
+                        if had_gizmo {
+                            st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Off);
+                        }
+                        let any_atom = !st.caliper_atoms.is_empty()
+                            || !st.batch_selected_atoms.is_empty()
+                            || st.view.selected_atom.is_some();
+                        if any_atom {
+                            st.clear_caliper();
+                        }
+                        let had_part = if !had_gizmo && !any_atom && st.selected_part.is_some() {
+                            st.deselect_part();
+                            true
+                        } else {
+                            false
+                        };
+                        any_atom || had_gizmo || had_part
+                    }
                 };
                 let was_caliper = ui.caliper_mode.get_untracked();
                 if was_caliper {
@@ -801,11 +822,18 @@ pub fn run() {
                             }
                         }
                         if open_traj {
-                            ui_render
-                                .workbench_mode
-                                .set(crate::state::WorkbenchMode::Design);
-                            ui_render.drawer_open.set(true);
-                            ui_render.drawer_tab.set(2);
+                            if ui_render.workspace_profile.get_untracked().is_simple() {
+                                // In Simple Mode, keep playback running directly in the viewport without
+                                // trapping the user inside an engineering drawer; they can click Pause on the clock pill.
+                                ui_render.bump_hud();
+                            } else {
+                                ui_render.set_workbench_mode(
+                                    crate::state::WorkbenchMode::Design,
+                                    &st_render,
+                                );
+                                ui_render.drawer_open.set(true);
+                                ui_render.drawer_tab.set(2);
+                            }
                         }
                         if scene_changed {
                             let (style_idx, active_rec) = {

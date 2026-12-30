@@ -69,12 +69,11 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
                 ("Fit camera to assembly", "R"),
                 ("Toggle 3D move part gizmo", "W"),
                 ("Toggle 3D rotate part gizmo", "E"),
-                ("Toggle 3D sculpt / live FIRE displacer", "S"),
                 ("Toggle mate axis gizmo", "G"),
                 ("Toggle 3D caliper mode", "C"),
                 ("Toggle analysis drawer", "D"),
                 ("Orbit camera", "Drag"),
-                ("Pan camera", "Shift + Drag"),
+                ("Pan camera", "Shift + Drag  or  Right-Drag"),
                 ("Zoom camera (cursor-anchored)", "Scroll / Pinch"),
                 ("Focus & zoom into atom", "Double-Click"),
                 ("Pick atom", "Click"),
@@ -125,6 +124,7 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
         let physics_section = shortcut_group(
             "PHYSICS & SIMULATION",
             &[
+                ("Play / Pause simulation or trajectory", "Space"),
                 ("Relax geometry (FIRE)", "F"),
                 ("Run 300 K thermal dynamics (MD)", "M"),
             ],

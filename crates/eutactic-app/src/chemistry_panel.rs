@@ -49,10 +49,11 @@ pub fn build_chemistry_weld_and_links_section(
         let Some(ref rec) = st.active_recipe else {
             return Vec::new();
         };
-        let sel_pid = st
-            .selected_part
-            .or_else(|| st.assembly.parts.first().map(|p| p.id))
-            .unwrap_or(0);
+        let sel_pid = match st.selected_part {
+            Some(id) => id,
+            None if st.assembly.parts.len() == 1 => st.assembly.parts[0].id,
+            None => return Vec::new(),
+        };
         let sel_idx = usize::from(sel_pid);
         let snap = recipe_inspect_part(rec, sel_idx);
         let mut others: Vec<(usize, String)> = Vec::new();

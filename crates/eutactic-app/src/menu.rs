@@ -52,7 +52,8 @@ pub fn build_app_menu_bar(
         let st = state.borrow();
         let has_sel = !st.caliper_atoms.is_empty()
             || !st.batch_selected_atoms.is_empty()
-            || st.view.selected_atom.is_some();
+            || st.view.selected_atom.is_some()
+            || st.selected_part.is_some();
         let bms: Vec<String> = st.camera_bookmarks.iter().map(|b| b.name.clone()).collect();
         (
             st.length_unit,
@@ -212,7 +213,11 @@ pub fn build_app_menu_bar(
         menu_item("Clear Selection")
             .disabled(!has_selection && !caliper_on)
             .action(clone!([state, ui], move || {
-                state.borrow_mut().clear_caliper();
+                {
+                    let mut st = state.borrow_mut();
+                    st.clear_caliper();
+                    st.deselect_part();
+                }
                 ui.caliper_mode.set(false);
                 ui.bump_scene();
             }))
@@ -496,6 +501,10 @@ pub fn build_app_menu_bar(
             menu_item("Run Atomic DFM")
                 .disabled(is_busy)
                 .action(clone!([state, ui], move || {
+                    if ui.workspace_profile.get_untracked().is_simple() {
+                        ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+                    }
+                    ui.set_workbench_mode(WorkbenchMode::Design, &state);
                     let mut st = state.borrow_mut();
                     if !st.worker.is_busy() {
                         st.request_dfm();
@@ -509,6 +518,10 @@ pub fn build_app_menu_bar(
             menu_item("Sweep Kinematic PMF")
                 .disabled(is_busy || !has_mate)
                 .action(clone!([state, ui], move || {
+                    if ui.workspace_profile.get_untracked().is_simple() {
+                        ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+                    }
+                    ui.set_workbench_mode(WorkbenchMode::Design, &state);
                     let mut st = state.borrow_mut();
                     if !st.worker.is_busy() {
                         st.request_pmf_sweep(19);
@@ -551,12 +564,6 @@ pub fn build_app_menu_bar(
                 .shortcut(Shortcut::new(Modifier::Primary, Key::Slash))
                 .action(clone!([state, ui], move || {
                     ui.toggle_shortcuts_dialog(&state);
-                }))
-                .into(),
-            menu_separator(),
-            menu_item("Preferences…")
-                .action(clone!([state, ui], move || {
-                    ui.open_preferences_dialog(&state);
                 }))
                 .into(),
         ],

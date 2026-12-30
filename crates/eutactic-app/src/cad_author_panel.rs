@@ -660,7 +660,16 @@ pub fn build_visual_cad_and_mate_sections(
             opts
         });
 
-        let mut mate_rows = vec![
+        let mut mate_rows = if selected_part_opt.is_none() && parts.len() > 1 {
+            vec![
+                label("Select a moving part in the Assembly list or 3D viewport to create a kinematic mate.")
+                    .caption()
+                    .tertiary()
+                    .wrap()
+                    .build(),
+            ]
+        } else {
+            vec![
         label(format!("Moving: {selected_part_name}"))
             .caption()
             .secondary()
@@ -823,7 +832,8 @@ pub fn build_visual_cad_and_mate_sections(
         .align(AlignItems::Center)
         .build()
         .fill_width(),
-    ];
+    ]
+        };
 
         if !recipe_mates.is_empty() {
             mate_rows.push(label("AUTHORED MATES").caption().tertiary().build());

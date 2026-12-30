@@ -616,67 +616,64 @@ pub fn execute_palette_command(
             report_visual_result(res, state, ui);
         }
         CommandId::DuplicatePart => {
-            let idx = selected_part_idx(state);
+            let Some(idx) = require_selected_part_idx(state, ui) else {
+                return;
+            };
             let res = state.borrow_mut().visual_duplicate_part(idx);
             report_visual_result(res, state, ui);
         }
         CommandId::IsolatePart => {
-            let pid = selected_part_id(state);
+            let Some(pid) = require_selected_part_id(state, ui) else {
+                return;
+            };
             let msg = state.borrow_mut().toggle_isolate_part(pid);
             let _ = ui.toasts.info(msg);
             ui.bump_scene();
         }
         CommandId::FocusSelectedPart => {
-            let pid = selected_part_id(state);
+            let Some(pid) = require_selected_part_id(state, ui) else {
+                return;
+            };
             state.borrow_mut().focus_part(pid);
             ui.bump_scene();
         }
         CommandId::ToggleMoveGizmo => {
-            let mut st = state.borrow_mut();
-            let next = if st.transform_gizmo_mode == TransformGizmoMode::Translate {
-                TransformGizmoMode::Off
-            } else {
-                TransformGizmoMode::Translate
-            };
-            st.set_transform_gizmo_mode(next);
-            drop(st);
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
+            state
+                .borrow_mut()
+                .set_transform_gizmo_mode(TransformGizmoMode::Translate);
             ui.bump_scene();
         }
         CommandId::ToggleRotateGizmo => {
-            let mut st = state.borrow_mut();
-            let next = if st.transform_gizmo_mode == TransformGizmoMode::Rotate {
-                TransformGizmoMode::Off
-            } else {
-                TransformGizmoMode::Rotate
-            };
-            st.set_transform_gizmo_mode(next);
-            drop(st);
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
+            state
+                .borrow_mut()
+                .set_transform_gizmo_mode(TransformGizmoMode::Rotate);
             ui.bump_scene();
         }
         CommandId::ToggleSculptMode => {
-            let mut st = state.borrow_mut();
-            let next = if st.transform_gizmo_mode == TransformGizmoMode::Sculpt {
-                TransformGizmoMode::Off
-            } else {
-                TransformGizmoMode::Sculpt
-            };
-            st.set_transform_gizmo_mode(next);
-            drop(st);
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
+            state
+                .borrow_mut()
+                .set_transform_gizmo_mode(TransformGizmoMode::Sculpt);
             ui.bump_scene();
         }
         CommandId::ToggleDrawMode => {
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
             state
                 .borrow_mut()
                 .set_transform_gizmo_mode(TransformGizmoMode::Draw);
             ui.bump_scene();
         }
         CommandId::ToggleShapeFillMode => {
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
             state
                 .borrow_mut()
                 .set_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
             ui.bump_scene();
         }
         CommandId::ToggleBoxSelectMode => {
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
             state
                 .borrow_mut()
                 .set_transform_gizmo_mode(TransformGizmoMode::BoxSelect);
@@ -735,7 +732,9 @@ pub fn execute_palette_command(
             export_selected_part_cmd(true, state, ui);
         }
         CommandId::FluorinateInnerBore => {
-            let idx = selected_part_idx(state);
+            let Some(idx) = require_selected_part_idx(state, ui) else {
+                return;
+            };
             let res = state.borrow_mut().visual_add_passivation_region(
                 idx,
                 VisualSurfaceZone::InnerBoreRaceway { radius_a: 12.5 },
@@ -744,7 +743,9 @@ pub fn execute_palette_command(
             report_visual_result(res, state, ui);
         }
         CommandId::DopeSiliconTensionBand => {
-            let idx = selected_part_idx(state);
+            let Some(idx) = require_selected_part_idx(state, ui) else {
+                return;
+            };
             let res = state.borrow_mut().visual_add_substitution(
                 idx,
                 VisualSurfaceZone::OuterRimBand {
@@ -755,7 +756,9 @@ pub fn execute_palette_command(
             report_visual_result(res, state, ui);
         }
         CommandId::LinkConcentricClearance => {
-            let idx = selected_part_idx(state);
+            let Some(idx) = require_selected_part_idx(state, ui) else {
+                return;
+            };
             let partner = if idx == 0 { 1 } else { 0 };
             let res = state
                 .borrow_mut()
@@ -771,28 +774,57 @@ pub fn execute_palette_command(
             report_visual_result(res, state, ui);
         }
         CommandId::OpenSurfaceChemistry => {
+            if ui.workspace_profile.get_untracked().is_simple() {
+                ui.set_workspace_profile(WorkspaceProfile::Full, state);
+            }
             ui.sec_chemistry_open.set(true);
             ui.sync_chemistry_preview(state);
             ui.bump_scene();
         }
         CommandId::RelaxFire => {
-            state.borrow_mut().request_relax();
-            ui.bump_scene();
+            let mut st = state.borrow_mut();
+            if st.assembly.atoms.is_empty() {
+                drop(st);
+                let _ = ui.toasts.info("Add atoms before running geometry relaxation.");
+            } else if !st.worker.is_busy() {
+                st.request_relax();
+                drop(st);
+                ui.bump_scene();
+            }
         }
         CommandId::ThermalMd300K => {
-            state.borrow_mut().request_thermal_md();
-            ui.bump_scene();
+            let mut st = state.borrow_mut();
+            if st.assembly.atoms.is_empty() {
+                drop(st);
+                let _ = ui.toasts.info("Add atoms before running 300 K thermal dynamics.");
+            } else if !st.worker.is_busy() {
+                st.request_thermal_md();
+                drop(st);
+                ui.bump_scene();
+            }
         }
         CommandId::DrivenFullAtomMd => {
-            state.borrow_mut().request_driven_md();
-            ui.bump_scene();
+            let mut st = state.borrow_mut();
+            if st.assembly.atoms.is_empty() {
+                drop(st);
+                let _ = ui.toasts.info("Add atoms before running driven full-atom dynamics.");
+            } else if !st.worker.is_busy() {
+                st.request_driven_md();
+                drop(st);
+                ui.bump_scene();
+            }
         }
         CommandId::ToggleDrcDrawer => {
-            let next = !ui.drawer_open.get_untracked();
-            ui.drawer_open.set(next);
+            if ui.workspace_profile.get_untracked().is_simple() {
+                ui.set_workspace_profile(WorkspaceProfile::Full, state);
+            }
+            let next = !ui.drawer_open.get_untracked()
+                || ui.workbench_mode.get_untracked() != WorkbenchMode::Design;
             if next {
+                ui.set_workbench_mode(WorkbenchMode::Design, state);
                 ui.drawer_tab.set(0);
             }
+            ui.drawer_open.set(next);
         }
         CommandId::LensElementCpk => set_lens(ViewportLens::ElementCpk, state, ui),
         CommandId::LensClearanceMap => set_lens(ViewportLens::ClearanceMap, state, ui),
@@ -820,11 +852,16 @@ pub fn execute_palette_command(
         CommandId::CompareRelaxed => ui.compare_relaxed_structure_via_dialog(state),
         CommandId::SaveProject => ui.save_project_via_dialog(state),
         CommandId::SnapPartTo034Nm => {
-            let pid = selected_part_id(state);
+            let Some(pid) = require_selected_part_id(state, ui) else {
+                return;
+            };
             let res = state.borrow_mut().visual_snap_part_to_clearance(pid, 3.4);
             report_visual_result(res, state, ui);
         }
         CommandId::OpenDesignSweep => {
+            if ui.workspace_profile.get_untracked().is_simple() {
+                ui.set_workspace_profile(WorkspaceProfile::Full, state);
+            }
             ui.set_workbench_mode(WorkbenchMode::Design, state);
             ui.drawer_open.set(true);
             ui.drawer_tab.set(6);
@@ -836,7 +873,9 @@ pub fn execute_palette_command(
             ui.playbook_open.set(!ui.playbook_open.get_untracked());
         }
         CommandId::SubtractCrystalPart => {
-            let pid = selected_part_idx(state);
+            let Some(pid) = require_selected_part_idx(state, ui) else {
+                return;
+            };
             let other_idx = {
                 let st = state.borrow();
                 st.active_recipe.as_ref().and_then(|rec| {
@@ -866,15 +905,29 @@ pub fn execute_palette_command(
     }
 }
 
-fn selected_part_id(state: &Rc<RefCell<WorkbenchState>>) -> u16 {
+fn require_selected_part_id(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> Option<u16> {
     let st = state.borrow();
-    st.selected_part
-        .or_else(|| st.assembly.parts.first().map(|p| p.id))
-        .unwrap_or(0)
+    if let Some(pid) = st.selected_part {
+        return Some(pid);
+    }
+    if st.assembly.parts.len() == 1 {
+        return Some(st.assembly.parts[0].id);
+    }
+    drop(st);
+    let _ = ui
+        .toasts
+        .info("Select a part in the Assembly list or 3D viewport first.");
+    None
 }
 
-fn selected_part_idx(state: &Rc<RefCell<WorkbenchState>>) -> usize {
-    usize::from(selected_part_id(state))
+fn require_selected_part_idx(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> Option<usize> {
+    require_selected_part_id(state, ui).map(usize::from)
 }
 
 fn graft_palette_motif(

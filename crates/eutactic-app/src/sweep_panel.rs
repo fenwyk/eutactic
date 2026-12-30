@@ -393,6 +393,11 @@ fn apply_sweep_param(
         let mut st = state.borrow_mut();
         st.playbook_optimized = true;
         if let Some(ref mut rec) = st.active_recipe
+            && rec.params.contains_key(param_name)
+        {
+            st.push_undo_snapshot();
+        }
+        if let Some(ref mut rec) = st.active_recipe
             && let Some(slot) = rec.params.get_mut(param_name)
         {
             slot.value = val;

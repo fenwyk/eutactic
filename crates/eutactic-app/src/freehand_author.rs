@@ -1121,13 +1121,11 @@ pub fn build_simple_inspector_sections(
     // 2. Compact 4-way active-tool switcher (text-only so all 4 labels fit with zero ellipsis)
     let tool_tabs = hstack([
         button("Draw")
-            .variant(
-                if matches!(mode, TransformGizmoMode::Draw | TransformGizmoMode::Off) {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                },
-            )
+            .variant(if mode == TransformGizmoMode::Draw {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Ghost
+            })
             .on_click(clone!([state, ui], move || {
                 state
                     .borrow_mut()
@@ -1618,7 +1616,31 @@ pub fn build_simple_inspector_sections(
                 );
             }
         }
-        TransformGizmoMode::Draw | TransformGizmoMode::Off => {
+        TransformGizmoMode::Off => {
+            sections.push(label("ORBIT & INSPECT").caption().secondary().build());
+            sections.push(
+                label("Drag to orbit the 3D view, Shift+Drag to pan, Scroll to zoom, or pick a building tool above to draw atoms and shapes.")
+                    .caption()
+                    .secondary()
+                    .wrap()
+                    .build(),
+            );
+            sections.push(
+                button("Resume Freehand Draw (A)")
+                    .variant(ButtonVariant::Secondary)
+                    .icon(icons::PENCIL_DRAW)
+                    .on_click(clone!([state, ui], move || {
+                        state
+                            .borrow_mut()
+                            .activate_transform_gizmo_mode(TransformGizmoMode::Draw);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("simple-resume-draw-btn")
+                    .fill_width(),
+            );
+        }
+        TransformGizmoMode::Draw => {
             sections.push(
                 hstack([
                     label("FREEHAND ATOMS & BONDS")
@@ -1866,10 +1888,7 @@ pub fn build_simple_inspector_sections(
                 .icon(icons::UNDO)
                 .disabled(undo_n == 0)
                 .on_click(clone!([state, ui], move || {
-                    if state.borrow_mut().undo_direct_edit() {
-                        let _ = ui.toasts.info("Reverted last edit.");
-                        ui.bump_scene();
-                    }
+                    ui.undo_and_sync(&state);
                 }))
                 .build()
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
@@ -1878,10 +1897,7 @@ pub fn build_simple_inspector_sections(
                 .icon(icons::REDO)
                 .disabled(redo_n == 0)
                 .on_click(clone!([state, ui], move || {
-                    if state.borrow_mut().redo_direct_edit() {
-                        let _ = ui.toasts.info("Re-applied edit.");
-                        ui.bump_scene();
-                    }
+                    ui.redo_and_sync(&state);
                 }))
                 .build()
                 .with_style(|s| s.flex(1.0).min_width(0.0)),

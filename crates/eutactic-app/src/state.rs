@@ -1758,11 +1758,7 @@ impl WorkbenchState {
 
     /// Applies a direct atomic edit with bounded undo snapshot capture and live DRC/force refresh.
     pub fn apply_direct_edit(&mut self, op: &AtomicEditOp) -> AtomicEditSummary {
-        if self.undo_stack.len() >= 20 {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(self.assembly.clone());
-        self.redo_stack.clear();
+        self.push_undo_snapshot();
         let summary = apply_atomic_edit(&mut self.assembly, op);
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
         if matches!(
@@ -2046,7 +2042,7 @@ impl WorkbenchState {
             | DrcRule::SlidingClearanceLoose => {
                 self.select_atom_for_caliper(Some(primary_atom), false);
                 self.focus_atom(primary_atom);
-                self.set_transform_gizmo_mode(TransformGizmoMode::Translate);
+                self.activate_transform_gizmo_mode(TransformGizmoMode::Translate);
                 Ok(format!(
                     "Selected '{part_name}' with Move gizmo — drag arrows to dial clearance into 0.32–0.38 nm"
                 ))
@@ -2100,6 +2096,10 @@ impl WorkbenchState {
         template: NewMachineTemplate,
         custom_name: Option<&str>,
     ) -> Result<(String, String), String> {
+        let preserve_undo = template == NewMachineTemplate::FreehandSeed;
+        if preserve_undo {
+            self.push_undo_snapshot();
+        }
         let rec = build_new_machine_recipe(template, custom_name);
         let name = rec.name.clone();
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
@@ -2113,7 +2113,11 @@ impl WorkbenchState {
         self.clear_machine_sim();
         self.machine_fluid_sites.clear();
         self.machine_playing = false;
-        self.request_rebuild(true);
+        if preserve_undo {
+            self.request_rebuild_preserving_undo(true);
+        } else {
+            self.request_rebuild(true);
+        }
         Ok((name, toml))
     }
 
@@ -4277,11 +4281,17 @@ impl WorkbenchState {
         if self.factory_scene_mounted || self.active_mode != WorkbenchMode::Design {
             return None;
         }
-        let mut pid = self
-            .selected_part
-            .or_else(|| self.assembly.parts.first().map(|p| p.id))?;
+        let mut pid = match self.selected_part {
+            Some(id) => id,
+            None if self.assembly.parts.len() == 1 => self.assembly.parts[0].id,
+            None => return None,
+        };
         if !self.assembly.atoms.iter().any(|a| a.part_id == pid) {
-            pid = self.assembly.parts.first().map(|p| p.id)?;
+            if self.assembly.parts.len() == 1 {
+                pid = self.assembly.parts.first().map(|p| p.id)?;
+            } else {
+                return None;
+            }
         }
         let posed = self.assembly.posed_positions();
         let mut min_p = Vec3::splat(f32::INFINITY);
@@ -4319,10 +4329,17 @@ impl WorkbenchState {
             }
             return;
         }
-        let pid = self
-            .selected_part
-            .or_else(|| self.assembly.parts.first().map(|p| p.id))
-            .unwrap_or(0);
+        let pid = match self.selected_part {
+            Some(id) => id,
+            None if self.assembly.parts.len() == 1 => self.assembly.parts[0].id,
+            None => {
+                if self.chem_zone_preview.is_some() {
+                    self.chem_zone_preview = None;
+                    self.gpu_dirty = true;
+                }
+                return;
+            }
+        };
         let posed = self.assembly.posed_positions();
         let mut min_p = DVec3::splat(f64::INFINITY);
         let mut max_p = DVec3::splat(f64::NEG_INFINITY);
@@ -6014,6 +6031,7 @@ impl WorkbenchState {
                     used_gpu,
                     force_model_notice,
                 }) => {
+                    self.push_undo_snapshot();
                     for (atom, p) in self.assembly.atoms.iter_mut().zip(result.positions.iter()) {
                         atom.pos = [p.x, p.y, p.z];
                     }
@@ -9426,6 +9444,23 @@ impl WorkbenchUi {
                 self.set_workbench_mode(WorkbenchMode::Design, state);
             }
             self.drawer_open.set(false);
+            let mut st = state.borrow_mut();
+            st.machine_playing = false;
+            st.traj_playing = false;
+            st.factory_playing = false;
+            st.reclaim_machine_sim();
+            if !st.machine_part_transforms.is_empty() {
+                st.machine_part_transforms = st
+                    .assembly
+                    .part_rigid_transforms()
+                    .into_iter()
+                    .map(eutactic_phys::rigid_to_mat4_f32)
+                    .collect();
+                st.machine_transforms_dirty = true;
+            }
+            if st.transform_gizmo_mode == TransformGizmoMode::Off {
+                st.activate_transform_gizmo_mode(TransformGizmoMode::Draw);
+            }
         }
         self.sync_prefs_draft_controls(&prefs);
     }
@@ -9878,8 +9913,115 @@ impl WorkbenchUi {
         self.bump_view_span();
     }
 
+    /// Reverts the last atomic or visual CAD edit and resynchronizes all UI inputs and the Live Recipe Editor.
+    pub fn undo_and_sync(&self, state: &Rc<RefCell<WorkbenchState>>) -> bool {
+        let undone = state.borrow_mut().undo_direct_edit();
+        if !undone {
+            return false;
+        }
+        let rec_opt = state.borrow().active_recipe.clone();
+        if let Some(ref rec) = rec_opt {
+            self.sync_recipe_param_inputs(rec);
+            if let Ok(toml) = rec.to_toml_string() {
+                self.sync_recipe_editor_text(&toml);
+            }
+        }
+        self.sync_selected_part_inputs(&state.borrow());
+        self.sync_chemistry_preview(state);
+        let _ = self.toasts.info("Reverted last edit.");
+        self.bump_scene();
+        true
+    }
+
+    /// Re-applies the last undone atomic or visual CAD edit and resynchronizes all UI inputs and the Live Recipe Editor.
+    pub fn redo_and_sync(&self, state: &Rc<RefCell<WorkbenchState>>) -> bool {
+        let redone = state.borrow_mut().redo_direct_edit();
+        if !redone {
+            return false;
+        }
+        let rec_opt = state.borrow().active_recipe.clone();
+        if let Some(ref rec) = rec_opt {
+            self.sync_recipe_param_inputs(rec);
+            if let Ok(toml) = rec.to_toml_string() {
+                self.sync_recipe_editor_text(&toml);
+            }
+        }
+        self.sync_selected_part_inputs(&state.borrow());
+        self.sync_chemistry_preview(state);
+        let _ = self.toasts.info("Re-applied edit.");
+        self.bump_scene();
+        true
+    }
+
+    /// Toggles active playback (`Simulate`, `Factory`, or `Trajectory`) on `Space`.
+    pub fn toggle_playback_space(&self, state: &Rc<RefCell<WorkbenchState>>) -> bool {
+        let mode = self.workbench_mode.get_untracked();
+        let mut st = state.borrow_mut();
+        match mode {
+            WorkbenchMode::Simulate => {
+                if !st.has_machine_sim() {
+                    st.init_machine_sim();
+                }
+                let has_dofs = st
+                    .machine_telemetry
+                    .as_ref()
+                    .is_some_and(|t| !t.joints.is_empty());
+                if !has_dofs {
+                    return false;
+                }
+                st.machine_playing = !st.machine_playing;
+                if !st.machine_playing {
+                    st.reclaim_machine_sim();
+                }
+                drop(st);
+                self.bump_scene();
+                self.bump_hud();
+                true
+            }
+            WorkbenchMode::Factory => {
+                if st.factory_plan.is_none() || st.factory_report.is_none() {
+                    return false;
+                }
+                if st.factory_step_idx >= st.factory_plan.as_ref().map_or(0, |p| p.steps.len()) {
+                    st.reset_factory_to_seed();
+                }
+                st.factory_playing = !st.factory_playing;
+                if !st.factory_playing {
+                    st.refresh_factory_drc();
+                }
+                st.machine_playing = false;
+                drop(st);
+                self.bump_scene();
+                self.bump_hud();
+                true
+            }
+            WorkbenchMode::Design | WorkbenchMode::Place => {
+                if st.machine_playing {
+                    st.machine_playing = false;
+                    st.reclaim_machine_sim();
+                    drop(st);
+                    self.bump_scene();
+                    self.bump_hud();
+                    return true;
+                }
+                if st.trajectory.as_ref().is_some_and(|t| t.frames.len() > 1) {
+                    st.traj_playing = !st.traj_playing;
+                    st.last_traj_tick = web_time::Instant::now();
+                    drop(st);
+                    self.bump_scene();
+                    self.bump_hud();
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
     /// Opens the embedded Live Recipe Editor bottom drawer tab.
     pub fn open_recipe_editor(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if self.workspace_profile.get_untracked().is_simple() {
+            self.set_workspace_profile(WorkspaceProfile::Full, state);
+        }
         let maybe_active = state.borrow().active_recipe.clone();
         if let Some(rec) = maybe_active
             && let Ok(toml_src) = rec.to_toml_string()
@@ -9889,7 +10031,7 @@ impl WorkbenchUi {
         if self.drawer_height.get_untracked() < 260.0 {
             self.drawer_height.set(280.0);
         }
-        self.workbench_mode.set(WorkbenchMode::Design);
+        self.set_workbench_mode(WorkbenchMode::Design, state);
         self.drawer_tab.set(5);
         self.drawer_open.set(true);
     }
@@ -9897,6 +10039,19 @@ impl WorkbenchUi {
     /// Switches the top-level studio workflow mode (`Design`, `Place`, `Simulate`, `Factory`)
     /// **non-destructively**, preserving the user's active assembly across all four modes.
     pub fn set_workbench_mode(&self, mode: WorkbenchMode, state: &Rc<RefCell<WorkbenchState>>) {
+        if mode != WorkbenchMode::Design && self.workspace_profile.get_untracked().is_simple() {
+            self.workspace_profile.set(WorkspaceProfile::Full);
+            self.prefs_profile_select
+                .selected_signal()
+                .set(Some(WorkspaceProfile::Full.index()));
+            let mut st = state.borrow_mut();
+            st.preferences.workspace_profile = WorkspaceProfile::Full;
+            let _ = st.preferences.save();
+            drop(st);
+            let _ = self.toasts.info(
+                "Switched to Full Engineering Mode so all studio controls stay accessible.",
+            );
+        }
         let prev = self.workbench_mode.get_untracked();
         self.workbench_mode.set(mode);
         {
@@ -10341,37 +10496,31 @@ impl WorkbenchUi {
     /// the workbench mode for dedicated workflow presets otherwise.
     pub fn select_preset(&self, kind: PresetKind, state: &Rc<RefCell<WorkbenchState>>) {
         let cur_mode = self.workbench_mode.get_untracked();
+        let is_simple = self.workspace_profile.get_untracked().is_simple();
         self.select_preset_without_mode_override(kind, state);
-        if cur_mode == WorkbenchMode::Simulate {
-            self.workbench_mode.set(WorkbenchMode::Simulate);
-            self.drawer_tab.set(7);
-            self.drawer_open.set(true);
-            state.borrow_mut().active_mode = WorkbenchMode::Simulate;
+        if is_simple {
+            // Stay cleanly in Simple Design mode; never pop open engineering drawers that lack a mode switcher.
+            self.workbench_mode.set(WorkbenchMode::Design);
+            state.borrow_mut().active_mode = WorkbenchMode::Design;
             self.bump_scene();
+            return;
+        }
+        if cur_mode == WorkbenchMode::Simulate {
+            self.set_workbench_mode(WorkbenchMode::Simulate, state);
             return;
         }
         match kind {
             PresetKind::Diamond100Seed => {
-                self.workbench_mode.set(WorkbenchMode::Place);
-                self.drawer_tab.set(6);
-                self.drawer_open.set(true);
-                state.borrow_mut().active_mode = WorkbenchMode::Place;
+                self.set_workbench_mode(WorkbenchMode::Place, state);
             }
             PresetKind::PlanetaryReducer
             | PresetKind::OrthogonalGears
             | PresetKind::StewartWorkstation => {
-                self.workbench_mode.set(WorkbenchMode::Simulate);
-                self.drawer_tab.set(7);
-                self.drawer_open.set(true);
-                state.borrow_mut().active_mode = WorkbenchMode::Simulate;
+                self.set_workbench_mode(WorkbenchMode::Simulate, state);
             }
             _ => {
                 if cur_mode != WorkbenchMode::Design {
-                    self.workbench_mode.set(WorkbenchMode::Design);
-                    if self.drawer_tab.get_untracked() >= 6 {
-                        self.drawer_tab.set(0);
-                    }
-                    state.borrow_mut().active_mode = WorkbenchMode::Design;
+                    self.set_workbench_mode(WorkbenchMode::Design, state);
                 }
             }
         }

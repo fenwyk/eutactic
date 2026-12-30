@@ -1179,14 +1179,14 @@ fn e2e_viewport_motor_anchor_gizmos_and_sim_clock_overlay() -> Result<(), TestEr
     pump_worker_until_idle(&state, &ui, Duration::from_secs(10));
     harness.run_until_idle(Duration::from_secs(1))?;
 
-    // Switch to Simulate mode and verify the top-left Simulate Gizmo bar and bottom-left Clock HUD appear.
+    // Switch to Simulate mode with no part selected: shows calm select-part hint instead of silently targeting Part 0.
     ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
     harness.run_until_idle(Duration::from_secs(1))?;
 
-    let gizmo_card = harness.find(&by_key("viewport-sim-gizmo-card"))?.bounds;
+    let select_hint = harness.find(&by_key("viewport-sim-select-hint"))?.bounds;
     assert!(
-        gizmo_card.width > 120.0 && gizmo_card.height >= 20.0,
-        "Simulate gizmo bar must lay out cleanly: {gizmo_card:?}"
+        select_hint.width > 120.0 && select_hint.height >= 18.0,
+        "Simulate bar must prompt to select a part when none is selected: {select_hint:?}"
     );
     let clock_card = harness.find(&by_key("viewport-sim-clock-card"))?.bounds;
     assert!(
@@ -1194,13 +1194,18 @@ fn e2e_viewport_motor_anchor_gizmos_and_sim_clock_overlay() -> Result<(), TestEr
         "Simulation clock HUD must lay out cleanly: {clock_card:?}"
     );
 
-    // Select part 0 (outer housing) and click real `Lock C` button to lock carbons while keeping H mobile.
+    // Select part 0 (outer housing) -> Simulate gizmo bar appears showing target part name; click `Lock C`.
     {
         let mut st = state.borrow_mut();
         st.selected_part = Some(0);
     }
     ui.bump_scene();
     harness.run_until_idle(Duration::from_secs(1))?;
+    let gizmo_card = harness.find(&by_key("viewport-sim-gizmo-card"))?.bounds;
+    assert!(
+        gizmo_card.width > 120.0 && gizmo_card.height >= 20.0,
+        "Simulate gizmo bar must lay out cleanly when a part is selected: {gizmo_card:?}"
+    );
     harness.click(&by_key("viewport-sim-lock-c-btn"))?;
     harness.run_until_idle(Duration::from_secs(1))?;
     assert_eq!(
@@ -1492,11 +1497,26 @@ fn simple_mode_pauses_sim_viewport_pause_pill_seized_banner_and_part_deselection
         "clicking an already-selected part row must deselect it"
     );
 
-    // 3. Selecting a part then clicking empty space in the Assembly panel also deselects it.
+    // 3. Selecting a part then clicking empty space anywhere below the rows (both right below
+    //    Part 2 and near the bottom) deselects it while keeping the Assembly scroll region full height.
     harness.click(&by_key("part-row-0"))?;
     harness.run_until_idle(Duration::from_secs(1))?;
     assert_eq!(state.borrow().selected_part, Some(0));
     let panel_node = harness.find(&by_key("assembly-parts-panel"))?;
+    let row1_node = harness.find(&by_key("part-row-1"))?;
+    harness.click_at(
+        panel_node.bounds.x + panel_node.bounds.width * 0.5,
+        row1_node.bounds.y + row1_node.bounds.height + 24.0,
+    )?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        state.borrow().selected_part,
+        None,
+        "clicking empty space immediately below the last part row must deselect active part"
+    );
+    harness.click(&by_key("part-row-0"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(state.borrow().selected_part, Some(0));
     harness.click_at(
         panel_node.bounds.x + panel_node.bounds.width * 0.5,
         panel_node.bounds.y + panel_node.bounds.height - 24.0,
@@ -1505,7 +1525,7 @@ fn simple_mode_pauses_sim_viewport_pause_pill_seized_banner_and_part_deselection
     assert_eq!(
         state.borrow().selected_part,
         None,
-        "clicking empty space in Assembly panel must deselect active part"
+        "clicking empty space near bottom of Assembly panel must deselect active part"
     );
 
     // 4. Start a simulation in Full Simulate mode, hide the drawer -> floating Pause pill appears

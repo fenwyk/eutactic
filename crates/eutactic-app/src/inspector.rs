@@ -1012,10 +1012,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .icon(icons::UNDO)
                         .disabled(is_busy || undo_depth == 0)
                         .on_click(clone!([state, ui], move || {
-                            if state.borrow_mut().undo_direct_edit() {
-                                let _ = ui.toasts.info("Reverted last atomic edit.");
-                                ui.bump_scene();
-                            }
+                            ui.undo_and_sync(&state);
                         }))
                         .build()
                         .with_style(|s| s.flex_grow(1.0)),
@@ -1028,10 +1025,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .icon(icons::REDO)
                         .disabled(is_busy || redo_depth == 0)
                         .on_click(clone!([state, ui], move || {
-                            if state.borrow_mut().redo_direct_edit() {
-                                let _ = ui.toasts.info("Re-applied atomic edit.");
-                                ui.bump_scene();
-                            }
+                            ui.redo_and_sync(&state);
                         }))
                         .build()
                         .with_style(|s| s.flex_grow(1.0)),
@@ -1444,6 +1438,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                                             st.last_traj_tick = web_time::Instant::now();
                                             st.apply_trajectory_frame(0);
                                         }
+                                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
                                         ui.drawer_tab.set(2);
                                         ui.drawer_open.set(true);
                                         ui.bump_scene();
@@ -1634,6 +1629,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                                 ui.reactive_arm_select
                                     .selected_signal()
                                     .set(Some(usize::from(is_full)));
+                                ui.set_workbench_mode(WorkbenchMode::Design, &state);
                                 ui.drawer_tab.set(4);
                                 ui.drawer_open.set(true);
                                 {
@@ -1693,7 +1689,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         button("Open Reactive Sub-Box Drawer")
                             .variant(ButtonVariant::Primary)
                             .icon(icons::REACTIVE)
-                            .on_click(clone!([ui], move || {
+                            .on_click(clone!([state, ui], move || {
+                                ui.set_workbench_mode(WorkbenchMode::Design, &state);
                                 ui.drawer_tab.set(4);
                                 ui.drawer_open.set(true);
                                 ui.bump_scene();
@@ -1742,10 +1739,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         button("Open Build / Place Drawer")
                             .variant(ButtonVariant::Primary)
                             .icon(icons::ATOM_PLACE)
-                            .on_click(clone!([ui], move || {
-                                ui.drawer_tab.set(6);
-                                ui.drawer_open.set(true);
-                                ui.bump_scene();
+                            .on_click(clone!([state, ui], move || {
+                                ui.set_workbench_mode(WorkbenchMode::Place, &state);
                             }))
                             .build()
                             .fill_width(),
@@ -1795,14 +1790,14 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .variant(ButtonVariant::Primary)
                             .icon(icons::MACHINE)
                             .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if !st.has_machine_sim() {
-                                    st.init_machine_sim();
+                                ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+                                {
+                                    let mut st = state.borrow_mut();
+                                    if !st.has_machine_sim() {
+                                        st.init_machine_sim();
+                                    }
+                                    st.machine_playing = true;
                                 }
-                                st.machine_playing = true;
-                                drop(st);
-                                ui.drawer_tab.set(7);
-                                ui.drawer_open.set(true);
                                 ui.bump_scene();
                             }))
                             .build()
@@ -1853,14 +1848,14 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .variant(ButtonVariant::Primary)
                             .icon(icons::MACHINE)
                             .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if !st.has_machine_sim() {
-                                    st.init_machine_sim();
+                                ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+                                {
+                                    let mut st = state.borrow_mut();
+                                    if !st.has_machine_sim() {
+                                        st.init_machine_sim();
+                                    }
+                                    st.machine_playing = true;
                                 }
-                                st.machine_playing = true;
-                                drop(st);
-                                ui.drawer_tab.set(7);
-                                ui.drawer_open.set(true);
                                 ui.bump_scene();
                             }))
                             .build()
@@ -2158,14 +2153,14 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             .variant(ButtonVariant::Primary)
                             .icon(icons::MACHINE)
                             .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                if !st.has_machine_sim() {
-                                    st.init_machine_sim();
+                                ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+                                {
+                                    let mut st = state.borrow_mut();
+                                    if !st.has_machine_sim() {
+                                        st.init_machine_sim();
+                                    }
+                                    st.machine_playing = true;
                                 }
-                                st.machine_playing = true;
-                                drop(st);
-                                ui.drawer_tab.set(7);
-                                ui.drawer_open.set(true);
                                 ui.bump_scene();
                             }))
                             .build()
