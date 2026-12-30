@@ -1097,6 +1097,9 @@ impl MultibodySimulation {
         if is_atomic && self.initial_near_overlap {
             max_sub_fs = max_sub_fs.min(2.5);
         }
+        if is_atomic && self.initial_severe_overlap {
+            max_sub_fs = max_sub_fs.min(1.0);
+        }
         // Physical kinematic barrier-resolution bound for ultra-lightweight rotors (`I ~ 1e-43`):
         // ensures a single `B(dt_sub/2)` corrugation kick cannot exceed `v_target` and stall the
         // midpoint `O_servo`, while remaining strictly independent of servo gain `kp_si` (zero CFL
@@ -1141,7 +1144,7 @@ impl MultibodySimulation {
             }
         }
         let substeps = if is_atomic && self.spec.dt_fs > max_sub_fs {
-            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 32.0) as usize
+            (self.spec.dt_fs / max_sub_fs).ceil().clamp(1.0, 48.0) as usize
         } else {
             1
         };
@@ -1227,13 +1230,50 @@ impl MultibodySimulation {
 
             self.step_count += macro_steps as u64;
 
-            let e_now = self.kinetic_energy_j() + self.potential_j;
+            // Update low-pass signed velocity EMA (~0.25 ps time constant) so symmetric
+            // high-frequency micro-vibration inside a jammed contact pocket averages to ~0.
+            let dt_macro_s = (macro_steps as f64) * dt_s;
+            let ema_a = 1.0 - (-dt_macro_s / 2.5e-13).exp();
+            for (d_idx, dof) in self.dofs.iter().enumerate() {
+                let v = self.p[d_idx] / dof.inertia_si;
+                if let Some(slot) = self.dof_vel_ema.get_mut(d_idx) {
+                    *slot += ema_a * (v - *slot);
+                }
+            }
+            for (fb_idx, fb) in self.free_bodies.iter().enumerate() {
+                let v = if fb.drive_is_linear {
+                    (fb.p_lin * fb.inv_mass_kg).dot(fb.ref_axis)
+                } else {
+                    fb.omega_world().dot(fb.ref_axis)
+                };
+                if let Some(slot) = self.free_vel_ema.get_mut(fb_idx) {
+                    *slot += ema_a * (v - *slot);
+                }
+            }
+
+            let ke_now = self.kinetic_energy_j();
+            let e_now = ke_now + self.potential_j;
             self.energy_scale_j = self
                 .energy_scale_j
                 .max(e_now.abs())
                 .max(self.drive_work_j.abs())
                 .max(self.bath_heat_j.abs())
                 .max(self.mesh_damping_heat_j.abs());
+
+            // Numerical blowup circuit breaker: never let a severe atomic-overlap instability
+            // masquerade as a 26 THz spinning motor.
+            if is_atomic && self.step_count >= 2 {
+                let lhs = e_now - self.initial_mech_j;
+                let rhs = self.drive_work_j - self.bath_heat_j - self.mesh_damping_heat_j;
+                let residual = (lhs - rhs).abs() / self.energy_scale_j.max(1.0e-24);
+                let ke_ev = ke_now / super::EV_TO_J;
+                if residual > 0.35 && ke_ev > 500.0 {
+                    return Err(MultibodyError::Numerical(format!(
+                        "Simulation paused: severe atomic overlap exceeded integrator stability (First-Law drift {:.1}%). Separate overlapping parts or reduce timestep.",
+                        residual * 100.0
+                    )));
+                }
+            }
         }
 
         // Update optional Stewart 6-DOF workstation slew pose from its driver phase.

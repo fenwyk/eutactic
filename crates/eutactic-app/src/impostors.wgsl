@@ -20,7 +20,8 @@ struct Uniforms {
     // x = style (0=SpaceFilling, 1=BallAndStick, 2=CovalentLattice), y = is_dark,
     // z = cut_housing_only (1.0 = exempt mobile parts from cutaway), w = bond_radius
     params: vec4<f32>,
-    // xyz = active theme selection highlight accent (sRGB 0..1), w = 1.0
+    // xyz = active theme selection highlight accent (sRGB 0..1),
+    // w = highlighted part_id (-1.0 = none) for instant zero-rebuild 3D part/context-menu rim
     selection_accent: vec4<f32>,
     // x = studio_shadows (1.0 = PCF directional shadows + studio hemisphere fill),
     // y = shadow_depth_bias, z = shadow_texel_size (1/2048), w = studio_hemi_strength
@@ -99,6 +100,7 @@ struct AtomVsOut {
     @location(3) base_color: vec3<f32>,
     @location(4) ao: f32,
     @location(5) state: f32,
+    @location(6) @interpolate(flat) part_hi: f32,
 }
 
 @vertex
@@ -150,6 +152,7 @@ fn vs_atom(
         out.base_color = vec3<f32>(0.0);
         out.ao = 1.0;
         out.state = 0.0;
+        out.part_hi = 0.0;
         return out;
     }
 
@@ -163,6 +166,7 @@ fn vs_atom(
         out.base_color = vec3<f32>(0.0);
         out.ao = 1.0;
         out.state = 0.0;
+        out.part_hi = 0.0;
         return out;
     }
 
@@ -185,6 +189,7 @@ fn vs_atom(
         out.base_color = vec3<f32>(0.0);
         out.ao = 1.0;
         out.state = 0.0;
+        out.part_hi = 0.0;
         return out;
     }
 
@@ -196,6 +201,11 @@ fn vs_atom(
     out.base_color = atom.color_ao.xyz;
     out.ao = atom.color_ao.w;
     out.state = f32(atom.flags.x);
+    let hi_part = u.selection_accent.w;
+    let is_part_hi = (hi_part >= 0.0)
+        && (atom.flags.w != 0xFFFFFFFFu)
+        && (abs(f32(atom.flags.w) - hi_part) < 0.5);
+    out.part_hi = select(0.0, 1.0, is_part_hi);
     return out;
 }
 
@@ -276,6 +286,11 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
     } else if (in.state >= 6.5) {
         // Reactive covalent bond event marker (Place / Factory active transfer glow).
         col = mix(col, vec3<f32>(0.16, 0.94, 0.68), clamp(rim * 0.88 + 0.28, 0.0, 1.0));
+    } else if (in.part_hi > 0.5) {
+        // Subtle edge-only Optical Teal Fresnel silhouette rim for selected / context-clicked parts
+        // (keeps CPK atom cores pure while clearly distinguishing the targeted subassembly).
+        let part_rim = pow(1.0 - max(dot(n_view, view_dir), 0.0), 1.75);
+        col = mix(col, u.selection_accent.rgb, clamp(part_rim * 0.84 + 0.06, 0.0, 0.92));
     } else {
         // Crisp Goodsell / ChimeraX silhouette contour for sculptural clarity on dense vdW assemblies.
         let contour = select(0.22, 0.34, is_space_fill);

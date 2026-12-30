@@ -1182,12 +1182,28 @@ impl WorkbenchUi {
         self.prefs_profile_select
             .selected_signal()
             .set(Some(profile.index()));
+        let mut paused_live_sim = false;
         if profile.is_simple() {
             // Simple Mode focuses cleanly inside Design mode with the drawer tucked away.
             if self.workbench_mode.get_untracked() != WorkbenchMode::Design {
                 self.set_workbench_mode(WorkbenchMode::Design, state);
             }
             self.drawer_open.set(false);
+            let mut st = state.borrow_mut();
+            paused_live_sim = st.machine_playing || st.traj_playing || st.factory_playing;
+            st.machine_playing = false;
+            st.traj_playing = false;
+            st.factory_playing = false;
+            st.reclaim_machine_sim();
+            if !st.machine_part_transforms.is_empty() {
+                st.machine_part_transforms = st
+                    .assembly
+                    .part_rigid_transforms()
+                    .into_iter()
+                    .map(eutactic_phys::rigid_to_mat4_f32)
+                    .collect();
+                st.machine_transforms_dirty = true;
+            }
         }
         {
             let mut st = state.borrow_mut();
@@ -1198,12 +1214,17 @@ impl WorkbenchUi {
             }
         }
         let msg = if profile.is_simple() {
-            "Switched to Simple (Beginner) Mode — Freehand Draw & 3D Box Fill ready."
+            if paused_live_sim {
+                "Paused live simulation and switched to Simple (Beginner) Mode — switch back to Full Mode to resume."
+            } else {
+                "Switched to Simple (Beginner) Mode — Freehand Draw & 3D Box Fill ready."
+            }
         } else {
             "Switched to Full Engineering Mode — all edits preserved."
         };
         let _ = self.toasts.info(msg);
         self.bump_scene();
+        self.bump_hud();
     }
 
     /// Synchronizes the Inspector `ShapeFill` `NumberInputState`s and dropdowns from `spec`,

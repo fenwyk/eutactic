@@ -25,18 +25,31 @@ pub fn build_selected_part_properties_section(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
 ) -> Vec<View> {
-    let (snapshot_opt, is_busy, has_recipe) = {
+    let (selected_part, snapshot_opt, is_busy, has_recipe) = {
         let st = state.borrow();
-        let sel_pid = st
-            .selected_part
-            .or_else(|| st.assembly.parts.first().map(|p| p.id))
-            .unwrap_or(0);
-        let snap = st
-            .active_recipe
-            .as_ref()
-            .and_then(|rec| recipe_inspect_part(rec, usize::from(sel_pid)));
-        (snap, st.worker.is_busy(), st.active_recipe.is_some())
+        let sel_pid = st.selected_part;
+        let snap = sel_pid.and_then(|pid| {
+            st.active_recipe
+                .as_ref()
+                .and_then(|rec| recipe_inspect_part(rec, usize::from(pid)))
+        });
+        (
+            sel_pid,
+            snap,
+            st.worker.is_busy(),
+            st.active_recipe.is_some(),
+        )
     };
+
+    if selected_part.is_none() {
+        return vec![
+            label("Select a part in the Assembly list or viewport to edit its geometry, transform, and anchor.")
+                .caption()
+                .tertiary()
+                .build()
+                .key("inspector-no-part-selected"),
+        ];
+    }
 
     let Some(snap) = snapshot_opt else {
         if !has_recipe {

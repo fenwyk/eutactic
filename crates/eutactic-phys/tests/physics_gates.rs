@@ -892,3 +892,51 @@ fn release_throughput_and_verlet_efficiency_gate() {
         4_500.0 * ci_factor,
     );
 }
+
+/// Tilting a rotor directly into its housing (severe interpenetration, `min_d < 1.6 Å`) must
+/// never explode into multi-THz spinning: the C¹-bounded Pauli wall + severe-overlap substep
+/// cap must conserve energy cleanly and physically seize/stall the rotor against the housing.
+#[test]
+fn invariant_5_tilted_interpenetrating_rotor_seizes_without_explosion() {
+    let mut asm = build_tight_heteroatomic_bearing(10, 28, 4.40);
+    let tilt = glam::DQuat::from_rotation_x(35.0_f64.to_radians());
+    let shift = glam::DVec3::new(0.0, 2.2, 0.0);
+    for atom in &mut asm.atoms {
+        if atom.part_id == 1 {
+            let p = glam::DVec3::from_array(atom.pos);
+            atom.pos = (tilt * p + shift).to_array();
+        }
+    }
+
+    let mut spec = MachineSpec::from_assembly_mates(&asm);
+    spec.physics_mode = MachinePhysicsMode::AtomicContact;
+    spec.temperature_k = 300.0;
+    spec.dt_fs = 25.0;
+    let mut sim = MultibodySimulation::new(&asm, spec).expect("tilted overlap sim");
+    let tel0 = sim.telemetry();
+    assert!(
+        tel0.initial_severe_overlap && tel0.initial_min_contact_dist_a.is_some_and(|d| d < 1.60),
+        "tilted rotor fixture must start deeply interpenetrating (min_d0={:?})",
+        tel0.initial_min_contact_dist_a
+    );
+
+    sim.step_n(200)
+        .expect("tilted interpenetrating rotor must remain numerically stable");
+    let tel = sim.telemetry();
+    let deg = tel.joints[0].position_si.to_degrees();
+    assert!(
+        tel.first_law_residual < 1.0e-3,
+        "First-Law drift too large on tilted overlap: {:.3e}",
+        tel.first_law_residual
+    );
+    assert!(
+        deg.abs() < 45.0 && tel.joints[0].speed_ghz < 1.5,
+        "tilted rotor must seize instead of spinning through the housing (deg={deg:.2}°, speed={:.3} GHz)",
+        tel.joints[0].speed_ghz
+    );
+    assert!(
+        tel.joints[0].is_stalled,
+        "seized rotor joint must report is_stalled=true (speed={:.3} GHz)",
+        tel.joints[0].speed_ghz
+    );
+}

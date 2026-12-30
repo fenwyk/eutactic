@@ -1468,3 +1468,112 @@ fn left_panel_and_unified_part_context_menu_e2e() -> Result<(), TestError> {
 
     Ok(())
 }
+
+#[test]
+fn simple_mode_pauses_sim_viewport_pause_pill_seized_banner_and_part_deselection_e2e()
+-> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1360, 840)?;
+
+    // 1. Fresh launch starts with no part selected so the 3D viewport is un-tinted by default,
+    //    and the Inspector shows the quiet empty prompt instead of silently targeting Part 0.
+    assert_eq!(state.borrow().selected_part, None);
+    let _no_part_hint = harness.find(&by_key("inspector-no-part-selected"))?;
+
+    // 2. Selecting a part row highlights/selects it; clicking the same row again toggles it off.
+    harness.click(&by_key("part-row-1"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(state.borrow().selected_part, Some(1));
+
+    harness.click(&by_key("part-row-1"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        state.borrow().selected_part,
+        None,
+        "clicking an already-selected part row must deselect it"
+    );
+
+    // 3. Selecting a part then clicking empty space in the Assembly panel also deselects it.
+    harness.click(&by_key("part-row-0"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(state.borrow().selected_part, Some(0));
+    let panel_node = harness.find(&by_key("assembly-parts-panel"))?;
+    harness.click_at(
+        panel_node.bounds.x + panel_node.bounds.width * 0.5,
+        panel_node.bounds.y + panel_node.bounds.height - 24.0,
+    )?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        state.borrow().selected_part,
+        None,
+        "clicking empty space in Assembly panel must deselect active part"
+    );
+
+    // 4. Start a simulation in Full Simulate mode, hide the drawer -> floating Pause pill appears
+    //    on the viewport and pauses playback when clicked.
+    ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+    {
+        let mut st = state.borrow_mut();
+        st.init_machine_sim();
+        st.machine_playing = true;
+    }
+    ui.drawer_open.set(false);
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let pause_pill = harness.find(&by_key("viewport-sim-pause-btn"))?;
+    assert!(pause_pill.bounds.width >= 40.0 && pause_pill.bounds.height >= 18.0);
+    harness.click(&by_key("viewport-sim-pause-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(
+        !state.borrow().machine_playing,
+        "viewport Pause pill must stop active machine simulation"
+    );
+
+    // 5. Restart playback in Full Simulate mode, then switch to Simple Mode -> playback MUST pause
+    //    automatically so no uncontrollable simulation runs underneath Simple Mode.
+    ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+    {
+        let mut st = state.borrow_mut();
+        st.machine_playing = true;
+    }
+    ui.set_workspace_profile(crate::preferences::WorkspaceProfile::Simple, &state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(
+        !state.borrow().machine_playing && !state.borrow().traj_playing,
+        "switching to Simple Mode must pause active simulation playback"
+    );
+
+    // Switch back to Full Engineering Mode and verify tilted interpenetrating rotor shows
+    // Seized banner, Relaxed (Clashes) toolbar state, and Stalled/Seized joint badge.
+    ui.set_workspace_profile(crate::preferences::WorkspaceProfile::Full, &state);
+    {
+        let mut st = state.borrow_mut();
+        let tilt = glam::DQuat::from_rotation_x(35.0_f64.to_radians());
+        let shift = glam::DVec3::new(0.0, 2.2, 0.0);
+        for atom in &mut st.assembly.atoms {
+            if atom.part_id == 1 {
+                let p = glam::DVec3::from_array(atom.pos);
+                atom.pos = (tilt * p + shift).to_array();
+            }
+        }
+        st.drc = eutactic_core::run_drc(&st.assembly, &eutactic_core::DrcConfig::default());
+        st.is_relaxed = true;
+        st.init_machine_sim();
+        st.step_machine_sim(80);
+    }
+    ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+    ui.bump_scene();
+    ui.bump_hud();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    let banner = harness.find(&by_key("machine-seized-banner"))?;
+    assert!(
+        banner.bounds.width >= 300.0 && banner.bounds.height >= 24.0,
+        "interpenetrating assembly must render machine-seized-banner: {:?}",
+        banner.bounds
+    );
+    let _stalled = harness.find(&by_key("machine-joint-stalled-0"))?;
+    let relax_btn = harness.find(&by_key("toolbar-relax-btn"))?;
+    assert!(relax_btn.bounds.width >= 80.0);
+
+    Ok(())
+}

@@ -82,14 +82,15 @@ pub fn build_visual_cad_and_mate_sections(
         has_recipe,
         is_busy,
         parts,
+        selected_part_opt,
         selected_part_id,
         selected_part_frozen,
         selected_part_is_crystal,
         recipe_mates,
     ) = {
         let st = state.borrow();
-        let sel_pid = st
-            .selected_part
+        let sel_opt = st.selected_part;
+        let sel_pid = sel_opt
             .or_else(|| st.assembly.parts.first().map(|p| p.id))
             .unwrap_or(0);
         let sel_frozen = st
@@ -159,6 +160,7 @@ pub fn build_visual_cad_and_mate_sections(
             st.active_recipe.is_some(),
             st.worker.is_busy(),
             part_list,
+            sel_opt,
             sel_pid,
             sel_frozen,
             is_crys,
@@ -341,9 +343,10 @@ pub fn build_visual_cad_and_mate_sections(
     // Selected-Part Parametric Geometry, Transform, Crystal Orientation & CSG Feature Stack.
     sections.extend(build_selected_part_properties_section(state, ui));
 
-    // Row 2: Parameterized Boolean CSG Cut / Union on selected crystal part.
+    // Row 2 & 3: Part-specific Boolean CSG, Material/Passivation, and Freeze/Delete controls
+    // are shown only when a part is actively selected so edits never silently target Part 0.
     let part_idx = usize::from(selected_part_id);
-    if selected_part_is_crystal {
+    if selected_part_opt.is_some() && selected_part_is_crystal {
         let bool_idx = ui.cad_boolean_select.selected_signal().get().unwrap_or(0);
         let (b_min, b_max, b_step) = match bool_idx {
             1 => (-20.0_f32, 20.0_f32, 0.5_f32),
@@ -431,8 +434,9 @@ pub fn build_visual_cad_and_mate_sections(
         sections.push(bool_row);
     }
 
-    // Row 3: Selected part Material & Passivation + Freeze / Delete.
-    let mat_row = hstack([
+    if selected_part_opt.is_some() {
+        // Row 3: Selected part Material & Passivation + Freeze / Delete.
+        let mat_row = hstack([
         select_with_state(MOTIF_OPTIONS, &ui.cad_motif_select)
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
@@ -498,9 +502,9 @@ pub fn build_visual_cad_and_mate_sections(
     .align(AlignItems::Center)
     .build()
     .fill_width();
-    sections.push(mat_row);
+        sections.push(mat_row);
 
-    let part_ops_row = hstack([
+        let part_ops_row = hstack([
         Tooltip::new(
             "Pin all atoms in this part fixed in space as a stationary frame/stator during relaxation, 300 K MD, and LAMMPS/SAMSON exports.",
         )
@@ -566,7 +570,8 @@ pub fn build_visual_cad_and_mate_sections(
     .align(AlignItems::Center)
     .build()
     .fill_width();
-    sections.push(part_ops_row);
+        sections.push(part_ops_row);
+    }
 
     // Click-to-Mate, Custom Axis/Ratio/Clearance & Active Mates Management (collapsible accordion)
     sections.push(divider().build());

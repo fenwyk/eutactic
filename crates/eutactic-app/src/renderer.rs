@@ -474,6 +474,9 @@ pub struct ViewportSettings {
     pub clear_color: Option<wgpu::Color>,
     /// Active theme sRGB `[r, g, b]` selection rim highlight color for 3D atoms.
     pub selection_accent: [f32; 3],
+    /// Optional `part_id` rendered with a subtle edge-only Fresnel silhouette rim in 3D
+    /// (zero buffer rebuild; used for active part selection and right-click context menus).
+    pub highlighted_part: Option<u16>,
     /// Whether covalent bond cylinders are drawn (automatically disabled in Space-Filling or >150k atoms).
     pub show_bonds: bool,
     /// Active kinematic mate index highlighted by the 3D axis gizmo overlay.
@@ -509,6 +512,7 @@ impl Default for ViewportSettings {
             is_dark: true,
             clear_color: None,
             selection_accent: [0.22, 0.78, 0.83],
+            highlighted_part: None,
             show_bonds: true,
             active_mate_idx: 0,
             show_mate_gizmo: false,
@@ -611,7 +615,7 @@ struct RenderStateKey {
     height: u32,
     upload_rev: u64,
     cam_bits: [u32; 7],
-    settings_bits: [u32; 7],
+    settings_bits: [u32; 8],
 }
 
 impl RenderStateKey {
@@ -647,6 +651,7 @@ impl RenderStateKey {
                 settings.slice_y.to_bits(),
                 settings.slice_z.to_bits(),
                 overlay_mask,
+                settings.highlighted_part.map_or(u32::MAX, u32::from),
             ],
         }
     }
@@ -2740,7 +2745,7 @@ impl AtomicRenderer {
                 settings.selection_accent[0],
                 settings.selection_accent[1],
                 settings.selection_accent[2],
-                1.0,
+                settings.highlighted_part.map_or(-1.0_f32, f32::from),
             ],
             studio_params: [
                 if settings.studio_shadows { 1.0 } else { 0.0 },
@@ -3155,11 +3160,19 @@ impl AtomicRenderer {
         if let Some(cam) = camera_override {
             self.camera = cam;
         }
+        let mut capture_settings = settings;
+        capture_settings.highlighted_part = None;
         let render_cmd = if use_custom && let Some((_, _, _, ref cv, ref dv)) = self.capture_target
         {
-            self.render_to_views(settings, width, height, cv, dv)
+            self.render_to_views(capture_settings, width, height, cv, dv)
         } else {
-            self.render_to_views(settings, width, height, &self.color_view, &self.depth_view)
+            self.render_to_views(
+                capture_settings,
+                width,
+                height,
+                &self.color_view,
+                &self.depth_view,
+            )
         };
         self.camera = saved_cam;
         // Uniform buffer was updated for capture aspect/camera; ensure live viewport re-renders next frame.

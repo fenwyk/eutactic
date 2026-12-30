@@ -519,6 +519,7 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
         mesh_audits,
         step_ms_ema,
         steps_per_sec,
+        drc_error_count,
     ) = {
         let mut st = state.borrow_mut();
         if !st.has_machine_sim() {
@@ -605,6 +606,7 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
             st.machine_mesh_audits.clone(),
             st.machine_step_ms_ema,
             st.machine_steps_per_sec,
+            st.drc.error_count,
         )
     };
 
@@ -888,6 +890,20 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                         .build()
                         .no_shrink(),
                 );
+                if j.is_stalled {
+                    let seized = tel.initial_severe_overlap;
+                    row_items.push(
+                        badge(if seized { "Seized" } else { "Stalled" })
+                            .variant(if seized {
+                                BadgeVariant::Error
+                            } else {
+                                BadgeVariant::Warning
+                            })
+                            .build()
+                            .key(format!("machine-joint-stalled-{row_idx}"))
+                            .no_shrink(),
+                    );
+                }
                 if let Some(ref src) = j.compliance_source {
                     row_items.push(
                         badge(src.badge_label())
@@ -1607,7 +1623,104 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
         .with_style(|s| s.flex_grow(1.0).min_width(0.0))
         .fill_width();
 
-    let scroller = scroll_view(summary_row)
+    let mut body_children: Vec<View> = Vec::with_capacity(2);
+    if let Some(ref tel) = telemetry
+        && tel.initial_severe_overlap
+        && tel.physics_mode == eutactic_phys::MachinePhysicsMode::AtomicContact
+    {
+        let gap_txt = tel
+            .initial_min_contact_dist_a
+            .map_or_else(|| "< 0.16 nm".to_string(), |d| unit.format_angstrom(d));
+        let clash_clause = if drc_error_count > 0 {
+            format!(", {drc_error_count} DRC clashes")
+        } else {
+            String::new()
+        };
+        let warn_tint = lumina_ui::theme::tinted_surface(tc.warning, tc.surface, 0.14, 0.0);
+        let warn_border = tc.warning.with_alpha(0.45);
+        let banner_inner = with_control_size(ControlSize::Small, || {
+            let inspect_btn = button("Inspect Clashes")
+                .variant(ButtonVariant::Secondary)
+                .icon(icons::ALERT_OCTAGON)
+                .on_click(clone!([state, ui], move || {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.machine_playing = false;
+                        st.reclaim_machine_sim();
+                        st.view.overlay_bearing_clearance = true;
+                        st.gpu_dirty = true;
+                    }
+                    ui.set_workbench_mode(crate::state::WorkbenchMode::Design, &state);
+                    ui.drawer_tab.set(0);
+                    ui.drawer_open.set(true);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("machine-seized-inspect-btn")
+                .no_shrink();
+            let glow_btn = button("Show Overlap")
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::CLEARANCE_GLOW)
+                .on_click(clone!([state, ui], move || {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.view.overlay_bearing_clearance = true;
+                        st.gpu_dirty = true;
+                    }
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("machine-seized-glow-btn")
+                .no_shrink();
+            hstack([
+                icon(icons::ALERT_TRIANGLE)
+                    .size(14.0)
+                    .color(tc.warning)
+                    .build()
+                    .no_shrink(),
+                badge("Seized · Interpenetrating")
+                    .variant(BadgeVariant::Error)
+                    .build()
+                    .no_shrink(),
+                label(format!(
+                    "Parts overlap deeply ({gap_txt}{clash_clause}) — in reality these surfaces would weld or jam, so the drive stalls against the Pauli wall."
+                ))
+                .caption()
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                glow_btn,
+                inspect_btn,
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
+            .build()
+            .key("machine-seized-banner")
+            .fill_width()
+            .with_style(move |s| {
+                s.background(warn_tint.background)
+                    .border(1.0, warn_border)
+                    .corner_radius(lumina::Radius::Sm)
+            })
+        });
+        body_children.push(
+            View::new()
+                .with_style(|s| {
+                    s.width_percent(100.0)
+                        .padding_edges(Space::Xs, Space::Md, Space::Px(0.0), Space::Md)
+                        .flex_shrink(0.0)
+                })
+                .child(banner_inner),
+        );
+    }
+    body_children.push(summary_row);
+
+    let scroll_content = vstack(body_children)
+        .gap(Space::Px(0.0))
+        .build()
+        .fill_width();
+
+    let scroller = scroll_view(scroll_content)
         .controller(&ui.machine_scroll)
         .key_prefix("machine-scroll")
         .fill()

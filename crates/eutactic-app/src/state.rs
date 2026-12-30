@@ -378,6 +378,9 @@ pub struct WorkbenchState {
     pub mechanosynth_history: Vec<String>,
     /// Active M11 live coupled BAOAB multibody machine simulator (zero-CPU-rewrite GPU `Mat4` fast path).
     pub machine_sim: Option<eutactic_phys::MultibodySimulation>,
+    /// `geometry_rev` of the `assembly` from which `machine_sim` was constructed, so any Design
+    /// edit (3D gizmo drag, Relax, Sculpt, CSG, Undo/Redo) forces a clean simulator rebuild.
+    pub machine_sim_geometry_rev: u64,
     /// Dedicated native background simulation thread (loan/reclaim ownership during live playback).
     pub sim_worker: crate::sim_worker::MachineSimWorker,
     /// Cached UI-readable metadata snapshot of `machine_sim` while checked out on `sim_worker`.
@@ -770,6 +773,7 @@ impl WorkbenchState {
             mechanosynth_report: None,
             mechanosynth_history: Vec::new(),
             machine_sim: None,
+            machine_sim_geometry_rev: 0,
             sim_worker: crate::sim_worker::MachineSimWorker::new(),
             machine_ui_snapshot: None,
             machine_playing: false,
@@ -881,7 +885,7 @@ impl WorkbenchState {
             last_import_summary: None,
             last_import_filename: None,
             is_standalone_assembly: false,
-            selected_part: Some(0),
+            selected_part: None,
             length_unit: prefs.length_unit,
             renderer: None,
             worker: BuildWorker::new(),
@@ -1568,6 +1572,22 @@ impl WorkbenchState {
         self.gpu_dirty = true;
     }
 
+    /// Clears the active assembly part selection, turning off any part-targeted Translate/Rotate
+    /// transform gizmo while preserving freehand Draw/ShapeFill/Sculpt tools.
+    pub fn deselect_part(&mut self) {
+        if self.selected_part.take().is_some()
+            && matches!(
+                self.transform_gizmo_mode,
+                crate::renderer::TransformGizmoMode::Translate
+                    | crate::renderer::TransformGizmoMode::Rotate
+            )
+        {
+            self.transform_gizmo_mode = crate::renderer::TransformGizmoMode::Off;
+            self.transform_gizmo_axis = None;
+            self.gpu_dirty = true;
+        }
+    }
+
     /// Updates the 3D caliper / atom selection from a viewport click (`append = true` on `Shift+Click`).
     pub fn select_atom_for_caliper(&mut self, picked: Option<usize>, append: bool) {
         self.batch_selected_atoms.clear();
@@ -1575,6 +1595,14 @@ impl WorkbenchState {
             None => {
                 if !append {
                     self.caliper_atoms.clear();
+                    if !matches!(
+                        self.transform_gizmo_mode,
+                        crate::renderer::TransformGizmoMode::Draw
+                            | crate::renderer::TransformGizmoMode::ShapeFill
+                            | crate::renderer::TransformGizmoMode::Sculpt
+                    ) {
+                        self.deselect_part();
+                    }
                 }
             }
             Some(idx) => {
@@ -1719,7 +1747,7 @@ impl WorkbenchState {
         self.factory_playing = false;
         self.factory_scene_mounted = false;
         self.factory_saved_design_assembly = None;
-        self.selected_part = self.assembly.parts.first().map(|p| p.id);
+        self.selected_part = None;
         self.refresh_pose_and_drc();
         self.sync_caliper_to_view();
         self.last_build_ms = start.elapsed().as_secs_f64() * 1_000.0;
@@ -6908,10 +6936,12 @@ impl WorkbenchState {
         }
     }
 
-    /// Returns `true` if a multibody simulator is active either locally or on `sim_worker`.
+    /// Returns `true` if an up-to-date multibody simulator is active locally or on `sim_worker`
+    /// matching the current `geometry_rev`.
     #[must_use]
     pub fn has_machine_sim(&self) -> bool {
-        self.machine_sim.is_some() || self.sim_worker.is_active()
+        (self.machine_sim.is_some() || self.sim_worker.is_active())
+            && self.machine_sim_geometry_rev == self.geometry_rev
     }
 
     /// Returns a read-only `(MachineSpec, drive_scale)` view without reclaiming from `sim_worker`.
@@ -6957,6 +6987,7 @@ impl WorkbenchState {
         let _ = self.sim_worker.reclaim();
         let _ = self.machine_sim.take();
         self.machine_ui_snapshot = None;
+        self.machine_sim_geometry_rev = 0;
         self.machine_step_ms_ema = 0.0;
         self.machine_steps_per_sec = 0.0;
     }
@@ -6966,6 +6997,7 @@ impl WorkbenchState {
     /// structures, or the calibrated preset spec.
     pub fn init_machine_sim(&mut self) {
         let _ = self.sim_worker.reclaim();
+        self.machine_sim_geometry_rev = self.geometry_rev;
         let (mut spec, compile_err) = self.resolved_machine_spec();
         if let Some(err) = compile_err {
             self.pending_toast = Some((true, err));
@@ -7062,7 +7094,7 @@ impl WorkbenchState {
     /// Advances the active M11 multibody machine simulation by `n_steps` and pushes GPU transforms.
     pub fn step_machine_sim(&mut self, n_steps: usize) {
         self.reclaim_machine_sim();
-        if self.machine_sim.is_none() {
+        if !self.has_machine_sim() {
             self.init_machine_sim();
         }
         if let Some(ref mut sim) = self.machine_sim {
@@ -9894,8 +9926,11 @@ impl WorkbenchUi {
                 self.drawer_open.set(true);
                 let mut st = state.borrow_mut();
                 st.unmount_factory_scene_restore_design();
-                if st.machine_sim.is_none() {
+                if !st.has_machine_sim() {
                     st.init_machine_sim();
+                } else if let Some(ref sim) = st.machine_sim {
+                    st.machine_part_transforms = sim.compute_part_transforms_f32();
+                    st.machine_transforms_dirty = true;
                 }
             }
             WorkbenchMode::Factory => {

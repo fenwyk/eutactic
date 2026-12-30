@@ -51,6 +51,13 @@ const VERLET_SKIN_LONG_A: f64 = 1.0;
 /// exact `C¹` linear-tangent soft-core continuation so extreme overlaps stay finite & conservative.
 const LUT_R_MIN_A: f64 = 1.20;
 
+/// Maximum per-pair repulsive Pauli wall force (`eV / Å`, `≈ 40 nN` per atom pair — >6× covalent
+/// `C–C` bond rupture force) before smoothly transitioning (`C¹`) into a bounded linear-in-`r²`
+/// soft core. Leaves all physical non-bonded contacts (`r >= r_core`) bitwise untouched while
+/// preventing unphysical `1/r¹²` (`10⁶ eV/Å`) singularities from exploding explicit BAOAB steps
+/// when parts are authored deeply interpenetrating.
+const MAX_PAULI_PAIR_FORCE_EV_A: f64 = 25.0;
+
 /// Number of uniform radial knots in each 1D cubic-Hermite LUT (`4 KB` per pair table).
 const LUT_KNOTS: usize = 256;
 
@@ -357,6 +364,49 @@ impl Spline1D {
     }
 }
 
+/// Finds the outermost radius `r_core in [r_min, r_max]` where `eval_raw(r).1 >= f_cap`,
+/// returning `Some((r_core, U(r_core), F(r_core)))` for an exact `C¹` linear-in-`r²` soft-core cap.
+fn find_pauli_core_radius(
+    r_min: f64,
+    r_max: f64,
+    f_cap: f64,
+    eval_raw: &impl Fn(f64) -> (f64, f64),
+) -> Option<(f64, f64, f64)> {
+    if r_max <= r_min || f_cap <= 0.0 {
+        return None;
+    }
+    const SAMPLES: usize = 128;
+    let mut r_outer = r_max;
+    let mut bracket: Option<(f64, f64)> = None;
+    for step in 1..=SAMPLES {
+        let t = (step as f64) / (SAMPLES as f64);
+        let r_inner = r_max - t * (r_max - r_min);
+        let (_, f_in) = eval_raw(r_inner);
+        if f_in >= f_cap {
+            bracket = Some((r_inner, r_outer));
+            break;
+        }
+        r_outer = r_inner;
+    }
+    let (mut lo, mut hi) = bracket?;
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let (_, f_mid) = eval_raw(mid);
+        if f_mid >= f_cap {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let r_core = 0.5 * (lo + hi);
+    let (u_core, f_core) = eval_raw(r_core);
+    if u_core.is_finite() && f_core.is_finite() && f_core > 0.0 {
+        Some((r_core, u_core, f_core))
+    } else {
+        None
+    }
+}
+
 /// Smooth `C²` quintic switching function `S(r)` transitioning from `1` (`r <= r_on`) to `0`
 /// (`r >= r_off`), returning `(S(r), dS/dr)`.
 #[inline]
@@ -532,8 +582,24 @@ impl PairForceTable {
 
                 let short_cut = RESPA_SHORT_CUT_A.min(effective_r_cut);
                 let short_on = RESPA_SHORT_ON_A.min(short_cut - 0.2);
+                let core_cap = find_pauli_core_radius(
+                    LUT_R_MIN_A,
+                    short_on,
+                    MAX_PAULI_PAIR_FORCE_EV_A,
+                    &eval_full,
+                );
+                let eval_capped = |r: f64| -> (f64, f64) {
+                    if let Some((r_core, u_core, f_core)) = core_cap
+                        && r < r_core
+                    {
+                        let u_soft = u_core + 0.5 * (f_core / r_core) * (r_core * r_core - r * r);
+                        let f_soft = f_core * (r / r_core);
+                        return (u_soft, f_soft);
+                    }
+                    eval_full(r)
+                };
                 let short_sp = Spline1D::tabulate(LUT_R_MIN_A, short_cut, LUT_KNOTS, false, |r| {
-                    let (u, f) = eval_full(r);
+                    let (u, f) = eval_capped(r);
                     let (s, ds_dr) = quintic_switch(r, short_on, short_cut);
                     (u * s, f * s - u * ds_dr)
                 });
@@ -548,7 +614,7 @@ impl PairForceTable {
                         LUT_KNOTS,
                         true,
                         |r| {
-                            let (u, f) = eval_full(r);
+                            let (u, f) = eval_capped(r);
                             let (s, ds_dr) = quintic_switch(r, short_on, short_cut);
                             let oms = 1.0 - s;
                             (u * oms, f * oms + u * ds_dr)

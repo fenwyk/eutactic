@@ -1415,26 +1415,44 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
-        let relax_btn = Tooltip::new(
-            "Relax geometry (F): run GPU FIRE energy minimization to relieve bond strain and settle atoms into equilibrium",
-        )
+        let relaxed_with_clashes = !is_busy && is_relaxed && errors > 0;
+        let relax_tooltip = if relaxed_with_clashes {
+            format!(
+                "Locally relaxed, but {errors} steric DRC {} remain (frozen or interpenetrating parts cannot separate under local FIRE minimization). Separate overlapping parts, then relax again (F).",
+                if errors == 1 { "clash" } else { "clashes" }
+            )
+        } else {
+            "Relax geometry (F): run GPU FIRE energy minimization to relieve bond strain and settle atoms into equilibrium".to_string()
+        };
+        let relax_btn = Tooltip::new(relax_tooltip)
             .trigger(
                 button(if is_busy {
                     busy_label.unwrap_or("Working…")
+                } else if relaxed_with_clashes {
+                    "Relaxed (Clashes)"
                 } else if is_relaxed {
                     "Relaxed"
                 } else {
                     "Relax"
                 })
-                .variant(ButtonVariant::Ghost)
-                .icon(icons::RELAX)
-                .active(is_relaxed)
+                .variant(if relaxed_with_clashes {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(if relaxed_with_clashes {
+                    icons::ALERT_TRIANGLE
+                } else {
+                    icons::RELAX
+                })
+                .active(is_relaxed && !relaxed_with_clashes)
                 .disabled(is_busy)
                 .on_click(clone!([state, ui], move || {
                     state.borrow_mut().request_relax();
                     ui.bump_scene();
                 }))
-                .build(),
+                .build()
+                .key("toolbar-relax-btn"),
             )
             .build();
 
@@ -1665,6 +1683,44 @@ fn select_part_and_sync(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, p
     ui.bump_scene();
 }
 
+fn toggle_or_select_part_and_sync(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    part_id: u16,
+) {
+    let deselected = {
+        let mut st = state.borrow_mut();
+        if st.selected_part == Some(part_id) {
+            st.deselect_part();
+            true
+        } else {
+            st.selected_part = Some(part_id);
+            if st.transform_gizmo_mode != crate::renderer::TransformGizmoMode::Off {
+                st.transform_gizmo_axis = None;
+                st.gpu_dirty = true;
+            }
+            ui.sync_selected_part_inputs(&st);
+            false
+        }
+    };
+    if !deselected {
+        ui.sync_chemistry_preview(state);
+    }
+    ui.bump_scene();
+}
+
+fn deselect_part_and_sync(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let had = {
+        let mut st = state.borrow_mut();
+        let had = st.selected_part.is_some();
+        st.deselect_part();
+        had
+    };
+    if had {
+        ui.bump_scene();
+    }
+}
+
 fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -1779,7 +1835,7 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                     .label(format!("{}, {} atoms", part.name, count))
                     .selected(is_sel)
                     .on_click(clone!([state, ui], move || {
-                        select_part_and_sync(&state, &ui, part_id);
+                        toggle_or_select_part_and_sync(&state, &ui, part_id);
                     }))
                     .build()
                     .on_context_menu(clone!([state, ui], move |e| {
@@ -1797,9 +1853,31 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
     let scroller = scroll_view(list_inner)
         .controller(&ui.left_scroll)
         .key_prefix("parts-scroll")
-        .fill()
-        .build();
+        .build()
+        .with_style(|s| {
+            s.width_percent(100.0)
+                .flex_shrink(1.0)
+                .min_width(0.0)
+                .min_height(0.0)
+        });
+    let empty_deselect = interactive_surface(
+        View::new().with_style(|s| s.width_percent(100.0).height_percent(100.0)),
+    )
+    .key("assembly-empty-space")
+    .role(Role::Button)
+    .label("Clear part selection")
+    .on_click(clone!([state, ui], move || {
+        deselect_part_and_sync(&state, &ui);
+    }))
+    .build()
+    .with_style(|s| {
+        s.width_percent(100.0)
+            .flex_grow(1.0)
+            .min_width(0.0)
+            .min_height(0.0)
+    });
     let list_wrap = View::new()
+        .key("assembly-parts-panel")
         .with_style(|s| {
             s.column()
                 .align(AlignItems::Stretch)
@@ -1841,7 +1919,8 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
             }
             EventResult::Consume
         }))
-        .child(scroller);
+        .child(scroller)
+        .child(empty_deselect);
 
     vstack([header, divider().build(), list_wrap])
         .gap(Space::Px(0.0))

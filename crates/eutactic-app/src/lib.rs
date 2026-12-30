@@ -605,11 +605,17 @@ pub fn run() {
                     if had_gizmo {
                         st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Off);
                     }
-                    let any = !st.caliper_atoms.is_empty() || st.view.selected_atom.is_some();
-                    if any {
+                    let any_atom = !st.caliper_atoms.is_empty() || st.view.selected_atom.is_some();
+                    if any_atom {
                         st.clear_caliper();
                     }
-                    any || had_gizmo
+                    let had_part = if !had_gizmo && !any_atom && st.selected_part.is_some() {
+                        st.deselect_part();
+                        true
+                    } else {
+                        false
+                    };
+                    any_atom || had_gizmo || had_part
                 };
                 let was_caliper = ui.caliper_mode.get_untracked();
                 if was_caliper {
@@ -741,6 +747,18 @@ pub fn run() {
                             needs_next_frame,
                         ) = {
                             let mut st = st_render.borrow_mut();
+                            let ctx_part = if ui_render.part_context_menu_open.get_untracked() {
+                                ui_render.part_context_menu_part.get_untracked()
+                            } else {
+                                None
+                            };
+                            st.view.highlighted_part = if let Some(pid) = ctx_part {
+                                Some(pid)
+                            } else if st.machine_playing || st.traj_playing || st.factory_playing {
+                                None
+                            } else {
+                                st.selected_part
+                            };
                             let (cmd, changed) = st.tick_and_render();
                             let toast_msg = st
                                 .pending_toast

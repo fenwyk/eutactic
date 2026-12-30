@@ -122,6 +122,9 @@ pub struct JointTelemetry {
     /// Compliance calibration provenance for [`MachineJointSpec::CompliantFlexure`] joints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compliance_source: Option<ComplianceCalibrationSource>,
+    /// `true` when an active drive is pinned/stalled against inter-part atomic Pauli contact.
+    #[serde(default)]
+    pub is_stalled: bool,
 }
 
 /// Live global thermodynamic, First-Law, and mechanical telemetry for a [`MultibodySimulation`].
@@ -196,6 +199,13 @@ pub struct MultibodyTelemetry {
     pub min_contact_dist_a: Option<f64>,
     /// Peak per-part resultant atomic contact force (`nN`).
     pub peak_contact_force_nn: f64,
+    /// `true` when the assembly started with severe inter-part atomic interpenetration
+    /// (`min_d < 1.60 Å`, closer than a covalent bond — physically welded/seized).
+    #[serde(default)]
+    pub initial_severe_overlap: bool,
+    /// Closest inter-part surface atom distance observed at `t = 0` (`Å`), if within cutoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_min_contact_dist_a: Option<f64>,
     /// Per-joint live telemetry.
     pub joints: Vec<JointTelemetry>,
 }
@@ -389,6 +399,17 @@ pub struct MultibodySimulation {
     /// Fixed at construction when the initial assembly starts in severe Pauli overlap
     /// (`min_d < 2.25 Å`), capping micro-substeps to `<= 2.5 fs` without mid-trajectory switching.
     initial_near_overlap: bool,
+    /// Fixed at construction when the initial assembly starts deeply interpenetrating
+    /// (`min_d < 1.85 Å`, or heavy bulk overlap `>= 500` repulsive pairs with `U >= 50 eV`),
+    /// capping micro-substeps to `<= 1.0 fs`.
+    initial_severe_overlap: bool,
+    /// Closest inter-part surface atom distance at `t = 0` (`Å`) for preflight seizure diagnostics.
+    initial_min_contact_dist_a: Option<f64>,
+    /// Low-pass signed velocity EMA (`rad/s` or `m/s`) per 1-DOF joint for flicker-free stall
+    /// detection (zeroes out symmetric high-frequency micro-vibration inside a jammed pocket).
+    dof_vel_ema: Vec<f64>,
+    /// Low-pass signed axial velocity EMA per 6-DOF free rigid body.
+    free_vel_ema: Vec<f64>,
 }
 
 impl MultibodySimulation {
@@ -807,13 +828,18 @@ impl MultibodySimulation {
             mp_long_prev: vec![[0.0; crate::stiffness::MAX_MODAL_MODES]; n_modal],
             forces_dirty: false,
             initial_near_overlap: false,
+            initial_severe_overlap: false,
+            initial_min_contact_dist_a: None,
+            dof_vel_ema: vec![0.0; n_dof],
+            free_vel_ema: vec![0.0; n_free],
         };
         sim.evaluate_forces();
-        sim.initial_near_overlap = sim
-            .atomic_contact
-            .last_telemetry()
-            .min_contact_dist_a
-            .is_some_and(|d| d < 2.25);
+        let ct0 = sim.atomic_contact.last_telemetry();
+        let min_d0 = ct0.min_contact_dist_a;
+        sim.initial_min_contact_dist_a = min_d0;
+        sim.initial_near_overlap = min_d0.is_some_and(|d| d < 2.25);
+        sim.initial_severe_overlap = min_d0.is_some_and(|d| d < 1.85)
+            || (ct0.active_repulsive_pairs >= 500 && ct0.potential_ev >= 50.0);
         let e0 = sim.kinetic_energy_j() + sim.potential_j;
         sim.initial_mech_j = e0;
         sim.energy_scale_j = e0.abs().max(EV_TO_J * 1.0e-3);
@@ -868,6 +894,14 @@ impl MultibodySimulation {
         self.stewart_pose = StewartPose::default();
         self.atomic_contact.invalidate_neighbor_list();
         self.evaluate_forces();
+        let ct0 = self.atomic_contact.last_telemetry();
+        let min_d0 = ct0.min_contact_dist_a;
+        self.initial_min_contact_dist_a = min_d0;
+        self.initial_near_overlap = min_d0.is_some_and(|d| d < 2.25);
+        self.initial_severe_overlap = min_d0.is_some_and(|d| d < 1.85)
+            || (ct0.active_repulsive_pairs >= 500 && ct0.potential_ev >= 50.0);
+        self.dof_vel_ema.fill(0.0);
+        self.free_vel_ema.fill(0.0);
         let e0 = self.kinetic_energy_j() + self.potential_j;
         self.initial_mech_j = e0;
         self.energy_scale_j = e0.abs().max(EV_TO_J * 1.0e-3);
@@ -1282,6 +1316,58 @@ impl MultibodySimulation {
             0.0
         };
 
+        let contact_tel = if self.spec.physics_mode == MachinePhysicsMode::AtomicContact {
+            self.atomic_contact.last_telemetry()
+        } else {
+            crate::atomic_contact::AtomicContactTelemetry::default()
+        };
+        let is_joint_stalled = |joint_index: usize, vel: f64, vel_ema: f64, is_rot: bool| -> bool {
+            if self.spec.physics_mode != MachinePhysicsMode::AtomicContact
+                || contact_tel.active_repulsive_pairs == 0
+                || self.drive_scale == 0.0
+                || self.step_count == 0
+            {
+                return false;
+            }
+            for drive in &self.spec.drives {
+                if drive.target_joint() != joint_index {
+                    continue;
+                }
+                match drive {
+                    MachineDriveSpec::VelocityServo {
+                        target_vel_si,
+                        kp_si,
+                        max_effort_si,
+                        ..
+                    } => {
+                        let target_v = *target_vel_si * self.drive_scale;
+                        let cap = max_effort_si.abs() * self.drive_scale.abs().max(1.0);
+                        if target_v.abs() <= 1.0e-12 || *kp_si <= 0.0 || cap <= 0.0 {
+                            continue;
+                        }
+                        let progress = vel_ema / target_v;
+                        let effort = self.instantaneous_servo_effort(joint_index, vel).abs();
+                        if (self.step_count >= 5 && progress < 0.08 && effort >= 0.80 * cap)
+                            || (self.initial_severe_overlap && progress < 0.15)
+                        {
+                            return true;
+                        }
+                    }
+                    MachineDriveSpec::ConstantTorque { effort_si, .. } => {
+                        if effort_si.abs() <= 0.0 {
+                            continue;
+                        }
+                        let v_thresh = if is_rot { 1.0e7 } else { 0.05 };
+                        if self.step_count >= 5 && vel_ema.abs() < v_thresh {
+                            return true;
+                        }
+                    }
+                    MachineDriveSpec::HarmonicOscillator { .. } => {}
+                }
+            }
+            false
+        };
+
         let kbt = BOLTZMANN_J_PER_K * self.spec.temperature_k.max(0.0);
         let mut jitter_sq_sum = 0.0;
         let mut jitter_count = 0usize;
@@ -1304,6 +1390,8 @@ impl MultibodySimulation {
                 } => Some(calibration_source.clone()),
                 _ => None,
             };
+            let vel_ema = self.dof_vel_ema.get(d_idx).copied().unwrap_or(vel);
+            let is_stalled = is_joint_stalled(dof.joint_index, vel, vel_ema, dof.is_rotational);
             joints_tel.push(JointTelemetry {
                 joint_index: dof.joint_index,
                 name: j_spec.name().to_string(),
@@ -1324,9 +1412,10 @@ impl MultibodySimulation {
                 axial_play_pm: None,
                 shaft_tilt_deg: None,
                 compliance_source,
+                is_stalled,
             });
         }
-        for fb in &self.free_bodies {
+        for (fb_idx, fb) in self.free_bodies.iter().enumerate() {
             let j_spec = &self.spec.joints[fb.joint_index];
             let (runout_pm, axial_pm, tilt_deg) = fb.runout_axial_tilt();
             let (is_rot, pos_si, vel_si, speed_ghz, eff_si, iner_si) = if fb.drive_is_linear {
@@ -1359,6 +1448,8 @@ impl MultibodySimulation {
             };
             jitter_sq_sum += runout_pm * runout_pm;
             jitter_count += 1;
+            let vel_ema = self.free_vel_ema.get(fb_idx).copied().unwrap_or(vel_si);
+            let is_stalled = is_joint_stalled(fb.joint_index, vel_si, vel_ema, is_rot);
             joints_tel.push(JointTelemetry {
                 joint_index: fb.joint_index,
                 name: j_spec.name().to_string(),
@@ -1375,6 +1466,7 @@ impl MultibodySimulation {
                 axial_play_pm: Some(axial_pm),
                 shaft_tilt_deg: Some(tilt_deg),
                 compliance_source: None,
+                is_stalled,
             });
         }
         joints_tel.sort_by_key(|j| j.joint_index);
@@ -1382,12 +1474,6 @@ impl MultibodySimulation {
             (jitter_sq_sum / (jitter_count as f64)).sqrt()
         } else {
             0.0
-        };
-
-        let contact_tel = if self.spec.physics_mode == MachinePhysicsMode::AtomicContact {
-            self.atomic_contact.last_telemetry()
-        } else {
-            crate::atomic_contact::AtomicContactTelemetry::default()
         };
 
         let peak_modal_deflection_pm = self
@@ -1432,6 +1518,8 @@ impl MultibodySimulation {
             active_contact_pairs: contact_tel.active_repulsive_pairs,
             min_contact_dist_a: contact_tel.min_contact_dist_a,
             peak_contact_force_nn: contact_tel.peak_part_force_nn,
+            initial_severe_overlap: self.initial_severe_overlap,
+            initial_min_contact_dist_a: self.initial_min_contact_dist_a,
             joints: joints_tel,
         }
     }

@@ -20,7 +20,9 @@ use crate::renderer::{TransformGizmoMode, ViewportLens};
 use crate::state::{PartAnchorMode, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 
 /// Builds the bottom-left floating **Simulation Clock HUD** (`0.00 fs` / `12.00 ps`) whenever
-/// `Simulate` mode or a multi-frame `Trajectory` is active.
+/// `Simulate` mode, a live simulation, or a multi-frame `Trajectory` is active. When playback is
+/// running while its drawer controls are hidden (e.g., closed drawer or switched to `Design`),
+/// surfaces an inline 1-click **Pause** button so a running simulation always has an off switch.
 pub fn build_viewport_sim_clock_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     component(
         "viewport-sim-clock-hud",
@@ -28,13 +30,23 @@ pub fn build_viewport_sim_clock_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
             let _scene = ui.scene_rev.get();
             let _hud = ui.hud_rev.get();
             let _dark = ui.dark_mode.get();
-            let (visible, time_fs, is_running, has_lens_legend) = {
+            let drawer_open = ui.drawer_open.get();
+            let drawer_tab = ui.drawer_tab.get();
+            let (visible, time_fs, is_running, show_pause_btn, has_lens_legend) = {
                 let st = state.borrow();
                 let lens_shown = st.view.lens != ViewportLens::ElementCpk;
-                if st.active_mode == WorkbenchMode::Simulate
+                if (st.active_mode == WorkbenchMode::Simulate || st.machine_playing)
                     && let Some(ref tel) = st.machine_telemetry
                 {
-                    (true, tel.time_ps * 1_000.0, st.machine_playing, lens_shown)
+                    let controls_visible =
+                        drawer_open && st.active_mode == WorkbenchMode::Simulate && drawer_tab == 7;
+                    (
+                        true,
+                        tel.time_ps * 1_000.0,
+                        st.machine_playing,
+                        st.machine_playing && !controls_visible,
+                        lens_shown,
+                    )
                 } else if let Some(ref traj) = st.trajectory
                     && traj.frames.len() > 1
                 {
@@ -42,9 +54,16 @@ pub fn build_viewport_sim_clock_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                         .frames
                         .get(st.traj_frame)
                         .map_or(st.traj_frame as u64, |fr| fr.step);
-                    (true, (step as f64) * 0.5, st.traj_playing, lens_shown)
+                    let controls_visible = drawer_open && drawer_tab == 2;
+                    (
+                        true,
+                        (step as f64) * 0.5,
+                        st.traj_playing,
+                        st.traj_playing && !controls_visible,
+                        lens_shown,
+                    )
                 } else {
-                    (false, 0.0, false, lens_shown)
+                    (false, 0.0, false, false, lens_shown)
                 }
             };
             if !visible {
@@ -61,7 +80,7 @@ pub fn build_viewport_sim_clock_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
             let bottom_px = if has_lens_legend { 50.0 } else { 12.0 };
 
             let card = with_control_size(ControlSize::Small, || {
-                hstack([
+                let mut items = vec![
                     View::new().with_style(move |s| {
                         s.width(7.0)
                             .height(7.0)
@@ -74,17 +93,41 @@ pub fn build_viewport_sim_clock_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                         .monospace()
                         .tabular_nums()
                         .build(),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
-                .build()
-                .key("viewport-sim-clock-card")
-                .with_style(move |s| {
-                    s.background(tc.surface.with_alpha(0.90))
-                        .border(1.0, tc.border)
-                        .corner_radius(Radius::Sm)
-                })
+                ];
+                if show_pause_btn {
+                    items.push(
+                        Tooltip::new("Pause running simulation")
+                            .trigger(
+                                button("Pause")
+                                    .variant(ButtonVariant::Secondary)
+                                    .icon(icons::PAUSE)
+                                    .on_click(clone!([state, ui], move || {
+                                        let mut st = state.borrow_mut();
+                                        st.machine_playing = false;
+                                        st.traj_playing = false;
+                                        st.reclaim_machine_sim();
+                                        drop(st);
+                                        ui.bump_scene();
+                                        ui.bump_hud();
+                                    }))
+                                    .build()
+                                    .key("viewport-sim-pause-btn")
+                                    .no_shrink(),
+                            )
+                            .build(),
+                    );
+                }
+                hstack(items)
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
+                    .build()
+                    .key("viewport-sim-clock-card")
+                    .with_style(move |s| {
+                        s.background(tc.surface.with_alpha(0.90))
+                            .border(1.0, tc.border)
+                            .corner_radius(Radius::Sm)
+                    })
             });
 
             View::new()
