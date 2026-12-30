@@ -2541,7 +2541,10 @@ mod tests {
             None,
             ATOMIC_CONTACT_CUTOFF_A,
         );
+        #[cfg(feature = "bundled-airebo")]
         assert_eq!(ch.resolved_kind, AtomicContactPotentialKind::AireboChDelta);
+        #[cfg(not(feature = "bundled-airebo"))]
+        assert_eq!(ch.resolved_kind, AtomicContactPotentialKind::UffWolf);
         assert!(
             ch.eval_pair(Element::C, Element::H, 2.50).0 > 0.01,
             "C-H at 2.50 Å must be repulsive"
