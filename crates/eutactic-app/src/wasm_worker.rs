@@ -1516,5 +1516,71 @@ end
         let bundle_json = bundle.to_json_string().expect("serialize bundle");
         ui.handle_dropped_file("saved.eutactic", bundle_json.as_bytes(), &state);
         assert!(state.borrow().active_recipe.is_some());
+
+        // 4. Dropped PDB with spaces in filename, BOM, and Latin-1 REMARK byte while in Factory mode
+        ui.set_workbench_mode(crate::state::WorkbenchMode::Factory, &state);
+        let mut pdb_bytes = Vec::new();
+        pdb_bytes.extend_from_slice("\u{feff}REMARK bearing clearance 3.4 ".as_bytes());
+        pdb_bytes.push(0xC5); // Latin-1 'Å'
+        pdb_bytes.extend_from_slice(
+            b"\n\
+ATOM      1  C1  BRG A   1       0.000   0.000   0.000  1.00  0.00           C\n\
+ATOM      2  C2  BRG A   1       1.540   0.000   0.000  1.00  0.00           C\n\
+CONECT    1    2\n\
+END\n",
+        );
+        ui.handle_dropped_file("large bearing.pdb", &pdb_bytes, &state);
+        assert_eq!(state.borrow().assembly.atoms.len(), 2);
+        assert_eq!(
+            state.borrow().last_import_filename.as_deref(),
+            Some("large bearing.pdb")
+        );
+        assert_eq!(
+            ui.workbench_mode.get_untracked(),
+            crate::state::WorkbenchMode::Design
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tmp_dir =
+                std::env::temp_dir().join(format!("eutactic_drop_test_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+            // Native dropped .pdb with space in filename
+            let pdb_path = tmp_dir.join("large bearing.pdb");
+            std::fs::write(&pdb_path, &pdb_bytes).expect("write temp pdb");
+            ui.handle_dropped_path(&pdb_path, &state);
+            assert_eq!(state.borrow().assembly.atoms.len(), 2);
+            assert_eq!(
+                state.borrow().last_import_filename.as_deref(),
+                Some("large bearing.pdb")
+            );
+
+            // Native dropped .eutactic.toml preserves active_recipe_path for live reload
+            let recipe_path = tmp_dir.join("bearing.eutactic.toml");
+            std::fs::write(&recipe_path, toml).expect("write temp recipe");
+            ui.handle_dropped_path(&recipe_path, &state);
+            assert_eq!(
+                state.borrow().active_recipe_path.as_deref(),
+                Some(recipe_path.as_path())
+            );
+
+            // Native dropped .eutactic preserves active_project_path for Cmd+S save
+            let proj_path = tmp_dir.join("bearing.eutactic");
+            std::fs::write(&proj_path, &bundle_json).expect("write temp project");
+            ui.handle_dropped_path(&proj_path, &state);
+            assert_eq!(
+                state.borrow().active_project_path.as_deref(),
+                Some(proj_path.as_path())
+            );
+
+            // Dropping a plain directory leaves the loaded assembly intact
+            let atoms_before = state.borrow().assembly.atoms.len();
+            ui.handle_dropped_path(&tmp_dir, &state);
+            assert_eq!(state.borrow().assembly.atoms.len(), atoms_before);
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
     }
 }

@@ -207,6 +207,7 @@ pub fn import_structure_str(
     content: &str,
     opts: &ImportOptions,
 ) -> Result<(Assembly, ImportSummary), ImportError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let format = opts
         .format
         .unwrap_or_else(|| StructureFormat::detect(path_hint, content));
@@ -432,7 +433,11 @@ fn parse_pdb(name: &str, content: &str) -> Result<(Assembly, bool, usize), Impor
                     detail: "invalid Z coordinate".to_string(),
                 })?;
 
-            let elem_field = line.get(76..78).unwrap_or("").trim();
+            let elem_field = if line.len() > 76 {
+                line.get(76..line.len().min(78)).unwrap_or("").trim()
+            } else {
+                ""
+            };
             let el = infer_pdb_element(elem_field, atom_name).ok_or_else(|| {
                 let raw = if elem_field.is_empty() {
                     atom_name
@@ -2247,5 +2252,36 @@ NO_CHARGES
         assert!(!sum_m2.bonds_inferred);
         assert_eq!(asm_m2.atoms[0].hybridization, Hybridization::Sp2);
         assert_eq!(asm_m2.atoms[0].bonds[0].order(), BondOrder::Aromatic);
+    }
+
+    #[test]
+    fn pdb_handles_bom_and_77_column_trimmed_element_lines() {
+        // Column 77 (0-based byte 76) has a single-character element with no trailing space
+        // (line length == 77) and the file begins with a UTF-8 BOM.
+        let mut line1 = format!(
+            "{:<76}C",
+            "ATOM      1  C1  BRG A   1       0.000   0.000   0.000  1.00  0.00"
+        );
+        assert_eq!(line1.len(), 77);
+        let line2 = format!(
+            "{:<76}N",
+            "ATOM      2  CA  BRG A   1       1.470   0.000   0.000  1.00  0.00"
+        );
+        assert_eq!(line2.len(), 77);
+        line1.insert(0, '\u{feff}');
+        let pdb = format!("{line1}\n{line2}\nCONECT    1    2\nEND\n");
+        let (asm, sum) = import_structure_str(
+            "large bearing",
+            Some("large bearing.pdb"),
+            &pdb,
+            &ImportOptions::default(),
+        )
+        .expect("77-col BOM PDB import");
+        assert_eq!(sum.format, StructureFormat::Pdb);
+        assert_eq!(sum.atom_count, 2);
+        assert_eq!(sum.bond_count, 1);
+        assert_eq!(asm.atoms[0].element, Element::C);
+        // Column 77 explicitly says N even though atom name is CA — proves col 77 was read!
+        assert_eq!(asm.atoms[1].element, Element::N);
     }
 }

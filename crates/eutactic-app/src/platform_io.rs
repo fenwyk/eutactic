@@ -514,8 +514,24 @@ pub fn open_structure_file_with_path(
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "imported_structure.xyz".to_string());
         let full_path = path.to_string_lossy().to_string();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => on_result(Ok((name, full_path, text))),
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let raw = e.into_bytes();
+                        if raw.contains(&0) {
+                            on_result(Err(format!(
+                                "Could not read '{name}' as a text structure file."
+                            )));
+                            return;
+                        }
+                        String::from_utf8_lossy(&raw).into_owned()
+                    }
+                };
+                let clean = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+                on_result(Ok((name, full_path, clean)));
+            }
             Err(err) => on_result(Err(format!("Could not read structure file: {err}"))),
         }
     }

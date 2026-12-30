@@ -291,6 +291,26 @@ pub fn run() {
         None => app_builder,
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let app_builder = app_builder.on_file_drop(clone!([state, ui], move |event| match event {
+        lumina_ui::FileDropEvent::Hovered { path } => {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path.display().to_string());
+            ui.file_drop_hover.set(Some(name));
+        }
+        lumina_ui::FileDropEvent::Cancelled => {
+            ui.file_drop_hover.set(None);
+        }
+        lumina_ui::FileDropEvent::Dropped { path } => {
+            ui.file_drop_hover.set(None);
+            ui.handle_dropped_path(&path, &state);
+        }
+        _ => {}
+    }));
+
     let app_result = app_builder
         .menu_bar(clone!([state, ui], move |_cx| {
             menu::build_app_menu_bar(&state, &ui)

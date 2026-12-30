@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use eutactic_cad::PresetKind;
 use lumina::{
-    AlignItems, CursorStyle, EventResult, ForeignTextureId, Key, KeyEvent, Overflow, Position,
-    Role, Space, View, clone,
+    AlignItems, CursorStyle, EventResult, ForeignTextureId, JustifyContent, Key, KeyEvent,
+    Overflow, Position, Role, Space, View, clone,
 };
 use lumina_ui::component;
 use lumina_ui::layout::{columns, divider, hstack, label, spacer, vstack};
@@ -217,6 +217,7 @@ pub fn build_workbench_shell(
         .with_style(move |s| s.background(tc.background).fill())
         .toasts(&ui.toasts);
 
+    let file_drop_overlay = build_file_drop_overlay(ui);
     let modal = build_command_palette_modal(state, ui)
         .or_else(|| build_new_machine_modal(state, ui))
         .or_else(|| build_roundtrip_modal(state, ui))
@@ -224,13 +225,83 @@ pub fn build_workbench_shell(
         .or_else(|| build_export_modal(state, ui))
         .or_else(|| build_preferences_modal(state, ui))
         .or_else(|| build_shortcuts_modal(ui));
+    let mut layers = vec![root, file_drop_overlay];
     if let Some(modal) = modal {
-        View::new()
-            .with_style(|s| s.position(Position::Relative).fill())
-            .children(vec![root, modal])
-    } else {
-        root
+        layers.push(modal);
     }
+    View::new()
+        .with_style(|s| s.position(Position::Relative).fill())
+        .children(layers)
+}
+
+/// Floating full-window drop target overlay displayed while dragging a file over the desktop window.
+fn build_file_drop_overlay(ui: &WorkbenchUi) -> View {
+    component(
+        "eutactic-file-drop-overlay",
+        clone!([ui], move || {
+            let Some(filename) = ui.file_drop_hover.get() else {
+                return View::new().with_style(|s| {
+                    s.position(Position::Absolute)
+                        .left(0.0)
+                        .top(0.0)
+                        .width(0.0)
+                        .height(0.0)
+                        .pointer_events(false)
+                });
+            };
+            let _dark = ui.dark_mode.get();
+            let theme = ThemeContext::current_theme();
+            let tc = theme.colors();
+            let header = hstack(vec![
+                icon(icons::UPLOAD).size(20.0).color(tc.primary).build(),
+                label(format!("Drop to open {filename}"))
+                    .subheading()
+                    .color(tc.text)
+                    .build(),
+            ])
+            .gap(Space::Sm)
+            .build()
+            .with_style(|s| s.pointer_events(false));
+
+            let card = vstack(vec![
+                header,
+                label(
+                    "Structures (.pdb, .mmp, .xyz, .mol2, .data) · Recipes (.eutactic.toml) · Projects (.eutactic) · Trajectories · Weights",
+                )
+                .caption()
+                .secondary()
+                .build(),
+            ])
+            .gap(Space::Xs)
+            .build()
+            .key("eutactic-file-drop-card")
+            .with_style(move |s| {
+                s.background(tc.surface_elevated)
+                    .border(2.0, tc.primary)
+                    .corner_radius(Radius::Lg)
+                    .padding_vh(Space::Lg, Space::Xl)
+                    .min_width(320.0)
+                    .align(AlignItems::Center)
+                    .pointer_events(false)
+            });
+
+            View::new()
+                .with_style(move |s| {
+                    s.position(Position::Absolute)
+                        .left(0.0)
+                        .top(0.0)
+                        .width_percent(100.0)
+                        .height_percent(100.0)
+                        .z_index(120.0)
+                        .background(tc.primary.with_alpha(0.08))
+                        .border(2.0, tc.primary.with_alpha(0.75))
+                        .justify(JustifyContent::Center)
+                        .align(AlignItems::Center)
+                        .pointer_events(false)
+                })
+                .child(card)
+        }),
+    )
 }
 
 /// Builds the interactive 3D `foreign_viewport` hosting `AtomicRenderer`.
@@ -4597,5 +4668,67 @@ mod headless_tests {
         assert!(!ui.workspace_profile.get_untracked().is_simple());
         assert_eq!(state.borrow().assembly.atoms.len(), total_after_box);
         assert_eq!(state.borrow().assembly.parts.len(), 3);
+    }
+
+    #[test]
+    fn native_file_drop_overlay_lays_out_full_window_without_collapsing_shell() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.file_drop_hover
+            .set(Some("large bearing.pdb".to_string()));
+
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("shell tree with drop overlay");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("shell layout with drop overlay");
+
+        let banner = tree
+            .find_view_by_key("eutactic-file-drop-overlay")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("file drop overlay should render while hovering");
+        assert!(
+            (banner.width - 1360.0).abs() < 1.0 && (banner.height - 840.0).abs() < 1.0,
+            "file drop overlay should cover full window, got {banner:?}"
+        );
+        let card = tree
+            .find_view_by_key("eutactic-file-drop-card")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("file drop card should render inside overlay");
+        assert!(
+            card.width >= 200.0 && card.height >= 48.0,
+            "file drop card collapsed: {card:?}"
+        );
+
+        let vp = tree
+            .find_view_by_key("eutactic-3d-viewport")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("3D viewport should remain intact behind overlay");
+        assert!(
+            vp.width >= 320.0 && vp.height >= 240.0,
+            "3D viewport collapsed under drop overlay: {vp:?}"
+        );
+
+        // Clearing hover restores hidden 0x0 state cleanly.
+        ui.file_drop_hover.set(None);
+        let placeholder_vp2 = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root2 = build_workbench_shell(&state, &ui, placeholder_vp2);
+        let mut tree2 = ViewTree::new(root2).expect("shell tree without drop overlay");
+        tree2
+            .compute_layout(1360.0, 840.0)
+            .expect("shell layout without drop overlay");
+        assert!(tree2.find_view_by_key("eutactic-file-drop-card").is_none());
+        let hidden = tree2
+            .find_view_by_key("eutactic-file-drop-overlay")
+            .and_then(|id| tree2.get_bounds(id))
+            .expect("overlay component node should exist");
+        assert!(
+            hidden.width < 1.0 && hidden.height < 1.0,
+            "cleared file drop overlay should collapse to 0x0, got {hidden:?}"
+        );
     }
 }

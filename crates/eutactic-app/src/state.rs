@@ -1685,6 +1685,7 @@ impl WorkbenchState {
         self.machine_fluid_sites.clear();
         self.factory_playing = false;
         self.factory_scene_mounted = false;
+        self.factory_saved_design_assembly = None;
         self.selected_part = self.assembly.parts.first().map(|p| p.id);
         self.refresh_pose_and_drc();
         self.sync_caliper_to_view();
@@ -7655,6 +7656,7 @@ impl WorkbenchState {
         self.last_import_filename = None;
         self.factory_playing = false;
         self.factory_scene_mounted = false;
+        self.factory_saved_design_assembly = None;
         self.machine_playing = false;
         self.machine_sim = None;
         self.machine_telemetry = None;
@@ -8656,6 +8658,8 @@ pub struct WorkbenchUiInner {
     pub sweep_scroll: ScrollController,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
     pub caliper_mode: Signal<bool>,
+    /// Active OS file drag-and-drop hover filename (`Some(filename)` while dragging a file over the window).
+    pub file_drop_hover: Signal<Option<String>>,
     /// Toast notification host.
     pub toasts: ToastHost,
 }
@@ -8859,6 +8863,7 @@ impl WorkbenchUi {
             sweep_steps_input: NumberInputState::new(5.0),
             sweep_scroll: ScrollController::new(0.0, 0.0),
             caliper_mode: Signal::new(false),
+            file_drop_hover: Signal::new(None),
             toasts: ToastHost::new(),
         }))
     }
@@ -9726,6 +9731,14 @@ impl WorkbenchUi {
         match res {
             Ok(sum) => {
                 self.preset_select.selected_signal().set(None);
+                if self.workbench_mode.get_untracked() != WorkbenchMode::Design {
+                    self.workbench_mode.set(WorkbenchMode::Design);
+                    state.borrow_mut().active_mode = WorkbenchMode::Design;
+                    if self.drawer_tab.get_untracked() >= 6 {
+                        self.drawer_tab.set(0);
+                        self.drawer_open.set(false);
+                    }
+                }
                 let _ = self.toasts.success(format!(
                     "Imported {} ({} atoms · {} bonds · {} part(s)).",
                     sum.format.display_name(),
@@ -9830,11 +9843,58 @@ impl WorkbenchUi {
         }
     }
 
+    /// Routes a native filesystem path dropped onto the desktop window into the matching workbench
+    /// loader, preserving disk paths for `.eutactic` project saves and `.eutactic.toml` live reload.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn handle_dropped_path(&self, path: &std::path::Path, state: &Rc<RefCell<WorkbenchState>>) {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.display().to_string());
+        let lower = name.trim().to_ascii_lowercase();
+        if path.is_dir() {
+            if lower.ends_with(".eutactic") {
+                match ProjectBundle::read_path(path) {
+                    Ok(bundle) => {
+                        self.apply_opened_project(Some(path.to_path_buf()), bundle, state)
+                    }
+                    Err(err) => {
+                        let _ = self.toasts.error(err.to_string());
+                    }
+                }
+            } else {
+                let _ = self
+                    .toasts
+                    .error(format!("Drop a supported file, not a folder ('{name}')."));
+            }
+            return;
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                self.handle_dropped_file_with_path(&name, &bytes, Some(path.to_path_buf()), state);
+            }
+            Err(err) => {
+                let _ = self.toasts.error(format!("Could not read '{name}': {err}"));
+            }
+        }
+    }
+
     /// Routes a file dropped onto the viewport by extension into the matching workbench loader.
     pub fn handle_dropped_file(
         &self,
         name: &str,
         bytes: &[u8],
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        self.handle_dropped_file_with_path(name, bytes, None, state);
+    }
+
+    fn handle_dropped_file_with_path(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        source_path: Option<std::path::PathBuf>,
         state: &Rc<RefCell<WorkbenchState>>,
     ) {
         let lower = name.trim().to_ascii_lowercase();
@@ -9846,46 +9906,7 @@ impl WorkbenchUi {
             self.apply_loaded_trajectory(name, bytes, state);
             return;
         }
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            let _ = self.toasts.error(format!(
-                "Could not read '{name}' as UTF-8 text or supported binary trajectory/weight format."
-            ));
-            return;
-        };
-        if lower.ends_with(".eutactic") {
-            match ProjectBundle::from_json_str(text) {
-                Ok(bundle) => self.apply_opened_project(None, bundle, state),
-                Err(err) => {
-                    let _ = self.toasts.error(err.to_string());
-                }
-            }
-            return;
-        }
-        if lower.ends_with(".toml") {
-            self.apply_opened_recipe(None, text, state);
-            return;
-        }
-        if lower.ends_with(".json") {
-            if !lower.ends_with(".eutactic.json")
-                && let Ok(bundle) = ProjectBundle::from_json_str(text)
-            {
-                self.apply_opened_project(None, bundle, state);
-                return;
-            }
-            if AssemblyRecipe::parse_str(text, Some(RecipeFormat::Json)).is_ok() {
-                self.apply_opened_recipe(None, text, state);
-                return;
-            }
-            if TwoScaleDeltaPotential::from_json_str(text).is_ok() {
-                self.apply_custom_delta_bytes(name.to_string(), bytes, state);
-                return;
-            }
-            let _ = self.toasts.error(format!(
-                "Could not recognize '{name}' as a Eutactic project, recipe, or Δ-NN weight pack."
-            ));
-            return;
-        }
-        if lower.ends_with(".xyz")
+        let is_structure_ext = lower.ends_with(".xyz")
             || lower.ends_with(".extxyz")
             || lower.ends_with(".pdb")
             || lower.ends_with(".ent")
@@ -9898,8 +9919,52 @@ impl WorkbenchUi {
             || lower.ends_with(".gro")
             || lower.ends_with(".mol")
             || lower.ends_with(".sdf")
-            || lower.ends_with(".mol2")
-        {
+            || lower.ends_with(".mol2");
+        let text_cow = match std::str::from_utf8(bytes) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) if is_structure_ext && !bytes.contains(&0) => String::from_utf8_lossy(bytes),
+            Err(_) => {
+                let _ = self.toasts.error(format!(
+                    "Could not read '{name}' as UTF-8 text or supported binary trajectory/weight format."
+                ));
+                return;
+            }
+        };
+        let text = text_cow.strip_prefix('\u{feff}').unwrap_or(&text_cow);
+        if lower.ends_with(".eutactic") {
+            match ProjectBundle::from_json_str(text) {
+                Ok(bundle) => self.apply_opened_project(source_path, bundle, state),
+                Err(err) => {
+                    let _ = self.toasts.error(err.to_string());
+                }
+            }
+            return;
+        }
+        if lower.ends_with(".toml") {
+            self.apply_opened_recipe(source_path, text, state);
+            return;
+        }
+        if lower.ends_with(".json") {
+            if !lower.ends_with(".eutactic.json")
+                && let Ok(bundle) = ProjectBundle::from_json_str(text)
+            {
+                self.apply_opened_project(source_path, bundle, state);
+                return;
+            }
+            if AssemblyRecipe::parse_str(text, Some(RecipeFormat::Json)).is_ok() {
+                self.apply_opened_recipe(source_path, text, state);
+                return;
+            }
+            if TwoScaleDeltaPotential::from_json_str(text).is_ok() {
+                self.apply_custom_delta_bytes(name.to_string(), bytes, state);
+                return;
+            }
+            let _ = self.toasts.error(format!(
+                "Could not recognize '{name}' as a Eutactic project, recipe, or Δ-NN weight pack."
+            ));
+            return;
+        }
+        if is_structure_ext {
             self.apply_imported_structure(name, text, state);
             return;
         }
