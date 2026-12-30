@@ -1370,3 +1370,101 @@ fn atom_md_fidelity_ladder_guards_and_tooltip_survive_hud_ticks() -> Result<(), 
 
     Ok(())
 }
+
+#[test]
+fn left_panel_and_unified_part_context_menu_e2e() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1360, 840)?;
+
+    // 1. Right-clicking a part row in the left-panel Assembly tree selects it and opens
+    //    the unified root-mounted context menu overlay.
+    harness.right_click(&by_key("part-row-1"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    assert_eq!(
+        state.borrow().selected_part,
+        Some(1),
+        "right-clicking part-row-1 must select part 1"
+    );
+    assert!(
+        ui.is_part_context_menu_open(),
+        "right-clicking part-row-1 must open the unified part context menu"
+    );
+    let menu_node = harness.find(&by_key("viewport-part-context-menu"))?;
+    assert!(
+        menu_node.bounds.width >= 180.0 && menu_node.bounds.height >= 120.0,
+        "context menu must lay out cleanly in overlay layer: {:?}",
+        menu_node.bounds
+    );
+
+    // 2. Clicking "Hide Part" inside the context menu hides part 1 and closes the menu.
+    harness.click(&by_key("ctx-toggle-vis-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(
+        !ui.is_part_context_menu_open(),
+        "activating a context menu item must dismiss the menu"
+    );
+    assert!(
+        !state
+            .borrow()
+            .assembly
+            .parts
+            .iter()
+            .find(|p| p.id == 1)
+            .expect("part 1 exists")
+            .visible,
+        "Hide Part must toggle part 1 visibility to false"
+    );
+
+    // 3. Right-clicking the now-hidden part 1 in the left panel still opens the context menu
+    //    so hidden/occluded parts can be shown again directly from the tree.
+    harness.right_click(&by_key("part-row-1"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.is_part_context_menu_open());
+    harness.click(&by_key("ctx-toggle-vis-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(
+        state
+            .borrow()
+            .assembly
+            .parts
+            .iter()
+            .find(|p| p.id == 1)
+            .expect("part 1 exists")
+            .visible,
+        "Show Part must restore part 1 visibility to true"
+    );
+
+    // 4. Clicking the row's overflow actions (`•••`) button opens the exact same menu for part 0.
+    harness.click(&by_key("part-more-0"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(state.borrow().selected_part, Some(0));
+    assert!(
+        ui.is_part_context_menu_open(),
+        "clicking part-more-0 must open the unified part context menu"
+    );
+    assert_eq!(ui.part_context_menu_part.get_untracked(), Some(0));
+
+    // Clicking outside the menu dismisses it via OverlayResolver (`dismiss_on_outside`).
+    harness.click_at(900.0, 420.0)?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(
+        !ui.is_part_context_menu_open(),
+        "clicking outside the context menu must dismiss it"
+    );
+
+    // 5. Opening near the bottom-right edge of the window flips/clamps cleanly inside 1360x840.
+    ui.open_part_context_menu(1, 1340.0, 820.0);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let flipped = harness.find(&by_key("viewport-part-context-menu"))?;
+    assert!(
+        flipped.bounds.x >= 0.0
+            && flipped.bounds.y >= 0.0
+            && flipped.bounds.x + flipped.bounds.width <= 1360.5
+            && flipped.bounds.y + flipped.bounds.height <= 840.5,
+        "context menu near window corner must flip/clamp inside 1360x840: {:?}",
+        flipped.bounds
+    );
+    ui.close_part_context_menu();
+
+    Ok(())
+}

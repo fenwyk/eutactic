@@ -1,7 +1,7 @@
 //! Top-level Lattice workbench shell (`lumina-ui` + `wgpu 31` `foreign_viewport`)
 //! plus headless `ViewTree::compute_layout` regression tests.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -41,7 +41,7 @@ use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 use crate::studio_dialog::build_studio_capture_modal;
 use crate::viewport_hud::{
-    build_viewport_lens_legend_hud, build_viewport_part_context_menu, build_viewport_sim_clock_hud,
+    build_part_context_menu_anchor, build_viewport_lens_legend_hud, build_viewport_sim_clock_hud,
     build_viewport_simulate_gizmo_chip,
 };
 
@@ -116,7 +116,6 @@ pub fn build_workbench_shell(
     let empty_canvas_hint = build_viewport_empty_canvas_hint(state, ui);
     let lens_legend = build_viewport_lens_legend_hud(state, ui);
     let sim_clock_hud = build_viewport_sim_clock_hud(state, ui);
-    let part_ctx_menu = build_viewport_part_context_menu(state, ui);
     let guided_playbook = build_guided_playbook_hud(state, ui);
     let center_host = View::new()
         .key("eutactic-viewport-host")
@@ -139,7 +138,6 @@ pub fn build_workbench_shell(
             lens_legend,
             sim_clock_hud,
             guided_playbook,
-            part_ctx_menu,
         ]);
 
     let center_and_right = split_view(center_host, right_insp)
@@ -218,6 +216,7 @@ pub fn build_workbench_shell(
         .toasts(&ui.toasts);
 
     let file_drop_overlay = build_file_drop_overlay(ui);
+    let part_ctx_anchor = build_part_context_menu_anchor(state, ui);
     let modal = build_command_palette_modal(state, ui)
         .or_else(|| build_new_machine_modal(state, ui))
         .or_else(|| build_roundtrip_modal(state, ui))
@@ -225,7 +224,7 @@ pub fn build_workbench_shell(
         .or_else(|| build_export_modal(state, ui))
         .or_else(|| build_preferences_modal(state, ui))
         .or_else(|| build_shortcuts_modal(ui));
-    let mut layers = vec![root, file_drop_overlay];
+    let mut layers = vec![root, part_ctx_anchor, file_drop_overlay];
     if let Some(modal) = modal {
         layers.push(modal);
     }
@@ -336,7 +335,9 @@ pub fn build_3d_viewport(
                         EventResult::Consume
                     }
                     ViewportEvent::PointerDown(e) => {
-                        ui.part_context_menu.set(None);
+                        if ui.is_part_context_menu_open() {
+                            ui.close_part_context_menu();
+                        }
                         let mut st = state.borrow_mut();
                         st.pointer_down = true;
                         st.right_button_down = (e.buttons_down & 2) != 0;
@@ -557,11 +558,9 @@ pub fn build_3d_viewport(
                                     let pid = atom.part_id;
                                     st.selected_part = Some(pid);
                                     ui.sync_selected_part_inputs(&st);
-                                    let mx = e.local_x.clamp(8.0, (e.view_width - 224.0).max(8.0));
-                                    let my = e.local_y.clamp(8.0, (e.view_height - 260.0).max(8.0));
                                     drop(st);
                                     ui.sync_chemistry_preview(&state);
-                                    ui.part_context_menu.set(Some((pid, mx, my)));
+                                    ui.open_part_context_menu(pid, e.x, e.y);
                                     ui.bump_scene();
                                 }
                                 return EventResult::Consume;
@@ -1652,6 +1651,20 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
     })
 }
 
+fn select_part_and_sync(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, part_id: u16) {
+    {
+        let mut st = state.borrow_mut();
+        st.selected_part = Some(part_id);
+        if st.transform_gizmo_mode != crate::renderer::TransformGizmoMode::Off {
+            st.transform_gizmo_axis = None;
+            st.gpu_dirty = true;
+        }
+        ui.sync_selected_part_inputs(&st);
+    }
+    ui.sync_chemistry_preview(state);
+    ui.bump_scene();
+}
+
 fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -1704,7 +1717,30 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                     drop(st);
                     ui.bump_scene();
                 }))
-                .build();
+                .build()
+                .no_shrink();
+
+                let more_pos = Rc::new(Cell::new(None::<(f32, f32)>));
+                let more_btn = Tooltip::new("Part actions (or right-click part)")
+                    .trigger(
+                        icon_button(
+                            icons::MORE_VERTICAL,
+                            format!("Part actions for {}", part.name),
+                        )
+                        .on_click(clone!([state, ui, more_pos], move || {
+                            select_part_and_sync(&state, &ui, part_id);
+                            let (mx, my) = more_pos.get().unwrap_or((216.0, 120.0));
+                            ui.open_part_context_menu(part_id, mx, my);
+                        }))
+                        .build()
+                        .key(format!("part-more-{part_id}"))
+                        .on_pointer_move(clone!([more_pos], move |e| {
+                            more_pos.set(Some((e.x, e.y)));
+                            EventResult::Propagate
+                        })),
+                    )
+                    .build()
+                    .no_shrink();
 
                 let text_col = vstack([
                     label(&part.name).body().build(),
@@ -1723,7 +1759,7 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0));
 
                 let sel_tint = lumina_ui::theme::tinted_surface(tc.primary, tc.surface, 0.16, 0.0);
-                let inner = hstack([text_col, vis_btn])
+                let inner = hstack([text_col, vis_btn, more_btn])
                     .gap(Space::Xs)
                     .align(AlignItems::Center)
                     .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
@@ -1743,19 +1779,14 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                     .label(format!("{}, {} atoms", part.name, count))
                     .selected(is_sel)
                     .on_click(clone!([state, ui], move || {
-                        {
-                            let mut st = state.borrow_mut();
-                            st.selected_part = Some(part_id);
-                            if st.transform_gizmo_mode != crate::renderer::TransformGizmoMode::Off {
-                                st.transform_gizmo_axis = None;
-                                st.gpu_dirty = true;
-                            }
-                            ui.sync_selected_part_inputs(&st);
-                        }
-                        ui.sync_chemistry_preview(&state);
-                        ui.bump_scene();
+                        select_part_and_sync(&state, &ui, part_id);
                     }))
                     .build()
+                    .on_context_menu(clone!([state, ui], move |e| {
+                        select_part_and_sync(&state, &ui, part_id);
+                        ui.open_part_context_menu(part_id, e.x, e.y);
+                        EventResult::Consume
+                    }))
                     .fill_width()
             })
             .collect()
@@ -3710,9 +3741,9 @@ mod headless_tests {
         assert!(row0.width >= 300.0 && row0.height >= 28.0);
         ui.cmd_palette_open.set(false);
 
-        // 5. Verify Lens Legend HUD, Right-Click Part Context Menu, and DRC Auto-Fix button layout!
+        // 5. Verify Lens Legend HUD, Unified Part Context Menu card, and DRC Auto-Fix button layout!
         ui.drawer_open.set(true);
-        ui.part_context_menu.set(Some((1, 220.0, 180.0)));
+        ui.open_part_context_menu(1, 220.0, 180.0);
         let placeholder_vp = View::new()
             .key("eutactic-3d-viewport")
             .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
@@ -3726,9 +3757,19 @@ mod headless_tests {
             .expect("viewport-lens-legend-card must have layout");
         assert!(legend.width >= 120.0 && legend.height >= 20.0);
 
-        let ctx_menu = tree
+        let anchor = tree
+            .find_view_by_key("eutactic-part-context-menu-anchor")
+            .expect("eutactic-part-context-menu-anchor must be mounted in shell");
+        let _ = anchor;
+
+        let card_view = crate::viewport_hud::build_part_context_menu_card(&state, &ui);
+        let mut ctx_tree = ViewTree::new(card_view).expect("part context menu card tree");
+        ctx_tree
+            .compute_layout(1360.0, 840.0)
+            .expect("part context menu card layout");
+        let ctx_menu = ctx_tree
             .find_view_by_key("viewport-part-context-menu")
-            .and_then(|id| tree.get_bounds(id))
+            .and_then(|id| ctx_tree.get_bounds(id))
             .expect("viewport-part-context-menu must have layout");
         assert!(ctx_menu.width >= 180.0 && ctx_menu.height >= 100.0);
 

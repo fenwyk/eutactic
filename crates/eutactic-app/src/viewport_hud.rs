@@ -10,7 +10,7 @@ use eutactic_cad::{RecipeGeometry, VisualPartTemplate};
 use lumina::{AlignItems, Color, Position, Radius, Space, View, clone};
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, vstack};
-use lumina_ui::overlay::Tooltip;
+use lumina_ui::overlay::{ContextMenuRegistration, OverlayRegistration, Tooltip};
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{ButtonVariant, ControlSize, button, icon_button, with_control_size};
 
@@ -468,174 +468,353 @@ pub fn build_viewport_lens_legend_hud(
     )
 }
 
-/// Builds the floating **3D Right-Click Part Context Menu** inside `eutactic-viewport-host`.
-pub fn build_viewport_part_context_menu(
-    state: &Rc<RefCell<WorkbenchState>>,
-    ui: &WorkbenchUi,
-) -> View {
-    component(
-        "viewport-part-ctx-menu",
-        clone!([state, ui], move || {
-            let Some((part_id, x, y)) = ui.part_context_menu.get() else {
-                return View::new().key("viewport-part-ctx-hidden");
-            };
-            let _scene = ui.scene_rev.get();
-            let tc = ThemeContext::current_theme().colors().clone();
-            let (
-                part_name,
-                atom_count,
-                part_count,
-                is_isolated,
-                has_recipe,
-                is_crystal,
-                anchor_mode,
-                has_rotary,
-                has_linear,
-                is_busy,
-            ) = {
-                let st = state.borrow();
-                let name = st
-                    .assembly
-                    .parts
-                    .iter()
-                    .find(|p| p.id == part_id)
-                    .map_or_else(|| format!("Part {part_id}"), |p| p.name.clone());
-                let count = st
-                    .assembly
-                    .atoms
-                    .iter()
-                    .filter(|a| a.part_id == part_id)
-                    .count();
-                let crystal = st
-                    .active_recipe
-                    .as_ref()
-                    .and_then(|r| r.parts.get(usize::from(part_id)))
-                    .is_some_and(|p| matches!(p.geometry, RecipeGeometry::Crystal { .. }));
-                (
-                    name,
-                    count,
-                    st.assembly.parts.len(),
-                    st.is_part_isolated(part_id),
-                    st.active_recipe.is_some(),
-                    crystal,
-                    st.part_anchor_mode(part_id),
-                    st.part_has_rotary_motor(part_id),
-                    st.part_has_linear_actuator(part_id),
-                    st.worker.is_busy(),
-                )
-            };
+/// Builds the unified **Part Context Menu** card for the currently targeted part
+/// (`ui.part_context_menu_part`), shared by both 3D viewport right-click and the
+/// left-panel Assembly Parts list.
+pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let Some(part_id) = ui.part_context_menu_part.get() else {
+        return View::new().key("viewport-part-ctx-hidden");
+    };
+    let _scene = ui.scene_rev.get();
+    let tc = ThemeContext::current_theme().colors().clone();
+    let (
+        part_name,
+        part_visible,
+        atom_count,
+        part_count,
+        is_isolated,
+        has_recipe,
+        is_crystal,
+        anchor_mode,
+        has_rotary,
+        has_linear,
+        is_busy,
+    ) = {
+        let st = state.borrow();
+        let part_meta = st.assembly.parts.iter().find(|p| p.id == part_id);
+        let name = part_meta.map_or_else(|| format!("Part {part_id}"), |p| p.name.clone());
+        let visible = part_meta.is_none_or(|p| p.visible);
+        let count = st
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.part_id == part_id)
+            .count();
+        let crystal = st
+            .active_recipe
+            .as_ref()
+            .and_then(|r| r.parts.get(usize::from(part_id)))
+            .is_some_and(|p| matches!(p.geometry, RecipeGeometry::Crystal { .. }));
+        (
+            name,
+            visible,
+            count,
+            st.assembly.parts.len(),
+            st.is_part_isolated(part_id),
+            st.active_recipe.is_some(),
+            crystal,
+            st.part_anchor_mode(part_id),
+            st.part_has_rotary_motor(part_id),
+            st.part_has_linear_actuator(part_id),
+            st.worker.is_busy(),
+        )
+    };
 
-            let part_idx = usize::from(part_id);
-            let card = with_control_size(ControlSize::Small, || {
-                let mut rows: Vec<View> = vec![
-                    vstack([
-                        label(&part_name).caption().build(),
-                        label(format!("{} atoms", format_count(atom_count)))
-                            .caption()
-                            .tertiary()
-                            .build(),
-                    ])
-                    .gap(Space::Px(1.0))
-                    .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
-                    .build()
-                    .fill_width(),
-                    divider().build(),
-                ];
+    let part_idx = usize::from(part_id);
+    with_control_size(ControlSize::Small, || {
+        let mut rows: Vec<View> = vec![
+            vstack([
+                label(&part_name).caption().build(),
+                label(format!("{} atoms", format_count(atom_count)))
+                    .caption()
+                    .tertiary()
+                    .build(),
+            ])
+            .gap(Space::Px(1.0))
+            .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
+            .build()
+            .fill_width(),
+            divider().build(),
+        ];
 
-                if part_count > 1 {
-                    let iso_lbl = if is_isolated {
-                        "Show All Parts"
-                    } else {
-                        "Isolate Part"
-                    };
-                    rows.push(
-                        button(iso_lbl)
-                            .variant(ButtonVariant::Ghost)
-                            .icon(if is_isolated {
-                                icons::EYE
-                            } else {
-                                icons::EYE_OFF
-                            })
-                            .on_click(clone!([state, ui], move || {
-                                let msg = state.borrow_mut().toggle_isolate_part(part_id);
-                                ui.part_context_menu.set(None);
-                                let _ = ui.toasts.info(msg);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .key("ctx-isolate-part-btn")
-                            .fill_width(),
-                    );
+        rows.push(
+            button(if part_visible {
+                "Hide Part"
+            } else {
+                "Show Part"
+            })
+            .variant(ButtonVariant::Ghost)
+            .icon(if part_visible {
+                icons::EYE_OFF
+            } else {
+                icons::EYE
+            })
+            .on_click(clone!([state, ui], move || {
+                {
+                    let mut st = state.borrow_mut();
+                    if let Some(p) = st.assembly.parts.iter_mut().find(|p| p.id == part_id) {
+                        p.visible = !p.visible;
+                        st.gpu_dirty = true;
+                    }
                 }
+                ui.close_part_context_menu();
+                ui.bump_scene();
+            }))
+            .build()
+            .key("ctx-toggle-vis-btn")
+            .fill_width(),
+        );
 
+        if part_count > 1 {
+            let iso_lbl = if is_isolated {
+                "Show All Parts"
+            } else {
+                "Isolate Part"
+            };
+            rows.push(
+                button(iso_lbl)
+                    .variant(ButtonVariant::Ghost)
+                    .icon(if is_isolated {
+                        icons::EYE
+                    } else {
+                        icons::EYE_OFF
+                    })
+                    .on_click(clone!([state, ui], move || {
+                        let msg = state.borrow_mut().toggle_isolate_part(part_id);
+                        ui.close_part_context_menu();
+                        let _ = ui.toasts.info(msg);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("ctx-isolate-part-btn")
+                    .fill_width(),
+            );
+        }
+
+        rows.push(
+            button("Focus Camera")
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::FIT_VIEW)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().focus_part(part_id);
+                    ui.close_part_context_menu();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("ctx-focus-part-btn")
+                .fill_width(),
+        );
+
+        rows.push(
+            hstack([
+                button("Move (W)")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::AXIS)
+                    .on_click(clone!([state, ui], move || {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.selected_part = Some(part_id);
+                            st.set_transform_gizmo_mode(TransformGizmoMode::Translate);
+                        }
+                        ui.close_part_context_menu();
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .with_style(|s| s.flex(1.0)),
+                button("Rotate (E)")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::ROTATE_CW)
+                    .on_click(clone!([state, ui], move || {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.selected_part = Some(part_id);
+                            st.set_transform_gizmo_mode(TransformGizmoMode::Rotate);
+                        }
+                        ui.close_part_context_menu();
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .with_style(|s| s.flex(1.0)),
+            ])
+            .gap(Space::Xs)
+            .build()
+            .fill_width(),
+        );
+
+        rows.push(divider().build());
+        rows.push(
+            button(if has_rotary {
+                "Remove Rotary Motor"
+            } else {
+                "Attach Rotary Motor"
+            })
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::ROTATE_CW)
+            .disabled(is_busy)
+            .on_click(clone!([state, ui], move || {
+                ui.close_part_context_menu();
+                let res = state.borrow_mut().toggle_part_motor(part_id, true);
+                match res {
+                    Ok((desc, toml)) => {
+                        if let Some(t) = toml {
+                            ui.sync_recipe_editor_text(&t);
+                        }
+                        let _ = ui.toasts.success(desc);
+                    }
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+                ui.bump_scene();
+            }))
+            .build()
+            .key("ctx-rotary-motor-btn")
+            .fill_width(),
+        );
+        rows.push(
+            button(if has_linear {
+                "Remove Linear Actuator"
+            } else {
+                "Attach Linear Actuator"
+            })
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::SLIDE_ARROW)
+            .disabled(is_busy)
+            .on_click(clone!([state, ui], move || {
+                ui.close_part_context_menu();
+                let res = state.borrow_mut().toggle_part_motor(part_id, false);
+                match res {
+                    Ok((desc, toml)) => {
+                        if let Some(t) = toml {
+                            ui.sync_recipe_editor_text(&t);
+                        }
+                        let _ = ui.toasts.success(desc);
+                    }
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+                ui.bump_scene();
+            }))
+            .build()
+            .key("ctx-linear-actuator-btn")
+            .fill_width(),
+        );
+        let is_anchored = anchor_mode == PartAnchorMode::AllAtoms;
+        let is_c_locked = anchor_mode == PartAnchorMode::CarbonBackboneOnly;
+        rows.push(
+            button(if is_anchored {
+                "Unfreeze Anchor"
+            } else {
+                "Freeze Anchor (All Atoms)"
+            })
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::PIN)
+            .disabled(is_busy)
+            .on_click(clone!([state, ui], move || {
+                ui.close_part_context_menu();
+                let next = if is_anchored {
+                    PartAnchorMode::Free
+                } else {
+                    PartAnchorMode::AllAtoms
+                };
+                let res = state.borrow_mut().set_part_anchor_mode(part_id, next);
+                match res {
+                    Ok((desc, toml)) => {
+                        if let Some(t) = toml {
+                            ui.sync_recipe_editor_text(&t);
+                        }
+                        let _ = ui.toasts.success(desc);
+                    }
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+                ui.bump_scene();
+            }))
+            .build()
+            .key("ctx-anchor-all-btn")
+            .fill_width(),
+        );
+        rows.push(
+            button(if is_c_locked {
+                "Unlock Carbon Skeleton"
+            } else {
+                "Lock Carbons Only (H Mobile)"
+            })
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::LOCK)
+            .disabled(is_busy)
+            .on_click(clone!([state, ui], move || {
+                ui.close_part_context_menu();
+                let next = if is_c_locked {
+                    PartAnchorMode::Free
+                } else {
+                    PartAnchorMode::CarbonBackboneOnly
+                };
+                let res = state.borrow_mut().set_part_anchor_mode(part_id, next);
+                match res {
+                    Ok((desc, toml)) => {
+                        if let Some(t) = toml {
+                            ui.sync_recipe_editor_text(&t);
+                        }
+                        let _ = ui.toasts.success(desc);
+                    }
+                    Err(err) => {
+                        let _ = ui.toasts.error(err);
+                    }
+                }
+                ui.bump_scene();
+            }))
+            .build()
+            .key("ctx-lock-carbons-btn")
+            .fill_width(),
+        );
+
+        if has_recipe {
+            rows.push(divider().build());
+            if part_count > 1 {
                 rows.push(
-                    button("Focus Camera")
+                    button("Snap to 0.34 nm")
                         .variant(ButtonVariant::Ghost)
-                        .icon(icons::FIT_VIEW)
+                        .icon(icons::CLEARANCE_GLOW)
+                        .disabled(is_busy)
                         .on_click(clone!([state, ui], move || {
-                            state.borrow_mut().focus_part(part_id);
-                            ui.part_context_menu.set(None);
+                            ui.close_part_context_menu();
+                            let res = state
+                                .borrow_mut()
+                                .visual_snap_part_to_clearance(part_id, 3.4);
+                            match res {
+                                Ok((desc, toml)) => {
+                                    if !toml.is_empty() {
+                                        ui.sync_recipe_editor_text(&toml);
+                                    }
+                                    ui.sync_selected_part_inputs(&state.borrow());
+                                    let _ = ui.toasts.success(desc);
+                                }
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
+                            }
                             ui.bump_scene();
                         }))
                         .build()
-                        .key("ctx-focus-part-btn")
+                        .key("ctx-snap-034-btn")
                         .fill_width(),
                 );
-
-                rows.push(
-                    hstack([
-                        button("Move (W)")
-                            .variant(ButtonVariant::Ghost)
-                            .icon(icons::AXIS)
-                            .on_click(clone!([state, ui], move || {
-                                {
-                                    let mut st = state.borrow_mut();
-                                    st.selected_part = Some(part_id);
-                                    st.set_transform_gizmo_mode(TransformGizmoMode::Translate);
-                                }
-                                ui.part_context_menu.set(None);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .with_style(|s| s.flex(1.0)),
-                        button("Rotate (E)")
-                            .variant(ButtonVariant::Ghost)
-                            .icon(icons::ROTATE_CW)
-                            .on_click(clone!([state, ui], move || {
-                                {
-                                    let mut st = state.borrow_mut();
-                                    st.selected_part = Some(part_id);
-                                    st.set_transform_gizmo_mode(TransformGizmoMode::Rotate);
-                                }
-                                ui.part_context_menu.set(None);
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .with_style(|s| s.flex(1.0)),
-                    ])
-                    .gap(Space::Xs)
-                    .build()
-                    .fill_width(),
-                );
-
-                rows.push(divider().build());
-                rows.push(
-                    button(if has_rotary {
-                        "Remove Rotary Motor"
-                    } else {
-                        "Attach Rotary Motor"
-                    })
+            }
+            rows.push(
+                button("Duplicate Part")
                     .variant(ButtonVariant::Ghost)
-                    .icon(icons::ROTATE_CW)
+                    .icon(icons::COPY)
                     .disabled(is_busy)
                     .on_click(clone!([state, ui], move || {
-                        ui.part_context_menu.set(None);
-                        let res = state.borrow_mut().toggle_part_motor(part_id, true);
+                        ui.close_part_context_menu();
+                        let res = state.borrow_mut().visual_duplicate_part(part_idx);
                         match res {
                             Ok((desc, toml)) => {
-                                if let Some(t) = toml {
-                                    ui.sync_recipe_editor_text(&t);
-                                }
+                                ui.sync_recipe_editor_text(&toml);
+                                ui.sync_selected_part_inputs(&state.borrow());
                                 let _ = ui.toasts.success(desc);
                             }
                             Err(err) => {
@@ -645,238 +824,98 @@ pub fn build_viewport_part_context_menu(
                         ui.bump_scene();
                     }))
                     .build()
-                    .key("ctx-rotary-motor-btn")
                     .fill_width(),
-                );
+            );
+            if is_crystal {
                 rows.push(
-                    button(if has_linear {
-                        "Remove Linear Actuator"
-                    } else {
-                        "Attach Linear Actuator"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::SLIDE_ARROW)
-                    .disabled(is_busy)
-                    .on_click(clone!([state, ui], move || {
-                        ui.part_context_menu.set(None);
-                        let res = state.borrow_mut().toggle_part_motor(part_id, false);
-                        match res {
-                            Ok((desc, toml)) => {
-                                if let Some(t) = toml {
-                                    ui.sync_recipe_editor_text(&t);
+                    button("Auto-Fit CNT (0.34 nm)")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::CROSSHAIR)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui], move || {
+                            ui.close_part_context_menu();
+                            let res = state
+                                .borrow_mut()
+                                .visual_add_part(VisualPartTemplate::AutoFitCntSleeve);
+                            match res {
+                                Ok((desc, toml)) => {
+                                    ui.sync_recipe_editor_text(&toml);
+                                    ui.sync_selected_part_inputs(&state.borrow());
+                                    let _ = ui.toasts.success(desc);
                                 }
-                                let _ = ui.toasts.success(desc);
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
                             }
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        }
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("ctx-linear-actuator-btn")
-                    .fill_width(),
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .fill_width(),
                 );
-                let is_anchored = anchor_mode == PartAnchorMode::AllAtoms;
-                let is_c_locked = anchor_mode == PartAnchorMode::CarbonBackboneOnly;
+            }
+            if part_count > 1 {
                 rows.push(
-                    button(if is_anchored {
-                        "Unfreeze Anchor"
-                    } else {
-                        "Freeze Anchor (All Atoms)"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::PIN)
-                    .disabled(is_busy)
-                    .on_click(clone!([state, ui], move || {
-                        ui.part_context_menu.set(None);
-                        let next = if is_anchored {
-                            PartAnchorMode::Free
-                        } else {
-                            PartAnchorMode::AllAtoms
-                        };
-                        let res = state.borrow_mut().set_part_anchor_mode(part_id, next);
-                        match res {
-                            Ok((desc, toml)) => {
-                                if let Some(t) = toml {
-                                    ui.sync_recipe_editor_text(&t);
+                    button("Delete Part")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::TRASH)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui], move || {
+                            ui.close_part_context_menu();
+                            let res = state.borrow_mut().visual_delete_part(part_idx);
+                            match res {
+                                Ok((desc, toml)) => {
+                                    ui.sync_recipe_editor_text(&toml);
+                                    ui.sync_selected_part_inputs(&state.borrow());
+                                    let _ = ui.toasts.success(desc);
                                 }
-                                let _ = ui.toasts.success(desc);
+                                Err(err) => {
+                                    let _ = ui.toasts.error(err);
+                                }
                             }
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        }
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("ctx-anchor-all-btn")
-                    .fill_width(),
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .fill_width(),
                 );
-                rows.push(
-                    button(if is_c_locked {
-                        "Unlock Carbon Skeleton"
-                    } else {
-                        "Lock Carbons Only (H Mobile)"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::LOCK)
-                    .disabled(is_busy)
-                    .on_click(clone!([state, ui], move || {
-                        ui.part_context_menu.set(None);
-                        let next = if is_c_locked {
-                            PartAnchorMode::Free
-                        } else {
-                            PartAnchorMode::CarbonBackboneOnly
-                        };
-                        let res = state.borrow_mut().set_part_anchor_mode(part_id, next);
-                        match res {
-                            Ok((desc, toml)) => {
-                                if let Some(t) = toml {
-                                    ui.sync_recipe_editor_text(&t);
-                                }
-                                let _ = ui.toasts.success(desc);
-                            }
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
-                        }
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("ctx-lock-carbons-btn")
-                    .fill_width(),
-                );
+            }
+        }
 
-                if has_recipe {
-                    rows.push(divider().build());
-                    if part_count > 1 {
-                        rows.push(
-                            button("Snap to 0.34 nm")
-                                .variant(ButtonVariant::Ghost)
-                                .icon(icons::CLEARANCE_GLOW)
-                                .disabled(is_busy)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.part_context_menu.set(None);
-                                    let res = state
-                                        .borrow_mut()
-                                        .visual_snap_part_to_clearance(part_id, 3.4);
-                                    match res {
-                                        Ok((desc, toml)) => {
-                                            if !toml.is_empty() {
-                                                ui.sync_recipe_editor_text(&toml);
-                                            }
-                                            ui.sync_selected_part_inputs(&state.borrow());
-                                            let _ = ui.toasts.success(desc);
-                                        }
-                                        Err(err) => {
-                                            let _ = ui.toasts.error(err);
-                                        }
-                                    }
-                                    ui.bump_scene();
-                                }))
-                                .build()
-                                .key("ctx-snap-034-btn")
-                                .fill_width(),
-                        );
-                    }
-                    rows.push(
-                        button("Duplicate Part")
-                            .variant(ButtonVariant::Ghost)
-                            .icon(icons::COPY)
-                            .disabled(is_busy)
-                            .on_click(clone!([state, ui], move || {
-                                ui.part_context_menu.set(None);
-                                let res = state.borrow_mut().visual_duplicate_part(part_idx);
-                                match res {
-                                    Ok((desc, toml)) => {
-                                        ui.sync_recipe_editor_text(&toml);
-                                        ui.sync_selected_part_inputs(&state.borrow());
-                                        let _ = ui.toasts.success(desc);
-                                    }
-                                    Err(err) => {
-                                        let _ = ui.toasts.error(err);
-                                    }
-                                }
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .fill_width(),
-                    );
-                    if is_crystal {
-                        rows.push(
-                            button("Auto-Fit CNT (0.34 nm)")
-                                .variant(ButtonVariant::Ghost)
-                                .icon(icons::CROSSHAIR)
-                                .disabled(is_busy)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.part_context_menu.set(None);
-                                    let res = state
-                                        .borrow_mut()
-                                        .visual_add_part(VisualPartTemplate::AutoFitCntSleeve);
-                                    match res {
-                                        Ok((desc, toml)) => {
-                                            ui.sync_recipe_editor_text(&toml);
-                                            ui.sync_selected_part_inputs(&state.borrow());
-                                            let _ = ui.toasts.success(desc);
-                                        }
-                                        Err(err) => {
-                                            let _ = ui.toasts.error(err);
-                                        }
-                                    }
-                                    ui.bump_scene();
-                                }))
-                                .build()
-                                .fill_width(),
-                        );
-                    }
-                    if part_count > 1 {
-                        rows.push(
-                            button("Delete Part")
-                                .variant(ButtonVariant::Ghost)
-                                .icon(icons::TRASH)
-                                .disabled(is_busy)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.part_context_menu.set(None);
-                                    let res = state.borrow_mut().visual_delete_part(part_idx);
-                                    match res {
-                                        Ok((desc, toml)) => {
-                                            ui.sync_recipe_editor_text(&toml);
-                                            ui.sync_selected_part_inputs(&state.borrow());
-                                            let _ = ui.toasts.success(desc);
-                                        }
-                                        Err(err) => {
-                                            let _ = ui.toasts.error(err);
-                                        }
-                                    }
-                                    ui.bump_scene();
-                                }))
-                                .build()
-                                .fill_width(),
-                        );
-                    }
-                }
+        vstack(rows)
+            .gap(Space::Px(2.0))
+            .padding(Space::Xs)
+            .build()
+            .key("viewport-part-context-menu")
+            .with_style(move |s| {
+                s.width(220.0)
+                    .background(tc.surface.with_alpha(0.97))
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Md)
+            })
+    })
+}
 
-                vstack(rows)
-                    .gap(Space::Px(2.0))
-                    .padding(Space::Xs)
-                    .build()
-                    .key("viewport-part-context-menu")
-                    .with_style(move |s| {
-                        s.width(214.0)
-                            .background(tc.surface.with_alpha(0.97))
-                            .border(1.0, tc.border)
-                            .corner_radius(Radius::Md)
-                    })
-            });
-
-            View::new()
-                .with_style(move |s| {
-                    s.position(Position::Absolute)
-                        .left(x.max(8.0))
-                        .top(y.max(8.0))
-                })
-                .child(card)
-        }),
-    )
+/// Builds the root-mounted `OverlayRegistration::ContextMenu` anchor for the unified
+/// Part Context Menu (automatic window edge-flipping, outside-click & Escape dismissal).
+pub fn build_part_context_menu_anchor(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> View {
+    let content: Rc<dyn Fn() -> View> = Rc::new(clone!([state, ui], move || {
+        build_part_context_menu_card(&state, &ui)
+    }));
+    let registration = OverlayRegistration::ContextMenu(ContextMenuRegistration::new(
+        ui.part_context_menu_open.clone(),
+        ui.part_context_menu_pos.clone(),
+        content,
+    ));
+    View::new()
+        .key("eutactic-part-context-menu-anchor")
+        .with_style(|s| {
+            s.position(Position::Absolute)
+                .left(0.0)
+                .top(0.0)
+                .width(0.0)
+                .height(0.0)
+        })
+        .user_data(registration)
 }

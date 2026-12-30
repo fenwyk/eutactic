@@ -536,8 +536,8 @@ pub fn run() {
             Shortcut::key_only(Key::Escape),
             "Dismiss Modal / Clear Selection",
             clone!([state, ui], move || {
-                if ui.part_context_menu.get_untracked().is_some() {
-                    ui.part_context_menu.set(None);
+                if ui.is_part_context_menu_open() {
+                    ui.close_part_context_menu();
                     return;
                 }
                 if ui.cmd_palette_open.get_untracked() {

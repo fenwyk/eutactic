@@ -8827,8 +8827,12 @@ pub struct WorkbenchUiInner {
     pub cmd_palette_idx: Signal<usize>,
     /// Scroll controller for the Command Palette results list.
     pub cmd_palette_scroll: ScrollController,
-    /// Active floating 3D right-click part context menu `(part_id, x_px, y_px)` inside viewport host.
-    pub part_context_menu: Signal<Option<(u16, f32, f32)>>,
+    /// Whether the unified right-click part context menu overlay is currently open.
+    pub part_context_menu_open: Signal<bool>,
+    /// Target `part_id` for the unified part context menu overlay.
+    pub part_context_menu_part: Signal<Option<u16>>,
+    /// Window logical `(x, y)` anchor coordinates for the unified part context menu overlay.
+    pub part_context_menu_pos: Signal<(f32, f32)>,
     /// Floating Guided Nanomachine Build Playbook visibility.
     pub playbook_open: Signal<bool>,
     /// Design Sweep parameter selector dropdown.
@@ -9041,7 +9045,9 @@ impl WorkbenchUi {
             cmd_palette_query: TextFieldState::new(""),
             cmd_palette_idx: Signal::new(0),
             cmd_palette_scroll: ScrollController::new(0.0, 0.0),
-            part_context_menu: Signal::new(None),
+            part_context_menu_open: Signal::new(false),
+            part_context_menu_part: Signal::new(None),
+            part_context_menu_pos: Signal::new((0.0, 0.0)),
             playbook_open: Signal::new(false),
             sweep_param_select: SelectState::new(Some(0)),
             sweep_last_param: Rc::new(RefCell::new(None)),
@@ -9069,9 +9075,28 @@ impl WorkbenchUi {
             .sync_chemistry_zone_preview(open, z_idx, z_val);
     }
 
+    /// Opens the unified part context menu for `part_id` at window logical coordinates `(x, y)`.
+    pub fn open_part_context_menu(&self, part_id: u16, x: f32, y: f32) {
+        self.part_context_menu_part.set(Some(part_id));
+        self.part_context_menu_pos.set((x, y));
+        self.part_context_menu_open.set(true);
+    }
+
+    /// Dismisses the unified part context menu if currently open.
+    pub fn close_part_context_menu(&self) {
+        self.part_context_menu_open.set(false);
+        self.part_context_menu_part.set(None);
+    }
+
+    /// Returns whether the unified part context menu is currently visible.
+    #[must_use]
+    pub fn is_part_context_menu_open(&self) -> bool {
+        self.part_context_menu_open.get_untracked()
+    }
+
     /// Opens the universal `⌘K` Command Palette with a fresh query.
     pub fn open_command_palette(&self) {
-        self.part_context_menu.set(None);
+        self.close_part_context_menu();
         self.cmd_palette_query.set("");
         self.cmd_palette_idx.set(0);
         self.cmd_palette_open.set(true);
@@ -9079,7 +9104,7 @@ impl WorkbenchUi {
 
     /// Opens the Studio Still (`F9`) & Turntable Capture modal.
     pub fn open_studio_capture_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
-        self.part_context_menu.set(None);
+        self.close_part_context_menu();
         if self.export_open.get_untracked() {
             self.cancel_export_dialog(state);
         }
