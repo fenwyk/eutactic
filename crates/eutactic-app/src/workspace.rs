@@ -4008,21 +4008,28 @@ mod headless_tests {
         // covalent grafting, standalone single-part extraction, and .eutactic round-trip at real scale.
         {
             let mut st = state.borrow_mut();
-            // Pick highest-Z surface H atom on the assembly.
-            let top_h = st
+            // Pick highest-Z outward-facing terminal passivant (`H`/`F`/`Cl`) on the open top end-cap.
+            let top_passivant = st
                 .assembly
                 .atoms
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.element == eutactic_core::Element::H)
+                .filter(|(_, a)| {
+                    matches!(
+                        a.element,
+                        eutactic_core::Element::H
+                            | eutactic_core::Element::F
+                            | eutactic_core::Element::Cl
+                    ) && a.bond_count() == 1
+                })
                 .max_by(|(_, a), (_, b)| {
                     a.pos[2]
                         .partial_cmp(&b.pos[2])
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|(i, _)| i)
-                .expect("bearing has surface hydrogens");
-            st.select_atom_for_caliper(Some(top_h), false);
+                .expect("bearing has surface terminal passivants");
+            st.select_atom_for_caliper(Some(top_passivant), false);
             st.set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
         }
 
@@ -4104,27 +4111,34 @@ mod headless_tests {
         assert_eq!(state.borrow().assembly.atoms[0].pos, pre_sculpt_pos);
 
         // 3. Graft DCB6Ge tooltip head + local settle -> 0 DRC errors, extract part, .eutactic round-trip, Undo/Redo!
-        let (pre_graft_n, target_h) = {
+        let (pre_graft_n, target_passivant) = {
             let st = state.borrow();
-            let top_h = st
+            let top_passivant = st
                 .assembly
                 .atoms
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.element == eutactic_core::Element::H)
+                .filter(|(_, a)| {
+                    matches!(
+                        a.element,
+                        eutactic_core::Element::H
+                            | eutactic_core::Element::F
+                            | eutactic_core::Element::Cl
+                    ) && a.bond_count() == 1
+                })
                 .max_by(|(_, a), (_, b)| {
                     a.pos[2]
                         .partial_cmp(&b.pos[2])
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|(i, _)| i)
-                .expect("surface H");
-            (st.assembly.atoms.len(), top_h)
+                .expect("surface terminal passivant");
+            (st.assembly.atoms.len(), top_passivant)
         };
         let graft_msg = state
             .borrow_mut()
             .graft_motif_and_settle(
-                target_h,
+                target_passivant,
                 eutactic_core::NanomechMotif::Dcb6GeTooltip,
                 0.0,
                 true,
@@ -4136,7 +4150,14 @@ mod headless_tests {
         assert_eq!(
             state.borrow().drc.error_count,
             0,
-            "grafted & settled DCB6Ge tooltip must pass Atomic DRC with 0 errors"
+            "grafted & settled DCB6Ge tooltip must pass Atomic DRC with 0 errors; findings={:?}",
+            state
+                .borrow()
+                .drc
+                .findings
+                .iter()
+                .filter(|f| matches!(f.severity, eutactic_core::DrcSeverity::Error))
+                .collect::<Vec<_>>()
         );
 
         // Standalone part extraction for .mmp / .mol2 export (must isolate ONLY the selected part).
