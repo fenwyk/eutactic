@@ -963,6 +963,15 @@ mod tests {
                                 "{label} [6-DOF]: part fly-away detected (r={max_r:.0} pm, ax={max_ax:.0} pm)"
                             ));
                         }
+                        if matches!(
+                            label,
+                            "heteroatomic-bearing" | "sleeve-bearing" | "rec:sleeve_bearing"
+                        ) && max_spin < 40.0
+                        {
+                            failures.push(format!(
+                                "{label} [6-DOF]: rotary bearing stalled in Free 6-DOF (spin={max_spin:.1}° < 40°, r={max_r:.0} pm)"
+                            ));
+                        }
                         format!(
                             "fb={} r={:.0}pm ax={:.0}pm t={:.1}° sp={:.0}° 1L={:.1e}",
                             fb_joints.len(),

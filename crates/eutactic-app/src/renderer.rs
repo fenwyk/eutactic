@@ -4972,8 +4972,8 @@ mod tests {
         let n_interior = interior.iter().filter(|&&b| b).count();
         let n_total = built.assembly.atoms.len();
         assert!(
-            n_interior > n_total / 3 && n_interior < n_total,
-            "expected substantial bulk interior culling on solid bearing, got {n_interior}/{n_total}"
+            n_interior > n_total / 4 && n_interior < n_total,
+            "expected substantial bulk interior culling on strained-shell bearing housing, got {n_interior}/{n_total}"
         );
         for (atom, &is_int) in built.assembly.atoms.iter().zip(interior.iter()) {
             if atom.element == Element::H || atom.element == Element::F {

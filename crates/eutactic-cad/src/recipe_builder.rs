@@ -1166,7 +1166,9 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                     outer_radius_angstrom: p.outer_radius_angstrom,
                     bore_radius_angstrom: p.bore_radius_angstrom,
                     housing_length_angstrom: p.housing_length_angstrom,
-                    shaft_cnt_n: 10,
+                    shaft_cnt_n: crate::heteroatomic::select_heteroatomic_shell_cnt_n(
+                        p.bore_radius_angstrom,
+                    ),
                     ..crate::presets::SleeveBearingParams::default()
                 },
             ));

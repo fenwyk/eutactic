@@ -3057,6 +3057,22 @@ impl MultibodySimulation {
         spec: MachineSpec,
         custom_delta: Option<&TwoScaleDeltaPotential>,
     ) -> Result<Self, MultibodyError> {
+        Self::new_with_potential(
+            assembly,
+            spec,
+            AtomicContactPotentialKind::AutoDelta,
+            custom_delta,
+        )
+    }
+
+    /// Builds and initializes a coupled multibody simulator with an explicit inter-part
+    /// [`AtomicContactPotentialKind`] and optional custom [`TwoScaleDeltaPotential`].
+    pub fn new_with_potential(
+        assembly: &Assembly,
+        spec: MachineSpec,
+        requested_potential: AtomicContactPotentialKind,
+        custom_delta: Option<&TwoScaleDeltaPotential>,
+    ) -> Result<Self, MultibodyError> {
         if !spec.dt_fs.is_finite() || spec.dt_fs <= 0.0 {
             return Err(MultibodyError::Numerical(format!(
                 "Timestep dt_fs must be finite and positive, got {}",
@@ -3380,7 +3396,7 @@ impl MultibodySimulation {
             &part_coms_a,
             &movable_parts,
             enable_contact_damping,
-            AtomicContactPotentialKind::AutoDelta,
+            requested_potential,
             custom_delta.map(|d| &d.inter_pair),
         );
         let mut modal_parts = Vec::with_capacity(spec.modal_parts.len());

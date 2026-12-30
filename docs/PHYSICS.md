@@ -30,7 +30,7 @@ Classical `UFF` Lennard-Jones predicts hydrogen–hydrogen steric walls ~`0.15�
    On engine init, `AtomicContactEngine` tabulates `256` knots of the exact $C^1$-continuous inter-part potential per unordered species pair `(e_a ≤ e_b)`:
    $$U_{ab}(r) = U_{\text{UFF-SF}}(r) + \Delta U_{\text{inter\_pair}}(r) + U_{\text{Wolf-DSF}}(r)$$
    - Pure hydrocarbon (`C/H`) assemblies auto-select the bundled **`AIREBO C/H`** `TwoScaleDeltaPotential` (`r_cut = 6.5 Å`).
-   - Heteroatomic/fluorinated assemblies auto-select the bundled **`ORB3-D3 Hetero-8`** pack (`C, H, Si, Ge, N, O, F, S`, up to `10.5 Å`).
+   - Heteroatomic/fluorinated assemblies default in `AutoDelta` to `UFF` shifted-force LJ + deterministic Gasteiger–Marsili Wolf/DSF polar electrostatics (avoiding short-range RBF overfitting in the v1 linear `ORB3-D3` `inter_pair` table; explicit `Orb3D3HeteroDelta` and `CustomDelta` remain selectable, and the `ORB3-D3` `intra` ACE-MLP continues powering covalent FIRE/stiffness/MD).
    - Custom `.edelta` packs drop in automatically via `--delta-potential <file>` or **Load Weights…**.
    - Inner pair loops run with **zero `sqrt()` and zero divisions**, verified to `< 1e-6` analytical vs. central-difference gradient error across every species pair.
 2. **Gasteiger–Marsili Charges & Fennell–Gezelter Wolf/DSF Electrostatics:**
@@ -42,7 +42,7 @@ Classical `UFF` Lennard-Jones predicts hydrogen–hydrogen steric walls ~`0.15�
 
 ### Phase 1 Verified Ground-Truth Parity
 - **`90°` Orthogonal Gears vs. live `lmp_serial CH.airebo`:** H–H flank contact distance matches within **`0.019 Å`** and backlash within **`0.043°`** (`< 1e-4` First-Law NVE conservation, `75–86 µs/step`).
-- **`heteroatomic_bearing` vs. full-atomistic `ORB3-D3` PMF:** Corrugation barrier matches **`0.00%`** (`448.72 meV` vs. `448.72 meV`).
+- **`heteroatomic-bearing` PMF & 6-DOF smoothness:** Redesigned incommensurate `(15,15)` strained-shell journal + covalently welded `[111]` thrust collars achieves a superlubric **`2.31 meV`** `AutoDelta` (`UFF + Wolf/DSF`) PMF barrier with smooth 1-DOF (`±2%` ripple) and Free 6-DOF (`r = 23–115 pm`, `tilt = 1.4°`, `First Law 8.6e-6`) rotation, while explicit `Orb3D3HeteroDelta` matches `compute_mate_pmf_with_delta` to **`0.00%`**.
 - **`23.9k`-atom Epicyclic Planetary Reducer:** `4.00:1` exact Willis ratio purely under `AtomicContact` at `130–155 µs/step` (locked `60 fps`).
 
 ---

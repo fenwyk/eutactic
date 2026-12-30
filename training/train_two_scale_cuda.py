@@ -259,7 +259,34 @@ def fit_inter_part_pair(
     )
     report("train", train_inter)
     report("test", test_inter)
+    audit_inter_pair_physical_sanity(weights)
     return weights
+
+
+def audit_inter_pair_physical_sanity(weights: np.ndarray) -> None:
+    """Flags unphysical short-range attractive RBF wells or extreme pair oscillations."""
+    r_grid = np.linspace(2.2, 6.5, 87)
+    fc, _ = quintic_cutoff_np(r_grid, R_CUT_INTER_PAIR)
+    rbf, _ = gaussian_rbf_np(r_grid, INTER_PAIR_CENTERS, INTER_PAIR_SIGMA, fc, np.zeros_like(fc))
+    k = len(INTER_PAIR_CENTERS)
+    warnings: list[str] = []
+    for i, ea in enumerate(SPECIES):
+        for j in range(i, len(SPECIES)):
+            eb = SPECIES[j]
+            pid = int(PAIR_LUT[i, j])
+            w_p = weights[pid * k : (pid + 1) * k]
+            du_ev = rbf @ w_p
+            min_du_mev = float(np.min(du_ev)) * 1000.0
+            r_min = float(r_grid[int(np.argmin(du_ev))])
+            if min_du_mev < -20.0:
+                warnings.append(f"{ea}-{eb}: min ΔU={min_du_mev:+.1f} meV @ {r_min:.2f} Å")
+    if warnings:
+        print(
+            "  [WARN] Inter-pair physical sanity check flagged deep attractive ΔU wells "
+            "(consider stronger L2/D2 regularization or subtracting Wolf electrostatics first):"
+        )
+        for msg in warnings:
+            print(f"    - {msg}")
 
 
 @dataclass

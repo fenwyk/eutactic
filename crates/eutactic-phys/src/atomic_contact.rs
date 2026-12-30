@@ -71,9 +71,10 @@ const NUM_SPECIES_PAIRS: usize = NUM_ELEMENTS * (NUM_ELEMENTS + 1) / 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AtomicContactPotentialKind {
-    /// Automatically selects bundled `AIREBO C/H` Δ-NN for pure `C/H` assemblies, bundled
-    /// `ORB3-D3 Hetero-8` Δ-NN for heteroatomic assemblies (`C, H, Si, Ge, N, O, F, S`), or
-    /// `UFF + Wolf/DSF` electrostatics for other elements.
+    /// Automatically selects bundled `AIREBO C/H` Δ-NN for pure `C/H` assemblies, custom loaded
+    /// `.edelta` weights when supplied, and `UFF + Wolf/DSF` polar electrostatics for heteroatomic
+    /// assemblies (avoiding unphysical short-range attractive RBF artifacts in the v1 1,080-weight
+    /// linear `ORB3-D3` inter-pair table; use [`Self::Orb3D3HeteroDelta`] to opt in explicitly).
     #[default]
     AutoDelta,
     /// UFF shifted-force Lennard-Jones + Wolf/DSF polar electrostatics (no Δ-NN pair residual).
@@ -405,11 +406,13 @@ impl PairForceTable {
                     && ip.supports_elements(&unique_elems)
                 {
                     (AtomicContactPotentialKind::AireboChDelta, Some(ip))
-                } else if let Some(ip) = bundled_orb3_inter_pair()
-                    && ip.supports_elements(&unique_elems)
-                {
-                    (AtomicContactPotentialKind::Orb3D3HeteroDelta, Some(ip))
                 } else {
+                    // Heteroatomic assemblies default to UFF shifted-force LJ + Gasteiger/Wolf-DSF
+                    // polar electrostatics. The v1 `ORB3-D3` linear `inter_pair` table (1,080 RBF
+                    // weights fit across 7 slab templates without subtracting Wolf electrostatics)
+                    // exhibits unphysical short-range attractive artifacts (e.g. C-H -32.9 meV at
+                    // 2.64 Å and O-C -44.4 meV at 4.25 Å) that collapse 6-DOF bearing walls into
+                    // deep adhesive traps; callers can still select `Orb3D3HeteroDelta` explicitly.
                     (AtomicContactPotentialKind::UffWolf, None)
                 }
             }
@@ -2508,6 +2511,85 @@ mod tests {
         let (uw_c, fw_c) = tbl.eval_wolf_unit(r_cut);
         assert!(uw_c.abs() < 1.0e-12);
         assert!(fw_c.abs() < 1.0e-12);
+
+        // Also verify explicit Orb3D3HeteroDelta spline gradients remain < 1e-6.
+        let tbl_orb = PairForceTable::build(
+            &elems,
+            AtomicContactPotentialKind::Orb3D3HeteroDelta,
+            None,
+            ATOMIC_CONTACT_CUTOFF_A,
+        );
+        for &r in &[1.85, 2.89, 3.60, 4.45, 6.20] {
+            let (u_plus, _) = tbl_orb.eval_pair(Element::C, Element::O, r + h);
+            let (u_minus, _) = tbl_orb.eval_pair(Element::C, Element::O, r - h);
+            let (_, f_ana) = tbl_orb.eval_pair(Element::C, Element::O, r);
+            let f_num = -(u_plus - u_minus) / (2.0 * h);
+            let rel = (f_ana - f_num).abs() / f_num.abs().max(1.0e-6);
+            assert!(
+                rel < 1.0e-6,
+                "Orb3D3HeteroDelta C-O gradient mismatch at r={r:.3} Å: rel={rel:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_delta_pair_tables_preserve_physical_repulsive_walls_and_vdw_wells() {
+        // Pure C/H resolves to AIREBO C/H; heteroatomic resolves to UFF + Wolf/DSF.
+        let ch = PairForceTable::build(
+            &[Element::C, Element::H],
+            AtomicContactPotentialKind::AutoDelta,
+            None,
+            ATOMIC_CONTACT_CUTOFF_A,
+        );
+        assert_eq!(ch.resolved_kind, AtomicContactPotentialKind::AireboChDelta);
+        assert!(
+            ch.eval_pair(Element::C, Element::H, 2.50).0 > 0.01,
+            "C-H at 2.50 Å must be repulsive"
+        );
+        assert!(
+            ch.eval_pair(Element::C, Element::C, 3.00).0 > 0.01,
+            "C-C at 3.00 Å must be repulsive"
+        );
+
+        let hetero_elems = [
+            Element::C,
+            Element::H,
+            Element::Si,
+            Element::N,
+            Element::O,
+            Element::F,
+            Element::S,
+        ];
+        let hetero = PairForceTable::build(
+            &hetero_elems,
+            AtomicContactPotentialKind::AutoDelta,
+            None,
+            ATOMIC_CONTACT_CUTOFF_A,
+        );
+        assert_eq!(hetero.resolved_kind, AtomicContactPotentialKind::UffWolf);
+        assert!(
+            hetero.eval_pair(Element::C, Element::H, 2.50).0 > 0.01,
+            "Heteroatomic AutoDelta C-H at 2.50 Å must be repulsive (no adhesive RBF artifact)"
+        );
+        assert!(
+            hetero.eval_pair(Element::C, Element::C, 3.00).0 > 0.01,
+            "Heteroatomic AutoDelta C-C at 3.00 Å must be repulsive"
+        );
+        // Non-bonded vdW well depth across all bearing species must stay physically modest (> -20 meV).
+        for (i, &ea) in hetero_elems.iter().enumerate() {
+            for &eb in &hetero_elems[i..] {
+                let mut u_min = f64::INFINITY;
+                for k in 150..650 {
+                    let r = (k as f64) * 0.01;
+                    u_min = u_min.min(hetero.eval_pair(ea, eb, r).0);
+                }
+                assert!(
+                    u_min > -0.020,
+                    "Unphysical deep non-bonded well for {ea:?}-{eb:?}: {:.1} meV",
+                    u_min * 1e3
+                );
+            }
+        }
     }
 
     #[test]
