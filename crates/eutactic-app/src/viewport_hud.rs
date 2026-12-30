@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{RecipeGeometry, VisualPartTemplate};
-use lumina::{AlignItems, Color, Position, Radius, Space, View, clone};
+use lumina::{AlignItems, Color, JustifyContent, Position, Radius, Space, View, clone};
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::{ContextMenuRegistration, OverlayRegistration, Tooltip};
@@ -468,6 +468,12 @@ pub fn build_viewport_lens_legend_hud(
     )
 }
 
+/// Left-aligns a full-width unpaired context-menu action row (overriding `Button`'s default center alignment).
+fn menu_row_view(view: View) -> View {
+    view.with_style(|s| s.justify(JustifyContent::Start))
+        .fill_width()
+}
+
 /// Builds the unified **Part Context Menu** card for the currently targeted part
 /// (`ui.part_context_menu_part`), shared by both 3D viewport right-click and the
 /// left-panel Assembly Parts list.
@@ -537,7 +543,7 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
             divider().build(),
         ];
 
-        rows.push(
+        rows.push(menu_row_view(
             button(if part_visible {
                 "Hide Part"
             } else {
@@ -561,9 +567,8 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                 ui.bump_scene();
             }))
             .build()
-            .key("ctx-toggle-vis-btn")
-            .fill_width(),
-        );
+            .key("ctx-toggle-vis-btn"),
+        ));
 
         if part_count > 1 {
             let iso_lbl = if is_isolated {
@@ -571,7 +576,7 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
             } else {
                 "Isolate Part"
             };
-            rows.push(
+            rows.push(menu_row_view(
                 button(iso_lbl)
                     .variant(ButtonVariant::Ghost)
                     .icon(if is_isolated {
@@ -586,12 +591,11 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                         ui.bump_scene();
                     }))
                     .build()
-                    .key("ctx-isolate-part-btn")
-                    .fill_width(),
-            );
+                    .key("ctx-isolate-part-btn"),
+            ));
         }
 
-        rows.push(
+        rows.push(menu_row_view(
             button("Focus Camera")
                 .variant(ButtonVariant::Ghost)
                 .icon(icons::FIT_VIEW)
@@ -601,9 +605,8 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                     ui.bump_scene();
                 }))
                 .build()
-                .key("ctx-focus-part-btn")
-                .fill_width(),
-        );
+                .key("ctx-focus-part-btn"),
+        ));
 
         rows.push(
             hstack([
@@ -642,7 +645,7 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
         );
 
         rows.push(divider().build());
-        rows.push(
+        rows.push(menu_row_view(
             button(if has_rotary {
                 "Remove Rotary Motor"
             } else {
@@ -668,10 +671,9 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                 ui.bump_scene();
             }))
             .build()
-            .key("ctx-rotary-motor-btn")
-            .fill_width(),
-        );
-        rows.push(
+            .key("ctx-rotary-motor-btn"),
+        ));
+        rows.push(menu_row_view(
             button(if has_linear {
                 "Remove Linear Actuator"
             } else {
@@ -697,12 +699,11 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                 ui.bump_scene();
             }))
             .build()
-            .key("ctx-linear-actuator-btn")
-            .fill_width(),
-        );
+            .key("ctx-linear-actuator-btn"),
+        ));
         let is_anchored = anchor_mode == PartAnchorMode::AllAtoms;
         let is_c_locked = anchor_mode == PartAnchorMode::CarbonBackboneOnly;
-        rows.push(
+        rows.push(menu_row_view(
             button(if is_anchored {
                 "Unfreeze Anchor"
             } else {
@@ -733,10 +734,9 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                 ui.bump_scene();
             }))
             .build()
-            .key("ctx-anchor-all-btn")
-            .fill_width(),
-        );
-        rows.push(
+            .key("ctx-anchor-all-btn"),
+        ));
+        rows.push(menu_row_view(
             button(if is_c_locked {
                 "Unlock Carbon Skeleton"
             } else {
@@ -767,14 +767,13 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                 ui.bump_scene();
             }))
             .build()
-            .key("ctx-lock-carbons-btn")
-            .fill_width(),
-        );
+            .key("ctx-lock-carbons-btn"),
+        ));
 
         if has_recipe {
             rows.push(divider().build());
             if part_count > 1 {
-                rows.push(
+                rows.push(menu_row_view(
                     button("Snap to 0.34 nm")
                         .variant(ButtonVariant::Ghost)
                         .icon(icons::CLEARANCE_GLOW)
@@ -799,11 +798,10 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                             ui.bump_scene();
                         }))
                         .build()
-                        .key("ctx-snap-034-btn")
-                        .fill_width(),
-                );
+                        .key("ctx-snap-034-btn"),
+                ));
             }
-            rows.push(
+            rows.push(menu_row_view(
                 button("Duplicate Part")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::COPY)
@@ -823,11 +821,10 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                         }
                         ui.bump_scene();
                     }))
-                    .build()
-                    .fill_width(),
-            );
+                    .build(),
+            ));
             if is_crystal {
-                rows.push(
+                rows.push(menu_row_view(
                     button("Auto-Fit CNT (0.34 nm)")
                         .variant(ButtonVariant::Ghost)
                         .icon(icons::CROSSHAIR)
@@ -849,12 +846,11 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                             }
                             ui.bump_scene();
                         }))
-                        .build()
-                        .fill_width(),
-                );
+                        .build(),
+                ));
             }
             if part_count > 1 {
-                rows.push(
+                rows.push(menu_row_view(
                     button("Delete Part")
                         .variant(ButtonVariant::Ghost)
                         .icon(icons::TRASH)
@@ -874,9 +870,8 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                             }
                             ui.bump_scene();
                         }))
-                        .build()
-                        .fill_width(),
-                );
+                        .build(),
+                ));
             }
         }
 
@@ -918,4 +913,44 @@ pub fn build_part_context_menu_anchor(
                 .height(0.0)
         })
         .user_data(registration)
+}
+
+#[cfg(all(test, feature = "headless"))]
+mod tests {
+    use super::*;
+    use crate::theme::LatticeTheme;
+    use lumina::ViewTree;
+
+    #[test]
+    fn context_menu_unpaired_buttons_are_left_aligned() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.open_part_context_menu(1, 100.0, 100.0);
+
+        let card = build_part_context_menu_card(&state, &ui);
+        let mut tree = ViewTree::new(card).expect("context menu tree");
+        tree.compute_layout(600.0, 600.0)
+            .expect("context menu layout");
+
+        for key in [
+            "ctx-toggle-vis-btn",
+            "ctx-isolate-part-btn",
+            "ctx-focus-part-btn",
+            "ctx-rotary-motor-btn",
+            "ctx-linear-actuator-btn",
+            "ctx-anchor-all-btn",
+            "ctx-lock-carbons-btn",
+        ] {
+            let id = tree
+                .find_view_by_key(key)
+                .unwrap_or_else(|| panic!("missing menu row {key}"));
+            let view = tree.view_at(id).expect("menu row view");
+            assert_eq!(
+                view.get_style().justify_content,
+                JustifyContent::Start,
+                "unpaired context menu button `{key}` must be left-aligned"
+            );
+        }
+    }
 }
