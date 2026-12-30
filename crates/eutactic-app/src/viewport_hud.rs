@@ -151,9 +151,9 @@ pub fn build_viewport_simulate_gizmo_chip(
             let (visible, pid_opt, part_name, has_rotary, has_linear, anchor_mode, is_busy) = {
                 let st = state.borrow();
                 let show = st.active_mode == WorkbenchMode::Simulate && !st.factory_scene_mounted;
-                let pid_opt = st.selected_part.or_else(|| {
-                    (st.assembly.parts.len() == 1).then(|| st.assembly.parts[0].id)
-                });
+                let pid_opt = st
+                    .selected_part
+                    .or_else(|| (st.assembly.parts.len() == 1).then(|| st.assembly.parts[0].id));
                 if let Some(pid) = pid_opt {
                     let name = st.assembly.part_name(pid).to_string();
                     (
@@ -483,15 +483,12 @@ pub fn build_viewport_lens_legend_hud(
                             ),
                         ]
                     } else {
-                        vec![(
-                            Color::rgb(92, 97, 107),
-                            "Run File → Compare Relaxed Structure…".to_string(),
-                        )]
+                        Vec::new()
                     }
                 }
             };
 
-            let swatch_views: Vec<View> = swatches
+            let mut swatch_views: Vec<View> = swatches
                 .into_iter()
                 .map(|(col, txt)| {
                     hstack([
@@ -509,6 +506,19 @@ pub fn build_viewport_lens_legend_hud(
                     .build()
                 })
                 .collect();
+            if lens == ViewportLens::RelaxedDrift && !has_drift {
+                swatch_views.push(
+                    button("Compare Relaxed Structure…")
+                        .variant(ButtonVariant::Secondary)
+                        .icon(icons::UPLOAD)
+                        .on_click(clone!([state, ui], move || {
+                            ui.compare_relaxed_structure_via_dialog(&state);
+                        }))
+                        .build()
+                        .key("viewport-lens-compare-relaxed-btn")
+                        .no_shrink(),
+                );
+            }
 
             let reset_btn = Tooltip::new("Reset viewport color lens back to Element (CPK)")
                 .trigger(

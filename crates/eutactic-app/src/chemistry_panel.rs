@@ -93,7 +93,7 @@ pub fn build_chemistry_weld_and_links_section(
     // Collapsible header (toggles live 3D chemistry zone wireframe preview!)
     rows.push(
         Tooltip::new(
-            "Coat spatial surface zones with passivants (H/F/Cl/Bare), apply valence-safe heteroatomic doping, weld crystals via SmoothUnion, or link & scale clearances. Expanding shows a live 3D zone boundary wireframe.",
+            "Coat spatial surface zones with passivants (H/F/Cl/Bare), apply valence-safe heteroatomic doping, weld crystals smoothly, or link & scale clearances. Expanding shows a live 3D zone boundary wireframe.",
         )
         .trigger(
             button(header_title)

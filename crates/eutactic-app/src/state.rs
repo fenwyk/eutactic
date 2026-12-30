@@ -114,12 +114,12 @@ impl WorkbenchMode {
     #[must_use]
     pub const fn tooltip(self) -> &'static str {
         match self {
-            Self::Design => "Parametric CAD, Atomic DRC, DFM, PMF, Trajectory, and Recipe Editor",
-            Self::Place => {
-                "Interactive live reactive mechanosynthesis (abstract H, deposit C₂, donate H)"
+            Self::Design => {
+                "Design parts, inspect clearances, run energy relaxation, and edit recipes"
             }
-            Self::Simulate => "Live 60 fps coupled BAOAB multibody machine co-simulator",
-            Self::Factory => "Atomic CAM & live-verified motif-cached additive nanofactory",
+            Self::Place => "Run step-by-step reactive mechanosynthesis with live tool-tips",
+            Self::Simulate => "Simulate coupled multi-part nanomachines live with atomic contact",
+            Self::Factory => "Compile and simulate layer-by-layer additive nanofactory builds",
         }
     }
 
@@ -188,12 +188,42 @@ impl LengthUnit {
         }
     }
 
+    /// Scale factor multiplying an Ångström value to produce this display unit.
+    #[must_use]
+    pub const fn factor_from_angstrom(self) -> f64 {
+        match self {
+            Self::Nanometers => 0.1,
+            Self::Angstroms => 1.0,
+        }
+    }
+
+    /// Converts an Ångström value into a display-unit `f32` for numeric inputs.
+    #[must_use]
+    pub fn from_angstrom_f32(self, val_a: f64) -> f32 {
+        (val_a * self.factor_from_angstrom()) as f32
+    }
+
+    /// Converts a display-unit `f32` back into canonical Ångströms.
+    #[must_use]
+    pub fn to_angstrom_f64(self, display_val: f32) -> f64 {
+        f64::from(display_val) / self.factor_from_angstrom()
+    }
+
     /// Formats a length given in Ångströms into the active display unit.
     #[must_use]
     pub fn format_angstrom(self, val_a: f64) -> String {
         match self {
             Self::Nanometers => format!("{:.3} nm", val_a * 0.1),
             Self::Angstroms => format!("{:.2} Å", val_a),
+        }
+    }
+
+    /// Formats a signed displacement given in Ångströms into the active display unit.
+    #[must_use]
+    pub fn format_signed_angstrom(self, val_a: f64) -> String {
+        match self {
+            Self::Nanometers => format!("{:+.3} nm", val_a * 0.1),
+            Self::Angstroms => format!("{:+.2} Å", val_a),
         }
     }
 
@@ -8689,6 +8719,8 @@ pub struct WorkbenchUiInner {
     pub prefs_profile_select: SelectState,
     /// Active workspace complexity profile (`Full` vs. `Simple` beginner sandbox).
     pub workspace_profile: Signal<WorkspaceProfile>,
+    /// Active length display unit (`nm` or `Å`) mirrored from [`WorkbenchState::length_unit`].
+    pub length_unit: Signal<LengthUnit>,
     /// Simple Mode Inspector toggle: auto-cap newly placed freehand atoms with terminal hydrogens.
     pub simple_auto_h_toggle: Signal<bool>,
     /// Simple Mode Inspector toggle: run fast local FIRE settle after each placed freehand atom.
@@ -9042,6 +9074,7 @@ impl WorkbenchUi {
             prefs_cut_housing_toggle: Signal::new(prefs.cut_housing_only),
             prefs_profile_select: SelectState::new(Some(prefs.workspace_profile.index())),
             workspace_profile: Signal::new(prefs.workspace_profile),
+            length_unit: Signal::new(prefs.length_unit),
             simple_auto_h_toggle: Signal::new(true),
             simple_auto_relax_toggle: Signal::new(true),
             shape_width_x: NumberInputState::new(12.0),
@@ -9109,9 +9142,21 @@ impl WorkbenchUi {
             show_cutaway_frame_toggle: Signal::new(prefs.show_cutaway_frame),
             mate_val: Signal::new(0.0),
             traj_frame_sig: Signal::new(0.0),
-            num_outer_r: NumberInputState::new(hetero.outer_radius_angstrom as f32),
-            num_bore_r: NumberInputState::new(hetero.bore_radius_angstrom as f32),
-            num_length: NumberInputState::new(hetero.housing_length_angstrom as f32),
+            num_outer_r: NumberInputState::new(
+                prefs
+                    .length_unit
+                    .from_angstrom_f32(hetero.outer_radius_angstrom),
+            ),
+            num_bore_r: NumberInputState::new(
+                prefs
+                    .length_unit
+                    .from_angstrom_f32(hetero.bore_radius_angstrom),
+            ),
+            num_length: NumberInputState::new(
+                prefs
+                    .length_unit
+                    .from_angstrom_f32(hetero.housing_length_angstrom),
+            ),
             num_cnt_n: NumberInputState::new(10.0),
             num_pose_tx: NumberInputState::new(0.0),
             num_pose_ty: NumberInputState::new(0.0),
@@ -9444,7 +9489,10 @@ impl WorkbenchUi {
         self.show_cutaway_frame_toggle.set(prefs.show_cutaway_frame);
         self.hide_h_toggle.set(prefs.hide_hydrogens);
         self.cut_housing_toggle.set(prefs.cut_housing_only);
+        self.length_unit.set(prefs.length_unit);
         self.workspace_profile.set(prefs.workspace_profile);
+        let cur_params = state.borrow().params;
+        self.sync_inspector_from_params(cur_params);
         if prefs.workspace_profile.is_simple() {
             if self.workbench_mode.get_untracked() != WorkbenchMode::Design {
                 self.set_workbench_mode(WorkbenchMode::Design, state);
@@ -9752,29 +9800,39 @@ impl WorkbenchUi {
 
     /// Sets the active length display unit (`nm` or `Å`) and persists the preference.
     pub fn set_length_unit(&self, unit: LengthUnit, state: &Rc<RefCell<WorkbenchState>>) {
-        {
+        self.length_unit.set(unit);
+        let params = {
             let mut st = state.borrow_mut();
             st.length_unit = unit;
             st.preferences.length_unit = unit;
             st.save_preferences_if_enabled();
-        }
+            st.params
+        };
+        self.sync_inspector_from_params(params);
         self.bump_scene();
     }
 
-    /// Synchronizes inspector numeric inputs with the active preset parameters.
+    /// Synchronizes inspector numeric inputs with the active preset parameters in the active display unit.
     pub fn sync_inspector_from_params(&self, params: PresetParams) {
+        let u = self.length_unit.get_untracked();
         match params {
             PresetParams::HeteroatomicBearing(p) => {
-                self.num_outer_r.sync(p.outer_radius_angstrom as f32);
-                self.num_bore_r.sync(p.bore_radius_angstrom as f32);
-                self.num_length.sync(p.housing_length_angstrom as f32);
+                self.num_outer_r
+                    .sync(u.from_angstrom_f32(p.outer_radius_angstrom));
+                self.num_bore_r
+                    .sync(u.from_angstrom_f32(p.bore_radius_angstrom));
+                self.num_length
+                    .sync(u.from_angstrom_f32(p.housing_length_angstrom));
                 self.o_stripes_toggle.set(p.oxygen_stripes);
                 self.si_shell_toggle.set(p.silicon_shell);
             }
             PresetParams::SleeveBearing(p) => {
-                self.num_outer_r.sync(p.outer_radius_angstrom as f32);
-                self.num_bore_r.sync(p.bore_radius_angstrom as f32);
-                self.num_length.sync(p.housing_length_angstrom as f32);
+                self.num_outer_r
+                    .sync(u.from_angstrom_f32(p.outer_radius_angstrom));
+                self.num_bore_r
+                    .sync(u.from_angstrom_f32(p.bore_radius_angstrom));
+                self.num_length
+                    .sync(u.from_angstrom_f32(p.housing_length_angstrom));
                 self.num_cnt_n.sync(p.shaft_cnt_n as f32);
                 self.recon_toggle.set(p.reconstruct_100_dimers);
                 self.passivant_select
@@ -9784,18 +9842,25 @@ impl WorkbenchUi {
             PresetParams::TelescopingStrut(p) => {
                 self.num_outer_r.sync(p.outer_cnt_n as f32);
                 self.num_bore_r.sync(p.inner_cnt_n as f32);
-                self.num_length.sync(p.sleeve_length_angstrom as f32);
+                self.num_length
+                    .sync(u.from_angstrom_f32(p.sleeve_length_angstrom));
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));
             }
             PresetParams::StewartArm(p) => {
-                self.num_outer_r.sync(p.base_radius_angstrom as f32);
-                self.num_bore_r.sync(p.platform_radius_angstrom as f32);
-                self.num_length.sync(p.arm_height_angstrom as f32);
-                self.num_pose_tx.sync(p.pose.tx_angstrom as f32);
-                self.num_pose_ty.sync(p.pose.ty_angstrom as f32);
-                self.num_pose_tz.sync(p.pose.tz_angstrom as f32);
+                self.num_outer_r
+                    .sync(u.from_angstrom_f32(p.base_radius_angstrom));
+                self.num_bore_r
+                    .sync(u.from_angstrom_f32(p.platform_radius_angstrom));
+                self.num_length
+                    .sync(u.from_angstrom_f32(p.arm_height_angstrom));
+                self.num_pose_tx
+                    .sync(u.from_angstrom_f32(p.pose.tx_angstrom));
+                self.num_pose_ty
+                    .sync(u.from_angstrom_f32(p.pose.ty_angstrom));
+                self.num_pose_tz
+                    .sync(u.from_angstrom_f32(p.pose.tz_angstrom));
                 self.num_pose_rx.sync(p.pose.rx_deg as f32);
                 self.num_pose_ry.sync(p.pose.ry_deg as f32);
                 self.num_pose_rz.sync(p.pose.rz_deg as f32);
@@ -9804,12 +9869,15 @@ impl WorkbenchUi {
                     .set(Some(passivant_to_idx(p.passivant)));
             }
             PresetParams::ReactiveSubbox(p) => {
-                self.num_outer_r.sync(p.patch_radius_angstrom as f32);
-                self.num_bore_r.sync(p.approach_gap_angstrom as f32);
+                self.num_outer_r
+                    .sync(u.from_angstrom_f32(p.patch_radius_angstrom));
+                self.num_bore_r
+                    .sync(u.from_angstrom_f32(p.approach_gap_angstrom));
             }
             PresetParams::Diamond100Seed(p) => {
-                self.num_outer_r.sync(p.width_angstrom as f32);
-                self.num_length.sync(p.thickness_angstrom as f32);
+                self.num_outer_r.sync(u.from_angstrom_f32(p.width_angstrom));
+                self.num_length
+                    .sync(u.from_angstrom_f32(p.thickness_angstrom));
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));
@@ -9822,7 +9890,8 @@ impl WorkbenchUi {
             }
             PresetParams::OrthogonalGears(p) => {
                 self.num_cnt_n.sync(p.tooth_count as f32);
-                self.num_length.sync(p.face_width_angstrom as f32);
+                self.num_length
+                    .sync(u.from_angstrom_f32(p.face_width_angstrom));
                 self.num_bore_r.sync(p.bearing_cnt_n as f32);
                 self.passivant_select
                     .selected_signal()
@@ -9835,41 +9904,51 @@ impl WorkbenchUi {
                     .set(Some(passivant_to_idx(p.passivant)));
             }
             PresetParams::Pdk0Interlock(p) => {
-                self.num_outer_r.sync(p.rod_width_angstrom as f32);
-                self.num_length.sync(p.rod_length_angstrom as f32);
-                self.num_bore_r.sync(p.initial_gap_angstrom as f32);
+                self.num_outer_r
+                    .sync(u.from_angstrom_f32(p.rod_width_angstrom));
+                self.num_length
+                    .sync(u.from_angstrom_f32(p.rod_length_angstrom));
+                self.num_bore_r
+                    .sync(u.from_angstrom_f32(p.initial_gap_angstrom));
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));
             }
             PresetParams::Pdk1Rotary(p) => {
-                self.num_outer_r.sync(p.arm_length_angstrom as f32);
-                self.num_bore_r.sync(p.bore_radius_angstrom as f32);
+                self.num_outer_r
+                    .sync(u.from_angstrom_f32(p.arm_length_angstrom));
+                self.num_bore_r
+                    .sync(u.from_angstrom_f32(p.bore_radius_angstrom));
                 self.num_cnt_n.sync(p.pivot_cnt_n as f32);
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));
             }
             PresetParams::FlexureHinge(p) => {
-                self.num_outer_r.sync(p.blade_length_angstrom as f32);
-                self.num_bore_r.sync(p.blade_thickness_angstrom as f32);
-                self.num_length.sync(p.depth_angstrom as f32);
-                self.num_cnt_n.sync(p.tip_deflection_angstrom as f32);
+                self.num_outer_r
+                    .sync(u.from_angstrom_f32(p.blade_length_angstrom));
+                self.num_bore_r
+                    .sync(u.from_angstrom_f32(p.blade_thickness_angstrom));
+                self.num_length.sync(u.from_angstrom_f32(p.depth_angstrom));
+                self.num_cnt_n
+                    .sync(u.from_angstrom_f32(p.tip_deflection_angstrom));
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));
             }
             PresetParams::InvoluteGear(p) => {
-                self.num_outer_r.sync(p.pitch_radius_angstrom as f32);
+                self.num_outer_r
+                    .sync(u.from_angstrom_f32(p.pitch_radius_angstrom));
                 self.num_cnt_n.sync(p.tooth_count as f32);
-                self.num_length.sync(p.face_width_angstrom as f32);
+                self.num_length
+                    .sync(u.from_angstrom_f32(p.face_width_angstrom));
                 self.passivant_select
                     .selected_signal()
                     .set(Some(passivant_to_idx(p.passivant)));
             }
             PresetParams::ConcaveChannel(p) => {
-                self.num_outer_r.sync(p.span_angstrom as f32);
-                self.num_length.sync(p.depth_angstrom as f32);
+                self.num_outer_r.sync(u.from_angstrom_f32(p.span_angstrom));
+                self.num_length.sync(u.from_angstrom_f32(p.depth_angstrom));
                 self.recon_toggle.set(p.reconstruct_100_dimers);
                 self.passivant_select
                     .selected_signal()
@@ -10054,9 +10133,9 @@ impl WorkbenchUi {
             st.preferences.workspace_profile = WorkspaceProfile::Full;
             let _ = st.preferences.save();
             drop(st);
-            let _ = self.toasts.info(
-                "Switched to Full Engineering Mode so all studio controls stay accessible.",
-            );
+            let _ = self
+                .toasts
+                .info("Switched to Full Engineering Mode so all studio controls stay accessible.");
         }
         let prev = self.workbench_mode.get_untracked();
         self.workbench_mode.set(mode);

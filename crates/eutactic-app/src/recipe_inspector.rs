@@ -176,7 +176,7 @@ pub fn build_recipe_inspector_sections(
         .build();
 
     let hero_cam_btn = Tooltip::new(
-        "Save current 3D viewport angle as this recipe's default [camera] hero view on open & Reset (R)",
+        "Save current 3D viewport angle as this recipe's default hero view on open & Reset (R)",
     )
     .trigger(
         button("Hero View")

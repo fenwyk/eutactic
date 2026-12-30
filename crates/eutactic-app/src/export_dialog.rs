@@ -257,7 +257,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             "Export TRIPOS .mol2 (SYBYL atom types, explicit bond orders, named part substructures), .pdb, and a SAMSON Python script that locks frozen anchor atoms.",
         )
         .trigger(
-            button("SAMSON Bundle (.mol2 + .pdb + .py)…")
+            button("SAMSON Bundle…")
                 .variant(ButtonVariant::Secondary)
                 .on_click(clone!([state, ui], move || {
                     let (assembly, slug) = {
@@ -293,7 +293,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .build()
         .fill_width();
 
-        let gromacs_btn = button("GROMACS (.gro + .top)…")
+        let gromacs_btn = button("GROMACS Topology…")
             .variant(ButtonVariant::Secondary)
             .on_click(clone!([state, ui], move || {
                 let assembly = state.borrow().assembly.clone();
@@ -321,7 +321,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .with_style(|s| s.flex_grow(1.0))
             .key("export-gromacs-btn");
 
-        let psf_btn = button("OpenMM / NAMD (.psf + .pdb)…")
+        let psf_btn = button("OpenMM / NAMD…")
             .variant(ButtonVariant::Secondary)
             .on_click(clone!([state, ui], move || {
                 let assembly = state.borrow().assembly.clone();
@@ -349,7 +349,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .with_style(|s| s.flex_grow(1.0))
             .key("export-psf-btn");
 
-        let mmp_btn = button("NanoEngineer-1 (.mmp)…")
+        let mmp_btn = button("NanoEngineer-1…")
             .variant(ButtonVariant::Secondary)
             .on_click(clone!([state, ui], move || {
                 let (assembly, default_name) = {
@@ -379,7 +379,7 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .with_style(|s| s.flex_grow(1.0))
             .key("export-mmp-btn");
 
-        let pdb_btn = button("PDB with Bonds (.pdb)…")
+        let pdb_btn = button("PDB Structure…")
             .variant(ButtonVariant::Secondary)
             .on_click(clone!([state, ui], move || {
                 let (assembly, default_name) = {
@@ -492,9 +492,11 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     format!("{slug}.xyz"),
                 )
             };
+            let state_cb = Rc::clone(&state);
             let ui = ui.clone();
             platform_io::save_extxyz_file(&default_name, content, move |res| match res {
                 Ok(Some(dest)) => {
+                    state_cb.borrow_mut().export_snapshot = None;
                     let _ = ui
                         .toasts
                         .success(format!("Exported Extended XYZ to {dest}"));
@@ -508,27 +510,36 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         }))
         .build();
 
-    let steric_button = button("steric PDK JSON…")
-        .variant(ButtonVariant::Ghost)
-        .disabled(!has_mate)
-        .on_click(clone!([state, ui], move || {
-            {
-                let mut st = state.borrow_mut();
-                let mate_idx = st.clamped_mate_index().unwrap_or(0);
-                let (d, _) = st.active_delta_for_assembly(&st.assembly);
-                let asm = st.assembly.clone();
-                let slug = st.active_export_slug();
-                let model_lbl = st.effective_force_model_label();
-                st.worker
-                    .submit_steric_calibration(asm, mate_idx, slug, model_lbl, d);
-            }
-            ui.export_open.set(false);
-            let _ = ui
-                .toasts
-                .info("Running steric PDK calibration in background…");
-            ui.bump_scene();
-        }))
-        .build();
+    let steric_button = Tooltip::new(if has_mate {
+        "Run steric potential-energy calibration along the active kinematic mate and export JSON"
+    } else {
+        "Add a kinematic mate in Design to export a calibrated steric PDK file"
+    })
+    .trigger(
+        button("Steric Calibration JSON…")
+            .variant(ButtonVariant::Ghost)
+            .disabled(!has_mate)
+            .on_click(clone!([state, ui], move || {
+                {
+                    let mut st = state.borrow_mut();
+                    let mate_idx = st.clamped_mate_index().unwrap_or(0);
+                    let (d, _) = st.active_delta_for_assembly(&st.assembly);
+                    let asm = st.assembly.clone();
+                    let slug = st.active_export_slug();
+                    let model_lbl = st.effective_force_model_label();
+                    st.export_snapshot = None;
+                    st.worker
+                        .submit_steric_calibration(asm, mate_idx, slug, model_lbl, d);
+                }
+                ui.export_open.set(false);
+                let _ = ui
+                    .toasts
+                    .info("Running steric PDK calibration in background…");
+                ui.bump_scene();
+            }))
+            .build(),
+    )
+    .build();
 
     let leading_actions = hstack([xyz_button, steric_button])
         .gap(Space::Xs)

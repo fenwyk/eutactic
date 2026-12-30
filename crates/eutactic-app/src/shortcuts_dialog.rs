@@ -108,7 +108,7 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
                 ("Freehand atom & bond draw", "A"),
                 (
                     "Erase hovered atom in Draw mode",
-                    "Option + Click  or  Backspace",
+                    "Alt/Option + Click  or  Backspace",
                 ),
                 ("3D Box / Shape crystal fill", "B"),
                 ("Commit active 3D Box / Shape fill", "Enter"),

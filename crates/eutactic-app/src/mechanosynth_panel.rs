@@ -449,10 +449,13 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .build()
             .fill_width(),
             label(last).caption().build(),
-            label("Press Z (or Cmd/Ctrl+Z) at any time to undo the last committed stroke.")
-                .caption()
-                .secondary()
-                .build(),
+            label(format!(
+                "Press Z (or {}) at any time to undo the last committed stroke.",
+                lumina::Shortcut::undo().display()
+            ))
+            .caption()
+            .secondary()
+            .build(),
         ]
     } else {
         vec![

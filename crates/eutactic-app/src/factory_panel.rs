@@ -14,6 +14,7 @@ use eutactic_core::CamStepOp;
 use eutactic_phys::ExecutionProvenance;
 use lumina::{AlignItems, Overflow, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     BadgeVariant, ButtonVariant, ControlSize, badge, button, scroll_view, select_with_state,
@@ -181,82 +182,132 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .build()
             .no_shrink();
 
-        let compile_btn = button(if is_busy {
-            "Verifying…"
+        let compile_tip = if is_busy {
+            "Wait for the active background job to finish before compiling."
+        } else if target_sel_mode.is_active_assembly() && !can_compile_active {
+            "Active assembly does not pass Factory preflight — select a preset target or adjust geometry."
         } else {
-            "Compile & Verify"
+            "Compile a layer-by-layer atomic schedule and verify every unique surface motif live."
+        };
+        let compile_btn = Tooltip::new(compile_tip)
+            .trigger(
+                button(if is_busy {
+                    "Verifying…"
+                } else {
+                    "Compile & Verify"
+                })
+                .variant(ButtonVariant::Primary)
+                .icon(icons::FACTORY)
+                .disabled(compile_disabled)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().request_factory_build();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("factory-compile-btn")
+                .no_shrink(),
+            )
+            .build();
+
+        let play_tip = if !has_plan {
+            "Click Compile & Verify first to generate an atomic build schedule."
+        } else if is_playing {
+            "Pause additive build playback (Space)"
+        } else {
+            "Animate layer-by-layer atomic assembly (Space)"
+        };
+        let play_btn = Tooltip::new(play_tip)
+            .trigger(
+                button(if is_playing { "Pause" } else { "Grow Part" })
+                    .variant(if is_playing {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .icon(if is_playing {
+                        icons::PAUSE
+                    } else {
+                        icons::PLAY
+                    })
+                    .disabled(!has_plan || is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        let mut st = state.borrow_mut();
+                        if st.factory_step_idx
+                            >= st.factory_plan.as_ref().map_or(0, |p| p.steps.len())
+                        {
+                            st.reset_factory_to_seed();
+                        }
+                        st.factory_playing = !st.factory_playing;
+                        if !st.factory_playing {
+                            st.refresh_factory_drc();
+                        }
+                        st.machine_playing = false;
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("factory-play-btn")
+                    .no_shrink(),
+            )
+            .build();
+
+        let step_btn = Tooltip::new(if !has_plan {
+            "Click Compile & Verify first to step through the schedule."
+        } else if is_playing {
+            "Pause playback to advance 25 steps at a time."
+        } else {
+            "Advance the additive build by 25 verified steps."
         })
-        .variant(ButtonVariant::Primary)
-        .icon(icons::FACTORY)
-        .disabled(compile_disabled)
-        .on_click(clone!([state, ui], move || {
-            state.borrow_mut().request_factory_build();
-            ui.bump_scene();
-        }))
-        .build()
-        .key("factory-compile-btn")
-        .no_shrink();
+        .trigger(
+            button("Step +25")
+                .variant(ButtonVariant::Ghost)
+                .disabled(!has_plan || is_busy || is_playing)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().advance_factory_steps(25);
+                    ui.bump_scene();
+                }))
+                .build()
+                .no_shrink(),
+        )
+        .build();
 
-        let play_btn = button(if is_playing { "Pause" } else { "Grow Part" })
-            .variant(if is_playing {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .icon(if is_playing {
-                icons::PAUSE
-            } else {
-                icons::PLAY
-            })
-            .disabled(!has_plan || is_busy)
-            .on_click(clone!([state, ui], move || {
-                let mut st = state.borrow_mut();
-                if st.factory_step_idx >= st.factory_plan.as_ref().map_or(0, |p| p.steps.len()) {
-                    st.reset_factory_to_seed();
-                }
-                st.factory_playing = !st.factory_playing;
-                if !st.factory_playing {
-                    st.refresh_factory_drc();
-                }
-                st.machine_playing = false;
-                drop(st);
-                ui.bump_scene();
-            }))
-            .build()
-            .key("factory-play-btn")
-            .no_shrink();
+        let complete_btn = Tooltip::new(if !has_plan {
+            "Click Compile & Verify first to jump to the completed part."
+        } else {
+            "Jump immediately to the finished grown part."
+        })
+        .trigger(
+            button("Finish")
+                .variant(ButtonVariant::Ghost)
+                .disabled(!has_plan || is_busy)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().jump_factory_to_end();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("factory-finish-btn")
+                .no_shrink(),
+        )
+        .build();
 
-        let step_btn = button("Step +25")
-            .variant(ButtonVariant::Ghost)
-            .disabled(!has_plan || is_busy || is_playing)
-            .on_click(clone!([state, ui], move || {
-                state.borrow_mut().advance_factory_steps(25);
-                ui.bump_scene();
-            }))
-            .build()
-            .no_shrink();
-
-        let complete_btn = button("Finish")
-            .variant(ButtonVariant::Ghost)
-            .disabled(!has_plan || is_busy)
-            .on_click(clone!([state, ui], move || {
-                state.borrow_mut().jump_factory_to_end();
-                ui.bump_scene();
-            }))
-            .build()
-            .key("factory-finish-btn")
-            .no_shrink();
-
-        let reset_btn = button("Reset Seed")
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::RESET)
-            .disabled(!has_plan || is_busy)
-            .on_click(clone!([state, ui], move || {
-                state.borrow_mut().reset_factory_to_seed();
-                ui.bump_scene();
-            }))
-            .build()
-            .no_shrink();
+        let reset_btn = Tooltip::new(if !has_plan {
+            "Click Compile & Verify first to reset back to the starter seed."
+        } else {
+            "Rewind the workpiece back to the starting diamond seed."
+        })
+        .trigger(
+            button("Reset Seed")
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::RESET)
+                .disabled(!has_plan || is_busy)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().reset_factory_to_seed();
+                    ui.bump_scene();
+                }))
+                .build()
+                .no_shrink(),
+        )
+        .build();
 
         let focus_tip_btn = button("Focus Tip")
             .variant(ButtonVariant::Ghost)
@@ -594,7 +645,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 hit_rate * 100.0
             ),
             format!(
-                "Max step p_err = {max_p:.2e} · Expected yield = {:.4}%",
+                "Worst step error: {max_p:.2e} · Expected yield: {:.4}%",
                 yield_f * 100.0
             ),
             format!("Verified live in LAMMPS AIREBO ({wall_ms:.0} ms) · Defects = {defects}"),
@@ -604,7 +655,8 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             "Unverified".to_string(),
             BadgeVariant::Default,
             "Every unique 2-hop covalent motif is verified live in reactive physics.".to_string(),
-            "Freitas–Merkle reliability p_err = exp(-ΔΔE‡ / k_B T) audited per motif.".to_string(),
+            "Thermal placement error probability is audited per surface motif at 300 K."
+                .to_string(),
             "Degraded arm stiffness fails live verification without caching.".to_string(),
         )
     };

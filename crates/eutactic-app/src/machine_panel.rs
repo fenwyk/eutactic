@@ -963,16 +963,12 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                 );
             }
             if tel.joints.len() > 4 {
-                let joints_scroller = scroll_view(
-                    vstack(joint_list_rows)
-                        .gap(Space::Xs)
+                let joints_scroller =
+                    scroll_view(vstack(joint_list_rows).gap(Space::Xs).build().fill_width())
+                        .controller(&ui.machine_joints_scroll)
+                        .key_prefix("machine-joints-scroll")
                         .build()
-                        .fill_width(),
-                )
-                .controller(&ui.machine_joints_scroll)
-                .key_prefix("machine-joints-scroll")
-                .build()
-                .with_style(|s| s.width_percent(100.0).max_height(112.0));
+                        .with_style(|s| s.width_percent(100.0).max_height(112.0));
                 joint_children.push(joints_scroller);
             } else {
                 joint_children.extend(joint_list_rows);
@@ -1080,27 +1076,28 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                     }
 
                     if let Some(pmf_mev) = pmf_opt {
-                        let pmf_down = Tooltip::new("Decrease bearing corrugation barrier by 2 meV")
-                            .trigger(
-                                button("−")
-                                    .variant(ButtonVariant::Secondary)
-                                    .on_click(clone!([state, ui], move || {
-                                        let mut st = state.borrow_mut();
-                                        if let Some(sim) = st.ensure_machine_sim_mut() {
-                                            sim.set_joint_pmf_amplitude(
-                                                spec_j_idx,
-                                                (pmf_mev - 2.0).max(0.0),
-                                            );
-                                            st.machine_telemetry = Some(sim.telemetry());
-                                            st.refresh_machine_ui_snapshot();
-                                        }
-                                        drop(st);
-                                        ui.bump_scene();
-                                    }))
-                                    .build()
-                                    .no_shrink(),
-                            )
-                            .build();
+                        let pmf_down =
+                            Tooltip::new("Decrease bearing corrugation barrier by 2 meV")
+                                .trigger(
+                                    button("−")
+                                        .variant(ButtonVariant::Secondary)
+                                        .on_click(clone!([state, ui], move || {
+                                            let mut st = state.borrow_mut();
+                                            if let Some(sim) = st.ensure_machine_sim_mut() {
+                                                sim.set_joint_pmf_amplitude(
+                                                    spec_j_idx,
+                                                    (pmf_mev - 2.0).max(0.0),
+                                                );
+                                                st.machine_telemetry = Some(sim.telemetry());
+                                                st.refresh_machine_ui_snapshot();
+                                            }
+                                            drop(st);
+                                            ui.bump_scene();
+                                        }))
+                                        .build()
+                                        .no_shrink(),
+                                )
+                                .build();
                         let pmf_up = Tooltip::new("Increase bearing corrugation barrier by 2 meV")
                             .trigger(
                                 button("+")
@@ -1365,14 +1362,14 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
         let s = match tel.stewart_tip_jitter_pm {
             Some(pm) => format!("Stewart 6-DOF tool-tip jitter: {pm:.2} pm (< 50 pm gate)"),
             None => format!(
-                "Zero-copy GPU Mat4 buffer: {part_count} parts · {atom_count} atoms @ {fps:.0} fps"
+                "GPU real-time pose stream: {part_count} parts · {atom_count} atoms @ {fps:.0} fps"
             ),
         };
         (j, s)
     } else {
         (
             "Thermal jitter pending".to_string(),
-            format!("Zero-copy GPU Mat4: {part_count} parts"),
+            format!("GPU pose stream: {part_count} parts"),
         )
     };
 
@@ -1395,7 +1392,7 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                     format!("{} Clash(es)", env.error_count)
                 }
             } else if is_playing {
-                "Live GPU Mat4".to_string()
+                "Running".to_string()
             } else {
                 "Idle".to_string()
             })

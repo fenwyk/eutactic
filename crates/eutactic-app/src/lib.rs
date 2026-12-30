@@ -610,8 +610,8 @@ pub fn run() {
                 }
                 let had_sel = {
                     let mut st = state.borrow_mut();
-                    let had_submode = st.authoring.draw_fragment_stamp.is_some()
-                        || st.authoring.draw_erase_mode;
+                    let had_submode =
+                        st.authoring.draw_fragment_stamp.is_some() || st.authoring.draw_erase_mode;
                     if had_submode {
                         st.authoring.draw_fragment_stamp = None;
                         st.authoring.draw_erase_mode = false;

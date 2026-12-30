@@ -1095,7 +1095,7 @@ pub fn build_simple_inspector_sections(
             BadgeVariant::Success,
         )
     } else {
-        ("DRC clean".to_string(), BadgeVariant::Success)
+        ("No overlaps".to_string(), BadgeVariant::Success)
     };
 
     let mut header_rows: Vec<View> = vec![
@@ -1211,9 +1211,9 @@ pub fn build_simple_inspector_sections(
         TransformGizmoMode::Draw => Some(0),
         TransformGizmoMode::ShapeFill => Some(1),
         TransformGizmoMode::BoxSelect => Some(2),
-        TransformGizmoMode::Sculpt
-        | TransformGizmoMode::Translate
-        | TransformGizmoMode::Rotate => Some(3),
+        TransformGizmoMode::Sculpt | TransformGizmoMode::Translate | TransformGizmoMode::Rotate => {
+            Some(3)
+        }
         TransformGizmoMode::Off => None,
     };
     let tool_tabs = segmented_control_controlled(
@@ -1591,33 +1591,36 @@ pub fn build_simple_inspector_sections(
             );
             if part_count >= 2 {
                 sections.push(
-                    button("Snap Selected Part to 3.4 Å Contact")
-                        .variant(ButtonVariant::Secondary)
-                        .disabled(is_busy)
-                        .on_click(clone!([state, ui], move || {
-                            let res = {
-                                let mut st = state.borrow_mut();
-                                let pid = st
-                                    .selected_part
-                                    .or_else(|| st.assembly.parts.last().map(|p| p.id))
-                                    .unwrap_or(0);
-                                st.visual_snap_part_to_clearance(pid, 3.40)
-                            };
-                            match res {
-                                Ok((desc, toml)) => {
-                                    if !toml.is_empty() {
-                                        ui.sync_recipe_editor_text(&toml);
-                                    }
-                                    let _ = ui.toasts.success(desc);
+                    button(format!(
+                        "Snap Part to {} Contact",
+                        unit.format_angstrom(3.40)
+                    ))
+                    .variant(ButtonVariant::Secondary)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        let res = {
+                            let mut st = state.borrow_mut();
+                            let pid = st
+                                .selected_part
+                                .or_else(|| st.assembly.parts.last().map(|p| p.id))
+                                .unwrap_or(0);
+                            st.visual_snap_part_to_clearance(pid, 3.40)
+                        };
+                        match res {
+                            Ok((desc, toml)) => {
+                                if !toml.is_empty() {
+                                    ui.sync_recipe_editor_text(&toml);
                                 }
-                                Err(err) => {
-                                    let _ = ui.toasts.error(err);
-                                }
+                                let _ = ui.toasts.success(desc);
                             }
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .fill_width(),
+                            Err(err) => {
+                                let _ = ui.toasts.error(err);
+                            }
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .fill_width(),
                 );
             }
         }
@@ -1814,27 +1817,43 @@ pub fn build_simple_inspector_sections(
 
             // Quick Building Block Stamps — 1-click molecular fragments bridging atoms <-> crystals
             sections.push(divider().build());
-            sections.push(
-                hstack([
-                    label("QUICK BUILDING BLOCKS")
-                        .caption()
-                        .secondary()
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    label(if draw_stamp.is_some() {
-                        "Click H to stamp"
-                    } else {
-                        "1-click graft"
-                    })
+            let mut stamps_hdr: Vec<View> = vec![
+                label("QUICK BUILDING BLOCKS")
                     .caption()
-                    .tertiary()
+                    .secondary()
                     .build()
-                    .no_shrink(),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .fill_width(),
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            ];
+            if draw_stamp.is_some() {
+                stamps_hdr.push(
+                    button("Cancel Stamp")
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(clone!([state, ui], move || {
+                            let mut st = state.borrow_mut();
+                            st.authoring.draw_fragment_stamp = None;
+                            st.gpu_dirty = true;
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("simple-cancel-stamp-btn")
+                        .no_shrink(),
+                );
+            } else {
+                stamps_hdr.push(
+                    label("1-click graft")
+                        .caption()
+                        .tertiary()
+                        .build()
+                        .no_shrink(),
+                );
+            }
+            sections.push(
+                hstack(stamps_hdr)
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
             );
             for chunk in SIMPLE_FRAGMENT_STAMPS.chunks(2) {
                 let row_btns: Vec<View> = chunk
@@ -1899,28 +1918,36 @@ pub fn build_simple_inspector_sections(
     );
     sections.push(
         hstack([
-            button(if is_relaxed {
-                "Relaxed"
-            } else {
-                "Relax (FIRE)"
-            })
-            .variant(ButtonVariant::Secondary)
-            .icon(icons::RELAX)
-            .disabled(is_busy || atom_count == 0)
-            .on_click(clone!([state, ui], move || {
-                state.borrow_mut().request_relax();
-                ui.bump_scene();
-            }))
-            .build()
-            .with_style(|s| s.flex(1.0).min_width(0.0)),
-            button("300 K MD")
-                .variant(ButtonVariant::Secondary)
-                .icon(icons::THERMOMETER)
-                .disabled(is_busy || atom_count == 0)
-                .on_click(clone!([state, ui], move || {
-                    state.borrow_mut().request_thermal_md();
-                    ui.bump_scene();
-                }))
+            Tooltip::new("Run fast GPU energy minimization (FIRE) to relax strained bonds")
+                .trigger(
+                    button(if is_relaxed {
+                        "Settled"
+                    } else {
+                        "Settle Atoms"
+                    })
+                    .variant(ButtonVariant::Secondary)
+                    .icon(icons::RELAX)
+                    .disabled(is_busy || atom_count == 0)
+                    .on_click(clone!([state, ui], move || {
+                        state.borrow_mut().request_relax();
+                        ui.bump_scene();
+                    }))
+                    .build(),
+                )
+                .build()
+                .with_style(|s| s.flex(1.0).min_width(0.0)),
+            Tooltip::new("Run a short 300 K room-temperature molecular dynamics simulation to check stability")
+                .trigger(
+                    button("Thermal Test")
+                        .variant(ButtonVariant::Secondary)
+                        .icon(icons::THERMOMETER)
+                        .disabled(is_busy || atom_count == 0)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().request_thermal_md();
+                            ui.bump_scene();
+                        }))
+                        .build(),
+                )
                 .build()
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
         ])

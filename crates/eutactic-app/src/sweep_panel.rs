@@ -55,17 +55,12 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             let msg = if !has_recipe {
                 "Fork the active preset as a Recipe (or use File → New Machine…) to sweep parametric dimensions and auto-optimize clearances."
             } else {
-                "This recipe has no [params] yet. Use Link Gap in Surface Chemistry, Weld & Scale to create shared parametric [params] ready for sweeping."
+                "This recipe has no sweepable parameters yet. Use Link Gap in Surface Chemistry, Weld & Scale to create shared parameters ready for sweeping."
             };
-            hstack([
-                label(msg)
-                    .body()
-                    .secondary()
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            let action_btn = if !has_recipe {
                 button("Fork as Recipe")
                     .variant(ButtonVariant::Primary)
-                    .disabled(is_busy || has_recipe)
+                    .disabled(is_busy)
                     .on_click(clone!([state, ui], move || {
                         if let Ok((name, toml)) =
                             state.borrow_mut().fork_preset_as_editable_recipe()
@@ -83,7 +78,25 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                         }
                     }))
                     .build()
-                    .no_shrink(),
+                    .no_shrink()
+            } else {
+                button("Open Surface Chemistry")
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(clone!([state, ui], move || {
+                        ui.sec_chemistry_open.set(true);
+                        ui.sync_chemistry_preview(&state);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .no_shrink()
+            };
+            hstack([
+                label(msg)
+                    .body()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                action_btn,
             ])
             .gap(Space::Md)
             .align(AlignItems::Center)
@@ -446,6 +459,8 @@ fn build_sweep_bar_chart(
     bg: Color,
     border: Color,
 ) -> View {
+    let tc = ThemeContext::current_theme().colors().clone();
+    let unit = state.borrow().length_unit;
     let max_gap = rep
         .points
         .iter()
@@ -458,16 +473,16 @@ fn build_sweep_bar_chart(
         let bar_h = (frac * 86.0).max(8.0);
         let is_best = rep.best_idx == Some(idx);
         let fill = if pt.drc_errors > 0 {
-            Color::rgb(235, 68, 68)
+            tc.error
         } else if is_best {
-            Color::rgb(34, 211, 153)
+            tc.success
         } else if gap < 3.15 {
-            Color::rgb(245, 158, 11)
+            tc.warning
         } else {
-            Color::rgb(56, 189, 248)
+            tc.primary
         };
         let bar_border = if is_best {
-            Color::rgb(251, 191, 36)
+            tc.warning
         } else {
             Color::TRANSPARENT
         };
@@ -500,8 +515,12 @@ fn build_sweep_bar_chart(
                 .key(format!("sweep-bar-{idx}"))
                 .role(Role::Button)
                 .label(format!(
-                    "{} = {:.2}{}: min gap {:.2} Å, {} DRC errors",
-                    rep.param_label, val, rep.unit, gap, pt.drc_errors
+                    "{} = {:.2}{}: min gap {}, {} DRC errors",
+                    rep.param_label,
+                    val,
+                    rep.unit,
+                    unit.format_angstrom(gap),
+                    pt.drc_errors
                 ))
                 .on_click(clone!([state, ui, p_key], move || {
                     apply_sweep_param(&p_key, val, &state, &ui);
@@ -512,10 +531,14 @@ fn build_sweep_bar_chart(
     }
 
     vstack([
-        label(format!("CLEARANCE TRADE SPACE · {} (Å)", rep.param_label))
-            .caption()
-            .tertiary()
-            .build(),
+        label(format!(
+            "CLEARANCE TRADE SPACE · {} ({})",
+            rep.param_label,
+            unit.suffix()
+        ))
+        .caption()
+        .tertiary()
+        .build(),
         hstack(cols)
             .gap(Space::Xs)
             .align(AlignItems::End)

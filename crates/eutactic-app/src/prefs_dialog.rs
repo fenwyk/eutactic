@@ -264,7 +264,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 &ui.prefs_fps_limit_select,
                 "prefs-fps-limit-select",
             ),
-            label("Caps active rendering (240 fps default) and idles GPU when stationary. VSync applies hardware FIFO on restart or display refresh immediately.")
+            label("Caps active rendering (240 fps default) and idles GPU when stationary. VSync locks frame pacing to your display refresh rate.")
                 .caption()
                 .secondary()
                 .wrap()

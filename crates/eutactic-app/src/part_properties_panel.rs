@@ -92,7 +92,11 @@ pub fn build_selected_part_properties_section(
                 }))
                 .build()
                 .key("part-props-accordion-btn")
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0).justify(JustifyContent::Start)),
+                .with_style(|s| {
+                    s.flex_grow(1.0)
+                        .min_width(0.0)
+                        .justify(JustifyContent::Start)
+                }),
             Tooltip::new("Duplicate selected part with a clean clearance offset")
                 .trigger(
                     icon_button(icons::COPY, "Duplicate Part")

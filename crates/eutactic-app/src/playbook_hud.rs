@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lumina::{AlignItems, Position, Radius, Space, View, clone};
+use lumina::{AlignItems, Key, Modifier, Position, Radius, Shortcut, Space, View, clone};
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::theme::ThemeContext;
@@ -66,7 +66,7 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             .count();
 
             let make_step_row =
-                |idx: usize, done: bool, title: &'static str, hint: &'static str, action: View| {
+                |idx: usize, done: bool, title: &'static str, hint: String, action: View| {
                     let check_col = if done { tc.success } else { tc.text_tertiary };
                     hstack([
                         icon(if done {
@@ -214,6 +214,8 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     .build()
                     .no_shrink();
 
+                let sc_new = Shortcut::new(Modifier::Primary, Key::N).display();
+                let unit = state.borrow().length_unit;
                 vstack([
                     header,
                     divider().build(),
@@ -221,35 +223,38 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                         0,
                         step1_machine,
                         "1. Create a Machine",
-                        "New Machine… (⌘N) or Fork preset",
+                        format!("New Machine… ({sc_new}) or Fork preset"),
                         go_1,
                     ),
                     make_step_row(
                         1,
                         step2_3d_pick,
                         "2. Pick or Isolate in 3D",
-                        "Click or Right-Click any 3D part",
+                        "Click or Right-Click any 3D part".to_string(),
                         go_2,
                     ),
                     make_step_row(
                         2,
                         step3_chemistry,
                         "3. Passivate / Dope Surface",
-                        "Preview 3D zone ring & cap bonds",
+                        "Preview 3D zone ring & cap bonds".to_string(),
                         go_3,
                     ),
                     make_step_row(
                         3,
                         step4_optimize,
                         "4. Optimize or Scale",
-                        "Snap 0.34 nm, Scale, or Design Sweep",
+                        format!(
+                            "Snap {}, Scale, or Design Sweep",
+                            unit.format_angstrom(3.40)
+                        ),
                         go_4,
                     ),
                     make_step_row(
                         4,
                         step5_verify,
                         "5. Verify & Export",
-                        "GPU FIRE (F) + LAMMPS / SAMSON",
+                        "GPU FIRE (F) + LAMMPS / SAMSON".to_string(),
                         go_5,
                     ),
                 ])

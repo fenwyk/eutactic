@@ -8,7 +8,10 @@ use eutactic_cad::{
     NewMachineTemplate, RecipePassivantKind, VisualDopingPreset, VisualPartTemplate,
     VisualSurfaceZone,
 };
-use lumina::{AlignItems, EventResult, Key, KeyEvent, Overflow, Radius, Role, Space, View, clone};
+use lumina::{
+    AlignItems, EventResult, Key, KeyEvent, Modifier, Overflow, Radius, Role, Shortcut, Space,
+    View, clone,
+};
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::Modal;
 use lumina_ui::theme::ThemeContext;
@@ -120,8 +123,30 @@ pub enum CommandId {
     ToggleGuidedPlaybook,
     /// Carve the secondary crystal part out of the selected crystal part via CSG `Subtract` (`A − B`).
     SubtractCrystalPart,
-    /// Save the current 3D orbit camera as this recipe's default `[camera]` hero view.
+    /// Save the current 3D orbit camera as this recipe's default hero view.
     SetRecipeHeroCamera,
+    /// Play or pause the active simulation, trajectory, or factory playback (`Space`).
+    PlayPauseSimulation,
+    /// Switch to the Design studio workflow mode.
+    SwitchModeDesign,
+    /// Switch to the Place (Build / Mechanosynthesis) workflow mode.
+    SwitchModePlace,
+    /// Switch to the Simulate (Machine Co-Simulator) workflow mode.
+    SwitchModeSimulate,
+    /// Switch to the Factory (Additive Nanofactory) workflow mode.
+    SwitchModeFactory,
+    /// Undo the last atomic or recipe edit.
+    UndoEdit,
+    /// Redo the last undone edit.
+    RedoEdit,
+    /// Fit the 3D camera around the active assembly (`R`).
+    FitCamera,
+    /// Clear active atom, caliper, and part selection (`Esc`).
+    ClearSelection,
+    /// Toggle between Dark and Light appearance.
+    ToggleTheme,
+    /// Open the Preferences dialog.
+    OpenPreferences,
     /// Open Keyboard Shortcuts directory (`?`).
     OpenShortcuts,
 }
@@ -508,7 +533,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         id: CommandId::OpenDesignSweep,
         title: "Open Parametric Design-Space Sweep & Auto-Optimizer",
-        subtitle: "Sweep any recipe [params] slider to plot DRC, clearance, and energy/atom",
+        subtitle: "Sweep any recipe parameter to plot DRC, clearance, and energy per atom",
         category: "Physics",
         shortcut: "",
         keywords: "sweep optimize trade space chart curve bore clearance parameter",
@@ -524,10 +549,98 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         id: CommandId::SetRecipeHeroCamera,
         title: "Set Recipe Hero Camera View",
-        subtitle: "Save current 3D orbit angle into [camera] so the recipe opens on this view",
+        subtitle: "Save current 3D orbit angle as the recipe's default opening camera view",
         category: "View",
         shortcut: "",
         keywords: "camera hero view angle default azimuth framing cutaway recipe",
+    },
+    PaletteCommand {
+        id: CommandId::PlayPauseSimulation,
+        title: "Play / Pause Simulation or Trajectory",
+        subtitle: "Start or pause live multibody machine simulation, trajectory, or factory growth",
+        category: "Physics",
+        shortcut: "Space",
+        keywords: "play pause start stop run simulation trajectory factory space",
+    },
+    PaletteCommand {
+        id: CommandId::SwitchModeDesign,
+        title: "Switch to Design Mode",
+        subtitle: "Design parts, inspect clearances, run relaxation, and edit recipes",
+        category: "Mode",
+        shortcut: "",
+        keywords: "mode design cad drc recipe workspace",
+    },
+    PaletteCommand {
+        id: CommandId::SwitchModePlace,
+        title: "Switch to Place (Mechanosynthesis) Mode",
+        subtitle: "Run step-by-step reactive covalent placement with live tool-tips",
+        category: "Mode",
+        shortcut: "",
+        keywords: "mode place build mechanosynthesis tooltip deposit abstract",
+    },
+    PaletteCommand {
+        id: CommandId::SwitchModeSimulate,
+        title: "Switch to Simulate (Machine Co-Simulator) Mode",
+        subtitle: "Simulate coupled multi-part nanomachines live with atomic contact",
+        category: "Mode",
+        shortcut: "",
+        keywords: "mode simulate machine dynamics motor bearing gear physics",
+    },
+    PaletteCommand {
+        id: CommandId::SwitchModeFactory,
+        title: "Switch to Factory (Additive Nanofactory) Mode",
+        subtitle: "Compile and animate layer-by-layer additive nanofactory builds",
+        category: "Mode",
+        shortcut: "",
+        keywords: "mode factory cam additive grow nanofactory",
+    },
+    PaletteCommand {
+        id: CommandId::UndoEdit,
+        title: "Undo Last Edit",
+        subtitle: "Step backward through atomic, transform, relaxation, and recipe edits",
+        category: "Edit",
+        shortcut: "⌘Z",
+        keywords: "undo revert back history",
+    },
+    PaletteCommand {
+        id: CommandId::RedoEdit,
+        title: "Redo Edit",
+        subtitle: "Reapply the most recently undone edit",
+        category: "Edit",
+        shortcut: "⇧⌘Z",
+        keywords: "redo forward history",
+    },
+    PaletteCommand {
+        id: CommandId::FitCamera,
+        title: "Fit Camera to Assembly",
+        subtitle: "Reset orbit camera framing to show the entire assembly cleanly",
+        category: "View",
+        shortcut: "R",
+        keywords: "fit camera reset frame center view zoom",
+    },
+    PaletteCommand {
+        id: CommandId::ClearSelection,
+        title: "Clear Selection",
+        subtitle: "Deselect the active part, selected atoms, and 3D caliper measurements",
+        category: "Edit",
+        shortcut: "Esc",
+        keywords: "clear deselect selection part atom caliper",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleTheme,
+        title: "Toggle Dark / Light Appearance",
+        subtitle: "Switch between dark and light Lattice workbench themes",
+        category: "View",
+        shortcut: "",
+        keywords: "theme dark light appearance color mode",
+    },
+    PaletteCommand {
+        id: CommandId::OpenPreferences,
+        title: "Open Preferences…",
+        subtitle: "Configure theme, display units, render style, frame rate limit, and workspace mode",
+        category: "View",
+        shortcut: "⌘,",
+        keywords: "preferences settings options units fps theme profile",
     },
     PaletteCommand {
         id: CommandId::ToggleGuidedPlaybook,
@@ -546,6 +659,21 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         keywords: "shortcuts keys hotkeys help reference",
     },
 ];
+
+fn format_palette_shortcut(spec: &str) -> String {
+    match spec {
+        "⌘N" => Shortcut::new(Modifier::Primary, Key::N).display(),
+        "⌘E" => Shortcut::new(Modifier::Primary, Key::E).display(),
+        "⌘S" => Shortcut::new(Modifier::Primary, Key::S).display(),
+        "⌘Z" => Shortcut::undo().display(),
+        "⇧⌘Z" => Shortcut::redo().display(),
+        "⇧⌘L" => {
+            Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::L).display()
+        }
+        "⌘," => Shortcut::new(Modifier::Primary, Key::Comma).display(),
+        other => other.to_string(),
+    }
+}
 
 /// Filters [`PALETTE_COMMANDS`] by whitespace-separated case-insensitive query tokens.
 #[must_use]
@@ -785,7 +913,9 @@ pub fn execute_palette_command(
             let mut st = state.borrow_mut();
             if st.assembly.atoms.is_empty() {
                 drop(st);
-                let _ = ui.toasts.info("Add atoms before running geometry relaxation.");
+                let _ = ui
+                    .toasts
+                    .info("Add atoms before running geometry relaxation.");
             } else if !st.worker.is_busy() {
                 st.request_relax();
                 drop(st);
@@ -796,7 +926,9 @@ pub fn execute_palette_command(
             let mut st = state.borrow_mut();
             if st.assembly.atoms.is_empty() {
                 drop(st);
-                let _ = ui.toasts.info("Add atoms before running 300 K thermal dynamics.");
+                let _ = ui
+                    .toasts
+                    .info("Add atoms before running 300 K thermal dynamics.");
             } else if !st.worker.is_busy() {
                 st.request_thermal_md();
                 drop(st);
@@ -807,7 +939,9 @@ pub fn execute_palette_command(
             let mut st = state.borrow_mut();
             if st.assembly.atoms.is_empty() {
                 drop(st);
-                let _ = ui.toasts.info("Add atoms before running driven full-atom dynamics.");
+                let _ = ui
+                    .toasts
+                    .info("Add atoms before running driven full-atom dynamics.");
             } else if !st.worker.is_busy() {
                 st.request_driven_md();
                 drop(st);
@@ -901,14 +1035,40 @@ pub fn execute_palette_command(
             let res = state.borrow_mut().capture_hero_camera_to_recipe();
             report_visual_result(res, state, ui);
         }
+        CommandId::PlayPauseSimulation => {
+            if !ui.toggle_playback_space(state) {
+                let _ = ui
+                    .toasts
+                    .info("Switch to Simulate, Factory, or record a Trajectory to play.");
+            }
+        }
+        CommandId::SwitchModeDesign => ui.set_workbench_mode(WorkbenchMode::Design, state),
+        CommandId::SwitchModePlace => ui.set_workbench_mode(WorkbenchMode::Place, state),
+        CommandId::SwitchModeSimulate => ui.set_workbench_mode(WorkbenchMode::Simulate, state),
+        CommandId::SwitchModeFactory => ui.set_workbench_mode(WorkbenchMode::Factory, state),
+        CommandId::UndoEdit => {
+            let _ = ui.undo_and_sync(state);
+        }
+        CommandId::RedoEdit => {
+            let _ = ui.redo_and_sync(state);
+        }
+        CommandId::FitCamera => ui.fit_camera(state),
+        CommandId::ClearSelection => {
+            {
+                let mut st = state.borrow_mut();
+                st.select_atom_for_caliper(None, false);
+                st.batch_selected_atoms.clear();
+                st.deselect_part();
+            }
+            ui.bump_scene();
+        }
+        CommandId::ToggleTheme => ui.toggle_theme(state),
+        CommandId::OpenPreferences => ui.open_preferences_dialog(state),
         CommandId::OpenShortcuts => ui.shortcuts_open.set(true),
     }
 }
 
-fn require_selected_part_id(
-    state: &Rc<RefCell<WorkbenchState>>,
-    ui: &WorkbenchUi,
-) -> Option<u16> {
+fn require_selected_part_id(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Option<u16> {
     let st = state.borrow();
     if let Some(pid) = st.selected_part {
         return Some(pid);
@@ -1128,7 +1288,7 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 let mut right_badges: Vec<View> = vec![badge(cmd.category).build().no_shrink()];
                 if !cmd.shortcut.is_empty() {
                     right_badges.push(
-                        label(cmd.shortcut)
+                        label(format_palette_shortcut(cmd.shortcut))
                             .caption()
                             .secondary()
                             .build()

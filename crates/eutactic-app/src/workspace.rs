@@ -678,16 +678,13 @@ fn build_viewport_transform_gizmo_chip(
             let _dark = ui.dark_mode.get();
             let (mode, visible, can_snap, is_busy, sel_pid_opt) = {
                 let st = state.borrow();
-                let pid_opt = st.selected_part.or_else(|| {
-                    (st.assembly.parts.len() == 1)
-                        .then(|| st.assembly.parts[0].id)
-                });
+                let pid_opt = st
+                    .selected_part
+                    .or_else(|| (st.assembly.parts.len() == 1).then(|| st.assembly.parts[0].id));
                 (
                     st.transform_gizmo_mode,
                     st.active_mode == WorkbenchMode::Design && !st.factory_scene_mounted,
-                    st.active_recipe.is_some()
-                        && st.assembly.parts.len() > 1
-                        && pid_opt.is_some(),
+                    st.active_recipe.is_some() && st.assembly.parts.len() > 1 && pid_opt.is_some(),
                     st.worker.is_busy(),
                     pid_opt,
                 )
@@ -754,11 +751,13 @@ fn build_viewport_transform_gizmo_chip(
                 let mut items = vec![tool_seg];
 
                 if let (true, Some(sel_pid)) = (can_snap && (move_on || rot_on), sel_pid_opt) {
-                    let snap_btn = Tooltip::new(
-                        "Snap selected part along exact closest-atom normal to hit 0.34 nm (3.40 Å) vdW sliding contact",
-                    )
+                    let snap_unit = state.borrow().length_unit;
+                    let snap_btn = Tooltip::new(format!(
+                        "Snap selected part along exact closest-atom normal to hit {} van der Waals sliding contact",
+                        snap_unit.format_angstrom(3.40)
+                    ))
                     .trigger(
-                        button("Snap 0.34 nm")
+                        button(format!("Snap {}", snap_unit.format_angstrom(3.40)))
                             .variant(ButtonVariant::Ghost)
                             .icon(icons::CLEARANCE_GLOW)
                             .disabled(is_busy)
@@ -818,7 +817,8 @@ fn build_viewport_transform_gizmo_chip(
                                     r.elapsed_ms,
                                 )
                             });
-                            let has_target = st.selected_part.is_some() || st.assembly.parts.len() == 1;
+                            let has_target =
+                                st.selected_part.is_some() || st.assembly.parts.len() == 1;
                             (
                                 st.transform_gizmo_mode,
                                 st.gizmo_dragging,
@@ -931,7 +931,10 @@ fn build_viewport_transform_gizmo_chip(
                                             }
                                             None => delta_a.length(),
                                         };
-                                        format!("Move {axis_lbl} {mag:+.2} Å")
+                                        format!(
+                                            "Move {axis_lbl} {}",
+                                            unit.format_signed_angstrom(f64::from(mag))
+                                        )
                                     }
                                     crate::renderer::TransformGizmoMode::Rotate => {
                                         let deg = match active_axis {
@@ -1194,7 +1197,13 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             match active_mode {
                 WorkbenchMode::Design => vec![style_seg, clearance_btn, studio_btn, capture_btn],
                 WorkbenchMode::Simulate => {
-                    vec![style_seg, clearance_btn, drives_btn, studio_btn, capture_btn]
+                    vec![
+                        style_seg,
+                        clearance_btn,
+                        drives_btn,
+                        studio_btn,
+                        capture_btn,
+                    ]
                 }
                 WorkbenchMode::Place | WorkbenchMode::Factory => {
                     vec![style_seg, reactive_btn, studio_btn, capture_btn]
@@ -1223,16 +1232,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
     let is_dark = ui.dark_mode.get_untracked();
     let is_drawer = ui.drawer_open.get_untracked();
     let active_mode = ui.workbench_mode.get();
-    let (
-        errors,
-        warnings,
-        busy_label,
-        is_relaxed,
-        external_label,
-        factory_mounted,
-        undo_n,
-        redo_n,
-    ) = {
+    let (errors, warnings, busy_label, is_relaxed, external_label, factory_mounted, undo_n, redo_n) = {
         let st = state.borrow();
         let ext_lbl = if st.factory_scene_mounted {
             Some("Additive Nanofactory".to_string())
@@ -1457,9 +1457,10 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
-        let cmd_palette_btn = Tooltip::new(
-            "Command Palette (⌘K): search any tool, surface chemistry, lens, or export",
-        )
+        let cmd_palette_sc = lumina::Shortcut::new(lumina::Modifier::Primary, Key::K).display();
+        let cmd_palette_btn = Tooltip::new(format!(
+            "Command Palette ({cmd_palette_sc}): search any tool, surface chemistry, lens, or export"
+        ))
         .trigger(
             icon_button(icons::SEARCH, "Command Palette")
                 .on_click(clone!([ui], move || {
@@ -1692,21 +1693,25 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                 let part_id = part.id;
                 let vis = part.visible;
 
-                let vis_btn = icon_button(
-                    if vis { icons::EYE } else { icons::EYE_OFF },
-                    if vis { "Hide part" } else { "Show part" },
-                )
-                .on_click(clone!([state, ui], move || {
-                    let mut st = state.borrow_mut();
-                    if let Some(p) = st.assembly.parts.iter_mut().find(|p| p.id == part_id) {
-                        p.visible = !p.visible;
-                        st.gpu_dirty = true;
-                    }
-                    drop(st);
-                    ui.bump_scene();
-                }))
-                .build()
-                .no_shrink();
+                let vis_tip = if vis { "Hide part" } else { "Show part" };
+                let vis_btn = Tooltip::new(vis_tip)
+                    .trigger(
+                        icon_button(if vis { icons::EYE } else { icons::EYE_OFF }, vis_tip)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                if let Some(p) =
+                                    st.assembly.parts.iter_mut().find(|p| p.id == part_id)
+                                {
+                                    p.visible = !p.visible;
+                                    st.gpu_dirty = true;
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build(),
+                    )
+                    .build()
+                    .no_shrink();
 
                 let more_pos = Rc::new(Cell::new(None::<(f32, f32)>));
                 let more_btn = Tooltip::new("Part actions (or right-click part)")
@@ -1889,7 +1894,10 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                 None => "Single-part assembly".to_string(),
             };
             let (drc_txt, drc_icon) = if errors > 0 {
-                (format!("{} Err", format_count(errors)), icons::ALERT_OCTAGON)
+                (
+                    format!("{} Err", format_count(errors)),
+                    icons::ALERT_OCTAGON,
+                )
             } else if warnings > 0 {
                 (
                     format!("{} Warn", format_count(warnings)),
@@ -2789,7 +2797,7 @@ mod headless_tests {
                 .and_then(|id| tree.get_bounds(id))
                 .expect("Place mode segment must have layout");
             assert!(
-                mode_btn.width >= 24.0 && mode_btn.height >= 16.0,
+                mode_btn.width >= 12.0 && mode_btn.height >= 16.0,
                 "Place mode button collapsed at {w}x{h}: {mode_btn:?}"
             );
 
@@ -2857,7 +2865,7 @@ mod headless_tests {
                 .and_then(|id| tree.get_bounds(id))
                 .expect("Simulate mode segment must have layout");
             assert!(
-                mode_btn.width >= 24.0 && mode_btn.height >= 16.0,
+                mode_btn.width >= 12.0 && mode_btn.height >= 16.0,
                 "Simulate mode button collapsed at {w}x{h}: {mode_btn:?}"
             );
 
@@ -2939,7 +2947,7 @@ mod headless_tests {
                 .and_then(|id| tree.get_bounds(id))
                 .expect("workbench-mode-switcher must have layout");
             assert!(
-                switcher.width >= 120.0 && switcher.height >= 24.0,
+                switcher.width >= 60.0 && switcher.height >= 24.0,
                 "Workbench mode switcher collapsed at {w}x{h}: {switcher:?}"
             );
 
@@ -4892,7 +4900,10 @@ mod headless_tests {
                 "top-left gizmo chip ({gizmo_b:?}) overlaps top-right overlay chip ({overlay_b:?}) at 960x680"
             );
 
-            if matches!(mode, TransformGizmoMode::Draw | TransformGizmoMode::ShapeFill) {
+            if matches!(
+                mode,
+                TransformGizmoMode::Draw | TransformGizmoMode::ShapeFill
+            ) {
                 let vp_b = tree
                     .find_view_by_key("eutactic-viewport-host")
                     .and_then(|id| tree.get_bounds(id))

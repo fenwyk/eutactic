@@ -352,7 +352,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             {
                 selected_part_for_passivate = Some(part_id);
                 selected_elem_for_batch = Some(elem);
-                selection_views.push(kv_row("Atom", format!("#{idx} · {}", elem.display_name())));
+                selection_views.push(kv_row(
+                    "Atom",
+                    format!("#{} · {}", idx + 1, elem.display_name()),
+                ));
                 selection_views.push(kv_row("Subassembly", part_name));
                 selection_views.push(kv_row("Hybridization", hyb.display_name().to_string()));
                 selection_views.push(kv_row("Valence", format!("{bonds} / {target} bonds")));
@@ -1137,51 +1140,54 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             sections.push(section_heading("PARAMETERS"));
             match params {
                 PresetParams::HeteroatomicBearing(_) => {
-                    sections.push(param_number_row(
-                        "Outer radius (Å)",
+                    sections.push(param_length_row(
+                        "Outer radius",
                         "hetero-outer-r",
                         &ui.num_outer_r,
                         19.0,
                         28.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
-                                p.outer_radius_angstrom = f64::from(v);
+                                p.outer_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Bore radius (Å)",
+                    sections.push(param_length_row(
+                        "Bore radius",
                         "hetero-bore-r",
                         &ui.num_bore_r,
                         12.5,
                         17.5,
                         0.3,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
-                                p.bore_radius_angstrom = f64::from(v);
+                                p.bore_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Housing length (Å)",
+                    sections.push(param_length_row(
+                        "Housing length",
                         "hetero-len",
                         &ui.num_length,
                         24.0,
                         48.0,
                         2.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
-                                p.housing_length_angstrom = f64::from(v);
+                                p.housing_length_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1240,51 +1246,54 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     );
                 }
                 PresetParams::SleeveBearing(_) => {
-                    sections.push(param_number_row(
-                        "Outer radius (Å)",
+                    sections.push(param_length_row(
+                        "Outer radius",
                         "outer-r",
                         &ui.num_outer_r,
                         14.0,
                         32.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::SleeveBearing(ref mut p) = st.params {
-                                p.outer_radius_angstrom = f64::from(v);
+                                p.outer_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Bore radius (Å)",
+                    sections.push(param_length_row(
+                        "Bore radius",
                         "bore-r",
                         &ui.num_bore_r,
                         9.0,
                         22.0,
                         0.2,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::SleeveBearing(ref mut p) = st.params {
-                                p.bore_radius_angstrom = f64::from(v);
+                                p.bore_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Housing length (Å)",
+                    sections.push(param_length_row(
+                        "Housing length",
                         "length",
                         &ui.num_length,
                         14.0,
                         60.0,
                         1.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::SleeveBearing(ref mut p) = st.params {
-                                p.housing_length_angstrom = f64::from(v);
+                                p.housing_length_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1346,18 +1355,19 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Sleeve length (Å)",
+                    sections.push(param_length_row(
+                        "Sleeve length",
                         "strut-len",
                         &ui.num_length,
                         16.0,
                         72.0,
                         2.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::TelescopingStrut(ref mut p) = st.params {
-                                p.sleeve_length_angstrom = f64::from(v);
-                                p.piston_length_angstrom = f64::from(v);
+                                p.sleeve_length_angstrom = val_a;
+                                p.piston_length_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1367,51 +1377,54 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     sections.push(passivant_row(state, ui));
                 }
                 PresetParams::StewartArm(sp) => {
-                    sections.push(param_number_row(
-                        "Base radius (Å)",
+                    sections.push(param_length_row(
+                        "Base radius",
                         "arm-base-r",
                         &ui.num_outer_r,
                         44.0,
                         115.0,
                         2.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::StewartArm(ref mut p) = st.params {
-                                p.base_radius_angstrom = f64::from(v);
+                                p.base_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Platform radius (Å)",
+                    sections.push(param_length_row(
+                        "Platform radius",
                         "arm-plat-r",
                         &ui.num_bore_r,
                         28.0,
                         82.0,
                         2.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::StewartArm(ref mut p) = st.params {
-                                p.platform_radius_angstrom = f64::from(v);
+                                p.platform_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Arm height (Å)",
+                    sections.push(param_length_row(
+                        "Arm height",
                         "arm-height",
                         &ui.num_length,
                         54.0,
                         165.0,
                         2.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::StewartArm(ref mut p) = st.params {
-                                p.arm_height_angstrom = f64::from(v);
+                                p.arm_height_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1482,51 +1495,54 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     // 6-DOF End-Effector Pose Controls
                     sections.push(divider().build());
                     sections.push(section_heading("6-DOF END-EFFECTOR POSE"));
-                    sections.push(param_number_row(
-                        "Tip X offset (Å)",
+                    sections.push(param_length_row(
+                        "Tip X offset",
                         "pose-tx",
                         &ui.num_pose_tx,
                         -16.0,
                         16.0,
                         1.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::StewartArm(ref mut p) = st.params {
-                                p.pose.tx_angstrom = f64::from(v);
+                                p.pose.tx_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Tip Y offset (Å)",
+                    sections.push(param_length_row(
+                        "Tip Y offset",
                         "pose-ty",
                         &ui.num_pose_ty,
                         -16.0,
                         16.0,
                         1.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::StewartArm(ref mut p) = st.params {
-                                p.pose.ty_angstrom = f64::from(v);
+                                p.pose.ty_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Tip Z offset (Å)",
+                    sections.push(param_length_row(
+                        "Tip Z offset",
                         "pose-tz",
                         &ui.num_pose_tz,
                         -12.0,
                         12.0,
                         1.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::StewartArm(ref mut p) = st.params {
-                                p.pose.tz_angstrom = f64::from(v);
+                                p.pose.tz_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1646,34 +1662,36 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     );
                 }
                 PresetParams::ReactiveSubbox(rp) => {
-                    sections.push(param_number_row(
-                        "Patch radius (Å)",
+                    sections.push(param_length_row(
+                        "Patch radius",
                         "subbox-patch-r",
                         &ui.num_outer_r,
                         6.5,
                         12.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::ReactiveSubbox(ref mut p) = st.params {
-                                p.patch_radius_angstrom = f64::from(v);
+                                p.patch_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Approach gap (Å)",
+                    sections.push(param_length_row(
+                        "Approach gap",
                         "subbox-gap",
                         &ui.num_bore_r,
                         2.0,
                         4.5,
                         0.1,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::ReactiveSubbox(ref mut p) = st.params {
-                                p.approach_gap_angstrom = f64::from(v);
+                                p.approach_gap_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1700,34 +1718,36 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     );
                 }
                 PresetParams::Diamond100Seed(_) => {
-                    sections.push(param_number_row(
-                        "Seed width (Å)",
+                    sections.push(param_length_row(
+                        "Seed width",
                         "seed-width",
                         &ui.num_outer_r,
                         10.0,
                         36.0,
                         1.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::Diamond100Seed(ref mut p) = st.params {
-                                p.width_angstrom = f64::from(v);
+                                p.width_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Slab thickness (Å)",
+                    sections.push(param_length_row(
+                        "Slab thickness",
                         "seed-thickness",
                         &ui.num_length,
                         5.0,
                         18.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::Diamond100Seed(ref mut p) = st.params {
-                                p.thickness_angstrom = f64::from(v);
+                                p.thickness_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1863,51 +1883,54 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     );
                 }
                 PresetParams::Pdk0Interlock(_) => {
-                    sections.push(param_number_row(
-                        "Rod width (Å)",
+                    sections.push(param_length_row(
+                        "Rod width",
                         "pdk0-width",
                         &ui.num_outer_r,
                         7.0,
                         14.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
-                                p.rod_width_angstrom = f64::from(v);
+                                p.rod_width_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Rod length (Å)",
+                    sections.push(param_length_row(
+                        "Rod length",
                         "pdk0-length",
                         &ui.num_length,
                         24.0,
                         48.0,
                         1.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
-                                p.rod_length_angstrom = f64::from(v);
+                                p.rod_length_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Resting gap (Å)",
+                    sections.push(param_length_row(
+                        "Resting gap",
                         "pdk0-gap",
                         &ui.num_bore_r,
                         2.8,
                         4.8,
                         0.1,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::Pdk0Interlock(ref mut p) = st.params {
-                                p.initial_gap_angstrom = f64::from(v);
+                                p.initial_gap_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1917,34 +1940,36 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     sections.push(passivant_row(state, ui));
                 }
                 PresetParams::Pdk1Rotary(_) => {
-                    sections.push(param_number_row(
-                        "Balance arm (Å)",
+                    sections.push(param_length_row(
+                        "Balance arm",
                         "pdk1-arm",
                         &ui.num_outer_r,
                         15.0,
                         26.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
-                                p.arm_length_angstrom = f64::from(v);
+                                p.arm_length_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Pivot bore (Å)",
+                    sections.push(param_length_row(
+                        "Pivot bore",
                         "pdk1-bore",
                         &ui.num_bore_r,
                         7.8,
                         12.0,
                         0.2,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::Pdk1Rotary(ref mut p) = st.params {
-                                p.bore_radius_angstrom = f64::from(v);
+                                p.bore_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -1971,68 +1996,72 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     sections.push(passivant_row(state, ui));
                 }
                 PresetParams::FlexureHinge(_) => {
-                    sections.push(param_number_row(
-                        "Blade length (Å)",
+                    sections.push(param_length_row(
+                        "Blade length",
                         "flex-len",
                         &ui.num_outer_r,
                         10.0,
                         24.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::FlexureHinge(ref mut p) = st.params {
-                                p.blade_length_angstrom = f64::from(v);
+                                p.blade_length_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Blade thickness (Å)",
+                    sections.push(param_length_row(
+                        "Blade thickness",
                         "flex-thick",
                         &ui.num_bore_r,
                         4.0,
                         8.5,
                         0.2,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::FlexureHinge(ref mut p) = st.params {
-                                p.blade_thickness_angstrom = f64::from(v);
+                                p.blade_thickness_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Hinge depth (Å)",
+                    sections.push(param_length_row(
+                        "Hinge depth",
                         "flex-depth",
                         &ui.num_length,
                         8.0,
                         18.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::FlexureHinge(ref mut p) = st.params {
-                                p.depth_angstrom = f64::from(v);
+                                p.depth_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Tip bend (Å)",
+                    sections.push(param_length_row(
+                        "Tip bend",
                         "flex-bend",
                         &ui.num_cnt_n,
                         -2.5,
                         2.5,
                         0.2,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::FlexureHinge(ref mut p) = st.params {
-                                p.tip_deflection_angstrom = f64::from(v);
+                                p.tip_deflection_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -2042,17 +2071,18 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     sections.push(passivant_row(state, ui));
                 }
                 PresetParams::InvoluteGear(_) => {
-                    sections.push(param_number_row(
-                        "Pitch radius (Å)",
+                    sections.push(param_length_row(
+                        "Pitch radius",
                         "gear-pitch",
                         &ui.num_outer_r,
                         11.0,
                         20.0,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::InvoluteGear(ref mut p) = st.params {
-                                p.pitch_radius_angstrom = f64::from(v);
+                                p.pitch_radius_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -2076,17 +2106,18 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Face width (Å)",
+                    sections.push(param_length_row(
+                        "Face width",
                         "gear-width",
                         &ui.num_length,
                         7.2,
                         14.4,
                         0.5,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::InvoluteGear(ref mut p) = st.params {
-                                p.face_width_angstrom = f64::from(v);
+                                p.face_width_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -2113,17 +2144,18 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Face width (Å)",
+                    sections.push(param_length_row(
+                        "Face width",
                         "ortho-width",
                         &ui.num_length,
                         6.4,
                         10.0,
                         0.4,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::OrthogonalGears(ref mut p) = st.params {
-                                p.face_width_angstrom = f64::from(v);
+                                p.face_width_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -2200,34 +2232,36 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     );
                 }
                 PresetParams::ConcaveChannel(_) => {
-                    sections.push(param_number_row(
-                        "Channel span (Å)",
+                    sections.push(param_length_row(
+                        "Channel span",
                         "chan-span",
                         &ui.num_outer_r,
                         10.0,
                         32.0,
                         1.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::ConcaveChannel(ref mut p) = st.params {
-                                p.span_angstrom = f64::from(v);
+                                p.span_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
                             ui.bump_scene();
                         }),
                     ));
-                    sections.push(param_number_row(
-                        "Channel depth (Å)",
+                    sections.push(param_length_row(
+                        "Channel depth",
                         "chan-depth",
                         &ui.num_length,
                         7.0,
                         28.0,
                         1.0,
-                        clone!([state, ui], move |v| {
+                        unit,
+                        clone!([state, ui], move |val_a| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::ConcaveChannel(ref mut p) = st.params {
-                                p.depth_angstrom = f64::from(v);
+                                p.depth_angstrom = val_a;
                                 st.request_rebuild(false);
                             }
                             drop(st);
@@ -2810,6 +2844,42 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
 fn section_heading(text: &str) -> View {
     label(text).caption().secondary().build()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn param_length_row(
+    base_caption: &str,
+    key: &str,
+    num_state: &NumberInputState,
+    min_a: f64,
+    max_a: f64,
+    step_a: f64,
+    unit: crate::state::LengthUnit,
+    on_commit_angstrom: impl Fn(f64) + 'static,
+) -> View {
+    let precision = match unit {
+        crate::state::LengthUnit::Nanometers => 2,
+        crate::state::LengthUnit::Angstroms => 1,
+    };
+    hstack([
+        label(format!("{base_caption} ({})", unit.suffix()))
+            .caption()
+            .secondary()
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        number_input(num_state)
+            .key(key)
+            .range(unit.from_angstrom_f32(min_a), unit.from_angstrom_f32(max_a))
+            .step(unit.from_angstrom_f32(step_a))
+            .precision(precision)
+            .on_change(move |v| on_commit_angstrom(unit.to_angstrom_f64(v)))
+            .build()
+            .with_style(|s| s.width(96.0)),
+    ])
+    .gap(Space::Sm)
+    .align(AlignItems::Center)
+    .build()
+    .fill_width()
 }
 
 fn param_number_row(
