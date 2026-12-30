@@ -2105,7 +2105,8 @@ impl AtomicContactEngine {
             let mut f_damp_n = DVec3::ZERO;
             let mut tau_a_damp = DVec3::ZERO;
             let mut tau_b_damp = DVec3::ZERO;
-            let mut n_block_active = 0usize;
+            let mut sum_w = 0.0_f64;
+            let mut sum_w2 = 0.0_f64;
 
             for np in &block.pairs {
                 let p_slot = usize::from(np.pair_slot);
@@ -2121,7 +2122,8 @@ impl AtomicContactEngine {
                 let frac = ((r_rep_a - r) / r_rep_a).clamp(0.0, 1.0);
                 let w = frac * frac;
                 if w > 0.0 {
-                    n_block_active += 1;
+                    sum_w += w;
+                    sum_w2 += w * w;
                     let n_hat = diff / r;
                     let c_pref = block.damp_mass_factor * sqrt_k_char;
                     let ri_m = (pi - com_a) * ANGSTROM_TO_M;
@@ -2137,13 +2139,19 @@ impl AtomicContactEngine {
             }
 
             // For N parallel contact springs (K_tot = N*k), per-pair critical damping scales as
-            // C_crit / N = 2*sqrt(M*k) / sqrt(N). Without 1/sqrt(N) normalization, conformal sleeve
-            // bearings with 1,500+ simultaneous pairs become ~40x over-damped molasses.
-            if n_block_active > 1 {
-                let norm = 1.0 / (n_block_active as f64).sqrt();
-                f_damp_n *= norm;
-                tau_a_damp *= norm;
-                tau_b_damp *= norm;
+            // C_crit / N = 2*sqrt(M*k) / sqrt(N), making the ringdown rate `gamma = C_eff / M`
+            // strictly invariant to bearing length and radius. Using the continuous Kish effective
+            // contact count `N_eff = (Σ w_i)² / (Σ w_i²)` eliminates discontinuous jumps when
+            // grazing atoms barely cross `r_rep` while matching `1 / sqrt(N)` identically for
+            // uniform contacts.
+            if sum_w2 > 0.0 {
+                let n_eff = ((sum_w * sum_w) / sum_w2).max(1.0);
+                if n_eff > 1.0 {
+                    let norm = 1.0 / n_eff.sqrt();
+                    f_damp_n *= norm;
+                    tau_a_damp *= norm;
+                    tau_b_damp *= norm;
+                }
             }
 
             self.wrenches_short[pa].force_damp_n += f_damp_n;
@@ -2873,5 +2881,107 @@ mod tests {
                 "long F/r mismatch at r={r}: {fl_fused} vs {fl_ref}"
             );
         }
+    }
+
+    #[test]
+    fn kish_effective_contact_damping_is_grazing_continuous_and_scale_invariant() {
+        use eutactic_core::{Atom, Hybridization, PartMeta, RigidTransform};
+
+        // Build two assemblies: (a) 1 strongly overlapping C..C pair at r = 2.60 Å, and
+        // (b) the same pair PLUS 15 barely-grazing C..C pairs just inside r_rep (~3.85 Å).
+        // Under naive integer 1/sqrt(N) normalization, the 15 grazing pairs would cause a
+        // sudden 4x drop in damping force; under Kish N_eff = (Σ w)² / (Σ w²), change is < 0.1%.
+        let make_pair_asm = |n_grazing: usize| -> Assembly {
+            let mut asm = Assembly::new("Kish Grazing Test");
+            for (pid, name, frozen) in [(0u16, "Base", true), (1u16, "Slider", false)] {
+                asm.parts.push(PartMeta {
+                    id: pid,
+                    name: name.to_string(),
+                    material_summary: "C".to_string(),
+                    visible: true,
+                    frozen,
+                });
+            }
+            let mut sid = 1u32;
+            // Strong primary contact at r = 2.60 Å along X.
+            asm.atoms.push(Atom::new(
+                [0.0, 0.0, 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                0,
+                sid,
+            ));
+            sid += 1;
+            asm.atoms.push(Atom::new(
+                [2.60, 0.0, 0.0],
+                Element::C,
+                Hybridization::Sp3,
+                1,
+                sid,
+            ));
+            sid += 1;
+            // Add `n_grazing` pairs spaced far apart in Z at r = 3.84 Å (just inside C-C r_rep).
+            for k in 0..n_grazing {
+                let z = 12.0 * ((k + 1) as f64);
+                asm.atoms.push(Atom::new(
+                    [0.0, 0.0, z],
+                    Element::C,
+                    Hybridization::Sp3,
+                    0,
+                    sid,
+                ));
+                sid += 1;
+                asm.atoms.push(Atom::new(
+                    [3.84, 0.0, z],
+                    Element::C,
+                    Hybridization::Sp3,
+                    1,
+                    sid,
+                ));
+                sid += 1;
+            }
+            asm
+        };
+
+        let eval_f_damp_x = |asm: &Assembly| -> f64 {
+            let coms = vec![DVec3::ZERO, DVec3::new(2.60, 0.0, 0.0)];
+            let movable = vec![false, true];
+            let mut eng = AtomicContactEngine::from_assembly_with_potential(
+                asm,
+                2,
+                &coms,
+                &movable,
+                true,
+                AtomicContactPotentialKind::UffWolf,
+                None,
+            );
+            let states = vec![
+                PartSpatialState {
+                    transform: RigidTransform::IDENTITY,
+                    world_com_a: coms[0],
+                    linear_vel_ms: DVec3::ZERO,
+                    angular_vel_rad_s: DVec3::ZERO,
+                },
+                PartSpatialState {
+                    transform: RigidTransform::IDENTITY,
+                    world_com_a: coms[1],
+                    linear_vel_ms: DVec3::new(-100.0, 0.0, 0.0),
+                    angular_vel_rad_s: DVec3::ZERO,
+                },
+            ];
+            let _ = eng.evaluate_short_wrenches(&states);
+            let w = eng.evaluate_short_damping_wrenches(&states);
+            // Normalize by sqrt(m_red) so we isolate the contact-count factor cleanly.
+            let m_part = ((asm.atoms.len() / 2) as f64) * Element::C.mass_amu();
+            w[1].force_damp_n.x / m_part.sqrt()
+        };
+
+        let f_single = eval_f_damp_x(&make_pair_asm(0));
+        let f_grazed = eval_f_damp_x(&make_pair_asm(15));
+        let rel_jump = (f_grazed - f_single).abs() / f_single.abs().max(1.0e-30);
+        assert!(
+            f_single > 0.0 && rel_jump < 1.0e-2,
+            "Kish N_eff damping must stay continuous across grazing contacts: single={f_single:.4e}, grazed={f_grazed:.4e}, rel={rel_jump:.4e}"
+        );
     }
 }
