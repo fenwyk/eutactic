@@ -1,9 +1,11 @@
 //! Real-time WebGPU (`wgpu 31`) Learned Multi-Bounce Cavity Ambient Occlusion (`ECAO0001`).
 //!
 //! Replaces the static `<= 150k`-atom CPU ambient-occlusion bake with a live `64³` multi-scale
-//! GPU 3D occupancy volume (`Rgba8Unorm`, `< 0.5 ms` per dynamic update) paired with a compact
-//! `~2.7 KB` (`1,089`-parameter `16 → 32 → 16 → 1` `LeakyReLU(0.1)`) directional neural MLP
-//! evaluated per fragment inside `impostors.wgsl`.
+//! GPU 3D occupancy volume (`Rgba8Unorm`) + per-atom 6-pole **Valve Ambient Cube** neural
+//! compute pass (`cs_eval_atom_ao`, evaluating the compact `2.58 KB` `16 → 32 → 16 → 1`
+//! `LeakyReLU(0.1)` MLP once per visible atom only when geometry/poses/cutaways change) and a
+//! 3-instruction fragment lookup in `impostors.wgsl` (`0` texture taps & `0` loops per pixel,
+//! matching Classic CPU AO speed at `380–480+ fps` at Retina `2560×1600`!).
 //!
 //! Zero external runtime dependencies, `unsafe_code = "forbid"`, `wasm32`-clean, 100% Core WebGPU
 //! (zero `shader-f16` or `float32-filterable` extensions required).
@@ -733,8 +735,20 @@ struct GridUniforms {
     counts: [u32; 4],
 }
 
-/// GPU-resident `64³` multi-scale occupancy compute pipeline + 3D volume texture + MLP uniform
-/// buffer owned by [`crate::renderer::AtomRenderer`].
+/// Compact 32-byte uniform block bound to `impostors.wgsl` (the 4.4 KB MLP weight block lives
+/// strictly in the `cs_eval_atom_ao` compute pass so fragment shaders stay tiny and fast).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct CavityAoRenderUniforms {
+    /// `xyz = grid_origin (Å)`, `w = voxel_size h (Å)`.
+    pub grid_origin_voxel: [f32; 4],
+    /// `x = 1 / (64 * h)`, `y = mode (0=ClassicCpu, 1=Neural, 2=Off)`, `z = ao_min`, `w = ao_max`.
+    pub grid_inv_span_mode: [f32; 4],
+}
+
+/// GPU-resident `64³` multi-scale occupancy compute pipeline + per-atom 6-pole Ambient Cube
+/// buffer (`vec4<u32>` = `6 × f16` per atom) + 3D volume texture owned by
+/// [`crate::renderer::AtomRenderer`].
 pub struct CavityAoGpu {
     grid_uniform_buf: wgpu::Buffer,
     occ_atomic_buf: wgpu::Buffer,
@@ -742,16 +756,23 @@ pub struct CavityAoGpu {
     volume_view: wgpu::TextureView,
     volume_sampler: wgpu::Sampler,
     mlp_uniform_buf: wgpu::Buffer,
+    render_uniform_buf: wgpu::Buffer,
+    atom_ao_buf: wgpu::Buffer,
+    atom_ao_capacity: usize,
     clear_pipeline: wgpu::ComputePipeline,
     clear_bg: wgpu::BindGroup,
     splat_pipeline: wgpu::ComputePipeline,
     splat_bgl: wgpu::BindGroupLayout,
+    splat_bg: wgpu::BindGroup,
     blur_x_pipeline: wgpu::ComputePipeline,
     blur_x_bg: wgpu::BindGroup,
     blur_y_pipeline: wgpu::ComputePipeline,
     blur_y_bg: wgpu::BindGroup,
     blur_z_pipeline: wgpu::ComputePipeline,
     blur_z_bg: wgpu::BindGroup,
+    eval_pipeline: wgpu::ComputePipeline,
+    eval_bgl: wgpu::BindGroupLayout,
+    eval_bg: wgpu::BindGroup,
     weights: Option<CavityAoWeights>,
     last_volume_key: Cell<Option<u64>>,
     last_origin_voxel: Cell<[f32; 4]>,
@@ -759,9 +780,16 @@ pub struct CavityAoGpu {
 }
 
 impl CavityAoGpu {
-    /// Allocates the `64³` multi-scale 3D volume, compute pipelines, and MLP uniform buffer.
+    /// Allocates the `64³` multi-scale 3D volume, compute pipelines, per-atom Ambient Cube buffer,
+    /// and uniform buffers, caching all compute bind groups against `(atom_buf, part_transform_buf)`.
     #[must_use]
-    pub fn new(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> Self {
+    pub fn new(
+        device: &Arc<wgpu::Device>,
+        queue: &Arc<wgpu::Queue>,
+        atom_capacity: usize,
+        atom_buf: &wgpu::Buffer,
+        part_transform_buf: &wgpu::Buffer,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("eutactic-cavity-ao-grid-wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("cavity_ao_grid.wgsl").into()),
@@ -791,6 +819,9 @@ impl CavityAoGpu {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+
+        let atom_ao_capacity = atom_capacity.max(16_384);
+        let atom_ao_buf = Self::create_atom_ao_buffer(device, queue, atom_ao_capacity);
 
         let volume_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("eutactic-ao-volume-3d"),
@@ -838,6 +869,18 @@ impl CavityAoGpu {
             mapped_at_creation: false,
         });
         queue.write_buffer(&mlp_uniform_buf, 0, bytemuck::bytes_of(&init_uniforms));
+
+        let init_render_u = CavityAoRenderUniforms {
+            grid_origin_voxel: init_uniforms.grid_origin_voxel,
+            grid_inv_span_mode: init_uniforms.grid_inv_span_mode,
+        };
+        let render_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("eutactic-ao-render-uniforms"),
+            size: std::mem::size_of::<CavityAoRenderUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&render_uniform_buf, 0, bytemuck::bytes_of(&init_render_u));
 
         // Pass 1: clear
         let clear_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1068,6 +1111,113 @@ impl CavityAoGpu {
             ],
         });
 
+        // Pass 6: per-atom 6-pole directional neural MLP -> Valve Ambient Cube
+        let eval_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("eutactic-ao-eval-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let eval_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("eutactic-ao-eval-pipe"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("eutactic-ao-eval-pl"),
+                    bind_group_layouts: &[Some(&eval_bgl)],
+                    immediate_size: 0,
+                }),
+            ),
+            module: &shader,
+            entry_point: Some("cs_eval_atom_ao"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let splat_bg = Self::build_splat_bg(
+            device,
+            &splat_bgl,
+            &grid_uniform_buf,
+            atom_buf,
+            part_transform_buf,
+            &occ_atomic_buf,
+        );
+        let eval_bg = Self::build_eval_bg(
+            device,
+            &eval_bgl,
+            &grid_uniform_buf,
+            &mlp_uniform_buf,
+            atom_buf,
+            part_transform_buf,
+            &volume_view,
+            &volume_sampler,
+            &atom_ao_buf,
+        );
+
         Self {
             grid_uniform_buf,
             occ_atomic_buf,
@@ -1075,21 +1225,182 @@ impl CavityAoGpu {
             volume_view,
             volume_sampler,
             mlp_uniform_buf,
+            render_uniform_buf,
+            atom_ao_buf,
+            atom_ao_capacity,
             clear_pipeline,
             clear_bg,
             splat_pipeline,
             splat_bgl,
+            splat_bg,
             blur_x_pipeline,
             blur_x_bg,
             blur_y_pipeline,
             blur_y_bg,
             blur_z_pipeline,
             blur_z_bg,
+            eval_pipeline,
+            eval_bgl,
+            eval_bg,
             weights,
             last_volume_key: Cell::new(None),
             last_origin_voxel: Cell::new([0.0, 0.0, 0.0, 1.0]),
             last_mode_flag: Cell::new(-1.0),
         }
+    }
+
+    fn build_splat_bg(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        grid_uniform_buf: &wgpu::Buffer,
+        atom_buf: &wgpu::Buffer,
+        part_transform_buf: &wgpu::Buffer,
+        occ_atomic_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("eutactic-ao-splat-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: grid_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: atom_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: part_transform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: occ_atomic_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_eval_bg(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        grid_uniform_buf: &wgpu::Buffer,
+        mlp_uniform_buf: &wgpu::Buffer,
+        atom_buf: &wgpu::Buffer,
+        part_transform_buf: &wgpu::Buffer,
+        volume_view: &wgpu::TextureView,
+        volume_sampler: &wgpu::Sampler,
+        atom_ao_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("eutactic-ao-eval-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: grid_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: mlp_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: atom_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: part_transform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(volume_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(volume_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: atom_ao_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn create_atom_ao_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        capacity: usize,
+    ) -> wgpu::Buffer {
+        let cap = capacity.max(64);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("eutactic-atom-ao-cubes"),
+            size: (cap * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let one_f16 = u32::from(f32_to_f16(1.0));
+        let packed_one = one_f16 | (one_f16 << 16);
+        let init = vec![[packed_one; 4]; cap];
+        queue.write_buffer(&buf, 0, bytemuck::cast_slice(&init));
+        buf
+    }
+
+    /// Grows the per-atom Ambient Cube GPU buffer if needed and refreshes cached compute bind
+    /// groups against `(atom_buf, part_transform_buf)` so dynamic frames allocate zero bind groups.
+    /// Returns `true` if `atom_ao_buf` was reallocated (caller must rebuild its render bind group).
+    pub fn rebind_scene_buffers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        needed_atom_capacity: usize,
+        atom_buf: &wgpu::Buffer,
+        part_transform_buf: &wgpu::Buffer,
+    ) -> bool {
+        let mut grew = false;
+        if needed_atom_capacity > self.atom_ao_capacity {
+            let next_cap = needed_atom_capacity.next_power_of_two().max(16_384);
+            self.atom_ao_buf = Self::create_atom_ao_buffer(device, queue, next_cap);
+            self.atom_ao_capacity = next_cap;
+            grew = true;
+        }
+        self.splat_bg = Self::build_splat_bg(
+            device,
+            &self.splat_bgl,
+            &self.grid_uniform_buf,
+            atom_buf,
+            part_transform_buf,
+            &self.occ_atomic_buf,
+        );
+        self.eval_bg = Self::build_eval_bg(
+            device,
+            &self.eval_bgl,
+            &self.grid_uniform_buf,
+            &self.mlp_uniform_buf,
+            atom_buf,
+            part_transform_buf,
+            &self.volume_view,
+            &self.volume_sampler,
+            &self.atom_ao_buf,
+        );
+        self.last_volume_key.set(None);
+        grew
+    }
+
+    /// Returns the per-atom 6-pole Ambient Cube storage buffer for `@group(1) @binding(2)`.
+    #[must_use]
+    pub const fn atom_ao_buf(&self) -> &wgpu::Buffer {
+        &self.atom_ao_buf
+    }
+
+    /// Returns the compact 32-byte render uniform buffer for `@group(1) @binding(5)`.
+    #[must_use]
+    pub const fn render_uniform_buf(&self) -> &wgpu::Buffer {
+        &self.render_uniform_buf
     }
 
     /// Returns true if validated neural cavity-AO weights are loaded.
@@ -1134,20 +1445,20 @@ impl CavityAoGpu {
         self.last_volume_key.set(None);
     }
 
-    /// Updates the MLP uniform buffer and, when `effective_mode == Neural` and `volume_key` changed,
-    /// encodes the 5 lightweight compute passes rebuilding the live `64³` multi-scale volume.
+    /// Updates the AO uniforms and, when `effective_mode == Neural` and `volume_key` changed,
+    /// encodes the 6 lightweight compute passes rebuilding the `64³` multi-scale volume AND
+    /// per-atom 6-pole directional Ambient Cubes (`0` compute passes on pure camera orbits/zooms,
+    /// `0` bind-group allocations on dynamic `Simulate` frames!).
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_for_frame(
         &self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         requested_mode: CavityAoMode,
-        atom_buf: &wgpu::Buffer,
-        part_transform_buf: &wgpu::Buffer,
         atom_count: u32,
         fluid_tail_offset: u32,
         fluid_site_count: u32,
+        is_space_fill: bool,
         scene_bounds: Option<(Vec3, Vec3)>,
         clip_min: [f32; 4],
         clip_max: [f32; 4],
@@ -1166,6 +1477,11 @@ impl CavityAoGpu {
                 |w| w.pack_uniforms(origin, voxel_size, mode),
             );
             queue.write_buffer(&self.mlp_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            let render_u = CavityAoRenderUniforms {
+                grid_origin_voxel: uniforms.grid_origin_voxel,
+                grid_inv_span_mode: uniforms.grid_inv_span_mode,
+            };
+            queue.write_buffer(&self.render_uniform_buf, 0, bytemuck::bytes_of(&render_u));
             self.last_origin_voxel.set(ov);
             self.last_mode_flag.set(mode_flag);
         }
@@ -1187,32 +1503,14 @@ impl CavityAoGpu {
                 clip_max[2],
                 if cut_housing_only { 1.0 } else { 0.0 },
             ],
-            counts: [atom_count, fluid_tail_offset, fluid_site_count, 0],
+            counts: [
+                atom_count,
+                fluid_tail_offset,
+                fluid_site_count,
+                u32::from(is_space_fill),
+            ],
         };
         queue.write_buffer(&self.grid_uniform_buf, 0, bytemuck::bytes_of(&gu));
-
-        let splat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("eutactic-ao-splat-bg"),
-            layout: &self.splat_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.grid_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: atom_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: part_transform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.occ_atomic_buf.as_entire_binding(),
-                },
-            ],
-        });
 
         let total_splat = atom_count.saturating_add(fluid_site_count);
         let blur_wg = (AO_GRID_N as u32) / 4; // 16
@@ -1230,7 +1528,7 @@ impl CavityAoGpu {
         // Pass 2: Splat live-posed atoms
         if total_splat > 0 {
             cpass.set_pipeline(&self.splat_pipeline);
-            cpass.set_bind_group(0, &splat_bg, &[]);
+            cpass.set_bind_group(0, &self.splat_bg, &[]);
             cpass.dispatch_workgroups(total_splat.div_ceil(64), 1, 1);
         }
 
@@ -1248,13 +1546,21 @@ impl CavityAoGpu {
         cpass.set_pipeline(&self.blur_z_pipeline);
         cpass.set_bind_group(0, &self.blur_z_bg, &[]);
         cpass.dispatch_workgroups(blur_wg, blur_wg, blur_wg);
+
+        // Pass 6: Per-atom 6-pole Ambient Cube neural evaluation (only runs when scene/poses change!)
+        if total_splat > 0 {
+            cpass.set_pipeline(&self.eval_pipeline);
+            cpass.set_bind_group(0, &self.eval_bg, &[]);
+            cpass.dispatch_workgroups(total_splat.div_ceil(64), 1, 1);
+        }
     }
 }
 
-/// Computes a fast deterministic hash over `(upload_rev, part_transforms, cutaways, fluid_count)`
-/// so static camera orbits skip redundant volume rebuilds while any motion/slice triggers an
-/// immediate `< 0.5 ms` GPU refresh.
+/// Computes a fast deterministic hash over `(upload_rev, part_transforms, cutaways, fluid_count,
+/// is_space_fill)` — deliberately ignoring `clip_max[3]` (`near_plane`) so camera orbits and
+/// zooms hit the 0.00 ms cached GPU Ambient Cube path!
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn hash_volume_state(
     upload_rev: u64,
     part_transforms: &[[[f32; 4]; 4]],
@@ -1263,11 +1569,14 @@ pub fn hash_volume_state(
     clip_max: [f32; 4],
     cut_housing_only: bool,
     fluid_site_count: u32,
+    is_space_fill: bool,
 ) -> u64 {
     let mut h = upload_rev.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ u64::from(fluid_site_count).rotate_left(7)
-        ^ u64::from(cut_housing_only);
-    for &v in clip_min.iter().chain(clip_max.iter()) {
+        ^ u64::from(cut_housing_only)
+        ^ (u64::from(is_space_fill) << 2);
+    // Note: clip_min[3] = cutaway_active; clip_max[3] = camera near_plane (excluded so zoom stays cached!).
+    for &v in clip_min.iter().chain(clip_max[..3].iter()) {
         h = h.rotate_left(13) ^ u64::from(v.to_bits());
     }
     for m in part_transforms.iter().take(part_count.max(1)) {
@@ -1550,18 +1859,16 @@ mod tests {
         });
         queue.write_buffer(&tf_buf, 0, bytemuck::bytes_of(&tf_id));
 
-        let ao_gpu = CavityAoGpu::new(&device, &queue);
+        let ao_gpu = CavityAoGpu::new(&device, &queue, gpu_atoms.len(), &atom_buf, &tf_buf);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         ao_gpu.prepare_for_frame(
-            &device,
             &queue,
             &mut encoder,
             CavityAoMode::Neural,
-            &atom_buf,
-            &tf_buf,
             gpu_atoms.len() as u32,
             0,
             0,
+            true,
             Some((bmin, bmax)),
             [0.0, 0.0, 0.0, 0.0],
             [0.0, 0.0, 0.0, 0.0],
@@ -1574,6 +1881,13 @@ mod tests {
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("test-ao-readback"),
             size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let cube_readback_size = (gpu_atoms.len() * 16) as u64;
+        let cube_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-ao-cubes-readback"),
+            size: cube_readback_size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -1598,6 +1912,13 @@ mod tests {
                 depth_or_array_layers: AO_GRID_N as u32,
             },
         );
+        encoder.copy_buffer_to_buffer(
+            ao_gpu.atom_ao_buf(),
+            0,
+            &cube_readback,
+            0,
+            cube_readback_size,
+        );
         queue.submit(Some(encoder.finish()));
 
         let slice = readback.slice(..);
@@ -1605,11 +1926,19 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
+        let cube_slice = cube_readback.slice(..);
+        let (ctx, crx) = std::sync::mpsc::channel();
+        cube_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = ctx.send(res);
+        });
         let _ = device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
         });
         rx.recv().expect("map_async channel").expect("map_async ok");
+        crx.recv()
+            .expect("cube map_async channel")
+            .expect("cube map_async ok");
         let data = slice.get_mapped_range().expect("mapped range");
         let mut max_diff = 0u8;
         let mut nonzero = 0usize;
@@ -1628,14 +1957,42 @@ mod tests {
         }
         drop(data);
         readback.unmap();
+
+        let weights = CavityAoWeights::bundled_v1().expect("bundled weights");
+        let cube_bytes = cube_slice.get_mapped_range().expect("cube mapped range");
+        let cubes: &[[u32; 4]] = bytemuck::cast_slice(&cube_bytes);
+        let poles = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+        let mut max_cube_err = 0.0_f32;
+        for (i, &(center, r)) in spheres.iter().enumerate() {
+            let packed = cubes[i];
+            let gpu_vals = [
+                f16_to_f32((packed[0] & 0xFFFF) as u16),
+                f16_to_f32((packed[0] >> 16) as u16),
+                f16_to_f32((packed[1] & 0xFFFF) as u16),
+                f16_to_f32((packed[1] >> 16) as u16),
+                f16_to_f32((packed[2] & 0xFFFF) as u16),
+                f16_to_f32((packed[2] >> 16) as u16),
+            ];
+            for (p_idx, &n) in poles.iter().enumerate() {
+                let feat = cpu_vol.extract_features(center + n * r, n, center, r);
+                let cpu_ao = weights.eval_cpu(&feat);
+                max_cube_err = max_cube_err.max((gpu_vals[p_idx] - cpu_ao).abs());
+            }
+        }
+        drop(cube_bytes);
+        cube_readback.unmap();
         eprintln!(
-            "Live GPU 64^3 multi-scale volume parity: max_diff={max_diff}/255, nonzero={nonzero}"
+            "Live GPU 64^3 volume + 6-pole Ambient Cube parity: vol_max_diff={max_diff}/255, nonzero={nonzero}, cube_max_err={max_cube_err:.5}"
         );
 
         assert!(nonzero > 1000, "GPU volume must contain splatted occupancy");
         assert!(
             max_diff <= 1,
             "GPU 64³ multi-scale volume diverged from CPU reference by {max_diff}/255"
+        );
+        assert!(
+            max_cube_err < 5e-3,
+            "GPU 6-pole Ambient Cube diverged from CPU MLP reference by {max_cube_err:.5}"
         );
     }
 }

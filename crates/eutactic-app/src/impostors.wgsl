@@ -63,98 +63,19 @@ struct GpuGizmoArc {
 @group(0) @binding(3) var<storage, read> part_transforms: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> gizmo_arcs: array<GpuGizmoArc>;
 
-struct CavityAoUniforms {
+struct CavityAoRenderUniforms {
     // xyz = grid_origin (Å), w = isotropic voxel size h (Å)
     grid_origin_voxel: vec4<f32>,
     // x = 1 / (64 * h), y = mode (0=ClassicCpu, 1=Neural, 2=Off), z = ao_min, w = ao_max
     grid_inv_span_mode: vec4<f32>,
-    w1: array<vec4<f32>, 128>,
-    b1: array<vec4<f32>, 8>,
-    w2: array<vec4<f32>, 128>,
-    b2: array<vec4<f32>, 4>,
-    w3: array<vec4<f32>, 4>,
-    // x = b3, y = leaky_relu_slope, z/w = 0
-    b3_slope_pad: vec4<f32>,
 }
 
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
-@group(1) @binding(2) var ao_volume: texture_3d<f32>;
-@group(1) @binding(3) var ao_sampler: sampler;
-@group(1) @binding(4) var<uniform> ao_u: CavityAoUniforms;
-
-fn sample_ao_volume(world_pos: vec3<f32>) -> vec4<f32> {
-    let uvw = (world_pos - ao_u.grid_origin_voxel.xyz) * ao_u.grid_inv_span_mode.x;
-    return textureSampleLevel(ao_volume, ao_sampler, uvw, 0.0);
-}
-
-fn eval_neural_cavity_ao(
-    hit_world: vec3<f32>,
-    n_world: vec3<f32>,
-    center_world: vec3<f32>,
-    radius: f32,
-) -> f32 {
-    let h = ao_u.grid_origin_voxel.w;
-    let v0 = sample_ao_volume(center_world);
-    let d1 = max(1.15 * radius, 0.85 * h);
-    let d2 = max(2.40 * radius, 2.20 * h);
-    let d3 = max(5.00 * radius, 5.20 * h);
-    let v1 = sample_ao_volume(hit_world + n_world * d1);
-    let v2 = sample_ao_volume(hit_world + n_world * d2);
-    let v3 = sample_ao_volume(hit_world + n_world * d3);
-    let s_rh = clamp(radius / max(h, 0.25), 0.0, 2.5) * 0.4;
-
-    let f0 = v0;
-    let f1 = v1;
-    let f2 = v2;
-    let f3 = vec4<f32>(v3.y, v3.z, v3.w, s_rh);
-    let slope = ao_u.b3_slope_pad.y;
-
-    // Layer 1: 16 -> 32 (LeakyReLU), stored in 8 vec4 registers.
-    var h1: array<vec4<f32>, 8>;
-    for (var g = 0u; g < 8u; g = g + 1u) {
-        let base = g * 16u;
-        let bv = ao_u.b1[g];
-        let a0 = dot(ao_u.w1[base + 0u], f0) + dot(ao_u.w1[base + 1u], f1)
-            + dot(ao_u.w1[base + 2u], f2) + dot(ao_u.w1[base + 3u], f3) + bv.x;
-        let a1 = dot(ao_u.w1[base + 4u], f0) + dot(ao_u.w1[base + 5u], f1)
-            + dot(ao_u.w1[base + 6u], f2) + dot(ao_u.w1[base + 7u], f3) + bv.y;
-        let a2 = dot(ao_u.w1[base + 8u], f0) + dot(ao_u.w1[base + 9u], f1)
-            + dot(ao_u.w1[base + 10u], f2) + dot(ao_u.w1[base + 11u], f3) + bv.z;
-        let a3 = dot(ao_u.w1[base + 12u], f0) + dot(ao_u.w1[base + 13u], f1)
-            + dot(ao_u.w1[base + 14u], f2) + dot(ao_u.w1[base + 15u], f3) + bv.w;
-        let pre = vec4<f32>(a0, a1, a2, a3);
-        h1[g] = max(pre, pre * slope);
-    }
-
-    // Layer 2: 32 -> 16 (LeakyReLU) + Layer 3: 16 -> 1 (sigmoid mapped to [ao_min, ao_max]).
-    var logit = ao_u.b3_slope_pad.x;
-    for (var g = 0u; g < 4u; g = g + 1u) {
-        let bv = ao_u.b2[g];
-        var pre = vec4<f32>(0.0);
-        for (var c = 0u; c < 4u; c = c + 1u) {
-            let row = (g * 4u + c) * 8u;
-            var acc = 0.0;
-            for (var k = 0u; k < 8u; k = k + 1u) {
-                acc += dot(ao_u.w2[row + k], h1[k]);
-            }
-            if (c == 0u) {
-                pre.x = acc + bv.x;
-            } else if (c == 1u) {
-                pre.y = acc + bv.y;
-            } else if (c == 2u) {
-                pre.z = acc + bv.z;
-            } else {
-                pre.w = acc + bv.w;
-            }
-        }
-        let h2g = max(pre, pre * slope);
-        logit += dot(ao_u.w3[g], h2g);
-    }
-
-    let sig = 1.0 / (1.0 + exp(-clamp(logit, -20.0, 20.0)));
-    return mix(ao_u.grid_inv_span_mode.z, ao_u.grid_inv_span_mode.w, sig);
-}
+@group(1) @binding(2) var<storage, read> atom_ao_cubes: array<vec4<u32>>;
+@group(1) @binding(3) var ao_volume: texture_3d<f32>;
+@group(1) @binding(4) var ao_sampler: sampler;
+@group(1) @binding(5) var<uniform> ao_u: CavityAoRenderUniforms;
 
 fn sample_studio_shadow(world_pos: vec3<f32>, n_world: vec3<f32>) -> f32 {
     if (u.studio_params.x < 0.5) {
@@ -191,6 +112,8 @@ struct AtomVsOut {
     @location(4) ao: f32,
     @location(5) state: f32,
     @location(6) @interpolate(flat) part_hi: f32,
+    @location(7) @interpolate(flat) ao_pos: vec3<f32>,
+    @location(8) @interpolate(flat) ao_neg: vec3<f32>,
 }
 
 @vertex
@@ -243,6 +166,8 @@ fn vs_atom(
         out.ao = 1.0;
         out.state = 0.0;
         out.part_hi = 0.0;
+        out.ao_pos = vec3<f32>(1.0);
+        out.ao_neg = vec3<f32>(1.0);
         return out;
     }
 
@@ -257,6 +182,8 @@ fn vs_atom(
         out.ao = 1.0;
         out.state = 0.0;
         out.part_hi = 0.0;
+        out.ao_pos = vec3<f32>(1.0);
+        out.ao_neg = vec3<f32>(1.0);
         return out;
     }
 
@@ -280,6 +207,8 @@ fn vs_atom(
         out.ao = 1.0;
         out.state = 0.0;
         out.part_hi = 0.0;
+        out.ao_pos = vec3<f32>(1.0);
+        out.ao_neg = vec3<f32>(1.0);
         return out;
     }
 
@@ -296,6 +225,18 @@ fn vs_atom(
         && (atom.flags.w != 0xFFFFFFFFu)
         && (abs(f32(atom.flags.w) - hi_part) < 0.5);
     out.part_hi = select(0.0, 1.0, is_part_hi);
+    let ao_mode = ao_u.grid_inv_span_mode.y;
+    if (ao_mode > 0.5 && ao_mode < 1.5) {
+        let cube = atom_ao_cubes[iid];
+        let ax = unpack2x16float(cube.x);
+        let ay = unpack2x16float(cube.y);
+        let az = unpack2x16float(cube.z);
+        out.ao_pos = vec3<f32>(ax.x, ay.x, az.x);
+        out.ao_neg = vec3<f32>(ax.y, ay.y, az.y);
+    } else {
+        out.ao_pos = vec3<f32>(1.0);
+        out.ao_neg = vec3<f32>(1.0);
+    }
     return out;
 }
 
@@ -327,19 +268,25 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
     let half_v = normalize(key_l + view_dir);
     let is_space_fill = u.params.x < 0.5;
     let ao_mode = ao_u.grid_inv_span_mode.y;
-    let need_world = (u.studio_params.x > 0.5) || (ao_mode > 0.5 && ao_mode < 1.5);
-    var world_hit = vec3<f32>(0.0);
+    let need_n_world = (u.studio_params.x > 0.5) || (ao_mode > 0.5 && ao_mode < 1.5);
     var n_world = vec3<f32>(0.0, 0.0, 1.0);
-    if (need_world) {
+    if (need_n_world) {
+        // `inv_view` is an orthonormal rigid-body matrix, so the rotated normal stays unit length.
+        n_world = (u.inv_view * vec4<f32>(n_view, 0.0)).xyz;
+    }
+    var world_hit = vec3<f32>(0.0);
+    if (u.studio_params.x > 0.5) {
         world_hit = (u.inv_view * vec4<f32>(hit_view, 1.0)).xyz;
-        n_world = normalize((u.inv_view * vec4<f32>(n_view, 0.0)).xyz);
     }
     var ao = clamp(in.ao, 0.22, 1.0);
     if (ao_mode > 1.5) {
         ao = 1.0;
     } else if (ao_mode > 0.5) {
-        let world_center = (u.inv_view * vec4<f32>(in.view_center, 1.0)).xyz;
-        ao = eval_neural_cavity_ao(world_hit, n_world, world_center, in.radius);
+        // 3-instruction Valve 6-sided Ambient Cube directional lookup (evaluated per atom in
+        // `cs_eval_atom_ao` — zero per-fragment texture taps or MLP loops!).
+        let n2 = n_world * n_world;
+        let ao_sel = select(in.ao_neg, in.ao_pos, n_world >= vec3<f32>(0.0));
+        ao = dot(n2, ao_sel);
     }
 
     // Matte-satin studio ceramic shading in Space-Filling mode (crisp readable facets & cavities),
@@ -488,7 +435,14 @@ fn vs_bond(
     out.va = va;
     out.vb = vb;
     out.radius = radius;
-    out.base_color = b.color.xyz * b.b_pos.w;
+    var bond_ao_scale = b.b_pos.w;
+    if (shape_u == 0u && ao_u.grid_inv_span_mode.y > 0.5 && ao_u.grid_inv_span_mode.y < 1.5) {
+        let uvw = (mid - ao_u.grid_origin_voxel.xyz) * ao_u.grid_inv_span_mode.x;
+        let v = textureSampleLevel(ao_volume, ao_sampler, uvw, 0.0);
+        let occ = clamp(1.0 - 0.52 * v.y - 0.48 * v.z, 0.18, 1.0);
+        bond_ao_scale *= mix(0.35, 1.0, occ);
+    }
+    out.base_color = b.color.xyz * bond_ao_scale;
 
     if (shape_u == 1u || shape_u == 2u) {
         let near_z = max(u.clip_max.w, 0.05);
@@ -720,18 +674,10 @@ fn fs_bond(in: BondVsOut) -> FragOut {
 
     let shade = sqrt(max(0.15, 1.0 - in.normal_u * in.normal_u));
     var col = in.base_color * (0.38 + 0.62 * shade);
-    let ao_mode_b = ao_u.grid_inv_span_mode.y;
-    if (u.studio_params.x > 0.5 || (ao_mode_b > 0.5 && ao_mode_b < 1.5)) {
+    if (u.studio_params.x > 0.5) {
         let world_hit = (u.inv_view * vec4<f32>(in.view_ray, 1.0)).xyz;
-        if (ao_mode_b > 0.5 && ao_mode_b < 1.5) {
-            let n_cam = normalize(u.camera_pos.xyz - world_hit);
-            let bond_ao = eval_neural_cavity_ao(world_hit, n_cam, world_hit, max(in.radius, 0.35));
-            col *= mix(0.32, 1.0, bond_ao);
-        }
-        if (u.studio_params.x > 0.5) {
-            let vis = sample_studio_shadow(world_hit, vec3<f32>(0.0, 0.0, 1.0));
-            col *= mix(0.42, 1.05, vis);
-        }
+        let vis = sample_studio_shadow(world_hit, vec3<f32>(0.0, 0.0, 1.0));
+        col *= mix(0.42, 1.05, vis);
     }
     let clip_p = u.proj * vec4<f32>(in.view_ray, 1.0);
     out.color = vec4<f32>(col, 1.0);

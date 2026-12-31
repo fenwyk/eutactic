@@ -2,7 +2,7 @@
 
 `eutactic` embeds a compact (`2.58 KB` `ECAO0001` mixed `f16`/`f32`, `1,089` parameters), WebGPU-native **Learned Multi-Bounce Cavity Ambient Occlusion** pipeline directly inside `eutactic-app` (`crates/eutactic-app/src/cavity_ao.rs`, `cavity_ao_grid.wgsl`, and `impostors.wgsl`), requiring **zero Python, PyTorch, MLX, or CUDA dependencies at runtime** and **zero optional WebGPU extensions** (`unsafe_code = "forbid"`, `wasm32`-clean, `<= 3` storage buffers per compute pass).
 
-Unlike the legacy static CPU `5.6 Å` cavity-AO bake (`<= 150k` atoms, frozen during playback and disabled completely above `150k` atoms), Live GPU Neural Cavity AO updates a live `64³` multi-scale 3D atom-occupancy volume directly on the GPU (`< 0.5 ms`) and evaluates a `2.58 KB` directional neural shader per fragment—delivering **live moving contact shadows** across `Simulate`, `Sculpt`, `300 K MD`, `Factory`, active cutaway planes, and `177k–1M+` atom assemblies at `60–120 fps` with zero CPU re-bake stall.
+Unlike the legacy static CPU `5.6 Å` cavity-AO bake (`<= 150k` atoms, frozen during playback and disabled completely above `150k` atoms), Live GPU Neural Cavity AO updates a live `64³` multi-scale 3D atom-occupancy volume + per-atom 6-pole **Valve Ambient Cube** directly in WebGPU compute (`cavity_ao_grid.wgsl`, skipped completely on camera orbits and zooms), reducing the impostor fragment shader to a 3-instruction directional lookup (`dot(n * n, select(ao_neg, ao_pos, n >= 0))`, zero texture taps or loops per pixel)—delivering **live moving contact shadows** across `Simulate`, `Sculpt`, `300 K MD`, `Factory`, active cutaway planes, and `177k–1M+` atom assemblies at **`240–480 fps` on Apple M4 Retina (`2560×1600`)** with zero CPU re-bake stall.
 
 ---
 
@@ -42,15 +42,15 @@ Whenever atom buffers, live `part_transforms`, active cutaway planes, or working
    - **`A` (`σ = 6.0` voxels, 13-tap stride-2):** whole-machine cavities and platform overhangs (`~24–35 Å`).
    - The outer 1-voxel border shell is explicitly zeroed so hardware `ClampToEdge` always returns exact `0.0` (open space) outside the bounding cube.
 
-### Stage 2 — Compact Directional Neural Shader (`impostors.wgsl`)
-For each visible atom (and covalent bond) fragment at world hit $(\mathbf{p}_w, \hat{\mathbf{n}}_w)$ with atom center $\mathbf{c}_w$ and radius $r$, `eval_neural_cavity_ao` performs **4 hardware trilinear `textureSampleLevel` taps** (zero extra storage buffers):
+### Stage 2 — Per-Atom 6-Pole Ambient Cube Neural Compute (`cs_eval_atom_ao`) & 3-Instruction Fragment Lookup (`impostors.wgsl`)
+Because analytical ray-sphere impostors write `@builtin(frag_depth)`, hardware Early-Z is disabled and dense assemblies incur `5×–25×` pixel overdraw at Retina resolutions. Evaluating a 1,089-parameter MLP per fragment inside `fs_atom` wastes work on every occluded pixel (`12–60 fps` on Retina). Instead, Pass 6 (`cs_eval_atom_ao` in `cavity_ao_grid.wgsl`) evaluates the trained `16 → 32 → 16 → 1` `LeakyReLU(0.1)` MLP **once per exposed atom** (skipping clipped and buried `bulk_interior` atoms) at the 6 axis-aligned surface poles $\mathbf{c}_w \pm r\hat{\mathbf{e}}_i$ (`±X, ±Y, ±Z`), sharing the center sample `v0 = sample(c_w)` across all 6 poles:
 - `v0 = sample(c_w)` → `(R₀, G₀, B₀, A₀)` (local center packing)
 - `v1 = sample(p_w + n_w · max(1.15 r, 0.85 h))` → `(R₁, G₁, B₁, A₁)` (near directional crevice)
 - `v2 = sample(p_w + n_w · max(2.40 r, 2.20 h))` → `(R₂, G₂, B₂, A₂)` (mid directional bore/pocket)
 - `v3 = sample(p_w + n_w · max(5.00 r, 5.20 h))` → `(G₃, B₃, A₃)` (far directional overhang)
 - `s_rh = clamp(r / h, 0, 2.5) · 0.4` (purely dimensionless radius-to-voxel ratio distinguishing `Space-Filling`, `Ball & Stick`, and `Covalent Lattice`)
 
-These **16 strictly dimensionless, $O(3)$-invariant features** feed a **`16 → 32 → 16 → 1` `LeakyReLU(0.1)` MLP** (`1,089` parameters) packed into a single `4,400`-byte uniform buffer (`@group(1) @binding(4)`), outputting multi-bounce sky visibility $\text{ao} \in [0.10, 1.0]$ via sigmoid.
+These 6 directional sky-visibility values $\in [0.10, 1.0]$ are packed via `pack2x16float` into a `vec4<u32>` per atom (`16` bytes/atom, Valve's 6-sided **Ambient Cube**). On pure camera orbits, pans, and zooms, `hash_volume_state` excludes `camera.near_plane` so **zero compute passes run (`0.00 ms`)**; `vs_atom` unpacks `atom_ao_cubes[iid]` once per billboard and `fs_atom` reconstructs smooth per-pixel directional cavity AO in **3 GPU instructions** (`let n2 = n_world * n_world; ao = dot(n2, select(ao_neg, ao_pos, n_world >= 0.0))`) with zero per-fragment texture taps, loops, or uniform-array indexing. Covalent bonds sample `ao_volume` once per bond in `vs_bond` (`0` extra work in `fs_bond`).
 
 ---
 
@@ -77,16 +77,21 @@ python3 training/train_cavity_ao.py \
   --out training/models/cavity_ao_v1.ecao \
   --epochs 180 --batch-size 512 --lr 6e-3
 
-# 3. Benchmark head-to-head vs. legacy static CPU AO on strictly unseen presets
+# 3. Benchmark accuracy vs. legacy static CPU AO on strictly unseen presets
 cargo run --release -p eutactic-app --example cavity_ao_lab -- \
   benchmark training/models/cavity_ao_v1.ecao
+
+# 4. Benchmark live Metal/Vulkan GPU frame time at full Retina 2560×1600
+cargo run --release -p eutactic-app --example cavity_ao_lab -- \
+  gpu-bench 2560 1600
 ```
 
 ---
 
-## 5. Key Engineering Lesson Discovered During Training
+## 5. Key Engineering Lessons
 
 - **Scale-feature leakage (`log2(h)` → dimensionless invariance):** Including absolute voxel size `log2(h)` in feature slot 14 let the 1,089-parameter MLP memorize each training preset's bounding box as an implicit preset ID—peaking at epoch 1 (`val MAE = 0.105`) and degrading to `0.152` by epoch 20 on larger unseen assemblies (`planetary-reducer` `h = 3.5 Å`, `stewart-arm` `h = 4.5 Å`). Replacing `log2(h)` with the far mid-scale density tap `v3.y` (making all 16 features **100% dimensionless**) and adding `2.0–2.2×` coarse-grid scale augmentation during training eliminated overfitting completely, dropping strictly held-out unseen MAE from `0.152 → 0.078` (`r = 0.924`).
+- **Impostor Early-Z overdraw (`O(Pixels × Overdraw)` → `O(N_atoms)` Ambient Cube):** Analytical ray-sphere impostors write `@builtin(frag_depth)`, disabling hardware Early-Z and causing `5×–25×` pixel overdraw at Retina resolutions. Moving the MLP out of `fs_atom` into `cs_eval_atom_ao` (6 poles → Valve Ambient Cube) and excluding `clip_max[3]` (`camera.near_plane`) from `hash_volume_state` turned Retina `2560×1600` Apple M4 frame rates from `12–60 fps` into **`389–484 fps` on orbit/zoom** (matching Classic CPU AO) and **`241–320 fps` during full 6-pass live `Simulate` rebuilds** while retaining **`2.78×` lower unseen MAE** (`0.2931 → 0.1055`, `r = 0.857`) than Classic CPU AO.
 
 ---
 
@@ -94,18 +99,26 @@ cargo run --release -p eutactic-app --example cavity_ao_lab -- \
 
 ### Strictly Held-Out Unseen Preset Benchmark (`cavity_ao_lab benchmark`, `16,000` unseen points vs. exact 3-bounce RT)
 
-| Strictly Held-Out Preset | Classic CPU AO (`5.6 Å`) | **Neural GPU AO (`2.58 KB`)** | MAE Reduction |
-| :--- | :---: | :---: | ---: |
-| `planetary-reducer` (`23k`, vdW) | `0.268` (`r = 0.207`) | **`0.078` (`r = 0.927`)** | **`3.45×`** |
-| `planetary-reducer` (cutaway Z) | `0.229` (`r = 0.248`) | **`0.074` (`r = 0.927`)** | **`3.09×`** |
-| `stewart-arm` (`32k` hexapod) | `0.272` (`r = 0.196`) | **`0.089` (`r = 0.918`)** | **`3.05×`** |
-| `involute-gear` (`Ball & Stick`) | `0.403` (`r = 0.466`) | **`0.071` (`r = 0.927`)** | **`5.67×`** |
-| **Overall (`16,000` unseen samples)** | **`0.2931` (`r = 0.105`)** | **`0.0781` (`r = 0.924`)** | **`3.75×` lower MAE** |
+| Strictly Held-Out Preset | Classic CPU AO (`5.6 Å`) | **Neural 6-Pole Ambient Cube** | Neural Per-Pixel MLP | Cube MAE Gain |
+| :--- | :---: | :---: | :---: | ---: |
+| `planetary-reducer` (`23k`, vdW) | `0.268` (`r = 0.207`) | **`0.104` (`r = 0.880`)** | `0.078` (`r = 0.927`) | **`2.58×`** |
+| `planetary-reducer` (cutaway Z) | `0.229` (`r = 0.248`) | **`0.117` (`r = 0.858`)** | `0.074` (`r = 0.927`) | **`1.97×`** |
+| `stewart-arm` (`32k` hexapod) | `0.272` (`r = 0.196`) | **`0.119` (`r = 0.854`)** | `0.089` (`r = 0.918`) | **`2.28×`** |
+| `involute-gear` (`Ball & Stick`) | `0.403` (`r = 0.466`) | **`0.082` (`r = 0.916`)** | `0.071` (`r = 0.927`) | **`4.92×`** |
+| **Overall (`16,000` unseen samples)** | **`0.2931` (`r = 0.105`)** | **`0.1055` (`r = 0.857`)** | `0.0781` (`r = 0.924`) | **`2.78×` lower MAE** |
+
+### Live Apple M4 Metal GPU Frame Times (`cavity_ao_lab gpu-bench 2560 1600`, full Retina `4.1M` px/frame)
+
+| Preset | Atoms | `Off` Orbit | `Classic CPU` Orbit | **`Neural` Orbit + Zoom** | **`Neural` Live `Simulate`** (6-pass rebuild/frame) |
+| :--- | ---: | :---: | :---: | :---: | :---: |
+| `heteroatomic-bearing` | `11,138` | `2.47 ms` (`405 fps`) | `2.75 ms` (`364 fps`) | **`2.30 ms` (`435 fps`)** | **`3.13 ms` (`320 fps`)** |
+| `planetary-reducer` | `35,846` | `2.51 ms` (`399 fps`) | `2.64 ms` (`379 fps`) | **`2.07 ms` (`484 fps`)** | **`3.58 ms` (`280 fps`)** |
+| `stewart-workstation` | `44,429` | `3.04 ms` (`329 fps`) | `3.20 ms` (`312 fps`) | **`2.57 ms` (`389 fps`)** | **`4.14 ms` (`241 fps`)** |
 
 *(Above `150k` atoms—e.g. the `177k` full-scale Stewart Workstation—Classic CPU AO shuts off completely to `1.0` while Live GPU Neural Cavity AO runs interactively at full speed.)*
 
 ### Live Hardware Verification & Test Commands
-- **Live Apple M4 Metal `64³` multi-scale volume GPU↔CPU parity:** **`max_diff = 0/255`** across all `1,048,576` `RGBA8` texel channels (`gpu_cavity_ao_volume_matches_cpu_reference_on_real_device`).
+- **Live Apple M4 Metal `64³` multi-scale volume + 6-pole Ambient Cube GPU↔CPU parity:** **`vol_max_diff = 0/255`** across all `1,048,576` `RGBA8` texel channels and **`cube_max_err = 0.00121`** (`f16` rounding floor) across all 6 poles (`gpu_cavity_ao_volume_matches_cpu_reference_on_real_device`).
 - **Strict Core WebGPU `naga` validation:** Both `cavity_ao_grid.wgsl` and `impostors.wgsl` validate with `Capabilities::empty()`.
 
 ```bash

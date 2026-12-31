@@ -12,15 +12,17 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use eutactic_app::cavity_ao::{
-    AO_IN_DIM, AO_MAX_VALUE, AO_MIN_VALUE, CavityAoWeights, CpuOccupancyVolume,
+    AO_IN_DIM, AO_MAX_VALUE, AO_MIN_VALUE, CavityAoMode, CavityAoWeights, CpuOccupancyVolume,
+    f16_to_f32, f32_to_f16,
 };
-use eutactic_app::renderer::RenderStyle;
+use eutactic_app::renderer::{AtomicRenderer, RenderStyle, SceneDiagnostics, ViewportSettings};
 use eutactic_cad::{PresetKind, PresetParams, build_preset};
-use eutactic_core::{BuildBudget, Element, KinematicMate};
-use glam::Vec3;
+use eutactic_core::{BuildBudget, DrcReport, Element, KinematicMate};
+use glam::{Mat4, Vec3};
 
 const SAMPLES_PER_RAY_BOUNCE: usize = 128;
 const MAX_BOUNCES: usize = 3;
@@ -626,11 +628,14 @@ fn eval_classic_cpu_ao(spheres: &[(Vec3, f32)], atom_idx: usize) -> f32 {
     (1.0 / (1.0 + 0.16 * cavity)).clamp(0.24, 1.0)
 }
 
+type SceneSampleBatch = (Vec<[f32; AO_IN_DIM + 1]>, Vec<f32>, Vec<f32>);
+
 fn sample_scene(
     spec: &SceneSpec,
     scene_seed: u64,
     include_classic: bool,
-) -> Result<(Vec<[f32; AO_IN_DIM + 1]>, Vec<f32>), String> {
+    cube_weights: Option<&CavityAoWeights>,
+) -> Result<SceneSampleBatch, String> {
     let (spheres, bmin, bmax) = build_scene_spheres(spec)?;
     let center = (bmin + bmax) * 0.5;
     let half = (bmax - bmin) * (0.5 * spec.bounds_scale);
@@ -639,7 +644,7 @@ fn sample_scene(
 
     let n_spheres = grid.spheres.len();
     if n_spheres == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
 
     // Generate candidate unburied surface points (hit, n, center, r, atom_idx).
@@ -680,6 +685,11 @@ fn sample_scene(
     let chunk_size = targets.len().div_ceil(n_threads).max(1);
 
     let mut rows = vec![[0.0_f32; AO_IN_DIM + 1]; targets.len()];
+    let mut cube_vals = if cube_weights.is_some() {
+        vec![1.0_f32; targets.len()]
+    } else {
+        Vec::new()
+    };
     let mut classic_vals = if include_classic {
         vec![1.0_f32; targets.len()]
     } else {
@@ -688,18 +698,37 @@ fn sample_scene(
 
     std::thread::scope(|scope| {
         let mut row_chunks = rows.chunks_mut(chunk_size);
+        let mut cube_chunks = if cube_weights.is_some() {
+            Some(cube_vals.chunks_mut(chunk_size))
+        } else {
+            None
+        };
         for target_chunk in targets.chunks(chunk_size) {
             let Some(out_rows) = row_chunks.next() else {
                 break;
             };
+            let out_cube = cube_chunks.as_mut().and_then(Iterator::next);
             let grid_ref = &grid;
             let vol_ref = &vol;
             scope.spawn(move || {
+                let poles = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+                let mut out_cube = out_cube;
                 for (local_i, &(hit, n, c, r, _atom_idx, seed)) in target_chunk.iter().enumerate() {
                     let feat = vol_ref.extract_features(hit, n, c, r);
                     let ao_gt = grid_ref.eval_multibounce_ao(hit, n, seed);
                     out_rows[local_i][..AO_IN_DIM].copy_from_slice(&feat);
                     out_rows[local_i][AO_IN_DIM] = ao_gt;
+                    if let (Some(w), Some(cube_slice)) = (cube_weights, out_cube.as_deref_mut()) {
+                        let mut pvals = [0.0_f32; 6];
+                        for (pi, &pn) in poles.iter().enumerate() {
+                            let pf = vol_ref.extract_features(c + pn * r, pn, c, r);
+                            pvals[pi] = f16_to_f32(f32_to_f16(w.eval_cpu(&pf)));
+                        }
+                        let ax = if n.x >= 0.0 { pvals[0] } else { pvals[1] };
+                        let ay = if n.y >= 0.0 { pvals[2] } else { pvals[3] };
+                        let az = if n.z >= 0.0 { pvals[4] } else { pvals[5] };
+                        cube_slice[local_i] = n.x * n.x * ax + n.y * n.y * ay + n.z * n.z * az;
+                    }
                 }
             });
         }
@@ -711,7 +740,7 @@ fn sample_scene(
         }
     }
 
-    Ok((rows, classic_vals))
+    Ok((rows, classic_vals, cube_vals))
 }
 
 fn run_generate(out_dir: &Path) -> Result<(), String> {
@@ -724,7 +753,7 @@ fn run_generate(out_dir: &Path) -> Result<(), String> {
     let mut train_rows = Vec::new();
     for (idx, spec) in train_specs.iter().enumerate() {
         let ts = Instant::now();
-        let (rows, _) = sample_scene(spec, 0x1000 + idx as u64 * 997, false)?;
+        let (rows, _, _) = sample_scene(spec, 0x1000 + idx as u64 * 997, false, None)?;
         let mean_ao: f32 =
             rows.iter().map(|r| r[AO_IN_DIM]).sum::<f32>() / (rows.len().max(1) as f32);
         let dark_frac =
@@ -745,7 +774,7 @@ fn run_generate(out_dir: &Path) -> Result<(), String> {
     let mut val_rows = Vec::new();
     for (idx, spec) in val_specs.iter().enumerate() {
         let ts = Instant::now();
-        let (rows, _) = sample_scene(spec, 0x9000 + idx as u64 * 1009, false)?;
+        let (rows, _, _) = sample_scene(spec, 0x9000 + idx as u64 * 1009, false, None)?;
         let mean_ao: f32 =
             rows.iter().map(|r| r[AO_IN_DIM]).sum::<f32>() / (rows.len().max(1) as f32);
         let dark_frac =
@@ -832,17 +861,19 @@ fn run_benchmark(weights_path: &Path) -> Result<(), String> {
         weights.header.weight_dtype
     );
     println!(
-        "{:<38} | {:>14} | {:>14} | {:>8}",
-        "Strictly Held-Out Preset", "Classic CPU AO", "Neural GPU AO", "MAE Gain"
+        "{:<38} | {:>14} | {:>14} | {:>14} | {:>8}",
+        "Strictly Held-Out Preset", "Classic CPU AO", "Neural 6-Pole", "Neural Full", "CubeGain"
     );
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(102));
 
     let mut all_gt = Vec::new();
     let mut all_classic = Vec::new();
+    let mut all_cube = Vec::new();
     let mut all_neural = Vec::new();
 
     for (idx, spec) in specs.iter().enumerate() {
-        let (rows, classic) = sample_scene(spec, 0xBEEF + idx as u64 * 1337, true)?;
+        let (rows, classic, cube) =
+            sample_scene(spec, 0xBEEF + idx as u64 * 1337, true, Some(&weights))?;
         let gt: Vec<f32> = rows.iter().map(|r| r[AO_IN_DIM]).collect();
         let neural: Vec<f32> = rows
             .iter()
@@ -853,50 +884,229 @@ fn run_benchmark(weights_path: &Path) -> Result<(), String> {
             })
             .collect();
         let (c_mae, _c_rmse, c_r) = stats(&gt, &classic);
+        let (q_mae, _q_rmse, q_r) = stats(&gt, &cube);
         let (n_mae, _n_rmse, n_r) = stats(&gt, &neural);
         println!(
-            "{:<38} | {:.3} (r={:.3}) | {:.3} (r={:.3}) | {:>7.2}×",
+            "{:<38} | {:.3} (r={:.3}) | {:.3} (r={:.3}) | {:.3} (r={:.3}) | {:>7.2}×",
             spec.name,
             c_mae,
             c_r,
+            q_mae,
+            q_r,
             n_mae,
             n_r,
-            c_mae / n_mae.max(1e-5)
+            c_mae / q_mae.max(1e-5)
         );
         all_gt.extend(gt);
         all_classic.extend(classic);
+        all_cube.extend(cube);
         all_neural.extend(neural);
     }
 
-    let (c_mae, c_rmse, c_r) = stats(&all_gt, &all_classic);
+    let (c_mae, _c_rmse, c_r) = stats(&all_gt, &all_classic);
+    let (q_mae, q_rmse, q_r) = stats(&all_gt, &all_cube);
     let (n_mae, n_rmse, n_r) = stats(&all_gt, &all_neural);
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(102));
     println!(
-        "OVERALL ({} unseen samples): Classic CPU MAE={:.4} RMSE={:.4} r={:.3} -> Neural GPU MAE={:.4} RMSE={:.4} r={:.3} ({:.2}× lower MAE)",
+        "OVERALL ({} unseen samples): Classic MAE={:.4} (r={:.3}) -> 6-Pole Ambient Cube MAE={:.4} RMSE={:.4} (r={:.3}, {:.2}× vs Classic) | Full-Pixel MAE={:.4} RMSE={:.4} (r={:.3})",
         all_gt.len(),
         c_mae,
-        c_rmse,
         c_r,
+        q_mae,
+        q_rmse,
+        q_r,
+        c_mae / q_mae.max(1e-5),
         n_mae,
         n_rmse,
-        n_r,
-        c_mae / n_mae.max(1e-5)
+        n_r
     );
+    Ok(())
+}
+
+fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut pinned = std::pin::pin!(fut);
+    loop {
+        match pinned.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => return out,
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+fn run_gpu_bench(width: u32, height: u32) -> Result<(), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on_future(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| format!("no GPU adapter: {e}"))?;
+    let info = adapter.get_info();
+    let (device, queue) = block_on_future(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("cavity-ao-gpu-bench"),
+        ..Default::default()
+    }))
+    .map_err(|e| format!("request_device failed: {e}"))?;
+    let device = Arc::new(device);
+    let queue = Arc::new(queue);
+
+    println!(
+        "GPU Bench on {} ({:?}) at {}×{}",
+        info.name, info.backend, width, height
+    );
+    println!(
+        "{:<24} | {:>7} | {:>14} | {:>14} | {:>14} | {:>14}",
+        "Preset", "Atoms", "Off Orbit", "Classic Orbit", "Neural Orbit", "Neural Sim"
+    );
+    println!("{}", "-".repeat(102));
+
+    let presets = [
+        ("heteroatomic-bearing", PresetKind::HeteroatomicBearing),
+        ("planetary-reducer", PresetKind::PlanetaryReducer),
+        ("stewart-workstation", PresetKind::StewartWorkstation),
+    ];
+
+    let empty_drc = DrcReport {
+        findings: Vec::new(),
+        error_count: 0,
+        warning_count: 0,
+        advisory_count: 0,
+        min_inter_part_clearance_angstrom: None,
+        per_atom_clearance_angstrom: Vec::new(),
+    };
+    let base_diag = SceneDiagnostics {
+        drc: &empty_drc,
+        dfm: None,
+        subbox_roles: None,
+        dynamic_bonds: None,
+        formed_bonds: None,
+        broken_bonds: None,
+        joint_drives: &[],
+        approach_cone: None,
+        transform_gizmo: None,
+        chemistry_zone: None,
+        closest_pair: None,
+        freehand_ghost: None,
+        shape_fill: None,
+        per_atom_strain: &[],
+        per_atom_force: &[],
+        per_atom_drift_a: &[],
+        geometry_rev: 1,
+        reuse_cached_ao: false,
+    };
+
+    let mut renderer = AtomicRenderer::new(Arc::clone(&device), Arc::clone(&queue), width, height);
+    let wait_gpu = |dev: &wgpu::Device| {
+        let _ = dev.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    };
+
+    for (name, kind) in presets {
+        let built = build_preset(&PresetParams::default_for(kind), &BuildBudget::default())
+            .map_err(|e| format!("preset '{name}' failed: {e}"))?;
+        let n_atoms = built.assembly.atoms.len();
+        let n_parts = built.assembly.parts.len().max(1);
+
+        let measure_orbit = |renderer: &mut AtomicRenderer, mode: CavityAoMode| -> f64 {
+            let settings = ViewportSettings {
+                cavity_ao: mode,
+                ..ViewportSettings::default()
+            };
+            renderer.upload_assembly(&built.assembly, base_diag, settings, true);
+            // Warmup frame (includes initial 64^3 compute build for Neural)
+            let cmd = renderer.render(settings);
+            queue.submit(Some(cmd));
+            wait_gpu(&device);
+
+            let base_dist = renderer.camera.distance;
+            let n_frames = 30u32;
+            let t0 = Instant::now();
+            for f in 0..n_frames {
+                renderer.camera.yaw += 0.08;
+                renderer.camera.distance = base_dist * (1.0 + 0.08 * (f as f32 * 0.25).sin());
+                let cmd = renderer.render(settings);
+                queue.submit(Some(cmd));
+                wait_gpu(&device);
+            }
+            t0.elapsed().as_secs_f64() * 1000.0 / f64::from(n_frames)
+        };
+
+        let off_ms = measure_orbit(&mut renderer, CavityAoMode::Off);
+        let classic_ms = measure_orbit(&mut renderer, CavityAoMode::ClassicCpu);
+        let neural_orbit_ms = measure_orbit(&mut renderer, CavityAoMode::Neural);
+
+        // Live Simulate animation: rotate part 1 every single frame -> full 6-pass GPU compute
+        // rebuild + Ambient Cube eval + full-res impostor rasterization every frame!
+        let settings = ViewportSettings {
+            cavity_ao: CavityAoMode::Neural,
+            ..ViewportSettings::default()
+        };
+        renderer.upload_assembly(&built.assembly, base_diag, settings, true);
+        let mut tfs = vec![Mat4::IDENTITY.to_cols_array_2d(); n_parts.max(2)];
+        let cmd = renderer.render(settings);
+        queue.submit(Some(cmd));
+        wait_gpu(&device);
+        let n_frames = 30u32;
+        let t0 = Instant::now();
+        for f in 0..n_frames {
+            let ang = (f as f32 + 1.0) * 0.05;
+            tfs[1] = Mat4::from_rotation_z(ang).to_cols_array_2d();
+            renderer.update_part_transforms(&tfs);
+            let cmd = renderer.render(settings);
+            queue.submit(Some(cmd));
+            wait_gpu(&device);
+        }
+        let neural_sim_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(n_frames);
+
+        println!(
+            "{:<24} | {:>7} | {:>5.2}ms ({:>3.0}f) | {:>5.2}ms ({:>3.0}f) | {:>5.2}ms ({:>3.0}f) | {:>5.2}ms ({:>3.0}f)",
+            name,
+            n_atoms,
+            off_ms,
+            1000.0 / off_ms.max(0.01),
+            classic_ms,
+            1000.0 / classic_ms.max(0.01),
+            neural_orbit_ms,
+            1000.0 / neural_orbit_ms.max(0.01),
+            neural_sim_ms,
+            1000.0 / neural_sim_ms.max(0.01),
+        );
+    }
     Ok(())
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
+    if args.len() < 2 {
         eprintln!("Usage:");
         eprintln!("  cavity_ao_lab generate <out_dir>");
         eprintln!("  cavity_ao_lab benchmark <weights.ecao>");
+        eprintln!("  cavity_ao_lab gpu-bench [width] [height]");
         return ExitCode::FAILURE;
     }
     let res = match args[1].as_str() {
-        "generate" => run_generate(&PathBuf::from(&args[2])),
-        "benchmark" => run_benchmark(&PathBuf::from(&args[2])),
-        other => Err(format!("unknown subcommand '{other}'")),
+        "generate" if args.len() >= 3 => run_generate(&PathBuf::from(&args[2])),
+        "benchmark" if args.len() >= 3 => run_benchmark(&PathBuf::from(&args[2])),
+        "gpu-bench" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2560);
+            let h = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1600);
+            run_gpu_bench(w, h)
+        }
+        other => Err(format!("unknown subcommand or missing args for '{other}'")),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

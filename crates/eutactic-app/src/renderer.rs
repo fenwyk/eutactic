@@ -710,6 +710,8 @@ pub struct AtomicRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    shadow_bind_group_layout: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     cavity_ao: crate::cavity_ao::CavityAoGpu,
     atom_pipeline: wgpu::RenderPipeline,
@@ -860,7 +862,17 @@ impl AtomicRenderer {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: true },
                             view_dimension: wgpu::TextureViewDimension::D3,
@@ -869,14 +881,14 @@ impl AtomicRenderer {
                         count: None,
                     },
                     wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
                     wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -1079,34 +1091,6 @@ impl AtomicRenderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let cavity_ao = crate::cavity_ao::CavityAoGpu::new(&device, &queue);
-        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("eutactic-shadow-bg"),
-            layout: &shadow_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(cavity_ao.volume_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(cavity_ao.volume_sampler()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: cavity_ao.mlp_uniform_buf().as_entire_binding(),
-                },
-            ],
-        });
-
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("eutactic-uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -1145,6 +1129,21 @@ impl AtomicRenderer {
         let init_tfs = vec![IDENTITY_MAT4; part_transform_capacity];
         queue.write_buffer(&part_transform_buf, 0, bytemuck::cast_slice(&init_tfs));
 
+        let cavity_ao = crate::cavity_ao::CavityAoGpu::new(
+            &device,
+            &queue,
+            atom_capacity,
+            &atom_buf,
+            &part_transform_buf,
+        );
+        let shadow_bind_group = create_shadow_bind_group(
+            &device,
+            &shadow_bind_group_layout,
+            &shadow_view,
+            &shadow_sampler,
+            &cavity_ao,
+        );
+
         let bind_group = create_bind_group(
             &device,
             &bind_group_layout,
@@ -1181,6 +1180,8 @@ impl AtomicRenderer {
             bind_group_layout,
             bind_group,
             shadow_view,
+            shadow_sampler,
+            shadow_bind_group_layout,
             shadow_bind_group,
             cavity_ao,
             atom_pipeline,
@@ -1351,16 +1352,12 @@ impl AtomicRenderer {
                     settings.hide_hydrogens,
                 )
             } else {
-                let interior = if settings.render_style == RenderStyle::SpaceFilling {
-                    compute_bulk_interior_only(
-                        assembly,
-                        &rest_positions,
-                        &visible_parts,
-                        settings.hide_hydrogens,
-                    )
-                } else {
-                    vec![false; n]
-                };
+                let interior = compute_bulk_interior_only(
+                    assembly,
+                    &rest_positions,
+                    &visible_parts,
+                    settings.hide_hydrogens,
+                );
                 (vec![1.0_f32; n], interior)
             };
             self.cached_ao = ao_vals;
@@ -2265,6 +2262,21 @@ impl AtomicRenderer {
                 &self.part_transform_buf,
                 &self.gizmo_arc_buf,
             );
+            if self.cavity_ao.rebind_scene_buffers(
+                &self.device,
+                &self.queue,
+                self.atom_capacity,
+                &self.atom_buf,
+                &self.part_transform_buf,
+            ) {
+                self.shadow_bind_group = create_shadow_bind_group(
+                    &self.device,
+                    &self.shadow_bind_group_layout,
+                    &self.shadow_view,
+                    &self.shadow_sampler,
+                    &self.cavity_ao,
+                );
+            }
         }
     }
 
@@ -2519,6 +2531,21 @@ impl AtomicRenderer {
                 &self.part_transform_buf,
                 &self.gizmo_arc_buf,
             );
+            if self.cavity_ao.rebind_scene_buffers(
+                &self.device,
+                &self.queue,
+                self.atom_capacity,
+                &self.atom_buf,
+                &self.part_transform_buf,
+            ) {
+                self.shadow_bind_group = create_shadow_bind_group(
+                    &self.device,
+                    &self.shadow_bind_group_layout,
+                    &self.shadow_view,
+                    &self.shadow_sampler,
+                    &self.cavity_ao,
+                );
+            }
         }
 
         self.upload_rev = self.upload_rev.wrapping_add(1);
@@ -2606,6 +2633,21 @@ impl AtomicRenderer {
                 &self.part_transform_buf,
                 &self.gizmo_arc_buf,
             );
+            if self.cavity_ao.rebind_scene_buffers(
+                &self.device,
+                &self.queue,
+                self.atom_capacity,
+                &self.atom_buf,
+                &self.part_transform_buf,
+            ) {
+                self.shadow_bind_group = create_shadow_bind_group(
+                    &self.device,
+                    &self.shadow_bind_group_layout,
+                    &self.shadow_view,
+                    &self.shadow_sampler,
+                    &self.cavity_ao,
+                );
+            }
         }
         for (dst, &src) in self
             .cached_part_transforms
@@ -3006,9 +3048,10 @@ impl AtomicRenderer {
                 label: Some("eutactic-render-encoder"),
             });
 
-        // Live GPU 64³ multi-scale occupancy volume update for Neural Multi-Bounce Cavity AO
-        // (automatically skips compute passes on pure camera orbits; updates live in <0.5 ms on
-        // dynamic part transforms, MD, Sculpt, Factory growth, and cutaway plane drags).
+        // Live GPU 64³ multi-scale occupancy volume + per-atom 6-pole Ambient Cube update for
+        // Neural Multi-Bounce Cavity AO (0 compute passes on pure camera orbits/zooms; updates
+        // live in <1 ms on dynamic part transforms, MD, Sculpt, Factory growth, and cutaways).
+        let is_space_fill = settings.render_style == RenderStyle::SpaceFilling;
         let ao_bounds = self
             .scene_bounds
             .map(|b| (b.min.as_vec3(), b.max.as_vec3()));
@@ -3020,17 +3063,16 @@ impl AtomicRenderer {
             clip_max,
             settings.cut_housing_only,
             self.fluid_site_count,
+            is_space_fill,
         );
         self.cavity_ao.prepare_for_frame(
-            &self.device,
             &self.queue,
             &mut encoder,
             settings.cavity_ao,
-            &self.atom_buf,
-            &self.part_transform_buf,
             self.atom_count,
             self.fluid_tail_offset,
             self.fluid_site_count,
+            is_space_fill,
             ao_bounds,
             clip_min,
             clip_max,
@@ -4968,6 +5010,45 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: gizmo_arc_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn create_shadow_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    cavity_ao: &crate::cavity_ao::CavityAoGpu,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("eutactic-shadow-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: cavity_ao.atom_ao_buf().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(cavity_ao.volume_view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(cavity_ao.volume_sampler()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: cavity_ao.render_uniform_buf().as_entire_binding(),
             },
         ],
     })
