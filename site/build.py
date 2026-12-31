@@ -43,6 +43,12 @@ NAV_GROUPS = [
                 "Compact 79.7 KB f16 WebGPU U-Net denoiser, G-buffer demodulation, live path-traced viewport & opt-out controls.",
             ),
             (
+                "FIRE_WARMSTART.md",
+                "fire-warmstart",
+                "Neural FIRE Warm-Starter",
+                "13.55 KB O(3)-equivariant SPD Hessian-Laplacian preconditioner, EFIRE001 codec, opt-out controls & self-supervised MLX training.",
+            ),
+            (
                 "RECIPES.md",
                 "recipes",
                 "Declarative Recipes",

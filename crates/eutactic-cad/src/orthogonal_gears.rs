@@ -1195,7 +1195,7 @@ mod tests {
         let mut engaged_contact_frames = 0usize;
         let mut max_gap_a = 0.0_f64;
         let mut min_gap_a = f64::INFINITY;
-        for _ in 0..16 {
+        for _ in 0..28 {
             sim.step_n(150).expect("step sample");
             let xforms = sim.compute_part_transforms_f32();
             let m0 = glam::Mat4::from_cols_array_2d(&xforms[0]);

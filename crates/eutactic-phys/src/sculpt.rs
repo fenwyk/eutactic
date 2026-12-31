@@ -10,8 +10,15 @@ use serde::{Deserialize, Serialize};
 use web_time::Instant;
 
 use crate::delta_mlp::{TwoScaleDeltaPotential, evaluate_forces_with_two_scale_delta};
-use crate::fire::evaluate_forces;
+use crate::fire::{FireConfig, evaluate_forces};
+use crate::fire_warmstart::{
+    FirePreconditionerOperator, FireWarmStartModel, relax_pfire_cpu_generic,
+};
 use crate::forcefield::ForceFieldTopology;
+
+const fn default_sculpt_warmstart() -> bool {
+    cfg!(feature = "bundled-fire-warmstart")
+}
 
 /// Configuration for [`LocalPatchDisplacer`] interactive sculpting.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -27,6 +34,11 @@ pub struct LocalPatchConfig {
     pub max_steps_per_frame: usize,
     /// Hard cap on total patch atoms (mobile + pinned shell) to guarantee `< 2 ms` interactive drag.
     pub max_patch_atoms: usize,
+    /// Enable the compact `$O(3)$`-equivariant neural FIRE preconditioner for instant elastic
+    /// propagation during live sculpting and local settling (default `true`; set `false` for plain
+    /// standard FIRE).
+    #[serde(default = "default_sculpt_warmstart")]
+    pub use_neural_warmstart: bool,
 }
 
 impl Default for LocalPatchConfig {
@@ -37,6 +49,7 @@ impl Default for LocalPatchConfig {
             spring_k_ev_a2: 14.0,
             max_steps_per_frame: 12,
             max_patch_atoms: 256,
+            use_neural_warmstart: default_sculpt_warmstart(),
         }
     }
 }
@@ -100,6 +113,9 @@ pub struct LocalPatchDisplacer {
     fire_alpha: f64,
     fire_n_pos: usize,
     delta: Option<Arc<TwoScaleDeltaPotential>>,
+    warm_op: Option<FirePreconditionerOperator>,
+    warm_scratch: Vec<DVec3>,
+    warm_tmp_hx: Vec<DVec3>,
 }
 
 impl LocalPatchDisplacer {
@@ -341,6 +357,25 @@ impl LocalPatchDisplacer {
         let active_delta = delta.filter(|d| d.check_elements_supported(&elements).is_ok());
 
         let n = positions.len();
+        let warm_op = if config.use_neural_warmstart {
+            let model = FireWarmStartModel::default_active();
+            let extra_springs: Vec<(usize, f64)> = if config.spring_k_ev_a2 > 0.0 {
+                anchor_local_indices
+                    .iter()
+                    .map(|&l_a| (l_a, config.spring_k_ev_a2))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some(FirePreconditionerOperator::build(
+                &model,
+                &topo,
+                &positions,
+                &extra_springs,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             config,
             global_indices,
@@ -357,6 +392,9 @@ impl LocalPatchDisplacer {
             fire_alpha: 0.12,
             fire_n_pos: 0,
             delta: active_delta,
+            warm_op,
+            warm_scratch: vec![DVec3::ZERO; n],
+            warm_tmp_hx: vec![DVec3::ZERO; n],
         })
     }
 
@@ -388,7 +426,57 @@ impl LocalPatchDisplacer {
         let mut last_max_f = 0.0_f64;
         let steps = self.config.max_steps_per_frame.max(1);
 
-        for _ in 0..steps {
+        // When neural preconditioning is enabled, execute 1–2 damped SPD SSOR elastic-propagation
+        // warm-start jumps before exact FIRE micro-steps so cursor pulls propagate instantly across
+        // the entire local patch while remaining displacement-clamped and force-verified.
+        if self.warm_op.is_some() && steps >= 2 {
+            for _ in 0..2 {
+                let mut forces = self.eval_forces().forces;
+                for (&l_a, &p0) in self
+                    .anchor_local_indices
+                    .iter()
+                    .zip(self.anchor_initial_positions.iter())
+                {
+                    if let (Some(&cur), Some(f_slot)) =
+                        (self.positions.get(l_a), forces.get_mut(l_a))
+                    {
+                        let target = p0 + shift;
+                        *f_slot += (target - cur) * spring_k;
+                    }
+                }
+                if let Some(ref op) = self.warm_op {
+                    op.solve_damped_jacobi_into(
+                        &forces,
+                        5,
+                        &mut self.warm_scratch,
+                        &mut self.warm_tmp_hx,
+                    );
+                }
+                let mut max_p = 0.0_f64;
+                for &l in &self.mobile_local_indices {
+                    max_p = max_p.max(self.warm_scratch[l].length());
+                }
+                if max_p <= 1e-6 {
+                    break;
+                }
+                let scale = if max_p > max_disp * 1.5 {
+                    (max_disp * 1.5) / max_p
+                } else {
+                    0.85
+                };
+                for &l in &self.mobile_local_indices {
+                    self.positions[l] += self.warm_scratch[l] * scale;
+                    self.velocities[l] = DVec3::ZERO;
+                }
+            }
+        }
+
+        let fire_steps = if self.warm_op.is_some() && steps >= 4 {
+            steps - 2
+        } else {
+            steps
+        };
+        for _ in 0..fire_steps {
             let mut forces = self.eval_forces().forces;
             for (&l_a, &p0) in self
                 .anchor_local_indices
@@ -527,7 +615,7 @@ impl LocalPatchDisplacer {
     }
 }
 
-/// Runs fast bounded-radius FIRE relaxation on the `covalent_hops` neighborhood around `seed_atoms`
+/// Runs fast bounded-radius relaxation on the `covalent_hops` neighborhood around `seed_atoms`
 /// (with zero cursor spring and a pinned steric boundary shell), ideal for 1-click post-graft
 /// junction settling without relaxing a `10,000+`-atom assembly.
 pub fn settle_local_patch(
@@ -537,6 +625,26 @@ pub fn settle_local_patch(
     max_steps: usize,
     delta: Option<Arc<TwoScaleDeltaPotential>>,
 ) -> Result<LocalSettleReport, String> {
+    settle_local_patch_with_warmstart(
+        assembly,
+        seed_atoms,
+        covalent_hops,
+        max_steps,
+        delta,
+        default_sculpt_warmstart(),
+    )
+}
+
+/// Variant of [`settle_local_patch`] with explicit control over whether the neural FIRE
+/// warm-starter & preconditioner is enabled (`use_neural_warmstart = false` runs plain FIRE).
+pub fn settle_local_patch_with_warmstart(
+    assembly: &Assembly,
+    seed_atoms: &[usize],
+    covalent_hops: usize,
+    max_steps: usize,
+    delta: Option<Arc<TwoScaleDeltaPotential>>,
+    use_neural_warmstart: bool,
+) -> Result<LocalSettleReport, String> {
     let t0 = Instant::now();
     let cfg = LocalPatchConfig {
         covalent_hops: covalent_hops.clamp(1, 4),
@@ -544,19 +652,64 @@ pub fn settle_local_patch(
         spring_k_ev_a2: 0.0,
         max_steps_per_frame: 1,
         max_patch_atoms: 384,
+        use_neural_warmstart,
     };
     let mut disp = LocalPatchDisplacer::new(assembly, seed_atoms, cfg, delta)?;
+    let steps = max_steps.clamp(1, 200);
+    let force_tol = 0.05_f64;
+
+    if use_neural_warmstart {
+        let model = FireWarmStartModel::default_active();
+        let fire_cfg = FireConfig {
+            max_steps: steps,
+            force_tol_ev_a: force_tol,
+            max_disp_angstrom: 0.10,
+            use_neural_warmstart: true,
+            ..FireConfig::default()
+        };
+        let topo = disp.topo.clone();
+        let elements = disp.elements.clone();
+        let part_ids = disp.part_ids.clone();
+        let delta_arc = disp.delta.clone();
+        let (res, _) = relax_pfire_cpu_generic::<_, std::convert::Infallible>(
+            &topo,
+            &disp.positions,
+            &fire_cfg,
+            &model,
+            None,
+            |pos| {
+                if let Some(ref d) = delta_arc
+                    && let Ok(ev) =
+                        evaluate_forces_with_two_scale_delta(&topo, pos, &elements, &part_ids, d)
+                {
+                    return Ok(ev);
+                }
+                Ok(evaluate_forces(&topo, pos))
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+        disp.positions = res.positions;
+        return Ok(LocalSettleReport {
+            updates: disp.commit_updates(),
+            steps_taken: res.steps_taken,
+            initial_energy_ev: res.initial_energy.total_ev,
+            final_energy_ev: res.final_energy.total_ev,
+            final_max_force_ev_a: res.final_energy.max_force_ev_a,
+            mobile_atoms: disp.mobile_local_indices.len(),
+            total_patch_atoms: disp.global_indices.len(),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1_000.0,
+        });
+    }
+
     let init_eval = disp.eval_forces();
     let initial_energy_ev = init_eval.energy.total_ev;
     let mut last_e = initial_energy_ev;
     let mut last_max_f = init_eval.energy.max_force_ev_a;
     let mut steps_taken = 0usize;
 
-    let steps = max_steps.clamp(1, 200);
     let max_disp = 0.10_f64;
     let dt_max = 0.25_f64;
     let dt_min = 0.01_f64;
-    let force_tol = 0.05_f64;
 
     if last_max_f > force_tol {
         for step in 1..=steps {

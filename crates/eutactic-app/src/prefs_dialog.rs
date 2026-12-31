@@ -380,6 +380,20 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 &ui.prefs_force_select,
                 "prefs-force-select",
             ),
+            label("Two-Scale Δ-NN packs add a conservative quantum residual on top of analytical UFF. Choose UFF Baseline to disable force-field neural weights completely.")
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
+            toggle_row(
+                "Neural FIRE warm-start & preconditioner",
+                &ui.prefs_fire_warmstart_toggle,
+            ),
+            label("Preconditions FIRE relaxation and live sculpting with a 13.5 KB equivariant stiffness network (~2–10× fewer steps). Exact conservative forces still gate every step and convergence; turn off to run plain standard FIRE.")
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
             label(format!("Saved to {storage_hint}"))
                 .caption()
                 .secondary()

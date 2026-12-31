@@ -777,6 +777,7 @@ fn probe_flexure_axis_inner(
         dt_init: 0.10,
         dt_max: 0.25,
         max_disp_angstrom: 0.08,
+        use_neural_warmstart: false,
     };
 
     // Relax baseline web at zero deflection directly under the active potential (`UFF` or
@@ -790,6 +791,7 @@ fn probe_flexure_axis_inner(
         dt_init: 0.10,
         dt_max: 0.25,
         max_disp_angstrom: 0.08,
+        use_neural_warmstart: false,
     };
     let (eq_pos, eq_energy_ev) = if cfg.relax_steps > 0 {
         let mut p0 = base_pos;

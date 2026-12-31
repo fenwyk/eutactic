@@ -13,6 +13,7 @@ use crate::delta_mlp::{DeltaAceMlpPotential, DeltaPotentialError, TwoScaleDeltaP
 use crate::dynamics::run_langevin_md_generic;
 use crate::dynamics::{LangevinConfig, LangevinResult, run_langevin_md_generic_async};
 use crate::fire::{EnergyBreakdown, FireConfig, ForceEvaluation, RelaxationResult};
+use crate::fire_warmstart::{FirePreconditionerOperator, FireWarmStartModel};
 use crate::forcefield::ForceFieldTopology;
 use crate::trajectory::Trajectory;
 
@@ -1321,8 +1322,66 @@ impl GpuFireSolver {
             Some(d) => format!("GPU FIRE Relaxation ({})", d.metadata.name),
             None => "GPU FIRE Relaxation (UFF)".to_string(),
         };
-        let (res, trajectory) =
-            session.run_fire_gpu_resident(initial_positions, config, stride, &source);
+        let mut start_pos = initial_positions.to_vec();
+        let mut warm_steps_used = 0usize;
+        let mut true_initial_energy: Option<EnergyBreakdown> = None;
+        if config.use_neural_warmstart && config.max_steps >= 4 && !start_pos.is_empty() {
+            let model = FireWarmStartModel::default_active();
+            let op = FirePreconditionerOperator::build(&model, topo, &start_pos, &[]);
+            let mut p_dir = vec![DVec3::ZERO; start_pos.len()];
+            let mut tmp_hx = vec![DVec3::ZERO; start_pos.len()];
+            let mut cur_eval = session.evaluate(&start_pos);
+            true_initial_energy = Some(cur_eval.energy);
+            let step_cap = config.max_disp_angstrom.max(0.02);
+            for _ in 0..model.warm_steps.min(config.max_steps / 2) {
+                if cur_eval.energy.max_force_ev_a <= config.force_tol_ev_a {
+                    break;
+                }
+                op.solve_damped_jacobi_into(&cur_eval.forces, 5, &mut p_dir, &mut tmp_hx);
+                let max_p = p_dir.iter().map(|v| v.length()).fold(0.0_f64, f64::max);
+                if max_p <= 1e-12 {
+                    break;
+                }
+                let scale = if max_p > step_cap {
+                    step_cap / max_p
+                } else {
+                    1.0
+                };
+                let cand: Vec<DVec3> = start_pos
+                    .iter()
+                    .zip(p_dir.iter())
+                    .enumerate()
+                    .map(|(i, (&p, &dp))| {
+                        if topo.frozen.get(i).copied().unwrap_or(false) {
+                            p
+                        } else {
+                            p + dp * scale
+                        }
+                    })
+                    .collect();
+                warm_steps_used += 1;
+                let cand_eval = session.evaluate(&cand);
+                if cand_eval.energy.total_ev.is_finite()
+                    && cand_eval.energy.total_ev < cur_eval.energy.total_ev
+                {
+                    start_pos = cand;
+                    cur_eval = cand_eval;
+                } else {
+                    let _ = session.evaluate(&start_pos);
+                    break;
+                }
+            }
+        }
+        let rem_cfg = FireConfig {
+            max_steps: config.max_steps.saturating_sub(warm_steps_used),
+            ..*config
+        };
+        let (mut res, trajectory) =
+            session.run_fire_gpu_resident(&start_pos, &rem_cfg, stride, &source);
+        if let Some(init_e) = true_initial_energy {
+            res.initial_energy = init_e;
+        }
+        res.steps_taken += warm_steps_used;
         Ok((res, trajectory))
     }
 
@@ -1378,9 +1437,86 @@ impl GpuFireSolver {
             Some(d) => format!("GPU FIRE Relaxation ({})", d.metadata.name),
             None => "GPU FIRE Relaxation (UFF)".to_string(),
         };
-        let (res, trajectory) = session
-            .run_fire_gpu_resident_async(initial_positions, config, stride, &source, cancel)
+        let mut start_pos = initial_positions.to_vec();
+        let mut warm_steps_used = 0usize;
+        let mut true_initial_energy: Option<EnergyBreakdown> = None;
+        if config.use_neural_warmstart && config.max_steps >= 4 && !start_pos.is_empty() {
+            let model = FireWarmStartModel::default_active();
+            let op = FirePreconditionerOperator::build(&model, topo, &start_pos, &[]);
+            let mut p_dir = vec![DVec3::ZERO; start_pos.len()];
+            let mut tmp_hx = vec![DVec3::ZERO; start_pos.len()];
+            let byte_size0 = session.submit_eval_pass(&start_pos);
+            let mapped0 = if byte_size0 > 0 {
+                map_read_buffer_async(&self.device, &session.readback_buf, byte_size0).await
+            } else {
+                false
+            };
+            let mut cur_eval = session.finish_eval_readback(byte_size0, mapped0);
+            true_initial_energy = Some(cur_eval.energy);
+            let step_cap = config.max_disp_angstrom.max(0.02);
+            for _ in 0..model.warm_steps.min(config.max_steps / 2) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    || cur_eval.energy.max_force_ev_a <= config.force_tol_ev_a
+                {
+                    break;
+                }
+                op.solve_damped_jacobi_into(&cur_eval.forces, 5, &mut p_dir, &mut tmp_hx);
+                let max_p = p_dir.iter().map(|v| v.length()).fold(0.0_f64, f64::max);
+                if max_p <= 1e-12 {
+                    break;
+                }
+                let scale = if max_p > step_cap {
+                    step_cap / max_p
+                } else {
+                    1.0
+                };
+                let cand: Vec<DVec3> = start_pos
+                    .iter()
+                    .zip(p_dir.iter())
+                    .enumerate()
+                    .map(|(i, (&p, &dp))| {
+                        if topo.frozen.get(i).copied().unwrap_or(false) {
+                            p
+                        } else {
+                            p + dp * scale
+                        }
+                    })
+                    .collect();
+                warm_steps_used += 1;
+                let bsz = session.submit_eval_pass(&cand);
+                let mapped = if bsz > 0 {
+                    map_read_buffer_async(&self.device, &session.readback_buf, bsz).await
+                } else {
+                    false
+                };
+                let cand_eval = session.finish_eval_readback(bsz, mapped);
+                if cand_eval.energy.total_ev.is_finite()
+                    && cand_eval.energy.total_ev < cur_eval.energy.total_ev
+                {
+                    start_pos = cand;
+                    cur_eval = cand_eval;
+                } else {
+                    let bsz_r = session.submit_eval_pass(&start_pos);
+                    if bsz_r > 0 {
+                        let mapped_r =
+                            map_read_buffer_async(&self.device, &session.readback_buf, bsz_r).await;
+                        let _ = session.finish_eval_readback(bsz_r, mapped_r);
+                    }
+                    break;
+                }
+            }
+        }
+        let rem_cfg = FireConfig {
+            max_steps: config.max_steps.saturating_sub(warm_steps_used),
+            ..*config
+        };
+        let (mut res, trajectory) = session
+            .run_fire_gpu_resident_async(&start_pos, &rem_cfg, stride, &source, cancel)
             .await;
+        if let Some(init_e) = true_initial_energy {
+            res.initial_energy = init_e;
+        }
+        res.steps_taken += warm_steps_used;
         Ok((res, trajectory))
     }
 

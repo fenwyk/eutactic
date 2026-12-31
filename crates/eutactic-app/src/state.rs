@@ -45,7 +45,7 @@ use eutactic_phys::{
     ReactiveRunReport, RelaxedComparisonReport, StewartPose, StiffnessProbeConfig, Trajectory,
     TwoScaleDeltaPotential, apply_relaxed_positions, compare_relaxed_structure, evaluate_forces,
     evaluate_forces_with_two_scale_delta, md_drives_from_assembly_mates_with_options,
-    measure_part_rotation_deg, settle_local_patch, solve_stewart_mechanics,
+    measure_part_rotation_deg, settle_local_patch_with_warmstart, solve_stewart_mechanics,
 };
 use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
 use lumina::Signal;
@@ -536,6 +536,9 @@ pub struct WorkbenchState {
     pub custom_delta_label: Option<String>,
     /// Plain-language notice when the selected Δ-potential fell back to UFF for unsupported elements.
     pub force_model_notice: Option<String>,
+    /// Whether the compact equivariant neural FIRE warm-starter & preconditioner is enabled
+    /// for relaxation, stiffness probing, and live sculpting (`false` = plain standard FIRE).
+    pub use_neural_fire_warmstart: bool,
     /// Latest empirically measured `6×6` part stiffness & 300 K thermal jitter report.
     pub stiffness_report: Option<PartStiffnessReport>,
     /// Mean kinetic temperature from the latest 300 K Langevin MD run (Kelvin).
@@ -872,6 +875,7 @@ impl WorkbenchState {
             custom_delta: None,
             custom_delta_label: None,
             force_model_notice: None,
+            use_neural_fire_warmstart: prefs.use_neural_fire_warmstart,
             stiffness_report: None,
             last_md_temp_k: None,
             pending_open_traj_tab: false,
@@ -1224,6 +1228,7 @@ impl WorkbenchState {
             } else {
                 crate::pathtracer_denoiser::DenoiserMode::Off
             };
+        self.use_neural_fire_warmstart = prefs.use_neural_fire_warmstart;
         self.mate_gizmo_until = None;
         self.view.show_mate_gizmo = prefs.mate_gizmo_mode == MateGizmoMode::Always;
         self.preferences = prefs;
@@ -4827,7 +4832,10 @@ impl WorkbenchState {
         let Ok(session) = LocalPatchDisplacer::new(
             &self.assembly,
             &[picked],
-            LocalPatchConfig::default(),
+            LocalPatchConfig {
+                use_neural_warmstart: self.use_neural_fire_warmstart,
+                ..LocalPatchConfig::default()
+            },
             delta,
         ) else {
             return false;
@@ -4948,7 +4956,14 @@ impl WorkbenchState {
             seeds.push(graft.host_atom_index);
             seeds.extend_from_slice(&graft.added_atom_indices);
             let (delta, _) = self.active_delta_for_assembly(&working);
-            if let Ok(rep) = settle_local_patch(&working, &seeds, 2, 80, delta) {
+            if let Ok(rep) = settle_local_patch_with_warmstart(
+                &working,
+                &seeds,
+                2,
+                80,
+                delta,
+                self.use_neural_fire_warmstart,
+            ) {
                 let _ = apply_atomic_edit(
                     &mut working,
                     &AtomicEditOp::ApplyLocalPositions {
@@ -4989,7 +5004,14 @@ impl WorkbenchState {
     /// Runs 1-click bounded-radius FIRE relaxation around `atoms` and commits one `⌘Z` Undo step.
     pub fn settle_selected_local_patch(&mut self, atoms: &[usize]) -> Result<String, String> {
         let (delta, _) = self.active_delta_for_assembly(&self.assembly);
-        let rep = settle_local_patch(&self.assembly, atoms, 2, 80, delta)?;
+        let rep = settle_local_patch_with_warmstart(
+            &self.assembly,
+            atoms,
+            2,
+            80,
+            delta,
+            self.use_neural_fire_warmstart,
+        )?;
         let label = format!(
             "Settled {} local atoms ({} steps, ΔE {:+.2} eV, max F {:.2} eV/Å in {:.1} ms).",
             rep.mobile_atoms,
@@ -5420,8 +5442,12 @@ impl WorkbenchState {
         self.build_error = None;
         let delta = self.selected_delta();
         let gpu = self.gpu_solver.clone();
+        let fire_cfg = FireConfig {
+            use_neural_warmstart: self.use_neural_fire_warmstart,
+            ..FireConfig::default()
+        };
         self.worker
-            .submit_relax(self.assembly.clone(), FireConfig::default(), delta, gpu);
+            .submit_relax(self.assembly.clone(), fire_cfg, delta, gpu);
     }
 
     /// Submits a background 300 K BAOAB Langevin thermal dynamics simulation on the current assembly.
@@ -8758,6 +8784,8 @@ pub struct WorkbenchUiInner {
     pub prefs_style_select: SelectState,
     /// Preferences dialog default force model dropdown state.
     pub prefs_force_select: SelectState,
+    /// Preferences draft toggle for the neural FIRE warm-starter & preconditioner.
+    pub prefs_fire_warmstart_toggle: Signal<bool>,
     /// Preferences dialog mate axis gizmo mode dropdown state.
     pub prefs_gizmo_select: SelectState,
     /// Preferences dialog viewport frame-rate limit dropdown state.
@@ -8942,6 +8970,8 @@ pub struct WorkbenchUiInner {
     pub passivant_select: SelectState,
     /// Inspector force model selector (`0` = UFF Baseline, `1` = Two-Scale Δ-NN (AIREBO), `2` = Two-Scale Δ-NN (DFT 9-Elem), `3` = Custom Δ-NN).
     pub force_model_select: SelectState,
+    /// Live Inspector toggle enabling or disabling the compact neural FIRE warm-starter.
+    pub fire_warmstart_toggle: Signal<bool>,
     /// Direct atomic edit element transmutation selector (indexed by `Element::ALL`).
     pub transmute_select: SelectState,
     /// Direct atomic edit functional group attachment selector (indexed by `FunctionalGroup::ALL`).
@@ -9150,6 +9180,7 @@ impl WorkbenchUi {
             prefs_unit_select: SelectState::new(Some(unit_idx)),
             prefs_style_select: SelectState::new(Some(prefs.default_render_style as usize)),
             prefs_force_select: SelectState::new(Some(prefs.default_force_model.index())),
+            prefs_fire_warmstart_toggle: Signal::new(prefs.use_neural_fire_warmstart),
             prefs_gizmo_select: SelectState::new(Some(prefs.mate_gizmo_mode.index())),
             prefs_fps_limit_select: SelectState::new(Some(prefs.frame_rate_limit.index())),
             prefs_cut_frame_toggle: Signal::new(prefs.show_cutaway_frame),
@@ -9253,6 +9284,7 @@ impl WorkbenchUi {
             si_shell_toggle: Signal::new(hetero.silicon_shell),
             passivant_select: SelectState::new(Some(0)),
             force_model_select: SelectState::new(Some(prefs.default_force_model.index())),
+            fire_warmstart_toggle: Signal::new(prefs.use_neural_fire_warmstart),
             transmute_select: SelectState::new(Some(0)),
             group_select: SelectState::new(Some(0)),
             motif_select: SelectState::new(Some(0)),
@@ -9586,6 +9618,8 @@ impl WorkbenchUi {
         self.force_model_select
             .selected_signal()
             .set(Some(prefs.default_force_model.index()));
+        self.fire_warmstart_toggle
+            .set(prefs.use_neural_fire_warmstart);
         self.show_cutaway_frame_toggle.set(prefs.show_cutaway_frame);
         self.hide_h_toggle.set(prefs.hide_hydrogens);
         self.cut_housing_toggle.set(prefs.cut_housing_only);
@@ -9646,6 +9680,8 @@ impl WorkbenchUi {
         self.prefs_force_select
             .selected_signal()
             .set(Some(prefs.default_force_model.index()));
+        self.prefs_fire_warmstart_toggle
+            .set(prefs.use_neural_fire_warmstart);
         self.prefs_gizmo_select
             .selected_signal()
             .set(Some(prefs.mate_gizmo_mode.index()));
@@ -9730,6 +9766,7 @@ impl WorkbenchUi {
             length_unit: unit,
             default_render_style: render_style,
             default_force_model: force_model,
+            use_neural_fire_warmstart: self.prefs_fire_warmstart_toggle.get_untracked(),
             mate_gizmo_mode: gizmo_mode,
             show_cutaway_frame: self.prefs_cut_frame_toggle.get_untracked(),
             hide_hydrogens: self.prefs_hide_h_toggle.get_untracked(),
