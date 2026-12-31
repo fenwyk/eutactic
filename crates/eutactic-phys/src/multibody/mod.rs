@@ -967,6 +967,12 @@ impl MultibodySimulation {
         self.fluid.render_sites()
     }
 
+    /// Returns `(species, com_world_angstrom)` for every active explicit working-fluid molecule.
+    #[must_use]
+    pub fn fluid_molecule_positions(&self) -> Vec<(crate::fluid::FluidSpecies, [f64; 3])> {
+        self.fluid.molecule_positions()
+    }
+
     /// Returns live fluid pressure, gas temperature, and exhaust port throughput telemetry.
     #[must_use]
     pub fn fluid_telemetry(&self) -> FluidTelemetry {

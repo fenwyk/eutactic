@@ -2,7 +2,7 @@
 # Edit and save this file while open in `eutactic-app` to hot-reload the 3D assembly.
 schema_version = 1
 name = "Custom Diamondoid/CNT Bearing"
-description = "Parametric cubic-diamond housing with concentric (10,10) CNT rotor and revolute mate"
+description = "Parametric cubic-diamond housing with concentric (10,10) CNT rotor and covalently welded axial thrust collars"
 
 [params.outer_radius]
 value = 21.0
@@ -29,12 +29,16 @@ unit = "Å"
 label = "Housing length"
 
 [params.shaft_overhang]
-value = 8.0
-min = 2.0
+value = 9.0
+min = 6.0
 max = 18.0
 step = 1.0
 unit = "Å"
 label = "Shaft overhang"
+
+[locals]
+collar_z_mid = "housing_length * 0.5 + 4.4 + 1.8"
+collar_r_out = "bore_radius + 2.0"
 
 [[parts]]
 id = "housing"
@@ -47,8 +51,21 @@ passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
 
 [[parts]]
 id = "shaft"
-name = "Armchair (10,10) CNT Shaft"
+name = "Thrust-Retained (10,10) CNT Shaft"
+kind = "crystal"
+align_miller_to_z = [1, 1, 1]
+motif = { type = "cubic_diamond" }
+volume = { op = "union", items = [
+  { op = "tube", center = [0.0, 0.0, "collar_z_mid"], axis = [0.0, 0.0, 1.0], inner_radius = 5.6, outer_radius = "collar_r_out", half_length = 1.8 },
+  { op = "tube", center = [0.0, 0.0, "-collar_z_mid"], axis = [0.0, 0.0, 1.0], inner_radius = 5.6, outer_radius = "collar_r_out", half_length = 1.8 },
+] }
+passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
+
+[[parts]]
+id = "shaft_cnt"
+name = "Armchair (10,10) CNT Core"
 kind = "cnt"
+weld_to = "shaft"
 n = 10
 m = 10
 length = "housing_length + shaft_overhang * 2.0"

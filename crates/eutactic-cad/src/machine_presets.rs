@@ -88,7 +88,8 @@ impl PlanetaryReducerParams {
         let half_z = 4.3 * z;
         let carrier_top_z = -half_z - vdw_gap_cc;
         let carrier_bot_z = carrier_top_z - 4.3 * z;
-        let pin_r = (bore_r - 5.8).max(2.4);
+        // Precision `5.2 Å` C-to-C (`~3.0 Å` H-to-H) radial journal clearance on planet & sun pins.
+        let pin_r = (bore_r - vdw_gap_cc).max(2.4);
         PlanetaryDims {
             sun_teeth: z_sun,
             bore_r,
@@ -172,10 +173,9 @@ pub fn build_planetary_reducer(
         body
     };
 
-    // Part 0: Stationary Outer Ring Gear Housing (frozen) with rounded internal teeth.
-    // For odd `Z_sun` (e.g. 9T, 15T), a planet valley facing `-X` puts a planet tooth at `+X`,
-    // so the ring needs a valley at `0°/120°/240°` (`ring_phase = PI / Z_ring`); for even `Z_sun`
-    // (12T), both inward and outward planet angles are valleys so `ring_phase = 0.0`.
+    // Part 0: Stationary Outer Ring Gear Housing (frozen) with rounded internal teeth, PLUS a
+    // compact 3-spoke lower stator spider, coaxial central Sun/Carrier journal axle, and top axial
+    // retainer cap so the Carrier and Sun gear are physically captured in all 6 DOFs (zero floating gears!).
     let mut ring_vol = VolumeExpr::tube(
         DVec3::ZERO,
         DVec3::Z,
@@ -210,6 +210,64 @@ pub fn build_planetary_reducer(
         });
     }
 
+    // Dual-sided carrier geometry dimensions (used by both stator axle caps and carrier spider).
+    let carrier_thick = d.carrier_top_z - d.carrier_bot_z;
+    let upper_carrier_bot_z = d.half_z + 5.2;
+    let upper_carrier_top_z = upper_carrier_bot_z + carrier_thick;
+    let stator_spoke_top_z = d.carrier_bot_z - 5.2;
+    let stator_spoke_bot_z = stator_spoke_top_z - 3.6;
+    let stator_top_cap_bot_z = upper_carrier_top_z + 5.2;
+    let stator_top_cap_top_z = stator_top_cap_bot_z + 3.6;
+
+    // 3 vertical perimeter legs + lower 3-spoke stator spider joining the stationary Ring Housing
+    // to the central Sun/Carrier journal axle (`r = pin_r`) and upper axial retainer cap.
+    let leg_z_mid = 0.5 * (d.half_z + stator_spoke_bot_z);
+    let leg_hz = 0.5 * (d.half_z - stator_spoke_bot_z);
+    let leg_r_mid = 0.5 * (d.ring_inner_root + d.ring_outer);
+    let leg_rad = (0.5 * (d.ring_outer - d.ring_inner_root)).clamp(2.4, 4.2);
+    let spoke_z_mid = 0.5 * (stator_spoke_bot_z + stator_spoke_top_z);
+    let spoke_hz = 0.5 * (stator_spoke_top_z - stator_spoke_bot_z);
+    for idx in 0..3 {
+        let ang = (PI / 3.0) + TAU * (idx as f64) / 3.0;
+        let leg = VolumeExpr::cylinder(
+            DVec3::new(leg_r_mid * ang.cos(), leg_r_mid * ang.sin(), leg_z_mid),
+            DVec3::Z,
+            leg_rad,
+            leg_hz,
+        );
+        let spoke_local = VolumeExpr::aabb(
+            DVec3::new(0.0, -2.4, spoke_z_mid - spoke_hz),
+            DVec3::new(leg_r_mid + 0.5, 2.4, spoke_z_mid + spoke_hz),
+        );
+        let spoke = VolumeExpr::Transform {
+            inner: Box::new(spoke_local),
+            translation: DVec3::ZERO,
+            rotation: DQuat::from_rotation_z(ang),
+        };
+        ring_vol = ring_vol.union(leg).union(spoke);
+    }
+    let axle_z_mid = 0.5 * (stator_spoke_bot_z + stator_top_cap_top_z);
+    let axle_hz = 0.5 * (stator_top_cap_top_z - stator_spoke_bot_z);
+    let central_axle =
+        VolumeExpr::cylinder(DVec3::new(0.0, 0.0, axle_z_mid), DVec3::Z, d.pin_r, axle_hz);
+    let cap_r = d.bore_r + 2.2;
+    let bottom_hub =
+        VolumeExpr::cylinder(DVec3::new(0.0, 0.0, spoke_z_mid), DVec3::Z, cap_r, spoke_hz);
+    let top_cap = VolumeExpr::cylinder(
+        DVec3::new(
+            0.0,
+            0.0,
+            0.5 * (stator_top_cap_bot_z + stator_top_cap_top_z),
+        ),
+        DVec3::Z,
+        cap_r,
+        0.5 * (stator_top_cap_top_z - stator_top_cap_bot_z),
+    );
+    ring_vol = ring_vol
+        .union(central_axle)
+        .union(bottom_hub)
+        .union(top_cap);
+
     // Part 1: Central Sun Gear.
     let sun_vol = make_external_gear(DVec3::ZERO, d.sun_root, d.sun_tip, 0.0);
 
@@ -224,18 +282,48 @@ pub fn build_planetary_reducer(
     let planet_local_vol =
         make_external_gear(DVec3::ZERO, d.planet_root, d.planet_tip, planet_phase);
 
-    // Part 5: Rotating Output Carrier Plate + 3 coaxial planet axle pins.
-    let carrier_z_mid = 0.5 * (d.carrier_top_z + d.carrier_bot_z);
-    let carrier_hz = 0.5 * (d.carrier_top_z - d.carrier_bot_z);
-    let mut carrier_vol = VolumeExpr::tube(
-        DVec3::new(0.0, 0.0, carrier_z_mid),
-        DVec3::Z,
-        (d.orbit_r - 7.5).max(d.bore_r + 4.0),
-        d.orbit_r + 6.5,
-        carrier_hz,
-    );
-    let pin_z_mid = 0.5 * (d.half_z + d.carrier_bot_z);
-    let pin_hz = 0.5 * (d.half_z - d.carrier_bot_z);
+    // Part 5: Dual-sided Rotating Output Carrier (lower + upper spoked carrier rings joined by
+    // 3 coaxial planet axle pins + central hub journal riding on the stationary central axle).
+    // Sandwiches BOTH the Sun gear and all 3 Planet gears symmetrically on both faces!
+    let lower_z_mid = 0.5 * (d.carrier_top_z + d.carrier_bot_z);
+    let upper_z_mid = 0.5 * (upper_carrier_top_z + upper_carrier_bot_z);
+    let carrier_hz = 0.5 * carrier_thick;
+    let carrier_ring_in = (d.orbit_r - 6.5).max(d.bore_r + 4.5);
+    let carrier_ring_out = d.orbit_r + 6.5;
+    let carrier_hub_out = d.bore_r + 3.4;
+
+    let make_carrier_plate = |z_mid: f64| -> VolumeExpr {
+        let mut plate = VolumeExpr::tube(
+            DVec3::new(0.0, 0.0, z_mid),
+            DVec3::Z,
+            carrier_ring_in,
+            carrier_ring_out,
+            carrier_hz,
+        )
+        .union(VolumeExpr::tube(
+            DVec3::new(0.0, 0.0, z_mid),
+            DVec3::Z,
+            d.bore_r,
+            carrier_hub_out,
+            carrier_hz,
+        ));
+        for idx in 0..3 {
+            let ang = TAU * (idx as f64) / 3.0;
+            let arm_local = VolumeExpr::aabb(
+                DVec3::new(d.bore_r + 1.0, -2.5, z_mid - carrier_hz),
+                DVec3::new(d.orbit_r, 2.5, z_mid + carrier_hz),
+            );
+            plate = plate.union(VolumeExpr::Transform {
+                inner: Box::new(arm_local),
+                translation: DVec3::ZERO,
+                rotation: DQuat::from_rotation_z(ang),
+            });
+        }
+        plate
+    };
+    let mut carrier_vol = make_carrier_plate(lower_z_mid).union(make_carrier_plate(upper_z_mid));
+    let pin_z_mid = 0.5 * (upper_carrier_top_z + d.carrier_bot_z);
+    let pin_hz = 0.5 * (upper_carrier_top_z - d.carrier_bot_z);
     for idx in 0..3 {
         let ang = TAU * (idx as f64) / 3.0;
         let pin = VolumeExpr::cylinder(
@@ -573,8 +661,10 @@ pub fn build_stewart_workstation(
         carousel_hz,
     );
     let pockets = p.carousel_pockets.clamp(4, 8);
-    let boss_r = (r_base * 0.052).clamp(2.6, 5.6);
-    let boss_orbit = 0.5 * (carousel_inner + carousel_outer);
+    let boss_r = (r_base * 0.048).clamp(2.4, 5.0);
+    // Position feedstock bosses near the outer half of the carousel so the inner chuck thrust lip
+    // retains the carousel axially with generous radial clearance.
+    let boss_orbit = (carousel_outer - boss_r - 0.5).max(0.5 * (carousel_inner + carousel_outer));
     for k in 0..pockets {
         let ang = TAU * f64::from(k) / f64::from(pockets);
         let boss = VolumeExpr::cylinder(
@@ -622,14 +712,31 @@ pub fn build_stewart_workstation(
         frozen: false,
     });
 
-    // Part 15: Stationary Central Workpiece Chuck inside the carousel bore.
-    let chuck_r = (carousel_inner - 6.8).max(4.5);
-    let chuck_vol = VolumeExpr::cylinder(
+    // Part 15: Stationary Central Workpiece Chuck with precision radial journal (`5.3 Å` C-to-C)
+    // and dual overhanging top/bottom axial thrust flanges physically retaining the carousel in 6-DOF.
+    let chuck_r = (carousel_inner - 5.3).max(4.5);
+    let chuck_lip_r = (carousel_inner + 1.6).min(boss_orbit - boss_r - 3.8);
+    let chuck_lip_hz = 1.6;
+    let chuck_lip_z_off = carousel_hz + 5.3 + chuck_lip_hz;
+    let chuck_core = VolumeExpr::cylinder(
         DVec3::new(0.0, 0.0, carousel_z_mid),
         DVec3::Z,
         chuck_r,
-        carousel_hz,
+        chuck_lip_z_off + chuck_lip_hz,
     );
+    let chuck_bot_flange = VolumeExpr::cylinder(
+        DVec3::new(0.0, 0.0, carousel_z_mid - chuck_lip_z_off),
+        DVec3::Z,
+        chuck_lip_r.max(chuck_r + 1.4),
+        chuck_lip_hz,
+    );
+    let chuck_top_flange = VolumeExpr::cylinder(
+        DVec3::new(0.0, 0.0, carousel_z_mid + chuck_lip_z_off),
+        DVec3::Z,
+        chuck_lip_r.max(chuck_r + 1.4),
+        chuck_lip_hz,
+    );
+    let chuck_vol = chuck_core.union(chuck_bot_flange).union(chuck_top_flange);
     let chuck_pid = u16::try_from(out.assembly.parts.len()).unwrap_or(15);
     let mut chuck_atoms = materialize_crystal(
         &frame,

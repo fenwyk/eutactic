@@ -749,7 +749,13 @@ mod tests {
         eprintln!("{}", "-".repeat(128));
 
         let mut failures: Vec<String> = Vec::new();
-        let mut eval_case = |label: &str, asm: &Assembly, spec: eutactic_phys::MachineSpec| {
+        let mut eval_case = |label: &str,
+                             asm: &Assembly,
+                             drc_errors: usize,
+                             spec: eutactic_phys::MachineSpec| {
+            if drc_errors > 0 {
+                failures.push(format!("{label} [DRC]: {drc_errors} static DRC error(s)"));
+            }
             let n_atoms = asm.atoms.len();
             let n_parts = asm.parts.len();
             let has_joints = spec.joints.iter().any(|j| j.is_primary_dof());
@@ -801,6 +807,8 @@ mod tests {
                 Ok(mut sim) => {
                     let mut step_err = None;
                     let mut q_early_deg = 0.0_f64;
+                    let mut late_q_min_a = f64::INFINITY;
+                    let mut late_q_max_a = f64::NEG_INFINITY;
                     let mut peak_moved_parts = 0usize;
                     let mut peak_disp = 0.0_f64;
                     let sample_motion =
@@ -852,7 +860,19 @@ mod tests {
                         if let Some(dj) = continuous_rotary_drive_joint {
                             q_early_deg = sim.joint_position(dj).unwrap_or(0.0).to_degrees();
                         }
-                        let _ = step_chunks(&mut sim, late_steps_1d);
+                        let mut rem = late_steps_1d;
+                        while rem > 0 {
+                            let take = rem.min(100);
+                            if let Err(e) = sim.step_n(take) {
+                                step_err = Some(e.to_string());
+                                break;
+                            }
+                            sample_motion(&sim, &mut peak_moved_parts, &mut peak_disp);
+                            let q0_a = sim.joint_position(0).unwrap_or(0.0) * 1.0e10;
+                            late_q_min_a = late_q_min_a.min(q0_a);
+                            late_q_max_a = late_q_max_a.max(q0_a);
+                            rem -= take;
+                        }
                     }
                     if let Some(e) = step_err {
                         failures.push(format!("{label} [1-DOF]: step failed: {e}"));
@@ -876,6 +896,41 @@ mod tests {
                             if late_delta < 15.0 {
                                 failures.push(format!(
                                     "{label} [1-DOF]: continuous rotary drive stalled (q_early={q_early_deg:+.1}°, q_end={q_end_deg:+.1}°, late_delta={late_delta:.1}° < 15°)"
+                                ));
+                            }
+                        }
+                        if label == "telescoping-strut" {
+                            let late_swing_a = late_q_max_a - late_q_min_a;
+                            if late_swing_a < 2.0 {
+                                failures.push(format!(
+                                    "telescoping-strut [1-DOF]: piston damped/stuck in late window (swing={late_swing_a:.2} Å < 2.0 Å, range=[{late_q_min_a:.2}, {late_q_max_a:.2}] Å)"
+                                ));
+                            }
+                        }
+                        // Verify driven gear trains physically transmit motion to the follower gear
+                        // with zero tooth slip in 1-DOF AtomicContact.
+                        if matches!(
+                            label,
+                            "orthogonal-gears"
+                                | "rec:orthogonal_gears"
+                                | "involute-gear"
+                                | "rec:planetary_gearbox"
+                        ) {
+                            let q_driver = sim.joint_position(0).unwrap_or(0.0).to_degrees().abs();
+                            let q_follower =
+                                sim.joint_position(1).unwrap_or(0.0).to_degrees().abs();
+                            if q_follower < 0.65 * q_driver || q_follower < 40.0 {
+                                failures.push(format!(
+                                    "{label} [1-DOF]: gear tooth slip/stall (driver={q_driver:.1}°, follower={q_follower:.1}°)"
+                                ));
+                            }
+                        }
+                        if label == "planetary-reducer" {
+                            let q_sun = sim.joint_position(0).unwrap_or(0.0).to_degrees().abs();
+                            let q_carrier = sim.joint_position(1).unwrap_or(0.0).to_degrees().abs();
+                            if q_carrier < 0.15 * q_sun || q_carrier < 10.0 {
+                                failures.push(format!(
+                                    "planetary-reducer [1-DOF]: carrier failed to follow 4:1 epicyclic drive (sun={q_sun:.1}°, carrier={q_carrier:.1}°)"
                                 ));
                             }
                         }
@@ -963,6 +1018,74 @@ mod tests {
                                 "{label} [6-DOF]: part fly-away detected (r={max_r:.0} pm, ax={max_ax:.0} pm)"
                             ));
                         }
+                        // Strict mechanical-realism retention bounds in unconstrained Free 6-DOF:
+                        // every bearing, gear axle, and sliding guide must physically retain its parts.
+                        if matches!(
+                            label,
+                            "heteroatomic-bearing"
+                                | "sleeve-bearing"
+                                | "rec:sleeve_bearing"
+                                | "orthogonal-gears"
+                                | "rec:orthogonal_gears"
+                                | "pdk1-rotary"
+                                | "involute-gear"
+                                | "rec:planetary_gearbox"
+                                | "stewart-workstation"
+                        ) && (max_r > 250.0 || max_ax > 400.0 || max_tilt > 8.5)
+                        {
+                            failures.push(format!(
+                                "{label} [6-DOF]: thrust/journal retention violated (r={max_r:.0} pm <= 250, ax={max_ax:.0} pm <= 400, tilt={max_tilt:.1}° <= 8.5°)"
+                            ));
+                        }
+                        if matches!(
+                            label,
+                            "telescoping-strut" | "pdk0-interlock" | "rec:molecular_pump"
+                        ) && (max_r > 200.0 || max_tilt > 3.0)
+                        {
+                            failures.push(format!(
+                                "{label} [6-DOF]: linear guide alignment violated (r={max_r:.0} pm <= 200, tilt={max_tilt:.1}° <= 3.0°)"
+                            ));
+                        }
+                        if label == "planetary-reducer"
+                            && (max_r > 1_000.0 || max_ax > 300.0 || max_tilt > 10.0)
+                        {
+                            failures.push(format!(
+                                "planetary-reducer [6-DOF]: carrier/stator retention violated (r={max_r:.0} pm, ax={max_ax:.0} pm, tilt={max_tilt:.1}°)"
+                            ));
+                        }
+                        if label == "rec:co2_cam_filter" {
+                            let rotor_ax = fb_joints
+                                .first()
+                                .and_then(|j| j.axial_play_pm)
+                                .map_or(0.0, f64::abs);
+                            let rotor_tilt = fb_joints
+                                .first()
+                                .and_then(|j| j.shaft_tilt_deg)
+                                .unwrap_or(0.0);
+                            if max_r > 250.0 || rotor_ax > 200.0 || rotor_tilt > 5.0 {
+                                failures.push(format!(
+                                    "rec:co2_cam_filter [6-DOF]: swashplate rotor retention violated (r={max_r:.0} pm, rotor_ax={rotor_ax:.0} pm, rotor_tilt={rotor_tilt:.1}°)"
+                                ));
+                            }
+                        }
+                        if matches!(
+                            label,
+                            "orthogonal-gears"
+                                | "rec:orthogonal_gears"
+                                | "involute-gear"
+                                | "rec:planetary_gearbox"
+                        ) {
+                            let min_gear_spin = fb_joints
+                                .iter()
+                                .filter(|j| j.is_rotational)
+                                .map(|j| j.position_si.to_degrees().abs())
+                                .fold(f64::INFINITY, f64::min);
+                            if !min_gear_spin.is_finite() || min_gear_spin < 35.0 {
+                                failures.push(format!(
+                                    "{label} [6-DOF]: gear pair lost tooth engagement in Free 6-DOF (min_gear_spin={min_gear_spin:.1}° < 35°)"
+                                ));
+                            }
+                        }
                         if matches!(
                             label,
                             "heteroatomic-bearing" | "sleeve-bearing" | "rec:sleeve_bearing"
@@ -999,7 +1122,12 @@ mod tests {
             let params = PresetParams::default_for(kind);
             let built = build_preset(&params, &budget).expect("build preset");
             let spec = default_machine_spec_for_preset(&params, &built.assembly);
-            eval_case(kind.cli_slug(), &built.assembly, spec);
+            eval_case(
+                kind.cli_slug(),
+                &built.assembly,
+                built.drc.error_count,
+                spec,
+            );
         }
 
         let recipes: [(&str, &str); 7] = [
@@ -1041,7 +1169,7 @@ mod tests {
                 .unwrap_or_else(|| {
                     eutactic_phys::MachineSpec::from_assembly_mates(&built.assembly)
                 });
-            eval_case(name, &built.assembly, spec);
+            eval_case(name, &built.assembly, built.drc.error_count, spec);
         }
 
         assert!(

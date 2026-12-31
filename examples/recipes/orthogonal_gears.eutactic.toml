@@ -32,17 +32,17 @@ collar_out_r = "bore_r + 2.70"
 hoop_out_r = "pitch_radius - half_t - 6.8"
 hoop_in_r = "hoop_out_r - 3.75"
 tip_r = "pitch_radius + 0.6"
-cap_apothem = "cnt_r + 2.10"
-rear_cap_r = "bore_r + 1.10"
-front_cap_z0 = "half_t + 9.6"
-front_cap_z1 = "front_cap_z0 + 6.2"
-rear_cap_z0 = "half_t + 4.3"
-rear_cap_z1 = "rear_cap_z0 + 3.6"
-# Front cap (lattice_offset z=-0.45, k=+7 face at +13.97 Å -> ~9.6 Å / 5-6 dark CNT rings) &
-# rear cap (lattice_offset z=-0.85, k=-4 face at -8.57 Å) span 22.54 Å = 8 CNT cells (19.68 Å)
-# + 2 × 1.43 Å C(sp²)-C(sp³) covalent bonds at BOTH rims, zero air gap.
-cnt_len = "19.8"
-cnt_z_mid = "2.697"
+cap_apothem = "bore_r + 1.40"
+rear_cap_r = "bore_r + 1.40"
+front_cap_z0 = "half_t + 4.4"
+front_cap_z1 = "front_cap_z0 + 4.2"
+rear_cap_z0 = "half_t + 4.4"
+rear_cap_z1 = "rear_cap_z0 + 4.2"
+# Symmetric dual-sided thrust retention: front & rear (111) caps overhang the gear bore 360°
+# at tight ~3.1 Å H-H axial clearance on BOTH faces (zero exposed axial slop) and span exact
+# 17.62 Å = 6 CNT cells (14.76 Å) + 2 × 1.43 Å covalent C(sp²)-C(sp³) welds at BOTH rims.
+cnt_len = "14.9"
+cnt_z_mid = "0.0"
 
 [[parts]]
 id = "top_gear"
@@ -86,7 +86,7 @@ name = "Top Axle & Hexagonal Thrust Caps"
 kind = "crystal"
 frozen = true
 align_miller_to_z = [1, 1, 1]
-lattice_offset = [0.0, 0.0, -0.45]
+lattice_offset = [0.0, 0.0, 1.09]
 translation = [0.0, 0.0, "pitch_radius"]
 motif = { type = "cubic_diamond" }
 passivation = { default = "hydrogen", concave_policy = "fill_carbon" }
@@ -109,12 +109,13 @@ kind = "crystal"
 weld_to = "top_caps"
 frozen = true
 align_miller_to_z = [1, 1, 1]
-lattice_offset = [0.0, 0.0, -0.85]
+lattice_offset = [0.0, 0.0, 1.09]
+rotation_deg = [180.0, 0.0, 0.0]
 translation = [0.0, 0.0, "pitch_radius"]
 motif = { type = "cubic_diamond" }
 [parts.volume]
 op = "cylinder"
-center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"]
+center = [0.0, 0.0, "0.5 * (rear_cap_z0 + rear_cap_z1)"]
 axis = [0.0, 0.0, 1.0]
 radius = "rear_cap_r"
 half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)"
@@ -137,7 +138,7 @@ name = "Front Axle & Hexagonal Thrust Caps"
 kind = "crystal"
 frozen = true
 align_miller_to_z = [1, 1, 1]
-lattice_offset = [0.0, 0.45, 0.0]
+lattice_offset = [0.0, -1.09, 0.0]
 rotation_deg = [90.0, 0.0, 0.0]
 translation = [0.0, "-pitch_radius", 0.0]
 motif = { type = "cubic_diamond" }
@@ -161,13 +162,13 @@ kind = "crystal"
 weld_to = "front_caps"
 frozen = true
 align_miller_to_z = [1, 1, 1]
-lattice_offset = [0.0, 0.85, 0.0]
-rotation_deg = [90.0, 0.0, 0.0]
+lattice_offset = [0.0, 0.0, 1.09]
+rotation_deg = [-90.0, 0.0, 0.0]
 translation = [0.0, "-pitch_radius", 0.0]
 motif = { type = "cubic_diamond" }
 [parts.volume]
 op = "cylinder"
-center = [0.0, 0.0, "-0.5 * (rear_cap_z0 + rear_cap_z1)"]
+center = [0.0, 0.0, "0.5 * (rear_cap_z0 + rear_cap_z1)"]
 axis = [0.0, 0.0, 1.0]
 radius = "rear_cap_r"
 half_length = "0.5 * (rear_cap_z1 - rear_cap_z0)"

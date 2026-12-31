@@ -201,7 +201,10 @@ impl Default for TelescopingStrutParams {
             outer_cnt_n: 10,
             inner_cnt_n: 5,
             sleeve_length_angstrom: 36.0,
-            piston_length_angstrom: 36.0,
+            // Inner piston overhangs both ends of the outer sleeve (`+12 Å` each side) so 100% of
+            // the sleeve stays overlapped across the full ±6 Å stroke (canceling Cumings–Zettl
+            // end-retraction bias) while welded diamondoid end-stop caps prevent 6-DOF escape.
+            piston_length_angstrom: 60.0,
             passivant: Passivant::Hydrogen,
         }
     }
@@ -396,6 +399,22 @@ pub fn default_machine_spec_for_preset(
         }
         PresetParams::StewartArm(p) => crate::machine_presets::stewart_arm_machine_spec(p),
         PresetParams::StewartWorkstation(p) => stewart_workstation_machine_spec(p),
+        PresetParams::TelescopingStrut(_) => {
+            let mut spec = eutactic_phys::MachineSpec::from_assembly_mates(assembly);
+            spec.dt_fs = 15.0;
+            if let Some(eutactic_phys::MachineDriveSpec::HarmonicOscillator {
+                amplitude_si,
+                frequency_hz,
+                ..
+            }) = spec.drives.first_mut()
+            {
+                // Sized to drive a smooth ±5 Å stroke inside the ±9 Å clear travel envelope without
+                // ever sticking or hitting end-stops at 1× drive (while welded caps bound 6-DOF).
+                *amplitude_si = 0.22e-9;
+                *frequency_hz = 1.2e10;
+            }
+            spec
+        }
         PresetParams::Pdk0Interlock(_) => {
             let mut spec = eutactic_phys::MachineSpec::from_assembly_mates(assembly);
             // Physical repulsive steric barrier of Rod A's knob stops Rod B before interpenetration.
@@ -565,11 +584,66 @@ fn build_sleeve_bearing(
     asm.next_stable_id = asm
         .next_stable_id
         .wrapping_add(u32::try_from(shaft_atoms.len()).unwrap_or(0));
-    infer_part_bonds(&mut shaft_atoms, 1);
+
+    // Covalently weld compact `[111]` diamondoid axial thrust collars onto the overhanging CNT
+    // shaft ends at `~4.9 Å` outside both housing end-faces so the collar clears the radial
+    // bore equilibrium gap during normal spin while physically retaining the shaft axially in 6-DOF.
+    let housing_z_max = housing_atoms
+        .iter()
+        .map(|a| a.pos[2].abs())
+        .fold(p.housing_length_angstrom * 0.5, f64::max);
+    let collar_inner_z = housing_z_max + 4.9;
+    let collar_thick = 3.6;
+    let collar_r = (p.bore_radius_angstrom + 2.0).min(p.outer_radius_angstrom - 1.5);
+    let z_shaft_max = shaft_atoms
+        .iter()
+        .map(|a| a.pos[2].abs())
+        .fold(0.0_f64, f64::max);
+    if z_shaft_max >= collar_inner_z + 1.0 && collar_r > cnt_spec.radius_angstrom() + 2.4 {
+        let q_111 = glam::DQuat::from_rotation_arc(DVec3::ONE.normalize(), DVec3::Z);
+        let collar_frame = CrystalFrame {
+            motif: Motif::cubic_diamond(3.567),
+            transform: eutactic_core::RigidTransform {
+                translation: DVec3::ZERO,
+                rotation: q_111,
+            },
+        };
+        let top_collar = VolumeExpr::tube(
+            DVec3::new(0.0, 0.0, collar_inner_z + collar_thick * 0.5),
+            DVec3::Z,
+            (cnt_spec.radius_angstrom() - 1.2).max(2.0),
+            collar_r,
+            collar_thick * 0.5,
+        );
+        let bot_collar = VolumeExpr::tube(
+            DVec3::new(0.0, 0.0, -(collar_inner_z + collar_thick * 0.5)),
+            DVec3::Z,
+            (cnt_spec.radius_angstrom() - 1.2).max(2.0),
+            collar_r,
+            collar_thick * 0.5,
+        );
+        let mut collars =
+            materialize_crystal(&collar_frame, &top_collar, 1, asm.next_stable_id, budget)?;
+        asm.next_stable_id = asm
+            .next_stable_id
+            .wrapping_add(u32::try_from(collars.len()).unwrap_or(0));
+        let mut bot_c =
+            materialize_crystal(&collar_frame, &bot_collar, 1, asm.next_stable_id, budget)?;
+        asm.next_stable_id = asm
+            .next_stable_id
+            .wrapping_add(u32::try_from(bot_c.len()).unwrap_or(0));
+        collars.append(&mut bot_c);
+        prune_undercoordinated_stubs(&mut collars, 1, 2);
+        crate::recipe::weld_atoms_covalently(&mut collars, shaft_atoms, 1);
+        shaft_atoms = collars;
+    } else {
+        infer_part_bonds(&mut shaft_atoms, 1);
+    }
+
     let shaft_opts = PassivationOptions {
         reconstruct_100_dimers: false,
         default_passivant: p.passivant,
-        concave_policy: ConcavePolicy::FlagOnly,
+        concave_policy: ConcavePolicy::FillWith(Element::C),
         ..PassivationOptions::default()
     };
     let s_stats = passivate_part(
@@ -580,6 +654,7 @@ fn build_sleeve_bearing(
         budget,
     )?;
     total_stats.passivants_added += s_stats.passivants_added;
+    total_stats.concave_bridges_inserted += s_stats.concave_bridges_inserted;
 
     // Offset shaft bond targets before concatenating into `asm.atoms`.
     let offset = housing_atoms.len();
@@ -675,9 +750,71 @@ fn build_telescoping_strut(
     asm.next_stable_id = asm
         .next_stable_id
         .wrapping_add(u32::try_from(inner.len()).unwrap_or(0));
-    infer_part_bonds(&mut inner, 1);
-    let s2 = passivate_part(&mut inner, 1, &opts, &mut asm.next_stable_id, budget)?;
+
+    // When the inner piston overhangs the outer sleeve (`>= 10 Å` total overhang), covalently weld
+    // compact `[111]` diamondoid end-stop bumper caps onto both ends of the inner CNT so the
+    // actuator has real atomic travel limits and can never shoot out of its sleeve in Free 6-DOF.
+    let z_inner_min = inner.iter().map(|a| a.pos[2]).fold(f64::INFINITY, f64::min);
+    let z_inner_max = inner
+        .iter()
+        .map(|a| a.pos[2])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let z_outer_max = outer.iter().map(|a| a.pos[2].abs()).fold(0.0_f64, f64::max);
+    if z_inner_max - z_outer_max >= 5.5 {
+        let cap_r = (outer_spec.radius_angstrom() + 1.5).max(inner_spec.radius_angstrom() + 3.2);
+        let cap_thick = 3.2;
+        let q_111 = glam::DQuat::from_rotation_arc(DVec3::ONE.normalize(), DVec3::Z);
+        let cap_frame = CrystalFrame {
+            motif: Motif::cubic_diamond(3.567),
+            transform: eutactic_core::RigidTransform {
+                translation: DVec3::ZERO,
+                rotation: q_111,
+            },
+        };
+        let top_cap_vol = VolumeExpr::cylinder(
+            DVec3::new(0.0, 0.0, z_inner_max + 1.45 + cap_thick * 0.5),
+            DVec3::Z,
+            cap_r,
+            cap_thick * 0.5,
+        );
+        let bot_cap_vol = VolumeExpr::cylinder(
+            DVec3::new(0.0, 0.0, z_inner_min - 1.45 - cap_thick * 0.5),
+            DVec3::Z,
+            cap_r,
+            cap_thick * 0.5,
+        );
+        let mut caps =
+            materialize_crystal(&cap_frame, &top_cap_vol, 1, asm.next_stable_id, budget)?;
+        asm.next_stable_id = asm
+            .next_stable_id
+            .wrapping_add(u32::try_from(caps.len()).unwrap_or(0));
+        let mut bot_caps =
+            materialize_crystal(&cap_frame, &bot_cap_vol, 1, asm.next_stable_id, budget)?;
+        asm.next_stable_id = asm
+            .next_stable_id
+            .wrapping_add(u32::try_from(bot_caps.len()).unwrap_or(0));
+        caps.append(&mut bot_caps);
+        prune_undercoordinated_stubs(&mut caps, 1, 2);
+        crate::recipe::weld_atoms_covalently(&mut caps, inner, 1);
+        inner = caps;
+    } else {
+        infer_part_bonds(&mut inner, 1);
+    }
+
+    let inner_pass_opts = PassivationOptions {
+        default_passivant: p.passivant,
+        concave_policy: ConcavePolicy::FillWith(Element::C),
+        ..PassivationOptions::default()
+    };
+    let s2 = passivate_part(
+        &mut inner,
+        1,
+        &inner_pass_opts,
+        &mut asm.next_stable_id,
+        budget,
+    )?;
     stats.passivants_added += s2.passivants_added;
+    stats.concave_bridges_inserted += s2.concave_bridges_inserted;
 
     let offset = outer.len();
     for a in &mut inner {
@@ -711,12 +848,19 @@ fn build_telescoping_strut(
         frozen: false,
     });
 
-    let max_stroke = (p.sleeve_length_angstrom * 0.5).max(4.0);
+    // Keep operating stroke inside the symmetric full-overlap zone when the inner piston overhangs
+    // the outer sleeve so net axial vdW edge-retraction forces cancel to ~0 across the stroke.
+    let overhang_stroke = (p.piston_length_angstrom - p.sleeve_length_angstrom) * 0.5;
+    let max_stroke = if overhang_stroke >= 4.0 {
+        overhang_stroke
+    } else {
+        (p.sleeve_length_angstrom * 0.4).max(4.0)
+    };
     asm.mates.push(KinematicMate::Prismatic {
         name: "Telescoping stroke".to_string(),
         part_id: 1,
         axis_dir: DVec3::Z,
-        offset_angstrom: 6.0,
+        offset_angstrom: 0.0,
         min_angstrom: -max_stroke,
         max_angstrom: max_stroke,
     });

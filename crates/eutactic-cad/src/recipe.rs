@@ -4320,8 +4320,16 @@ volume = { op = "cylinder", center = [0.0, 0.0, 4.0], axis = [0.0, 0.0, 1.0], ra
             "compressed gas must generate real MPa chamber pressure, got {peak_pressure_mpa:.2} MPa"
         );
         assert!(
-            max_valve_lift_a > 1.0,
-            "passive check-valve must physically lift > 1.0 Å purely from gas impacts, got {max_valve_lift_a:.3} Å"
+            max_valve_lift_a > 1.0 && max_valve_lift_a <= 5.0,
+            "passive check-valve must physically lift > 1.0 Å purely from gas impacts while remaining bounded by the overhead atomic lift-limiter cage (<= 5.0 Å), got {max_valve_lift_a:.3} Å"
+        );
+        assert!(
+            min_valve_a >= -0.6,
+            "passive check-valve must seat cleanly on the valve flange with zero bore plunge (>= -0.6 Å), got {min_valve_a:.3} Å"
+        );
+        assert_eq!(
+            below_neg12, 0,
+            "concentric (17,17)/(12,12) CNT seal must prevent downward gas blow-by below the piston crown (found {below_neg12} molecules below z=-12 Å, z_min={z_min:.2} Å)"
         );
         assert!(
             tel.fluid_ejected_count > 0 && tel.fluid_throughput_mol_per_ns > 0.0,
@@ -4544,25 +4552,23 @@ max = [-14.0, 4.0, 2.0]
             out.drc.findings
         );
 
-        // Verify element-selective carbon locking on backstop_plate (0) and tilted_cam_ring (1).
-        for pid in [0u16, 1u16] {
-            assert!(out.assembly.parts[usize::from(pid)].frozen);
-            let c_atoms: Vec<_> = out
-                .assembly
-                .atoms
-                .iter()
-                .filter(|a| a.part_id == pid && a.element == Element::C)
-                .collect();
-            let h_atoms: Vec<_> = out
-                .assembly
-                .atoms
-                .iter()
-                .filter(|a| a.part_id == pid && a.element == Element::H)
-                .collect();
-            assert!(!c_atoms.is_empty() && !h_atoms.is_empty());
-            assert!(c_atoms.iter().all(|a| a.flags.contains(AtomFlags::FROZEN)));
-            assert!(h_atoms.iter().all(|a| !a.flags.contains(AtomFlags::FROZEN)));
-        }
+        // Verify element-selective carbon locking on monolithic compressor_housing (part 0).
+        assert!(out.assembly.parts[0].frozen);
+        let c_atoms: Vec<_> = out
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.part_id == 0 && a.element == Element::C)
+            .collect();
+        let h_atoms: Vec<_> = out
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.part_id == 0 && a.element == Element::H)
+            .collect();
+        assert!(!c_atoms.is_empty() && !h_atoms.is_empty());
+        assert!(c_atoms.iter().all(|a| a.flags.contains(AtomFlags::FROZEN)));
+        assert!(h_atoms.iter().all(|a| !a.flags.contains(AtomFlags::FROZEN)));
 
         let spec = compile_recipe_machine(&recipe)
             .expect("compile co2 cam machine")
@@ -4572,9 +4578,11 @@ max = [-14.0, 4.0, 2.0]
             spec.fluid_zones[0].species,
             eutactic_phys::FluidSpecies::Co2
         );
-        assert_eq!(spec.fluid_zones[1].species, eutactic_phys::FluidSpecies::N2);
+        assert_eq!(spec.fluid_zones[1].species, eutactic_phys::FluidSpecies::H2);
+        // Mechanically real desmodromic swashplate: ZERO `parent` magic, ZERO phantom spring!
+        assert_eq!(spec.joints[1].parent_joint(), None);
 
-        // Verify TOML round-trip preserves `parent` on `CompliantFlexure`, `freeze_elements`, and fluid zones.
+        // Verify TOML round-trip preserves `freeze_elements` and fluid zones.
         let mut synced = recipe.clone();
         synced.machine = Some(recipe_machine_from_spec(Some(&recipe), &spec));
         let serialized = synced.to_toml_string().expect("serialize co2 cam");
@@ -4584,16 +4592,15 @@ max = [-14.0, 4.0, 2.0]
             .expect("recompile")
             .expect("has machine");
         assert_eq!(recompiled.fluid_zones.len(), 2);
-        assert_eq!(recompiled.joints[1].parent_joint(), Some(0));
 
-        // Run a full >360° revolution in real AtomicContact + 32 explicit 5-DOF CO2 + N2 molecules.
+        // Run ~1.5 revolutions in real AtomicContact + 32 explicit 5-DOF CO2 + N2 molecules.
         let mut sim =
             eutactic_phys::MultibodySimulation::new(&out.assembly, spec).expect("co2 cam sim");
         let mut max_lift_a = f64::NEG_INFINITY;
         let mut min_lift_after_peak_a = f64::INFINITY;
         let mut saw_peak = false;
         let mut peak_pressure_mpa = 0.0_f64;
-        let total_steps = 7_500usize;
+        let total_steps = 12_000usize;
         let t0 = std::time::Instant::now();
         for _ in 0..(total_steps / 25) {
             sim.step_n(25).expect("step");
@@ -4602,7 +4609,7 @@ max = [-14.0, 4.0, 2.0]
             let theta_deg = sim.joint_position(0).unwrap_or(0.0).to_degrees();
             let q_lift_a = sim.joint_position(1).unwrap_or(0.0) * 1.0e10;
             max_lift_a = max_lift_a.max(q_lift_a);
-            if theta_deg > 180.0 && max_lift_a > 3.0 {
+            if theta_deg > 180.0 && max_lift_a > 2.5 {
                 saw_peak = true;
             }
             if saw_peak {
@@ -4613,37 +4620,56 @@ max = [-14.0, 4.0, 2.0]
         let tel = sim.telemetry();
         let final_deg = sim.joint_position(0).unwrap_or(0.0).to_degrees();
         let return_drop_a = max_lift_a - min_lift_after_peak_a;
+
+        let mol_pos = sim.fluid_molecule_positions();
+        let co2_ejected = mol_pos
+            .iter()
+            .filter(|(sp, p)| *sp == eutactic_phys::FluidSpecies::Co2 && p[2] > 49.5)
+            .count();
+        let h2_ejected = mol_pos
+            .iter()
+            .filter(|(sp, p)| *sp == eutactic_phys::FluidSpecies::H2 && p[2] > 49.5)
+            .count();
+        let co2_total = mol_pos
+            .iter()
+            .filter(|(sp, _)| *sp == eutactic_phys::FluidSpecies::Co2)
+            .count();
+        let h2_total = mol_pos
+            .iter()
+            .filter(|(sp, _)| *sp == eutactic_phys::FluidSpecies::H2)
+            .count();
         eprintln!(
-            "[CO2 Cam Filter] atoms={}, mols={}, rot={final_deg:.1}°, max_lift={max_lift_a:.2} Å, \
-             return_drop={return_drop_a:.2} Å, peak_P={peak_pressure_mpa:.1} MPa, \
-             ejected={}, first_law={:.2e}, {us_per_step:.1} µs/step",
+            "[CO2 Capture Filter] atoms={}, mols={} (CO2={co2_total}, H2={h2_total}), \
+             rot={final_deg:.1}°, max_lift={max_lift_a:.2} Å, return_drop={return_drop_a:.2} Å, \
+             peak_P={peak_pressure_mpa:.1} MPa, vented={} (H2={h2_ejected}/{h2_total} permeated, CO2={co2_ejected}/{co2_total} escaped -> {} CO2 captured), \
+             first_law={:.2e}, {us_per_step:.1} µs/step",
             out.assembly.atoms.len(),
             tel.fluid_molecule_count,
             tel.fluid_ejected_count,
+            co2_total - co2_ejected,
             tel.first_law_residual
         );
 
         assert_eq!(tel.fluid_molecule_count, 32);
         assert!(
             final_deg > 300.0,
-            "rotor barrel should complete nearly a full revolution, got {final_deg:.1}°"
+            "swashplate rotor should complete nearly a full revolution, got {final_deg:.1}°"
         );
         assert!(
-            max_lift_a > 3.5,
-            "tilted cam must physically lift follower > 3.5 Å via atomic contact, got {max_lift_a:.2} Å"
+            max_lift_a > 3.0,
+            "rotating swashplate must physically lift piston > 3.0 Å via atomic contact, got {max_lift_a:.2} Å"
         );
         assert!(
             saw_peak && return_drop_a > 2.0,
-            "follower must reciprocate back down on the low side of the cam (drop {return_drop_a:.2} Å)"
+            "desmodromic yoke must physically pull piston back down > 2.0 Å with ZERO return spring (drop {return_drop_a:.2} Å)"
         );
         assert!(
             peak_pressure_mpa > 40.0,
-            "sealed CO2+N2 chamber must compress to > 40 MPa, got {peak_pressure_mpa:.2} MPa"
+            "sealed CO2+H2 chamber must compress to > 40 MPa, got {peak_pressure_mpa:.2} MPa"
         );
         assert!(
-            tel.fluid_ejected_count >= 3,
-            "sealed compression must eject >= 3 gas molecules straight through the top polar throat, got {}",
-            tel.fluid_ejected_count
+            h2_ejected >= 3 && co2_ejected == 0,
+            "polar fluorinated molecular sieve must trap 100% of CO2 while passing purified H2 (H2_permeated={h2_ejected}, CO2_escaped={co2_ejected})"
         );
         // Verify zero piston blow-by (no molecule slips downward past the gas-tight piston into the cam zone).
         let blowby_sites: Vec<_> = sim
@@ -4651,7 +4677,7 @@ max = [-14.0, 4.0, 2.0]
             .into_iter()
             .filter(|s| {
                 let r_xy = f64::from(s.pos_a[0]).hypot(f64::from(s.pos_a[1]));
-                s.pos_a[2] < 22.0 && r_xy < 16.0
+                s.pos_a[2] < 20.0 && r_xy < 16.0
             })
             .map(|s| s.pos_a)
             .collect();
@@ -4702,7 +4728,7 @@ max = [-14.0, 4.0, 2.0]
         let mut max_c_disp = 0.0_f64;
         let mut max_h_disp = 0.0_f64;
         for (i, atom) in out.assembly.atoms.iter().enumerate() {
-            if atom.part_id <= 1 {
+            if atom.part_id == 0 {
                 let d = (md_res.positions[i] - init_pos[i]).length();
                 if atom.element == Element::C {
                     max_c_disp = max_c_disp.max(d);

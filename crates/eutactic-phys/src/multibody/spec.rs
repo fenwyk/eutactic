@@ -1000,6 +1000,7 @@ impl MachineSpec {
                     part_id,
                     axis_dir,
                     drag_coeff_ns_m,
+                    q_init_m,
                     v_init_m_s,
                     ..
                 } => {
@@ -1009,6 +1010,7 @@ impl MachineSpec {
                     } else {
                         0.0
                     };
+                    let init_pos_a = axis * (*q_init_m / ANGSTROM_TO_M);
                     old_to_new[old_idx] = Some(new_joints.len());
                     new_joints.push(MachineJointSpec::FreeRigidBody {
                         name: name.clone(),
@@ -1017,7 +1019,7 @@ impl MachineSpec {
                         reference_axis: axis.to_array(),
                         drag_linear_ns_m: *drag_coeff_ns_m,
                         drag_rotational_nms_rad: drag_rot,
-                        pos_init_a: [0.0, 0.0, 0.0],
+                        pos_init_a: init_pos_a.to_array(),
                         vel_init_m_s: (axis * *v_init_m_s).to_array(),
                         omega_init_rad_s: [0.0, 0.0, 0.0],
                         drive_is_linear: true,

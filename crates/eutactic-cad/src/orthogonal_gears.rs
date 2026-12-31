@@ -128,21 +128,23 @@ impl OrthogonalGearsParams {
         let tooth_half_width = 1.95;
         let spoke_half_width = 1.45;
 
-        // Flush hexagonal (111) front end-cap: overhangs the wide CNT by ~2.10 Å radially so the
-        // dark (12,12) CNT is ~80% of the hex cap's flat-to-flat width (~6 H atoms per hex edge).
-        let cap_apothem = cnt_radius + 2.10;
-        // Solid rear thrust disc overhangs the inner bearing collar (`bore_radius`) for clean
-        // 360° axial retention without encroaching on the orthogonal rear cap.
-        let rear_cap_radius = bore_radius + 1.10;
+        // True dual-sided axial thrust retention: BOTH the front hexagonal (111) thrust cap and
+        // the rear thrust disc overhang the gear's inner bearing bore (`bore_radius`) by `1.40 Å`
+        // around the full 360° perimeter (even at the hexagonal flats) and sit symmetrically at
+        // tight `~3.8–4.1 Å` C-to-C (`~2.5–2.7 Å` H-to-H) thrust clearance on BOTH faces of the
+        // gear collar. Zero cosmetic exposed-axle runway -> gears cannot slide or cock out of mesh
+        // in unconstrained Free 6-DOF simulation!
+        let cap_apothem = bore_radius + 1.40;
+        let rear_cap_radius = bore_radius + 1.40;
 
-        // ~5-6 dark carbon rings (~9.6 Å) exposed between the flat gear face and the flush hex
-        // end-cap: front hex cap uses lattice_z = -0.45 (k=+7 face at +13.97 Å) and rear disc
-        // uses lattice_z = -0.85 (k=-4 face at -8.57 Å) -> exact 22.54 Å span = 8 CNT cells
-        // (19.68 Å) + 2 × 1.43 Å C(sp²)-C(sp³) covalent bonds at BOTH rims, zero air gap.
-        let front_cap_inner_z = half_thickness + 9.6;
-        let front_cap_thickness = 6.2;
-        let rear_cap_inner_z = half_thickness + 4.3;
-        let rear_cap_thickness = 3.6;
+        // Compact 2-bilayer (~4.2 Å) (111) thrust caps seated symmetrically at `±(half_thickness + 4.4)`
+        // (`front_frame z=+0.57 -> +8.81 Å`, `rear_frame z=-1.09 -> -8.81 Å`): exact `17.62 Å` span =
+        // `6` armchair CNT cells (`14.76 Å`) + `2 × 1.43 Å` covalent `C(sp²)–C(sp³)` welds at BOTH rims,
+        // yielding `~3.17 Å` H-to-H axial thrust clearance on BOTH faces with zero exposed axle slop.
+        let front_cap_inner_z = half_thickness + 4.4;
+        let front_cap_thickness = 4.2;
+        let rear_cap_inner_z = half_thickness + 4.4;
+        let rear_cap_thickness = 4.2;
         let rear_cap_outer_z = rear_cap_inner_z + rear_cap_thickness;
 
         // Root-vs-orthogonal-gear-face clearance: R_pitch >= R_root + half_thickness + 6.8 Å
@@ -728,23 +730,23 @@ pub fn build_orthogonal_gears(
     let d = p.dims();
     let mut asm = Assembly::new("90° Orthogonal Diamondoid Gear Pair");
 
-    // Align diamond [1, 1, 1] along local +Z for the hexagonal end-caps:
-    //   front_frame (z = -0.45): k=+7 (111) bonding face at +13.97 Å (~9.6 Å / 5-6 dark CNT rings)
-    //   rear_frame  (z = -0.85): k=-4 (111) bonding face at -8.57 Å (~3.2 Å rear H-H clearance)
-    // Exact span = 22.54 Å = 8 CNT cells (19.68 Å) + 2 × 1.43 Å covalent C(sp²)-C(sp³) bonds.
+    // Align diamond [1, 1, 1] along local +Z symmetrically for both front and rear thrust caps.
+    // Mirroring `rear_frame` by 180° about X (`(x, y, z) -> (x, -y, -z)`) matches the exact C2x
+    // symmetry of the (12,12) armchair CNT so BOTH rims present identical single-dangling-bond
+    // (111) faces at `±8.81 Å` (`span = 17.62 Å = 6 CNT cells + 2 × 1.43 Å` covalent welds).
     let q_111 = DQuat::from_rotation_arc(DVec3::ONE.normalize(), DVec3::Z);
     let front_frame = CrystalFrame {
         motif: Motif::cubic_diamond(3.567),
         transform: RigidTransform {
-            translation: DVec3::new(0.0, 0.0, -0.45),
+            translation: DVec3::new(0.0, 0.0, 1.09),
             rotation: q_111,
         },
     };
     let rear_frame = CrystalFrame {
         motif: Motif::cubic_diamond(3.567),
         transform: RigidTransform {
-            translation: DVec3::new(0.0, 0.0, -0.85),
-            rotation: q_111,
+            translation: DVec3::new(0.0, 0.0, -1.09),
+            rotation: DQuat::from_rotation_x(PI) * q_111,
         },
     };
     let opts = PassivationOptions {
@@ -1049,16 +1051,16 @@ mod tests {
             .assembly
             .atoms
             .iter()
-            .filter(|a| a.part_id == 3 && a.pos[1] < -d.pitch_radius - 11.0)
+            .filter(|a| a.part_id == 3 && a.pos[1] < -d.pitch_radius - (d.front_cap_inner_z - 0.8))
             .count();
         let rear_cap_atoms = out
             .assembly
             .atoms
             .iter()
-            .filter(|a| a.part_id == 3 && a.pos[1] > -d.pitch_radius + 7.0)
+            .filter(|a| a.part_id == 3 && a.pos[1] > -d.pitch_radius + (d.rear_cap_inner_z - 0.8))
             .count();
         assert!(
-            front_cap_atoms >= 200 && rear_cap_atoms >= 150,
+            front_cap_atoms >= 150 && rear_cap_atoms >= 150,
             "both front ({front_cap_atoms}) and rear ({rear_cap_atoms}) thrust caps must be solid diamondoid"
         );
         for axle_pid in [2_u16, 3_u16] {
@@ -1087,8 +1089,44 @@ mod tests {
                     }
                 }
             }
+            let sp2_z_min = out
+                .assembly
+                .atoms
+                .iter()
+                .filter(|a| a.part_id == 2 && a.hybridization == Hybridization::Sp2)
+                .map(|a| a.pos[2] - d.pitch_radius)
+                .fold(f64::INFINITY, f64::min);
+            let sp2_z_max = out
+                .assembly
+                .atoms
+                .iter()
+                .filter(|a| a.part_id == 2 && a.hybridization == Hybridization::Sp2)
+                .map(|a| a.pos[2] - d.pitch_radius)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let sp3_f_min = out
+                .assembly
+                .atoms
+                .iter()
+                .filter(|a| {
+                    a.part_id == 2
+                        && a.hybridization == Hybridization::Sp3
+                        && a.pos[2] > d.pitch_radius
+                })
+                .map(|a| a.pos[2] - d.pitch_radius)
+                .fold(f64::INFINITY, f64::min);
+            let sp3_r_max = out
+                .assembly
+                .atoms
+                .iter()
+                .filter(|a| {
+                    a.part_id == 2
+                        && a.hybridization == Hybridization::Sp3
+                        && a.pos[2] < d.pitch_radius
+                })
+                .map(|a| a.pos[2] - d.pitch_radius)
+                .fold(f64::NEG_INFINITY, f64::max);
             eprintln!(
-                "Axle part {axle_pid} covalent sp2-sp3 weld bonds: front={front_weld_bonds}, rear={rear_weld_bonds}"
+                "Axle part {axle_pid} covalent sp2-sp3 weld bonds: front={front_weld_bonds}, rear={rear_weld_bonds} (sp2=[{sp2_z_min:.2},{sp2_z_max:.2}], rear_cap={sp3_r_max:.2}, front_cap={sp3_f_min:.2})"
             );
             assert!(
                 front_weld_bonds >= 3 && rear_weld_bonds >= 3,
@@ -1762,10 +1800,10 @@ mod tests {
         );
 
         // 2. Negative test: Apply an identical +Z axial tooth-impact impulse (`250 m/s`) to Top Gear
-        //    on (a) the intact assembly (with covalent front hex endcap) vs (b) the uncapped assembly
-        //    (Part 2 front hex endcap at `z > pitch_radius + 10.0` removed). The intact hex endcap
-        //    must physically catch and retain Top Gear on its CNT axle (`axial < 900 pm`), while
-        //    removing the endcap lets Top Gear fly completely off the shaft (`axial > 1800 pm`)!
+        //    on (a) the intact assembly (with covalent front thrust cap) vs (b) the uncapped assembly
+        //    (Part 2 front thrust cap at `z > pitch_radius + half_thickness + 3.0` removed). The intact
+        //    front thrust cap must physically catch and retain Top Gear on its CNT axle (`axial < 250 pm`),
+        //    while removing the cap lets Top Gear fly completely off the shaft (`axial > 1800 pm`)!
         let mut shock_spec = spec_6dof;
         if let Some(eutactic_phys::MachineJointSpec::FreeRigidBody { vel_init_m_s, .. }) =
             shock_spec.joints.get_mut(0)
@@ -1782,7 +1820,7 @@ mod tests {
         let mut uncapped_asm = out.assembly.clone();
         let mut old_to_new = vec![None; uncapped_asm.atoms.len()];
         let mut kept_atoms = Vec::with_capacity(uncapped_asm.atoms.len());
-        let cut_top_cap_z = d.pitch_radius + 10.0;
+        let cut_top_cap_z = d.pitch_radius + d.half_thickness + 3.0;
         for (i, a) in uncapped_asm.atoms.iter().enumerate() {
             if a.part_id == 2 && a.pos[2] > cut_top_cap_z {
                 continue;
@@ -1818,8 +1856,8 @@ mod tests {
             "6-DOF Endcap Retention vs Removal (30 ps, +250 m/s axial shock): intact axial={z0_retained_pm:+.1} pm vs uncapped axial={z0_uncapped_pm:+.1} pm (runout={r0_uncapped_pm:.1} pm, tilt={t0_uncapped_deg:.2}°)"
         );
         assert!(
-            z0_retained_pm.abs() < 900.0 && z0_uncapped_pm > 1_800.0,
-            "intact front hex endcap must retain Top Gear (<900 pm) while removing it lets Top Gear walk off (>1800 pm): intact={z0_retained_pm:+.1} pm, uncapped={z0_uncapped_pm:+.1} pm"
+            z0_retained_pm.abs() < 250.0 && z0_uncapped_pm > 1_800.0,
+            "intact front thrust cap must retain Top Gear (<250 pm) while removing it lets Top Gear walk off (>1800 pm): intact={z0_retained_pm:+.1} pm, uncapped={z0_uncapped_pm:+.1} pm"
         );
     }
 

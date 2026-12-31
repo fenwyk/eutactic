@@ -1,94 +1,123 @@
-# Explicit 6-DOF Molecular Piston Pump & Passive Check-Valve (Phase 4)
+# Explicit 6-DOF Molecular Piston Pump & Seated Caged Check-Valve
 #
-# Drives ONLY the diamondoid piston along +Z. Explicit 6-DOF Neon working-fluid molecules
-# packed in the compression chamber physically compress under the piston, spike chamber virial
-# pressure (MPa), bombard the passive fluorinated check-valve disc from below to lift it open,
-# and eject out past the top exhaust port — with ZERO scripted pressure drives!
+# Mechanically real Drexler-class molecular piston pump:
+#   - Concentric (17,17) armchair CNT cylinder liner (R = 11.53 Å) covalently welded to a
+#     diamondoid top valve-seat flange + integrated 3-pillar overhead lift-limiter cage.
+#   - Concentric (12,12) armchair CNT piston skirt (R = 8.14 Å) covalently welded to a solid
+#     diamondoid piston crown: exact 3.39 Å (0.34 nm) graphite-spacing radial seal all around
+#     360° with zero crystal-facet pockets -> ZERO Neon rim wedging and ZERO blow-by.
+#   - Passive check-valve wafer seated directly at equilibrium vdW contact on the flange seat
+#     and captured radially & axially inside the real atomic overhead cage (no ignored HardStop,
+#     no negative bore plunge, critically damped smooth seating).
 schema_version = 1
-name = "Molecular Piston Pump & Passive Check-Valve"
-description = "Diamondoid piston pump compressing 64 explicit 6-DOF Ne molecules to physically lift a passive check-valve purely via real molecular impacts"
+name = "Molecular Piston Pump & Caged Check-Valve"
+description = "Concentric (17,17)/(12,12) CNT-sealed molecular piston pump compressing 64 explicit 6-DOF Ne molecules to lift a seated check-valve inside an atomic lift-limiter cage"
 
 [camera]
 yaw_deg = 32.0
-pitch_deg = 22.0
-distance = 62.0
-target = [0.0, 0.0, 4.0]
+pitch_deg = 20.0
+distance = 68.0
+target = [0.0, 0.0, 6.0]
 
-[params.bore_radius]
-value = 12.5
-min = 10.5
-max = 16.0
-step = 0.5
+[params.chamber_length]
+value = 30.0
+min = 24.0
+max = 36.0
+step = 2.0
 unit = "Å"
-label = "Chamber bore radius"
+label = "CNT cylinder liner length"
 
-[params.piston_radius]
-value = 8.4
-min = 6.5
-max = 11.0
-step = 0.2
-unit = "Å"
-label = "Piston radius"
-
-# Part 0: Frozen gas-tight diamondoid pump cylinder housing + top exhaust orifice flange
+# Part 0: Frozen diamondoid top valve-seat flange + integrated 3-pillar overhead check-valve
+# lift-limiter cage, covalently welded to the (17,17) CNT cylinder liner below.
 [[parts]]
 id = "pump_housing"
-name = "Diamondoid Pump Chamber"
+name = "Valve-Seat Flange, Lift Cage & (17,17) CNT Liner"
 kind = "crystal"
 motif = { type = "cubic_diamond" }
 frozen = true
+freeze_elements = ["C"]
 
 [parts.volume]
 op = "union"
 items = [
-  # Cylindrical barrel wall (`z = -16 .. +11`, inner bore `12.5 Å`, outer `16.1 Å`)
-  { op = "tube", center = [0.0, 0.0, -2.5], axis = [0.0, 0.0, 1.0], inner_radius = "bore_radius", outer_radius = "bore_radius + 3.6", half_length = 13.5 },
-  # Top exhaust valve seat flange with central `8.0 Å` exhaust orifice (`z = +8.5 .. +12.0`)
-  { op = "tube", center = [0.0, 0.0, 10.25], axis = [0.0, 0.0, 1.0], inner_radius = 8.0, outer_radius = "bore_radius + 3.6", half_length = 1.75 },
+  # Top exhaust valve-seat flange (`z = +10.6 .. +13.8`, central `6.8 Å` exhaust orifice)
+  { op = "tube", center = [0.0, 0.0, 12.2], axis = [0.0, 0.0, 1.0], inner_radius = 6.8, outer_radius = 15.6, half_length = 1.6 },
+  # Three monolithic vertical retainer/guide pillars (`r = 13.8 Å`, 120° apart) capturing the valve radially
+  { op = "cylinder", center = [13.8, 0.0, 21.0], axis = [0.0, 0.0, 1.0], radius = 1.9, half_length = 7.6 },
+  { op = "cylinder", center = [-6.9, 11.95, 21.0], axis = [0.0, 0.0, 1.0], radius = 1.9, half_length = 7.6 },
+  { op = "cylinder", center = [-6.9, -11.95, 21.0], axis = [0.0, 0.0, 1.0], radius = 1.9, half_length = 7.6 },
+  # Overhead atomic lift-limiter stop ring (`z = +27.0 .. +30.0`, bounds valve lift via real atoms)
+  { op = "tube", center = [0.0, 0.0, 28.5], axis = [0.0, 0.0, 1.0], inner_radius = 5.5, outer_radius = 15.6, half_length = 1.5 },
 ]
 
 [parts.passivation]
 default = "hydrogen"
 concave_policy = "fill_carbon"
 
-# Part 1: Driven diamondoid compression piston (`z = -15.0 .. -9.0`, gas-tight `3.0 Å` H-H seal)
+# Concentric (17,17) armchair CNT cylinder liner (R = 11.53 Å) covalently welded to flange underside
+[[parts]]
+id = "pump_liner_cnt"
+name = "Cylinder Liner CNT (17,17)"
+kind = "cnt"
+weld_to = "pump_housing"
+frozen = true
+n = 17
+m = 17
+length = "chamber_length"
+translation = [0.0, 0.0, "9.2 - chamber_length * 0.5"]
+passivation = { default = "hydrogen" }
+
+# Part 1: Driven concentric (12,12) CNT piston skirt (R = 8.14 Å -> exact 3.39 Å graphite-spacing
+# radial seal inside the 11.53 Å liner!) covalently welded to a solid diamondoid piston crown.
 [[parts]]
 id = "piston"
-name = "Compression Piston"
+name = "CNT-Sealed Compression Piston"
 kind = "crystal"
 motif = { type = "cubic_diamond" }
 
 [parts.volume]
 op = "cylinder"
-center = [0.0, 0.0, -12.0]
+center = [0.0, 0.0, -8.567]
 axis = [0.0, 0.0, 1.0]
-radius = "piston_radius"
-half_length = 3.0
+radius = 8.4
+half_length = 1.6
 
 [parts.passivation]
 default = "hydrogen"
 concave_policy = "fill_carbon"
 
-# Part 2: Passive Si-doped check-valve wafer seated over the `8.0 Å` top exhaust orifice
-# Narrow `0.8 Å` knife-edge overlap + matched H-passivation minimizes vdW stiction while keeping a
-# gas-tight `~2.5 Å` H–H seal against `Ne` (`σ = 2.78 Å`) until chamber pressure cracks it open.
+[[parts]]
+id = "piston_skirt_cnt"
+name = "Piston Skirt CNT (12,12)"
+kind = "cnt"
+weld_to = "piston"
+n = 12
+m = 12
+length = 12.2
+translation = [0.0, 0.0, -17.667]
+passivation = { default = "hydrogen" }
+
+# Part 2: Passive Si-doped check-valve wafer seated directly at equilibrium vdW contact on the
+# top flange (`z = +16.6 .. +19.8` over flange top `+13.8` -> ~2.4 Å H-H seal) and physically
+# captured inside the 3-pillar overhead atomic lift cage (`~6.0 Å` clean lift to atomic stop).
 [[parts]]
 id = "check_valve"
-name = "Passive Check-Valve Plug"
+name = "Passive Caged Check-Valve Plug"
 kind = "crystal"
 motif = { type = "cubic_diamond" }
+translation = [0.0, 0.0, 0.25]
 
 [parts.volume]
 op = "cylinder"
-center = [0.0, 0.0, 18.0]
+center = [0.0, 0.0, 19.1]
 axis = [0.0, 0.0, 1.0]
-radius = 8.8
-half_length = 1.5
+radius = 8.4
+half_length = 1.6
 
 [[parts.substitutions]]
 from = "C"
 to = "Si"
-volume = { op = "cylinder", center = [0.0, 0.0, 18.0], axis = [0.0, 0.0, 1.0], radius = 5.5, half_length = 2.0 }
+volume = { op = "cylinder", center = [0.0, 0.0, 19.1], axis = [0.0, 0.0, 1.0], radius = 5.2, half_length = 2.0 }
 
 [parts.passivation]
 default = "hydrogen"
@@ -100,8 +129,8 @@ id = "piston_stroke"
 name = "Piston compression stroke (Z)"
 part = "piston"
 axis_dir = [0.0, 0.0, 1.0]
-min_angstrom = -2.0
-max_angstrom = 16.0
+min_angstrom = -1.0
+max_angstrom = 12.5
 
 [[mates]]
 kind = "prismatic"
@@ -110,7 +139,7 @@ name = "Check-valve lift (Z)"
 part = "check_valve"
 axis_dir = [0.0, 0.0, 1.0]
 min_angstrom = 0.0
-max_angstrom = 10.0
+max_angstrom = 6.5
 
 [machine]
 temperature_k = 300.0
@@ -126,25 +155,26 @@ pmf_amplitude_mev = 4.0
 drag_coeff_ns_m = 4.0e-14
 
 # Passive spring-loaded check-valve: ZERO external drive — lifts ONLY from real gas impacts!
-# Compliant Si-tether cracking stiffness (`0.30 N/m`) opens above ~120 MPa across the 8.0 Å orifice.
+# Near-critically damped gentle seating preload (`0.25 N/m`, `drag = 3.5e-13`) eliminates wild
+# pogo-stick bouncing while the real flange seat (`min`) and atomic cage (`max`) bound travel.
 [[machine.joints]]
 kind = "compliant_flexure"
 id = "valve_flexure"
 name = "Passive Check-Valve (Z)"
 part = "check_valve"
-axis_origin = [0.0, 0.0, 18.0]
+axis_origin = [0.0, 0.0, 19.1]
 axis_dir = [0.0, 0.0, 1.0]
 is_rotational = false
-stiffness_si = 0.30
-cubic_stiffness_si = 4.0e17
-drag_coeff_si = 1.5e-14
+stiffness_si = 0.25
+cubic_stiffness_si = 0.0
+drag_coeff_si = 3.5e-13
 
 [[machine.joints]]
 kind = "hard_stop"
 name = "Piston Stroke Travel Stop"
 target = "piston_slide"
-min_q = -2.0e-10
-max_q = 16.0e-10
+min_q = -1.0e-10
+max_q = 12.5e-10
 wall_stiffness_si = 60.0
 
 [[machine.joints]]
@@ -152,7 +182,7 @@ kind = "hard_stop"
 name = "Check-Valve Seat Stop"
 target = "valve_flexure"
 min_q = 0.0
-max_q = 10.0e-10
+max_q = 6.5e-10
 wall_stiffness_si = 40.0
 
 # Drive ONLY the piston upward into the compression chamber!
@@ -160,21 +190,21 @@ wall_stiffness_si = 40.0
 kind = "velocity_servo"
 name = "Piston Compression Drive"
 target = "piston_slide"
-target_vel_si = 220.0
+target_vel_si = 160.0
 kp_si = 8.0e-11
 max_effort_si = 2.4e-8
 
-# Explicit 6-DOF working fluid: 64 Neon molecules packed inside the compression chamber
+# Explicit 6-DOF working fluid: 64 Neon molecules packed cleanly above the CNT-sealed piston crown
 [[machine.fluid_zones]]
 name = "Compression Chamber (Ne)"
 species = "ne"
 molecule_count = 64
 shape = "cylinder"
-center = [0.0, 0.0, 0.5]
+center = [0.0, 0.0, 2.2]
 axis = [0.0, 0.0, 1.0]
-radius = 9.5
-half_length = 7.5
+radius = 8.6
+half_length = 6.0
 temperature_k = 300.0
-port_origin = [0.0, 0.0, 13.5]
+port_origin = [0.0, 0.0, 14.2]
 port_normal = [0.0, 0.0, 1.0]
 port_aperture_radius = 12.0

@@ -1124,9 +1124,9 @@ pub fn preset_to_editable_recipe(params: &PresetParams) -> AssemblyRecipe {
                             around_radius: None,
                             target_clearance: None,
                             bond_length: None,
-                            length: ScalarExpr::expr("sleeve_length + 8.0"),
+                            length: ScalarExpr::expr("sleeve_length + 18.0"),
                             element: Some(Element::C),
-                            translation: Some(lit_vec3([0.0, 0.0, 4.0])),
+                            translation: None,
                             rotation_deg: None,
                         },
                         passivation: Some(RecipePassivation {

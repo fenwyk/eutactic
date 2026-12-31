@@ -139,7 +139,7 @@ pub struct InvoluteGearParams {
 impl Default for InvoluteGearParams {
     fn default() -> Self {
         Self {
-            pitch_radius_angstrom: 13.5,
+            pitch_radius_angstrom: 16.0,
             tooth_count: 8,
             face_width_angstrom: 9.0,
             passivant: Passivant::Hydrogen,
@@ -166,7 +166,9 @@ pub fn build_pdk0_interlock(
     let rod_b_z0 = knob_h + 6.4;
     let lug_z0 = 3.2;
 
-    // Part 0: Blocker Rod A (along X) + centered lock knob (+Z).
+    // Part 0: Blocker Rod A (along X) + centered lock knob (+Z) + monolithic 4-sided sliding
+    // guide channel + rear return stop enclosing Gated Rod B along its full stroke so it stays
+    // strictly guided along Y in all 6 DOFs (zero pitching or fly-away in Free 6-DOF).
     let rod_a_body = VolumeExpr::aabb(
         DVec3::new(-half_l, -half_w, -rod_h),
         DVec3::new(half_l, half_w, 0.0),
@@ -175,7 +177,53 @@ pub fn build_pdk0_interlock(
         DVec3::new(-half_w, -half_w, -0.5),
         DVec3::new(half_w, half_w, knob_h),
     );
-    let rod_a_vol = rod_a_body.union(rod_a_knob);
+    // `(100)` FillWith(C) passivation bridges one +0.89 Å carbon layer on each opposing face
+    // (+1.78 Å total), so a 6.4 Å nominal AABB gap yields an exact ~4.6 Å C-to-C (~3.0 Å H-to-H)
+    // low-friction sliding clearance with zero inter-part clashes.
+    let guide_gap = 6.4;
+    let guide_wall = 2.8;
+    let guide_y_min = -half_w - p.initial_gap_angstrom - p.rod_width_angstrom.max(7.2) - 13.5;
+    let guide_y_max = half_w + 10.0;
+    let guide_x_in = half_w + guide_gap;
+    let guide_x_out = guide_x_in + guide_wall;
+    let guide_z_floor_top = rod_b_z0 - guide_gap;
+    let guide_z_floor_bot = guide_z_floor_top - guide_wall;
+    let lug_floor_top = lug_z0 - guide_gap;
+    let lug_floor_bot = lug_floor_top - guide_wall;
+    let guide_z_roof_bot = rod_b_z0 + rod_h + guide_gap;
+    let guide_z_roof_top = guide_z_roof_bot + guide_wall;
+    let guide_left_post = VolumeExpr::aabb(
+        DVec3::new(-guide_x_out, guide_y_min - guide_wall, -rod_h),
+        DVec3::new(-guide_x_in, guide_y_max, guide_z_roof_top),
+    );
+    let guide_right_post = VolumeExpr::aabb(
+        DVec3::new(guide_x_in, guide_y_min - guide_wall, -rod_h),
+        DVec3::new(guide_x_out, guide_y_max, guide_z_roof_top),
+    );
+    let guide_floor_pos = VolumeExpr::aabb(
+        DVec3::new(-guide_x_out, half_w + 1.0, guide_z_floor_bot),
+        DVec3::new(guide_x_out, guide_y_max, guide_z_floor_top),
+    );
+    let guide_floor_neg = VolumeExpr::aabb(
+        DVec3::new(-guide_x_out, guide_y_min - guide_wall, lug_floor_bot),
+        DVec3::new(guide_x_out, -half_w, lug_floor_top),
+    );
+    let guide_roof = VolumeExpr::aabb(
+        DVec3::new(-guide_x_out, guide_y_min - guide_wall, guide_z_roof_bot),
+        DVec3::new(guide_x_out, guide_y_max, guide_z_roof_top),
+    );
+    let guide_rear_stop = VolumeExpr::aabb(
+        DVec3::new(-half_w, guide_y_min - guide_wall, lug_floor_bot),
+        DVec3::new(half_w, guide_y_min, rod_b_z0 + rod_h - 1.0),
+    );
+    let rod_a_vol = rod_a_body
+        .union(rod_a_knob)
+        .union(guide_left_post)
+        .union(guide_right_post)
+        .union(guide_floor_pos)
+        .union(guide_floor_neg)
+        .union(guide_roof)
+        .union(guide_rear_stop);
 
     let mut atoms_a = materialize_crystal(&frame, &rod_a_vol, 0, asm.next_stable_id, budget)?;
     asm.next_stable_id = asm
@@ -202,7 +250,11 @@ pub fn build_pdk0_interlock(
     // Measure actual minimum Y extent of Rod A's passivated knob so the resting steric gap is exact.
     let knob_min_y = atoms_a
         .iter()
-        .filter(|a| a.pos[2] >= lug_z0 - 1.5)
+        .filter(|a| {
+            a.pos[0].abs() <= half_w + 1.5
+                && a.pos[1].abs() <= half_w + 1.5
+                && a.pos[2] >= lug_z0 - 1.5
+        })
         .map(|a| a.pos[1])
         .fold(f64::INFINITY, f64::min);
     let lug_max_y = if knob_min_y.is_finite() {
@@ -317,29 +369,63 @@ pub fn build_pdk1_rotary(
     };
     let mut stats = passivate_part(&mut stator_atoms, 0, &opts, &mut asm.next_stable_id, budget)?;
 
-    // Part 2 (merged into Part 0 stator assembly as central rotary CNT axle).
-    let cnt_spec = CntSpec::carbon(p.pivot_cnt_n.clamp(5, 8), p.pivot_cnt_n.clamp(5, 8), 20.0);
+    // Part 2 (merged into Part 0 stator assembly as central rotary CNT axle with covalently welded
+    // top & bottom axial thrust end-caps physically retaining the rotary balance link along Z).
+    let cnt_spec = CntSpec::carbon(p.pivot_cnt_n.clamp(5, 8), p.pivot_cnt_n.clamp(5, 8), 16.0);
     let mut axle_atoms = generate_cnt(&cnt_spec, 0, asm.next_stable_id, budget)?;
     asm.next_stable_id = asm
         .next_stable_id
         .wrapping_add(u32::try_from(axle_atoms.len()).unwrap_or(0));
+    let z_cnt_max = axle_atoms
+        .iter()
+        .map(|a| a.pos[2])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let z_cnt_min = axle_atoms
+        .iter()
+        .map(|a| a.pos[2])
+        .fold(f64::INFINITY, f64::min);
+    let q_111 = DQuat::from_rotation_arc(DVec3::ONE.normalize(), DVec3::Z);
+    let cap_frame = CrystalFrame {
+        motif: Motif::cubic_diamond(3.567),
+        transform: eutactic_core::RigidTransform {
+            translation: DVec3::ZERO,
+            rotation: q_111,
+        },
+    };
+    let cap_r = bore_r + 1.5;
+    let cap_thick = 3.4;
+    let top_cap_vol = VolumeExpr::cylinder(
+        DVec3::new(0.0, 0.0, (z_cnt_max + 1.45).max(9.2) + cap_thick * 0.5),
+        DVec3::Z,
+        cap_r,
+        cap_thick * 0.5,
+    );
+    let bot_cap_vol = VolumeExpr::cylinder(
+        DVec3::new(0.0, 0.0, (z_cnt_min - 1.45).min(-9.2) - cap_thick * 0.5),
+        DVec3::Z,
+        cap_r,
+        cap_thick * 0.5,
+    );
+    let mut cap_atoms =
+        materialize_crystal(&cap_frame, &top_cap_vol, 0, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(cap_atoms.len()).unwrap_or(0));
+    let mut bot_cap_atoms =
+        materialize_crystal(&cap_frame, &bot_cap_vol, 0, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(bot_cap_atoms.len()).unwrap_or(0));
+    cap_atoms.append(&mut bot_cap_atoms);
+    prune_undercoordinated_stubs(&mut cap_atoms, 0, 2);
+    crate::recipe::weld_atoms_covalently(&mut cap_atoms, axle_atoms, 0);
+    axle_atoms = cap_atoms;
     for a in &mut axle_atoms {
         a.flags = a.flags.with(AtomFlags::FROZEN);
     }
-    infer_part_bonds(&mut axle_atoms, 0);
-    let cnt_opts = PassivationOptions {
-        default_passivant: p.passivant,
-        concave_policy: ConcavePolicy::FlagOnly,
-        ..PassivationOptions::default()
-    };
-    let s_axle = passivate_part(
-        &mut axle_atoms,
-        0,
-        &cnt_opts,
-        &mut asm.next_stable_id,
-        budget,
-    )?;
+    let s_axle = passivate_part(&mut axle_atoms, 0, &opts, &mut asm.next_stable_id, budget)?;
     stats.passivants_added += s_axle.passivants_added;
+    stats.concave_bridges_inserted += s_axle.concave_bridges_inserted;
     remap_and_append(&mut stator_atoms, Vec::new(), axle_atoms);
 
     // Part 1: Rotary balance link — hollow hub around the CNT pivot + symmetric balance arm angled at -22°.
@@ -503,7 +589,7 @@ pub fn build_involute_gear_pair(
     let half_z = (p.face_width_angstrom * 0.5).clamp(3.6, 8.0);
     let r_root = r_pitch - 1.8;
     let r_tip = r_pitch + 2.4;
-    let bore_r = (r_root * 0.36).max(3.6);
+    let bore_r = (r_root * 0.54).clamp(7.5, r_root - 3.6);
     let tooth_half_w = ((TAU * r_pitch) / (z_teeth as f64) * 0.21).clamp(1.6, 3.0);
 
     let make_gear_vol = |center: DVec3, phase_rad: f64| -> VolumeExpr {
@@ -560,6 +646,75 @@ pub fn build_involute_gear_pair(
 
     remap_and_append(&mut asm.atoms, sun_atoms, planet_atoms);
 
+    // Part 2: Stationary Stator Bridge & Dual Thrust-Capped Journal Axles (frozen) capturing BOTH
+    // gears radially and axially so tooth forces stay in-plane in unconstrained Free 6-DOF!
+    let axle_r = (bore_r - 5.2).max(2.3);
+    let cap_r = bore_r + 1.6;
+    let plate_gap = 5.4;
+    let plate_thick = 3.6;
+    let bot_top = -half_z - plate_gap;
+    let bot_bot = bot_top - plate_thick;
+    let top_bot = half_z + plate_gap;
+    let top_top = top_bot + plate_thick;
+    let axle_z_mid = 0.5 * (bot_bot + top_top);
+    let axle_hz = 0.5 * (top_top - bot_bot);
+    let base_bridge = VolumeExpr::aabb(
+        DVec3::new(-cap_r, -4.0, bot_bot),
+        DVec3::new(center_dist + cap_r, 4.0, bot_top),
+    );
+    let bot_pad_0 = VolumeExpr::cylinder(
+        DVec3::new(0.0, 0.0, 0.5 * (bot_bot + bot_top)),
+        DVec3::Z,
+        cap_r,
+        0.5 * plate_thick,
+    );
+    let bot_pad_1 = VolumeExpr::cylinder(
+        DVec3::new(center_dist, 0.0, 0.5 * (bot_bot + bot_top)),
+        DVec3::Z,
+        cap_r,
+        0.5 * plate_thick,
+    );
+    let axle_0 = VolumeExpr::cylinder(DVec3::new(0.0, 0.0, axle_z_mid), DVec3::Z, axle_r, axle_hz);
+    let axle_1 = VolumeExpr::cylinder(
+        DVec3::new(center_dist, 0.0, axle_z_mid),
+        DVec3::Z,
+        axle_r,
+        axle_hz,
+    );
+    let top_cap_0 = VolumeExpr::cylinder(
+        DVec3::new(0.0, 0.0, 0.5 * (top_bot + top_top)),
+        DVec3::Z,
+        cap_r,
+        0.5 * plate_thick,
+    );
+    let top_cap_1 = VolumeExpr::cylinder(
+        DVec3::new(center_dist, 0.0, 0.5 * (top_bot + top_top)),
+        DVec3::Z,
+        cap_r,
+        0.5 * plate_thick,
+    );
+    let frame_vol = base_bridge
+        .union(bot_pad_0)
+        .union(bot_pad_1)
+        .union(axle_0)
+        .union(axle_1)
+        .union(top_cap_0)
+        .union(top_cap_1);
+
+    let mut frame_atoms = materialize_crystal(&frame, &frame_vol, 2, asm.next_stable_id, budget)?;
+    asm.next_stable_id = asm
+        .next_stable_id
+        .wrapping_add(u32::try_from(frame_atoms.len()).unwrap_or(0));
+    prune_undercoordinated_stubs(&mut frame_atoms, 2, 2);
+    for a in &mut frame_atoms {
+        a.flags = a.flags.with(AtomFlags::FROZEN);
+    }
+    infer_part_bonds(&mut frame_atoms, 2);
+    let s_frame = passivate_part(&mut frame_atoms, 2, &opts, &mut asm.next_stable_id, budget)?;
+    stats.passivants_added += s_frame.passivants_added;
+    stats.concave_bridges_inserted += s_frame.concave_bridges_inserted;
+    remap_and_append(&mut asm.atoms, Vec::new(), frame_atoms);
+
     asm.parts.push(PartMeta {
         id: 0,
         name: format!("Sun Gear ({z_teeth}T)"),
@@ -573,6 +728,13 @@ pub fn build_involute_gear_pair(
         material_summary: format!("Cubic diamond ({})", p.passivant.display_name()),
         visible: true,
         frozen: false,
+    });
+    asm.parts.push(PartMeta {
+        id: 2,
+        name: "Stator Frame & Thrust-Capped Axles".to_string(),
+        material_summary: format!("Cubic diamond ({})", p.passivant.display_name()),
+        visible: true,
+        frozen: true,
     });
 
     asm.mates.push(KinematicMate::Revolute {

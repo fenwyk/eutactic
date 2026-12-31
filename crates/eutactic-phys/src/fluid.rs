@@ -1781,6 +1781,18 @@ impl FluidEngine {
         out
     }
 
+    /// Emits `(species, com_world_angstrom)` for every active working-fluid molecule.
+    #[must_use]
+    pub fn molecule_positions(&self) -> Vec<(FluidSpecies, [f64; 3])> {
+        self.molecules
+            .iter()
+            .map(|m| {
+                let p = m.x_m / ANGSTROM_TO_M;
+                (m.species, [p.x, p.y, p.z])
+            })
+            .collect()
+    }
+
     /// Returns whether any active molecule contains polyatomic rotational DOFs (`dof_count > 3`).
     #[must_use]
     pub fn has_polyatomic(&self) -> bool {

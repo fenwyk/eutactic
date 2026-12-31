@@ -1,10 +1,10 @@
 schema_version = 1
 name = "Rotary Diamondoid Gear Pair (Multibody Machine)"
-description = "M11 declarative [machine.joints] + [machine.drives] example driving two interlocking 8-tooth diamondoid spur gears at -1:1 under real AtomicContact."
+description = "M11 declarative [machine.joints] + [machine.drives] example driving two interlocking 8-tooth diamondoid spur gears at -1:1 on a stationary thrust-capped dual-axle frame under real AtomicContact."
 
 [params.rotor_radius]
-value = 11.5
-min = 10.0
+value = 13.5
+min = 12.0
 max = 18.0
 step = 0.5
 unit = "Å"
@@ -19,12 +19,36 @@ unit = "Å"
 label = "Half thickness"
 
 [locals]
-tooth_r = "2.25"
-tooth_orbit = "rotor_radius + 1.8"
-center_dist = "2.0 * rotor_radius + 9.2"
+bore_r = "7.8"
+axle_r = "2.5"
+cap_r = "bore_r + 2.8"
+tooth_hw = "2.25"
+tooth_tip = "rotor_radius + 5.5"
+center_dist = "2.0 * rotor_radius + 10.6"
 tooth_h = "half_thickness - 0.3"
-r0 = "tooth_orbit"
-r45 = "tooth_orbit * 0.70710678"
+plate_gap = "5.4"
+plate_t = "3.6"
+bot_z_mid = "-half_thickness - plate_gap - plate_t * 0.5"
+top_z_mid = "half_thickness + plate_gap + plate_t * 0.5"
+axle_hl = "half_thickness + plate_gap + plate_t"
+
+# Stationary stator bridge & dual thrust-capped journal axles retaining both gears in all 6 DOFs.
+[[parts]]
+id = "gear_frame"
+name = "Stator Frame & Thrust-Capped Axles"
+kind = "crystal"
+frozen = true
+motif = { type = "cubic_diamond" }
+prune_stubs_min_bonds = 2
+volume = { op = "union", items = [
+  { op = "aabb", min = ["-cap_r", -4.0, "-half_thickness - plate_gap - plate_t"], max = ["center_dist + cap_r", 4.0, "-half_thickness - plate_gap"] },
+  { op = "cylinder", center = [0.0, 0.0, "bot_z_mid"], axis = [0.0, 0.0, 1.0], radius = "cap_r", half_length = "plate_t * 0.5" },
+  { op = "cylinder", center = ["center_dist", 0.0, "bot_z_mid"], axis = [0.0, 0.0, 1.0], radius = "cap_r", half_length = "plate_t * 0.5" },
+  { op = "cylinder", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "axle_r", half_length = "axle_hl" },
+  { op = "cylinder", center = ["center_dist", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "axle_r", half_length = "axle_hl" },
+  { op = "cylinder", center = [0.0, 0.0, "top_z_mid"], axis = [0.0, 0.0, 1.0], radius = "cap_r", half_length = "plate_t * 0.5" },
+  { op = "cylinder", center = ["center_dist", 0.0, "top_z_mid"], axis = [0.0, 0.0, 1.0], radius = "cap_r", half_length = "plate_t * 0.5" },
+] }
 
 [[parts]]
 id = "driver_rotor"
@@ -33,15 +57,15 @@ kind = "crystal"
 motif = { type = "cubic_diamond" }
 prune_stubs_min_bonds = 2
 volume = { op = "union", items = [
-  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 4.5, outer_radius = "rotor_radius", half_length = "half_thickness" },
-  { op = "cylinder", center = ["r0", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["r45", "r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = [0.0, "r0", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["-r45", "r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["-r0", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["-r45", "-r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = [0.0, "-r0", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["r45", "-r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "rotor_radius", half_length = "half_thickness" },
+  { op = "transform", rotation_deg = [0.0, 0.0, 0.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 45.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 90.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 135.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 180.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 225.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 270.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 315.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
 ] }
 
 [[parts]]
@@ -53,15 +77,15 @@ prune_stubs_min_bonds = 2
 translation = ["center_dist", 0.0, 0.0]
 rotation_deg = [0.0, 0.0, 22.5]
 volume = { op = "union", items = [
-  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 4.5, outer_radius = "rotor_radius", half_length = "half_thickness" },
-  { op = "cylinder", center = ["r0", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["r45", "r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = [0.0, "r0", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["-r45", "r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["-r0", 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["-r45", "-r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = [0.0, "-r0", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
-  { op = "cylinder", center = ["r45", "-r45", 0.0], axis = [0.0, 0.0, 1.0], radius = "tooth_r", half_length = "tooth_h" },
+  { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = "bore_r", outer_radius = "rotor_radius", half_length = "half_thickness" },
+  { op = "transform", rotation_deg = [0.0, 0.0, 0.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 45.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 90.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 135.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 180.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 225.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 270.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
+  { op = "transform", rotation_deg = [0.0, 0.0, 315.0], inner = { op = "aabb", min = ["rotor_radius - 1.2", "-tooth_hw", "-tooth_h"], max = ["tooth_tip", "tooth_hw", "tooth_h"] } },
 ] }
 
 [machine]

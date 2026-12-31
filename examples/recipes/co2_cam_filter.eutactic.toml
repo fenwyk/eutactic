@@ -1,67 +1,71 @@
-# Tilted-Annular-Cam CO2 Filter Nanomachine (Sealed Compression Barrel)
+# Rotating-Swashplate Desmodromic CO2 Molecular Sieve
 #
-# Four-part diamondoid cam-and-follower gas separation assembly:
-#   - Upper sealed cylindrical compression barrel & polar fluorinated backstop aperture
-#     (`frozen = true`, `freeze_elements = ["C"]`; slice with "Slice housing only" cutaway)
-#   - Middle tilted annular cam track (`14°` tilt, `frozen = true`, `freeze_elements = ["C"]`)
-#   - Lower driven cylindrical rotor barrel + coaxial central shaft (`RevoluteBearing`)
-#   - Reciprocating cam-follower piston assembly nested under `parent = "rotor_spin"`:
-#     a lower cam yoke + eccentric foot rides around the tilted annular cam purely via real
-#     AIREBO/ORB3-D3 atomic contact, driving an upper gas-tight compression piston (`4.2 Å`
-#     C-to-C radial seal) `+6 Å` upward per revolution to compress an explicit 5-DOF `CO2 + N2`
-#     gas mixture strictly through the polar fluorinated separation aperture.
+# Mechanically closed three-part diamondoid gas-separation nanomachine with ZERO floating parts,
+# ZERO kinematic `parent` links, and ZERO invisible return springs:
+#   - Part 0 (`compressor_housing`, frozen C / mobile H,F): ONE continuous monolithic frame joining
+#     the upper sealed compression barrel + precision polar fluorinated 3-pore molecular-sieve plate
+#     (`sieve_pore_radius = 3.70 Å`) via two lateral structural columns straight down to the lower
+#     rotor journal bearing housing.
+#   - Part 1 (`swashplate_rotor`, RevoluteBearing — the ONLY driven part): coaxial drive shaft
+#     retained radially & axially by dual overhanging thrust collars in the lower bearing housing,
+#     carrying an integrally bonded 20°-tilted diamondoid swashplate cam disc.
+#   - Part 2 (`compression_piston`, PrismaticSlide — ZERO drive, ZERO phantom spring): gas-tight
+#     upper piston head (`4.2 Å` C-to-C seal) + desmodromic two-sided C-yoke straddling BOTH top
+#     and bottom faces of the rotating swashplate so real atomic contact drives BOTH the upward
+#     compression stroke AND the downward return stroke!
 #
-# Element-selective freezing (`freeze_elements = ["C"]`) locks only the carbon lattice of the
-# sealed barrel and cam ring while keeping their surface passivant hydrogens thermally mobile in
-# full-atom MD (`eutactic md --recipe examples/recipes/co2_cam_filter.eutactic.toml --drive-mates`).
+# Polar C–F dipoles lining the three `3.70 Å` molecular-sieve pores pass small nonpolar H2
+# (`r_HH = 0.74 Å`, `σ_H = 2.57 Å`, `2 amu`) cleanly out the top while sterically blocking and
+# trapping bulky quadrupolar CO2 (`5.37 Å` long, `σ_O = 3.05 Å`, `q_C = +0.70 e`) inside the chamber.
 schema_version = 1
-name = "Tilted-Annular-Cam CO2 Filter"
-description = "Four-part tilted annular cam nanomachine driving a gas-tight reciprocating piston inside a sealed compression barrel purely via atomic contact to compress an explicit 5-DOF CO2 + N2 mixture through a polar fluorinated separation aperture"
+name = "Swashplate Desmodromic CO2 Capture Filter"
+description = "Three-part monolithic-housing rotating swashplate nanomachine with desmodromic atomic-contact piston drive that traps bulky quadrupolar CO2 while passing purified H2 through polar fluorinated sieve pores"
 
 [camera]
-yaw_deg = 28.0
-pitch_deg = 16.0
-distance = 134.0
-target = [0.0, 0.0, 14.0]
+yaw_deg = 24.0
+pitch_deg = 12.0
+distance = 152.0
+target = [0.0, 0.0, 6.0]
 
 [params.cam_tilt_deg]
-value = 14.0
-min = 6.0
-max = 18.0
+value = 20.0
+min = 10.0
+max = 22.0
 step = 1.0
 unit = "°"
-label = "Cam ring tilt angle"
+label = "Swashplate tilt angle"
 
-[params.cam_inner_radius]
-value = 10.5
-min = 9.5
-max = 12.0
-step = 0.5
+[params.sieve_pore_radius]
+value = 3.70
+min = 2.5
+max = 5.2
+step = 0.05
 unit = "Å"
-label = "Cam ring inner radius"
-
-[params.cam_outer_radius]
-value = 15.0
-min = 13.5
-max = 16.5
-step = 0.5
-unit = "Å"
-label = "Cam ring outer radius"
+label = "Molecular-sieve pore radius"
 
 [locals]
-# Mid-track radius of the annular cam ring and exact parametric foot height that keeps a constant
-# `4.55 Å` C-to-C clearance above the low side (`y = -cam_mid_r`) across any `cam_tilt_deg` (`0°..18°`).
-cam_mid_r = "(cam_inner_radius + cam_outer_radius) * 0.5"
-foot_bottom_z = "2.0 * cos_deg(cam_tilt_deg) - cam_mid_r * sin_deg(cam_tilt_deg) + 4.55"
-foot_half_len = "(10.8 - foot_bottom_z) * 0.5"
-foot_center_z = "(10.8 + foot_bottom_z) * 0.5"
+# Contact station at y = +8.8 Å on the tilted swashplate (r = 10.0 Å, center z = +1.0 Å, half-t = 1.6 Å).
+# Computes exact upper & lower desmodromic follower pad Z positions for 4.3 Å C-to-C clearance at θ = 0°.
+contact_y = "8.8"
+swash_z0 = "1.0"
+swash_ht = "1.6"
+swash_mid_z = "swash_z0 - contact_y * sin_deg(cam_tilt_deg)"
+swash_top_z = "swash_mid_z + swash_ht * cos_deg(cam_tilt_deg)"
+swash_bot_z = "swash_mid_z - swash_ht * cos_deg(cam_tilt_deg)"
+upper_pad_bot = "swash_top_z + 4.3"
+lower_pad_top = "swash_bot_z - 4.3"
+# Elevated yoke bridge (`z = +9.5 .. +12.5 Å`) clears both the tilted swashplate below and the
+# compression barrel (`z >= +21.0 Å`) above across the full `+5.4 Å` compression stroke!
+bridge_bot = "9.5"
+bridge_top = "12.5"
+upper_finger_mid = "0.5 * (upper_pad_bot + bridge_bot + 0.5)"
+upper_finger_hl = "0.5 * (bridge_bot + 0.5 - upper_pad_bot)"
 
-# Part 0: Sealed cylindrical compression barrel (`z = +23.5 .. +44.5 Å`, inner bore `14.4 Å`)
-# joined monolithically to the upper polar fluorinated separation plate (`z = +42.5 .. +46.5 Å`).
-# Locks only carbon atoms (`freeze_elements = ["C"]`) so surface H/F atoms stay mobile in full-atom MD.
+# Part 0: ONE continuous monolithic housing (top molecular-sieve plate + compression barrel +
+# two lateral structural columns at x = ±16.0 Å + lower rotor journal bearing ring).
 [[parts]]
-id = "backstop_plate"
-name = "Sealed Compression Barrel & Backstop"
+id = "compressor_housing"
+name = "Monolithic Housing, Sieve Plate & Bearing"
 kind = "crystal"
 motif = { type = "cubic_diamond" }
 frozen = true
@@ -70,99 +74,105 @@ freeze_elements = ["C"]
 [parts.volume]
 op = "union"
 items = [
-  { op = "tube", center = [0.0, 0.0, 34.8], axis = [0.0, 0.0, 1.0], inner_radius = 14.4, outer_radius = 17.8, half_length = 11.3 },
-  { op = "tube", center = [0.0, 0.0, 46.07], axis = [0.0, 0.0, 1.0], inner_radius = 6.5, outer_radius = 17.8, half_length = 2.0 },
+  # Upper sealed cylindrical compression barrel (`z = +20.0 .. +45.5 Å`, inner bore `14.2 Å`, outer `18.2 Å`)
+  { op = "tube", center = [0.0, 0.0, 32.75], axis = [0.0, 0.0, 1.0], inner_radius = 14.2, outer_radius = 18.2, half_length = 12.75 },
+  # Top polar fluorinated 3-pore molecular-sieve membrane (`z = +44.0 .. +49.0 Å`, 1.5 diamond cells thick;
+  # three precision pores at `r = 7.2 Å` pass small H2 while sterically blocking bulky quadrupolar CO2)
+  { op = "subtract", base = { op = "cylinder", center = [0.0, 0.0, 46.5], axis = [0.0, 0.0, 1.0], radius = 18.2, half_length = 2.5 }, cut = { op = "union", items = [
+    { op = "cylinder", center = [7.2, 0.0, 46.5], axis = [0.0, 0.0, 1.0], radius = "sieve_pore_radius", half_length = 4.0 },
+    { op = "cylinder", center = [-3.6, 6.24, 46.5], axis = [0.0, 0.0, 1.0], radius = "sieve_pore_radius", half_length = 4.0 },
+    { op = "cylinder", center = [-3.6, -6.24, 46.5], axis = [0.0, 0.0, 1.0], radius = "sieve_pore_radius", half_length = 4.0 },
+  ] } },
+  # Two lateral structural frame columns (`x = ±16.0 Å`, clear of rotating swashplate & y-axis yoke)
+  { op = "cylinder", center = [16.0, 0.0, -5.0], axis = [0.0, 0.0, 1.0], radius = 2.2, half_length = 27.0 },
+  { op = "cylinder", center = [-16.0, 0.0, -5.0], axis = [0.0, 0.0, 1.0], radius = 2.2, half_length = 27.0 },
+  # Lower rotor journal bearing housing (`z = -31.5 .. -24.5 Å`, bore `9.0 Å`, outer `18.2 Å`)
+  { op = "tube", center = [0.0, 0.0, -28.0], axis = [0.0, 0.0, 1.0], inner_radius = 9.0, outer_radius = 18.2, half_length = 3.5 },
 ]
 
 [parts.passivation]
 default = "hydrogen"
 concave_policy = "fill_carbon"
 
-# Polar C-F dipoles ringing the central separation throat engage CO2's quadrupole via Wolf/DSF electrostatics.
+# Polar C-F dipoles lining all three molecular-sieve pores pass small nonpolar H2 cleanly while
+# sterically screening and trapping bulky quadrupolar CO2 inside the compression barrel.
 [[parts.passivation.regions]]
-volume = { op = "cylinder", center = [0.0, 0.0, 46.07], axis = [0.0, 0.0, 1.0], radius = 9.2, half_length = 3.2 }
+volume = { op = "cylinder", center = [0.0, 0.0, 46.5], axis = [0.0, 0.0, 1.0], radius = 11.4, half_length = 2.6 }
 passivant = "fluorine"
 
-# Part 1: Tilted annular cam track (`14°` around X, centered at `z = 0`)
-# Carbon skeleton locked; surface hydrogens vibrate thermally in full-atom MD.
+# Part 1: Driven Swashplate Rotor (integrally bonded tilted cam disc + coaxial journal shaft +
+# dual upper/lower axial thrust collars capturing the shaft in the lower bearing housing).
 [[parts]]
-id = "tilted_cam_ring"
-name = "Tilted Annular Cam Ring"
-kind = "crystal"
-motif = { type = "cubic_diamond" }
-frozen = true
-freeze_elements = ["C"]
-rotation_deg = ["cam_tilt_deg", 0.0, 0.0]
-
-[parts.volume]
-op = "tube"
-center = [0.0, 0.0, 0.0]
-axis = [0.0, 0.0, 1.0]
-inner_radius = "cam_inner_radius"
-outer_radius = "cam_outer_radius"
-half_length = 2.0
-
-[parts.passivation]
-default = "hydrogen"
-concave_policy = "fill_carbon"
-
-# Fluorinated outer rim band highlights the cam track inclination cleanly.
-[[parts.passivation.regions]]
-volume = { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 13.8, outer_radius = 17.0, half_length = 3.0 }
-passivant = "fluorine"
-
-# Part 2: Driven cylindrical rotor barrel (`z = -18.5 .. -10.5 Å`) + coaxial central drive shaft
-[[parts]]
-id = "rotor_barrel"
-name = "Cylindrical Rotor Barrel"
+id = "swashplate_rotor"
+name = "Rotating Swashplate & Thrust-Retained Shaft"
 kind = "crystal"
 motif = { type = "cubic_diamond" }
 
 [parts.volume]
 op = "union"
 items = [
-  { op = "tube", center = [0.0, 0.0, -14.5], axis = [0.0, 0.0, 1.0], inner_radius = 4.6, outer_radius = 15.2, half_length = 4.0 },
-  { op = "cylinder", center = [0.0, 0.0, -7.5], axis = [0.0, 0.0, 1.0], radius = 4.8, half_length = 11.0 },
+  # Lower journal shaft inside the lower bearing (`r = 4.2 Å`, `z = -38.5 .. -17.0 Å`)
+  { op = "cylinder", center = [0.0, 0.0, -27.75], axis = [0.0, 0.0, 1.0], radius = 4.2, half_length = 10.75 },
+  # Upper drive neck from upper thrust collar to swashplate (`r = 3.3 Å`, clears lower yoke pad by `> 4.5 Å`)
+  { op = "cylinder", center = [0.0, 0.0, -8.0], axis = [0.0, 0.0, 1.0], radius = 3.3, half_length = 9.5 },
+  # Lower axial thrust collar below bearing (`z = -39.3 .. -36.1 Å`, `4.6 Å` C-C below bearing `-31.5`)
+  { op = "cylinder", center = [0.0, 0.0, -37.7], axis = [0.0, 0.0, 1.0], radius = 11.4, half_length = 1.6 },
+  # Upper axial thrust collar above bearing (`z = -19.9 .. -16.7 Å`, `4.6 Å` C-C above bearing `-24.5`)
+  { op = "cylinder", center = [0.0, 0.0, -18.3], axis = [0.0, 0.0, 1.0], radius = 11.0, half_length = 1.6 },
+  # Integrally bonded tilted swashplate cam disc (`r = 10.0 Å`, tilted `-cam_tilt_deg` about X at `z = +1.0 Å`
+  # so `y = +8.8 Å` is the low side at `θ = 0°` and rises `+5.44 Å` at `θ = 180°`).
+  { op = "transform", translation = [0.0, 0.0, "swash_z0"], rotation_deg = ["-cam_tilt_deg", 0.0, 0.0], inner = { op = "cylinder", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = 10.0, half_length = "swash_ht" } },
 ]
 
 [parts.passivation]
 default = "hydrogen"
 concave_policy = "fill_carbon"
 
-# Part 3: Reciprocating cam-follower & gas-tight compression piston
-# Lower cam yoke (`z = +9.5 .. +12.5 Å`) + eccentric cam foot stays clear beneath the sealed barrel
-# across the full stroke while driving a coaxial piston rod (`r = 4.2 Å`) and gas-tight upper piston
-# head (`r = 10.2 Å` inside the `14.4 Å` bore = `4.2 Å` C-to-C seal) at `z = +22.5 .. +26.5 Å`.
+# Low-adhesion fluorinated swashplate rim band highlights the cam inclination and reduces sliding friction.
+[[parts.passivation.regions]]
+volume = { op = "transform", translation = [0.0, 0.0, "swash_z0"], rotation_deg = ["-cam_tilt_deg", 0.0, 0.0], inner = { op = "tube", center = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], inner_radius = 6.6, outer_radius = 11.4, half_length = 2.6 } }
+passivant = "fluorine"
+
+# Part 2: Non-rotating Desmodromic Compression Piston (ZERO external drive, ZERO return spring).
+# Straddles BOTH top and bottom faces of the rotating swashplate at `y = +8.8 Å` via an outer
+# C-frame (`y = +14.8..+17.6 Å`), so atomic contact drives BOTH upstroke and downstroke!
 [[parts]]
-id = "cam_follower"
-name = "Cam-Follower Piston"
+id = "compression_piston"
+name = "Desmodromic Compression Piston"
 kind = "crystal"
 motif = { type = "cubic_diamond" }
 
 [parts.volume]
 op = "union"
 items = [
-  { op = "cylinder", center = [0.0, 0.0, 24.5], axis = [0.0, 0.0, 1.0], radius = 10.2, half_length = 2.0 },
-  { op = "cylinder", center = [0.0, 0.0, 17.0], axis = [0.0, 0.0, 1.0], radius = 4.2, half_length = 6.5 },
-  { op = "cylinder", center = [0.0, 0.0, 11.0], axis = [0.0, 0.0, 1.0], radius = 6.5, half_length = 1.5 },
-  { op = "aabb", min = [-2.4, "-cam_mid_r - 0.25", 9.5], max = [2.4, -5.0, 12.5] },
-  { op = "cylinder", center = [0.0, "-cam_mid_r", "foot_center_z"], axis = [0.0, 0.0, 1.0], radius = 2.5, half_length = "foot_half_len" },
+  # Upper gas-tight compression piston head + guide skirt (`z = +21.5 .. +26.7 Å`, `r = 9.7 Å` inside `14.2 Å` bore)
+  { op = "cylinder", center = [0.0, 0.0, 24.1], axis = [0.0, 0.0, 1.0], radius = 9.7, half_length = 2.6 },
+  # Coaxial piston rod descending cleanly to elevated yoke bridge (`z = +11.5 .. +22.0 Å`)
+  { op = "cylinder", center = [0.0, 0.0, 16.75], axis = [0.0, 0.0, 1.0], radius = 2.6, half_length = 5.25 },
+  # Elevated upper yoke bridge arm (`z = +9.5 .. +12.5 Å`, clears both swashplate and barrel across full stroke)
+  { op = "aabb", min = [-2.0, -2.0, "bridge_bot"], max = [2.0, 17.6, "bridge_top"] },
+  # Upper desmodromic contact finger dropping down ONLY at `y = +8.8 Å` onto swashplate top surface
+  { op = "cylinder", center = [0.0, "contact_y", "upper_finger_mid"], axis = [0.0, 0.0, 1.0], radius = 2.0, half_length = "upper_finger_hl" },
+  # Outer vertical C-yoke spine clearing swashplate rim (`y = +14.8 .. +17.6 Å`, `4.8 Å` clear of r=10.0)
+  { op = "aabb", min = [-2.0, 14.8, "lower_pad_top - 3.0"], max = [2.0, 17.6, "bridge_top"] },
+  # Lower desmodromic yoke arm & bottom contact pad strictly beneath swashplate at `y = +7.8..+17.6 Å`
+  { op = "aabb", min = [-2.0, 7.8, "lower_pad_top - 3.0"], max = [2.0, 17.6, "lower_pad_top"] },
 ]
 
 [parts.passivation]
 default = "hydrogen"
 concave_policy = "fill_carbon"
 
-# Low-adhesion fluorinated compression crown facing the sealed CO2 + N2 chamber.
+# Low-adhesion fluorinated compression crown facing the sealed CO2 + H2 chamber.
 [[parts.passivation.regions]]
-volume = { op = "cylinder", center = [0.0, 0.0, 26.3], axis = [0.0, 0.0, 1.0], radius = 8.8, half_length = 1.2 }
+volume = { op = "cylinder", center = [0.0, 0.0, 26.7], axis = [0.0, 0.0, 1.0], radius = 7.8, half_length = 1.2 }
 passivant = "fluorine"
 
 [[mates]]
 kind = "revolute"
-id = "rotor_rotation"
-name = "Rotor barrel rotation (Z)"
-part = "rotor_barrel"
+id = "swashplate_rotation"
+name = "Swashplate rotor rotation (Z)"
+part = "swashplate_rotor"
 axis_origin = [0.0, 0.0, 0.0]
 axis_dir = [0.0, 0.0, 1.0]
 min_deg = 0.0
@@ -170,12 +180,12 @@ max_deg = 360.0
 
 [[mates]]
 kind = "prismatic"
-id = "follower_stroke"
-name = "Cam-follower axial lift (Z)"
-part = "cam_follower"
+id = "piston_lift"
+name = "Desmodromic piston stroke (Z)"
+part = "compression_piston"
 axis_dir = [0.0, 0.0, 1.0]
 min_angstrom = -0.5
-max_angstrom = 8.0
+max_angstrom = 6.5
 
 [machine]
 temperature_k = 300.0
@@ -184,70 +194,58 @@ dt_fs = 3.0
 [[machine.joints]]
 kind = "revolute_bearing"
 id = "rotor_spin"
-name = "Rotor Barrel Bearing (Z)"
-part = "rotor_barrel"
+name = "Swashplate Rotor Shaft (Z)"
+part = "swashplate_rotor"
 axis_origin = [0.0, 0.0, 0.0]
 axis_dir = [0.0, 0.0, 1.0]
 pmf_amplitude_mev = 4.0
 drag_coeff_nms_rad = 4.0e-33
 
-# Follower rotates with `rotor_spin` and slides freely along +Z solely under tilted-cam contact & gas pressure.
-# Axial return flexure (`4.0 N/m`) keeps the eccentric foot hugging the tilted cam smoothly on both strokes.
+# Completely un-driven, un-sprung prismatic piston: BOTH upward compression AND downward return
+# are driven strictly via real desmodromic atomic contact with the rotating swashplate!
 [[machine.joints]]
-kind = "compliant_flexure"
-id = "follower_lift"
-name = "Cam-Follower Axial Stroke (Z)"
-part = "cam_follower"
-parent = "rotor_spin"
-axis_origin = [0.0, 0.0, 24.5]
+kind = "prismatic_slide"
+id = "piston_stroke"
+name = "Desmodromic Piston Stroke (Z)"
+part = "compression_piston"
 axis_dir = [0.0, 0.0, 1.0]
-is_rotational = false
-stiffness_si = 4.0
-cubic_stiffness_si = 0.0
-drag_coeff_si = 1.2e-13
+pmf_amplitude_mev = 2.0
+drag_coeff_ns_m = 1.2e-13
 
-[[machine.joints]]
-kind = "hard_stop"
-name = "Follower Stroke Travel Stop"
-target = "follower_lift"
-min_q = -0.5e-10
-max_q = 10.0e-10
-wall_stiffness_si = 50.0
-
-# Drive ONLY the rotor barrel (~1 revolution per 20.9 ps: >10x slower & more physical than 2 ps MD).
+# Drive ONLY the swashplate rotor (~1 revolution per 25 ps).
 [[machine.drives]]
 kind = "velocity_servo"
-name = "Rotor Barrel Motor"
+name = "Swashplate Rotor Motor"
 target = "rotor_spin"
-target_vel_si = 3.0e11
+target_vel_si = 2.5e11
 kp_si = 1.0e-28
-max_effort_si = 2.0e-17
+max_effort_si = 3.0e-17
 
-# Explicit 5-DOF gas mixture (`16 CO2 + 16 N2`) sealed inside the compression barrel above the piston crown.
+# Explicit 5-DOF gas mixture (`16 CO2 + 16 H2`) sealed inside the compression barrel above the piston crown.
 [[machine.fluid_zones]]
 name = "Sealed Chamber (CO2)"
 species = "co2"
 molecule_count = 16
 shape = "cylinder"
-center = [0.0, 0.0, 35.3]
+center = [0.0, 0.0, 35.8]
 axis = [0.0, 0.0, 1.0]
-radius = 10.5
-half_length = 6.2
+radius = 10.8
+half_length = 6.8
 temperature_k = 300.0
-port_origin = [0.0, 0.0, 46.07]
+port_origin = [0.0, 0.0, 49.5]
 port_normal = [0.0, 0.0, 1.0]
-port_aperture_radius = 7.5
+port_aperture_radius = 13.5
 
 [[machine.fluid_zones]]
-name = "Sealed Chamber (N2)"
-species = "n2"
+name = "Sealed Chamber (H2)"
+species = "h2"
 molecule_count = 16
 shape = "cylinder"
-center = [0.0, 0.0, 35.3]
+center = [0.0, 0.0, 35.8]
 axis = [0.0, 0.0, 1.0]
-radius = 10.5
-half_length = 6.2
+radius = 10.8
+half_length = 6.8
 temperature_k = 300.0
-port_origin = [0.0, 0.0, 46.07]
+port_origin = [0.0, 0.0, 49.5]
 port_normal = [0.0, 0.0, 1.0]
-port_aperture_radius = 7.5
+port_aperture_radius = 13.5

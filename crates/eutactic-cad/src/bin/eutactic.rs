@@ -2861,6 +2861,29 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
                 tel.fluid_throughput_mol_per_ns,
                 tel.fluid_ejected_count
             );
+            if sim.spec.fluid_zones.len() > 1 {
+                let positions = sim.fluid_molecule_positions();
+                let mut parts = Vec::new();
+                for z in &sim.spec.fluid_zones {
+                    let Some(port) = z.port_plane else { continue };
+                    let n = glam::DVec3::from_array(port.normal).normalize_or(glam::DVec3::Z);
+                    let orig = glam::DVec3::from_array(port.origin_a);
+                    let total = positions.iter().filter(|(s, _)| *s == z.species).count();
+                    let passed = positions
+                        .iter()
+                        .filter(|(s, p)| {
+                            *s == z.species && (glam::DVec3::from_array(*p) - orig).dot(n) > 0.0
+                        })
+                        .count();
+                    parts.push(format!(
+                        "{}: {passed}/{total} permeated",
+                        z.species.formula()
+                    ));
+                }
+                if !parts.is_empty() {
+                    println!("Selectivity:  {}", parts.join(" · "));
+                }
+            }
         }
         for j in &tel.joints {
             if j.is_free_6dof {
