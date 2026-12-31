@@ -12,7 +12,7 @@ use lumina_ui::widgets::{MenuBarItem, MenuEntry, menu_bar_item, menu_item, menu_
 
 use crate::keybindings;
 
-use crate::preferences::{MateGizmoMode, WorkspaceProfile};
+use crate::preferences::{MateGizmoMode, SizePreset, WorkspaceProfile};
 use crate::renderer::{RenderStyle, ViewportLens};
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi};
 
@@ -39,6 +39,7 @@ pub fn build_app_menu_bar(
 ) -> Vec<MenuBarItem> {
     // Subscribe to reactive signals so checkmarks & enabled states stay live.
     let is_dark = ui.dark_mode.get();
+    let ui_size = ui.ui_size.get();
     let is_simple = ui.workspace_profile.get().is_simple();
     let drawer_open = ui.drawer_open.get();
     let caliper_on = ui.caliper_mode.get();
@@ -301,6 +302,56 @@ pub fn build_app_menu_bar(
         }
     }
 
+    let mut ui_size_entries: Vec<MenuEntry> = SizePreset::ALL
+        .iter()
+        .copied()
+        .map(|cand| {
+            menu_item(format!("{} ({}%)", cand.display_name(), cand.percent()))
+                .checked(ui_size == cand)
+                .action(clone!([state, ui], move || {
+                    ui.set_ui_size(cand, &state);
+                }))
+                .into()
+        })
+        .collect();
+    ui_size_entries.push(menu_separator());
+    ui_size_entries.push(
+        menu_item("Increase UI Size")
+            .shortcut_opt(sc(keybindings::VIEW_UI_SCALE_UP))
+            .disabled(ui_size == SizePreset::ExtraLarge)
+            .action(clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                ui.increase_ui_size(&state);
+            }))
+            .into(),
+    );
+    ui_size_entries.push(
+        menu_item("Decrease UI Size")
+            .shortcut_opt(sc(keybindings::VIEW_UI_SCALE_DOWN))
+            .disabled(ui_size == SizePreset::Compact)
+            .action(clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                ui.decrease_ui_size(&state);
+            }))
+            .into(),
+    );
+    ui_size_entries.push(
+        menu_item("Reset UI Size")
+            .shortcut_opt(sc(keybindings::VIEW_UI_SCALE_RESET))
+            .disabled(ui_size == SizePreset::Compact)
+            .action(clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                ui.reset_ui_size(&state);
+            }))
+            .into(),
+    );
+
     let view_menu = menu_bar_item(
         "View",
         vec![
@@ -321,6 +372,7 @@ pub fn build_app_menu_bar(
                     ui.toggle_theme(&state);
                 }))
                 .into(),
+            menu_item("UI Size").submenu(ui_size_entries).into(),
             menu_item("Camera Views").submenu(bookmark_entries).into(),
             menu_item("Units")
                 .submenu(vec![

@@ -11,7 +11,7 @@ use eutactic_cad::{
     VisualMateOptions, VisualPartTemplate,
 };
 use lumina::{AlignItems, JustifyContent, Space, View, clone};
-use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
+use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::widgets::{ButtonVariant, button, icon_button, number_input, select_with_state};
 
@@ -168,13 +168,7 @@ pub fn build_visual_cad_and_mate_sections(
     sections.push(divider().build());
 
     // Header + New Machine Wizard + Fork Preset as Editable Recipe shortcuts.
-    let mut hdr_items = vec![
-        label("PART AUTHORING")
-            .caption()
-            .secondary()
-            .build()
-            .no_shrink(),
-        spacer().build(),
+    let mut action_btns = vec![
         Tooltip::new("Create a new nanomechanical machine from a parametric starter template")
             .trigger(
                 button("New…")
@@ -190,7 +184,7 @@ pub fn build_visual_cad_and_mate_sections(
             .build(),
     ];
     if !has_recipe {
-        hdr_items.push(
+        action_btns.push(
             Tooltip::new("Convert this built-in preset into an editable TOML recipe")
                 .trigger(
                     button("Fork")
@@ -227,11 +221,17 @@ pub fn build_visual_cad_and_mate_sections(
         );
     }
     sections.push(
-        hstack(hdr_items)
-            .gap(Space::Xs)
-            .align(AlignItems::Center)
-            .build()
-            .fill_width(),
+        vstack([
+            label("PART AUTHORING").caption().secondary().build(),
+            hstack(action_btns)
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+        ])
+        .gap(Space::Xs)
+        .build()
+        .fill_width(),
     );
 
     // Row 1: Add parametric primitive part OR Import external structure with full resolvable path.
@@ -389,7 +389,7 @@ pub fn build_visual_cad_and_mate_sections(
                 .range(b_min, b_max)
                 .step(b_step)
                 .build()
-                .with_style(|s| s.width(72.0).flex_shrink(0.0)),
+                .with_style(|s| s.width(crate::theme::scaled_px(72.0)).flex_shrink(0.0)),
             Tooltip::new(
                 "Apply a solid boolean operation (bore hole, crystal facet cut, bolt-hole ring, or collar flange) to this crystal part.",
             )
@@ -775,14 +775,14 @@ pub fn build_visual_cad_and_mate_sections(
                     )
                     .step(unit.from_angstrom_f32(0.1).max(0.01))
                     .build()
-                    .with_style(|s| s.width(72.0).flex_shrink(0.0))
+                    .with_style(|s| s.width(crate::theme::scaled_px(72.0)).flex_shrink(0.0))
             } else {
                 number_input(&ui.mate_param_input)
                     .key("mate-param-input")
                     .range(p_min, p_max)
                     .step(p_step)
                     .build()
-                    .with_style(|s| s.width(72.0).flex_shrink(0.0))
+                    .with_style(|s| s.width(crate::theme::scaled_px(72.0)).flex_shrink(0.0))
             },
         ])
         .gap(Space::Xs)

@@ -408,9 +408,10 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
             crate::keybindings::FILE_STUDIO_CAPTURE,
         )
     );
+    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(580.0, 488.0, 780.0, 680.0);
     dialog_shell("Studio Still & Video Capture", body)
         .subtitle(still_subtitle)
-        .size(580.0, 488.0)
+        .size(dlg_w, dlg_h)
         .body_padding(Space::Md)
         .cancel_label("Close")
         .confirm_label("Render Still (.png)…")

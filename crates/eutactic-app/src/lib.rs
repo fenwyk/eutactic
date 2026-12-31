@@ -56,9 +56,9 @@ use std::sync::Arc;
 use lumina::{ForeignTextureId, Signal, StandardCommand, clone};
 use web_time::Instant;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::preferences::FrameRateLimit;
 use crate::preferences::UserPreferences;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::preferences::{FrameRateLimit, SizePreset};
 use crate::renderer::AtomicRenderer;
 use crate::state::{WorkbenchState, WorkbenchUi};
 use crate::workspace::{build_3d_viewport, build_workbench_shell};
@@ -75,7 +75,20 @@ pub fn run() {
         return;
     }
 
-    let prefs = UserPreferences::load();
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut prefs = UserPreferences::load();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut ui_size_cli_err: Option<String> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(size_spec) = parse_startup_ui_size_arg() {
+        if let Some(preset) = SizePreset::parse_cli_spec(&size_spec) {
+            prefs.ui_size = preset;
+        } else {
+            ui_size_cli_err = Some(format!(
+                "Unrecognized --ui-size '{size_spec}' (use compact, default, large, or extra-large)."
+            ));
+        }
+    }
     let actions = keybindings::default_registry();
     let saved_overrides = keybindings::load_overrides();
     let _collisions = actions.apply_overrides(&saved_overrides);
@@ -83,6 +96,10 @@ pub fn run() {
         prefs.clone(),
         true,
     )));
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(msg) = ui_size_cli_err {
+        state.borrow_mut().pending_toast = Some((true, msg));
+    }
     let ui = WorkbenchUi::new_with_preferences_and_actions(prefs.clone(), actions.clone(), true);
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -388,6 +405,33 @@ pub fn run() {
                 )
             {
                 ui.toggle_shortcuts_dialog(&state);
+                return true;
+            }
+            if !ui.any_modal_open()
+                && (keybindings::matches_uncustomized_alternate(
+                    &ui.actions,
+                    keybindings::VIEW_UI_SCALE_UP,
+                    key,
+                    mods,
+                ) || (ui
+                    .actions
+                    .binding(keybindings::VIEW_UI_SCALE_UP)
+                    .is_some_and(|b| !b.is_customized())
+                    && lumina::Shortcut::new(lumina::Modifier::Primary, lumina::Key::Plus)
+                        .matches(key, mods.ctrl, mods.shift, mods.alt, mods.meta)))
+            {
+                ui.increase_ui_size(&state);
+                return true;
+            }
+            if !ui.any_modal_open()
+                && keybindings::matches_uncustomized_alternate(
+                    &ui.actions,
+                    keybindings::VIEW_UI_SCALE_DOWN,
+                    key,
+                    mods,
+                )
+            {
+                ui.decrease_ui_size(&state);
                 return true;
             }
             false
@@ -926,6 +970,14 @@ fn parse_startup_max_fps_arg() -> Option<String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_startup_ui_size_arg() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--ui-size"))
+        .and_then(|w| w.get(1).cloned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_startup_delta_arg() -> Option<String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     args.windows(2)
@@ -952,6 +1004,7 @@ fn parse_startup_project_arg() -> Option<std::path::PathBuf> {
             || a == "--project"
             || a == "--compare-relaxed"
             || a == "--max-fps"
+            || a == "--ui-size"
         {
             i += 2;
             continue;
@@ -993,6 +1046,7 @@ fn parse_startup_input_arg() -> Option<std::path::PathBuf> {
             || a == "--project"
             || a == "--compare-relaxed"
             || a == "--max-fps"
+            || a == "--ui-size"
         {
             i += 2;
             continue;
@@ -1033,6 +1087,7 @@ fn parse_startup_recipe_arg() -> Option<std::path::PathBuf> {
             || a == "--project"
             || a == "--compare-relaxed"
             || a == "--max-fps"
+            || a == "--ui-size"
         {
             i += 2;
             continue;

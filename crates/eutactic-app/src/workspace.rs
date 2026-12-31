@@ -91,6 +91,7 @@ pub fn build_workbench_shell(
     viewport_view: View,
 ) -> View {
     let _dark = ui.dark_mode.get();
+    let _ui_size = ui.ui_size.get();
     let _profile = ui.workspace_profile.get();
     let is_drawer_open = ui.drawer_open.get();
     let _scene_rev = ui.scene_rev.get();
@@ -105,6 +106,7 @@ pub fn build_workbench_shell(
         clone!([state, ui], move || {
             let _scene = ui.scene_rev.get();
             let _dark = ui.dark_mode.get();
+            let _ui_size = ui.ui_size.get();
             build_inspector_pane(&state, &ui)
         }),
     )
@@ -254,7 +256,10 @@ fn build_file_drop_overlay(ui: &WorkbenchUi) -> View {
             let theme = ThemeContext::current_theme();
             let tc = theme.colors();
             let header = hstack(vec![
-                icon(icons::UPLOAD).size(20.0).color(tc.primary).build(),
+                icon(icons::UPLOAD)
+                    .size(crate::theme::scaled_px(20.0))
+                    .color(tc.primary)
+                    .build(),
                 label(format!("Drop to open {filename}"))
                     .subheading()
                     .color(tc.text)
@@ -1349,7 +1354,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }))
             .build()
             .key("toolbar-preset-select")
-            .with_style(|s| s.min_width(88.0).max_width(168.0));
+            .with_style(|s| s.min_width(88.0).max_width(crate::theme::scaled_px(168.0)));
 
         let open_recipe_btn = Tooltip::new("Open declarative assembly recipe (.toml / .json)")
             .trigger(
@@ -1383,7 +1388,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }))
             .build()
             .key("toolbar-lens-select")
-            .with_style(|s| s.min_width(76.0).max_width(132.0));
+            .with_style(|s| s.min_width(76.0).max_width(crate::theme::scaled_px(132.0)));
 
         let _actions_rev = ui.actions.revision().get();
         let fit_btn = Tooltip::new(crate::keybindings::label_with_shortcut(
@@ -1612,12 +1617,28 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         .build();
 
         let tc = ThemeContext::current_theme().colors().clone();
-        let brand_mark = hstack([
-            icon(icons::EMBLEM).size(16.0).color(tc.primary).build(),
-            label("eutactic").subheading().build(),
-        ])
-        .gap(Space::Xs)
-        .build();
+        let ui_size = ui.ui_size.get_untracked();
+        let brand_mark = if ui_size == crate::preferences::SizePreset::ExtraLarge {
+            Tooltip::new("eutactic — Atomic CAD & Nanomechanics Workbench")
+                .trigger(
+                    icon(icons::EMBLEM)
+                        .size(crate::theme::text_scaled_px(16.0))
+                        .color(tc.primary)
+                        .build()
+                        .no_shrink(),
+                )
+                .build()
+        } else {
+            hstack([
+                icon(icons::EMBLEM)
+                    .size(crate::theme::text_scaled_px(16.0))
+                    .color(tc.primary)
+                    .build(),
+                label("eutactic").subheading().build(),
+            ])
+            .gap(Space::Xs)
+            .build()
+        };
 
         if is_simple {
             let undo_btn = Tooltip::new("Undo last edit")
@@ -1941,6 +1962,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
         "eutactic-status-bar",
         clone!([state, ui], move || {
             let _scene = ui.scene_rev.get();
+            let ui_size = ui.ui_size.get();
 
             let (atoms, part_count, gap, unit, errors, warnings, recipe_status, force_model_status) = {
                 let st = state.borrow();
@@ -2019,7 +2041,8 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                                 ui.playbook_open.set(!ui.playbook_open.get_untracked());
                             }))
                             .build()
-                            .key("status-guide-btn"),
+                            .key("status-guide-btn")
+                            .no_shrink(),
                     )
                     .build()
             });
@@ -2039,9 +2062,43 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             ui.toggle_shortcuts_dialog(&state);
                         }))
                         .build()
-                        .key("status-shortcuts-btn"),
+                        .key("status-shortcuts-btn")
+                        .no_shrink(),
                 )
                 .build()
+            });
+
+            let ui_size_tip = match (
+                ui.actions
+                    .shortcut_display(crate::keybindings::VIEW_UI_SCALE_UP),
+                ui.actions
+                    .shortcut_display(crate::keybindings::VIEW_UI_SCALE_DOWN),
+            ) {
+                (Some(up), Some(down)) => format!(
+                    "UI magnification: {} ({}%) — click to cycle ({up} / {down})",
+                    ui_size.display_name(),
+                    ui_size.percent()
+                ),
+                _ => format!(
+                    "UI magnification: {} ({}%) — click to cycle",
+                    ui_size.display_name(),
+                    ui_size.percent()
+                ),
+            };
+            let ui_size_btn = with_control_size(ControlSize::Small, || {
+                Tooltip::new(ui_size_tip)
+                    .trigger(
+                        button(format!("UI: {}%", ui_size.percent()))
+                            .variant(ButtonVariant::Ghost)
+                            .active(ui_size != crate::preferences::SizePreset::Compact)
+                            .on_click(clone!([state, ui], move || {
+                                ui.cycle_ui_size(&state);
+                            }))
+                            .build()
+                            .key("status-ui-size-btn")
+                            .no_shrink(),
+                    )
+                    .build()
             });
 
             let unit_btn = with_control_size(ControlSize::Small, || {
@@ -2057,7 +2114,8 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                                 ui.set_length_unit(next, &state);
                             }))
                             .build()
-                            .key("status-unit-btn"),
+                            .key("status-unit-btn")
+                            .no_shrink(),
                     )
                     .build()
             });
@@ -2150,7 +2208,10 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             .align(AlignItems::Center)
                             .build()
                             .key("status-view-span-chip")
-                            .with_style(|s| s.width(104.0).flex_shrink(0.0)),
+                            .with_style(|s| {
+                                s.width(crate::theme::text_scaled_px(112.0))
+                                    .flex_shrink(0.0)
+                            }),
                         )
                         .build()
                 }),
@@ -2194,6 +2255,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                 guide_btn,
                 shortcuts_btn,
                 view_span_chip,
+                ui_size_btn,
                 unit_btn,
                 fps_readout,
             ];
@@ -5038,5 +5100,147 @@ mod headless_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ui_magnification_scales_icon_only_segmented_controls_and_holds_modal_invariants() {
+        use crate::preferences::SizePreset;
+
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        let initial_prefs = state.borrow().preferences.clone();
+        ui.apply_theme_preferences(&initial_prefs, &state);
+        let mut prev_gizmo_h = 0.0_f32;
+        let mut prev_gizmo_w = 0.0_f32;
+        let mut prev_style_h = 0.0_f32;
+        let mut prev_style_w = 0.0_f32;
+
+        for preset in SizePreset::ALL {
+            ui.set_ui_size(preset, &state);
+            assert_eq!(ui.ui_size.get_untracked(), preset);
+            assert_eq!(state.borrow().preferences.ui_size, preset);
+
+            let placeholder_vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, placeholder_vp);
+            let mut tree = ViewTree::new(root).expect("magnified shell tree");
+            tree.compute_layout(1360.0, 840.0)
+                .expect("magnified shell layout");
+
+            let vp_b = tree
+                .find_view_by_key("eutactic-viewport-host")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("viewport host bounds");
+            assert!(
+                vp_b.width >= 300.0 && vp_b.height >= 300.0,
+                "viewport collapsed at {preset:?}: {vp_b:?}"
+            );
+
+            let gizmo_seg = tree
+                .find_view_by_key("viewport-gizmo-segmented")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("viewport-gizmo-segmented bounds");
+            let style_seg = tree
+                .find_view_by_key("viewport-style-segmented")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("viewport-style-segmented bounds");
+            assert!(
+                gizmo_seg.height > prev_gizmo_h && gizmo_seg.width > prev_gizmo_w,
+                "icon-only gizmo segmented control must grow at {preset:?}: {gizmo_seg:?} vs prev ({prev_gizmo_w}x{prev_gizmo_h})"
+            );
+            assert!(
+                style_seg.height > prev_style_h && style_seg.width > prev_style_w,
+                "icon-only style segmented control must grow at {preset:?}: {style_seg:?} vs prev ({prev_style_w}x{prev_style_h})"
+            );
+            prev_gizmo_h = gizmo_seg.height;
+            prev_gizmo_w = gizmo_seg.width;
+            prev_style_h = style_seg.height;
+            prev_style_w = style_seg.width;
+
+            let ui_size_btn = tree
+                .find_view_by_key("status-ui-size-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("status-ui-size-btn bounds");
+            assert!(
+                ui_size_btn.width >= 16.0 && ui_size_btn.height >= 20.0,
+                "status-ui-size-btn collapsed at {preset:?}: {ui_size_btn:?}"
+            );
+            assert!(
+                ui_size_btn.x + ui_size_btn.width <= 1360.5,
+                "status-ui-size-btn overflowed 1360px right edge at {preset:?}: {ui_size_btn:?}"
+            );
+
+            let export_b = tree
+                .find_view_by_key("toolbar-export-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("toolbar-export-btn bounds");
+            assert!(
+                export_b.x + export_b.width <= 1360.5,
+                "toolbar Export button overflowed 1360px right edge at {preset:?}: {export_b:?}"
+            );
+
+            // Preferences modal must hold layout invariants without overflowing vertically.
+            ui.open_preferences_dialog(&state);
+            let prefs_shell = crate::prefs_dialog::build_preferences_shell(&state, &ui);
+            let mut prefs_tree = ViewTree::new(prefs_shell).expect("prefs shell tree");
+            prefs_tree
+                .compute_layout(1360.0, 840.0)
+                .expect("prefs shell layout");
+            let dlg_root = prefs_tree
+                .get_bounds(prefs_tree.root().id())
+                .expect("prefs root bounds");
+            assert!(
+                dlg_root.height <= 700.0,
+                "Preferences dialog overflowed at {preset:?}: {dlg_root:?}"
+            );
+            let size_sel = prefs_tree
+                .find_view_by_key("prefs-ui-size-select")
+                .and_then(|id| prefs_tree.get_bounds(id))
+                .expect("prefs-ui-size-select bounds");
+            assert!(
+                size_sel.width >= 180.0 && size_sel.height >= 22.0,
+                "prefs-ui-size-select collapsed at {preset:?}: {size_sel:?}"
+            );
+            let body = prefs_tree
+                .find_view_by_key("dialog-shell-body")
+                .and_then(|id| prefs_tree.get_bounds(id))
+                .expect("dialog-shell-body bounds");
+            assert!(
+                body.height >= 140.0,
+                "Preferences dialog body crushed at {preset:?}: {body:?}"
+            );
+            ui.cancel_preferences_dialog(&state);
+        }
+
+        // Verify live preview + Cancel reverts UI magnification cleanly.
+        ui.set_ui_size(SizePreset::Compact, &state);
+        ui.open_preferences_dialog(&state);
+        ui.prefs_ui_size_select
+            .selected_signal()
+            .set(Some(SizePreset::ExtraLarge.index()));
+        ui.preview_preferences_draft(&state);
+        assert_eq!(ui.ui_size.get_untracked(), SizePreset::ExtraLarge);
+        ui.cancel_preferences_dialog(&state);
+        assert_eq!(ui.ui_size.get_untracked(), SizePreset::Compact);
+        assert_eq!(state.borrow().preferences.ui_size, SizePreset::Compact);
+
+        // Verify step up / step down / reset / command palette search.
+        ui.increase_ui_size(&state);
+        assert_eq!(ui.ui_size.get_untracked(), SizePreset::Default);
+        ui.increase_ui_size(&state);
+        assert_eq!(ui.ui_size.get_untracked(), SizePreset::Large);
+        ui.decrease_ui_size(&state);
+        assert_eq!(ui.ui_size.get_untracked(), SizePreset::Default);
+        ui.reset_ui_size(&state);
+        assert_eq!(ui.ui_size.get_untracked(), SizePreset::Compact);
+
+        let pal_hits = crate::command_palette::filter_palette_commands("magnification");
+        assert!(
+            pal_hits
+                .iter()
+                .any(|c| c.id == crate::command_palette::CommandId::IncreaseUiSize),
+            "Command Palette should find UI magnification commands"
+        );
     }
 }

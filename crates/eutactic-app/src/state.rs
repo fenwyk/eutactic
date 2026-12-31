@@ -58,7 +58,7 @@ use web_time::{Duration, Instant};
 
 use crate::freehand_author::FreehandAuthorState;
 use crate::preferences::{
-    FrameRateLimit, MateGizmoMode, ThemeChoice, UserPreferences, WorkspaceProfile,
+    FrameRateLimit, MateGizmoMode, SizePreset, ThemeChoice, UserPreferences, WorkspaceProfile,
 };
 use crate::recipe_editor::{RecipeCompileStatus, install_toml_highlighter};
 use crate::renderer::{
@@ -8726,6 +8726,10 @@ pub struct WorkbenchUiInner {
     pub prefs_theme_error: Signal<Option<String>>,
     /// Preferences dialog dark appearance draft toggle.
     pub prefs_dark_toggle: Signal<bool>,
+    /// Preferences dialog UI magnification preset dropdown state.
+    pub prefs_ui_size_select: SelectState,
+    /// Active UI magnification preset (`Compact` / `Default` / `Large` / `ExtraLarge`).
+    pub ui_size: Signal<SizePreset>,
     /// Preferences dialog custom accent color toggle.
     pub prefs_accent_enabled: Signal<bool>,
     /// Preferences dialog custom accent color swatch state.
@@ -9114,6 +9118,8 @@ impl WorkbenchUi {
             prefs_custom_theme_source: Signal::new(None),
             prefs_theme_error: Signal::new(None),
             prefs_dark_toggle: Signal::new(prefs.dark_mode),
+            prefs_ui_size_select: SelectState::new(Some(prefs.ui_size.index())),
+            ui_size: Signal::new(prefs.ui_size),
             prefs_accent_enabled: Signal::new(prefs.accent_color.is_some()),
             prefs_accent_swatch: ColorSwatchState::new(seed_accent),
             prefs_unit_select: SelectState::new(Some(unit_idx)),
@@ -9523,8 +9529,15 @@ impl WorkbenchUi {
         let custom_ref = custom_source
             .as_ref()
             .map(|(name, src)| (name.as_str(), src.as_str()));
-        let applied = crate::theme::apply_theme(&prefs.theme, prefs.dark_mode, accent, custom_ref);
+        let applied = crate::theme::apply_theme(
+            &prefs.theme,
+            prefs.dark_mode,
+            prefs.ui_size,
+            accent,
+            custom_ref,
+        );
         self.dark_mode.set(applied.is_dark);
+        self.ui_size.set(prefs.ui_size);
         self.prefs_theme_error.set(applied.error);
         let mut st = state.borrow_mut();
         st.view.is_dark = applied.is_dark;
@@ -9590,6 +9603,9 @@ impl WorkbenchUi {
         self.prefs_custom_theme_path
             .set(prefs.theme.custom_file_path().unwrap_or("").to_owned());
         self.prefs_dark_toggle.set(prefs.dark_mode);
+        self.prefs_ui_size_select
+            .selected_signal()
+            .set(Some(prefs.ui_size.index()));
         self.prefs_accent_enabled.set(prefs.accent_color.is_some());
         let seed_accent = prefs
             .accent_color
@@ -9672,10 +9688,17 @@ impl WorkbenchUi {
                 .get_untracked()
                 .unwrap_or(FrameRateLimit::default().index()),
         );
+        let ui_size = SizePreset::from_index(
+            self.prefs_ui_size_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+        );
         UserPreferences {
             theme,
             accent_color,
             dark_mode: self.prefs_dark_toggle.get_untracked(),
+            ui_size,
             length_unit: unit,
             default_render_style: render_style,
             default_force_model: force_model,
@@ -9857,6 +9880,61 @@ impl WorkbenchUi {
         }
         let next = !self.dark_mode.get_untracked();
         self.set_dark_mode(next, state);
+    }
+
+    /// Applies and persists a global UI magnification [`SizePreset`].
+    pub fn set_ui_size(&self, size: SizePreset, state: &Rc<RefCell<WorkbenchState>>) {
+        let next_prefs = {
+            let mut st = state.borrow_mut();
+            if st.preferences.ui_size == size {
+                return;
+            }
+            st.preferences.ui_size = size;
+            st.save_preferences_if_enabled();
+            st.preferences.clone()
+        };
+        self.prefs_ui_size_select
+            .selected_signal()
+            .set(Some(size.index()));
+        self.apply_theme_preferences(&next_prefs, state);
+        self.bump_scene();
+        let _ = self.toasts.info(format!(
+            "UI size: {} ({}%)",
+            size.display_name(),
+            size.percent()
+        ));
+    }
+
+    /// Steps UI magnification up one tier (saturates at [`SizePreset::ExtraLarge`]).
+    pub fn increase_ui_size(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let current = self.ui_size.get_untracked();
+        let next = current.next();
+        if next != current {
+            self.set_ui_size(next, state);
+        }
+    }
+
+    /// Steps UI magnification down one tier (saturates at [`SizePreset::Compact`]).
+    pub fn decrease_ui_size(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let current = self.ui_size.get_untracked();
+        let prev = current.prev();
+        if prev != current {
+            self.set_ui_size(prev, state);
+        }
+    }
+
+    /// Resets UI magnification to [`SizePreset::Compact`] (`100%`).
+    pub fn reset_ui_size(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let current = self.ui_size.get_untracked();
+        if current != SizePreset::Compact {
+            self.set_ui_size(SizePreset::Compact, state);
+        }
+    }
+
+    /// Cycles UI magnification through all four presets (`Compact → Default → Large → Extra Large → Compact`).
+    pub fn cycle_ui_size(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        let next = self.ui_size.get_untracked().cycle();
+        self.set_ui_size(next, state);
     }
 
     /// Sets the active length display unit (`nm` or `Å`) and persists the preference.

@@ -352,6 +352,168 @@ impl ThemeChoice {
     }
 }
 
+/// UI magnification preset persisted in [`UserPreferences`].
+///
+/// Mirrors Lumina Builder's 4-tier magnification ladder (`Compact`, `Default`,
+/// `Large`, `Extra Large`) across Lattice, built-in `lumina-ui` themes, and
+/// custom TOML/JSON themes so icon-only segmented controls, toolbars, and
+/// inspectors remain crisp at any viewing distance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizePreset {
+    /// 12 px body — dense CAD workbench default (`100%`).
+    #[default]
+    Compact,
+    /// 14 px body — comfortable desktop scale (`117%`).
+    Default,
+    /// 16 px body — larger icons and controls for comfortable distance viewing (`133%`).
+    Large,
+    /// 18 px body — maximum legibility and high accessibility (`150%`).
+    ExtraLarge,
+}
+
+impl SizePreset {
+    /// All magnification presets in ascending size order.
+    pub const ALL: [Self; 4] = [Self::Compact, Self::Default, Self::Large, Self::ExtraLarge];
+
+    /// Dropdown selector labels in index order.
+    pub const LABELS: &[&str] = &[
+        "Compact (100%)",
+        "Default (117%)",
+        "Large (133%)",
+        "Extra Large (150%)",
+    ];
+
+    /// Converts a dropdown index into a [`SizePreset`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Default,
+            2 => Self::Large,
+            3 => Self::ExtraLarge,
+            _ => Self::Compact,
+        }
+    }
+
+    /// Dropdown index corresponding to this preset.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Compact => 0,
+            Self::Default => 1,
+            Self::Large => 2,
+            Self::ExtraLarge => 3,
+        }
+    }
+
+    /// Next larger preset (saturates at [`Self::ExtraLarge`]).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Default,
+            Self::Default => Self::Large,
+            Self::Large | Self::ExtraLarge => Self::ExtraLarge,
+        }
+    }
+
+    /// Next smaller preset (saturates at [`Self::Compact`]).
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Compact | Self::Default => Self::Compact,
+            Self::Large => Self::Default,
+            Self::ExtraLarge => Self::Large,
+        }
+    }
+
+    /// Cycles to the next larger preset, wrapping from [`Self::ExtraLarge`] back to [`Self::Compact`].
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Compact => Self::Default,
+            Self::Default => Self::Large,
+            Self::Large => Self::ExtraLarge,
+            Self::ExtraLarge => Self::Compact,
+        }
+    }
+
+    /// Plain-language display name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Default => "Default",
+            Self::Large => "Large",
+            Self::ExtraLarge => "Extra Large",
+        }
+    }
+
+    /// Magnification percentage relative to the `12 px` compact CAD baseline.
+    #[must_use]
+    pub const fn percent(self) -> u16 {
+        match self {
+            Self::Compact => 100,
+            Self::Default => 117,
+            Self::Large => 133,
+            Self::ExtraLarge => 150,
+        }
+    }
+
+    /// Scale multiplier applied to [`crate::theme::LatticeTheme`] typography (whose authored
+    /// baseline is `12 px` body at `Compact`, stepping `12 / 14 / 16 / 18 px`).
+    #[must_use]
+    pub const fn lattice_scale(self) -> f32 {
+        match self {
+            Self::Compact => 1.0,
+            Self::Default => 14.0 / 12.0,
+            Self::Large => 16.0 / 12.0,
+            Self::ExtraLarge => 18.0 / 12.0,
+        }
+    }
+
+    /// Chrome density multiplier applied to [`crate::theme::LatticeTheme`] control padding and
+    /// row heights so controls grow cleanly with `12 / 14 / 16 / 18 px` text without
+    /// super-linear toolbar or inspector bloat.
+    #[must_use]
+    pub const fn lattice_density_scale(self) -> f32 {
+        match self {
+            Self::Compact => 1.0,
+            Self::Default => 1.10,
+            Self::Large => 1.20,
+            Self::ExtraLarge => 1.28,
+        }
+    }
+
+    /// Scale multiplier applied to standard `14 px`-baseline `lumina-ui` built-in and custom
+    /// [`lumina_ui::theme::ThemeConfig`] themes (matching Lumina Builder's `SizePreset::theme_scale`).
+    #[must_use]
+    pub const fn theme_config_scale(self) -> f32 {
+        match self {
+            Self::Compact => 12.0 / 14.0,
+            Self::Default => 1.0,
+            Self::Large => 16.0 / 14.0,
+            Self::ExtraLarge => 18.0 / 14.0,
+        }
+    }
+
+    /// Parses a CLI `--ui-size` argument (`compact`, `default`, `large`, `xl`, or `100`..`150`).
+    #[must_use]
+    pub fn parse_cli_spec(raw: &str) -> Option<Self> {
+        let norm = raw
+            .trim()
+            .trim_end_matches('%')
+            .to_ascii_lowercase()
+            .replace('-', "_");
+        match norm.as_str() {
+            "compact" | "small" | "100" => Some(Self::Compact),
+            "default" | "standard" | "normal" | "medium" | "115" | "117" => Some(Self::Default),
+            "large" | "lg" | "133" | "135" => Some(Self::Large),
+            "extra_large" | "extralarge" | "xlarge" | "xl" | "150" => Some(Self::ExtraLarge),
+            _ => None,
+        }
+    }
+}
+
 /// User-configurable workbench defaults persisted across sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -362,6 +524,8 @@ pub struct UserPreferences {
     pub accent_color: Option<String>,
     /// Dark (`true`) vs. light (`false`) appearance for light/dark theme families.
     pub dark_mode: bool,
+    /// Global UI magnification preset (`Compact` / `Default` / `Large` / `ExtraLarge`).
+    pub ui_size: SizePreset,
     /// Preferred length unit (`nm` or `Å`).
     pub length_unit: LengthUnit,
     /// Default 3D molecular representation style.
@@ -388,6 +552,7 @@ impl Default for UserPreferences {
             theme: ThemeChoice::Lattice,
             accent_color: None,
             dark_mode: true,
+            ui_size: SizePreset::Compact,
             length_unit: LengthUnit::Nanometers,
             default_render_style: RenderStyle::SpaceFilling,
             default_force_model: ForceModelKind::UffBaseline,
@@ -555,6 +720,7 @@ mod tests {
             theme: ThemeChoice::Builtin("glass".to_owned()),
             accent_color: Some("#8b5cf6".to_owned()),
             dark_mode: false,
+            ui_size: SizePreset::Large,
             length_unit: LengthUnit::Angstroms,
             default_render_style: RenderStyle::BallAndStick,
             default_force_model: ForceModelKind::CustomDelta,
@@ -570,6 +736,7 @@ mod tests {
         assert_eq!(parsed.theme, ThemeChoice::Builtin("glass".to_owned()));
         assert_eq!(parsed.accent_color.as_deref(), Some("#8B5CF6"));
         assert!(!parsed.dark_mode);
+        assert_eq!(parsed.ui_size, SizePreset::Large);
         assert_eq!(parsed.length_unit, LengthUnit::Angstroms);
         assert_eq!(parsed.default_render_style, RenderStyle::BallAndStick);
         assert_eq!(parsed.default_force_model, ForceModelKind::UffBaseline);
@@ -579,6 +746,40 @@ mod tests {
         assert!(parsed.cut_housing_only);
         assert_eq!(parsed.workspace_profile, WorkspaceProfile::Simple);
         assert_eq!(parsed.frame_rate_limit, FrameRateLimit::Fps120);
+    }
+
+    #[test]
+    fn size_preset_steps_indices_and_cli_parsing() {
+        assert_eq!(SizePreset::default(), SizePreset::Compact);
+        assert_eq!(SizePreset::Compact.prev(), SizePreset::Compact);
+        assert_eq!(SizePreset::Compact.next(), SizePreset::Default);
+        assert_eq!(SizePreset::Default.next(), SizePreset::Large);
+        assert_eq!(SizePreset::Large.next(), SizePreset::ExtraLarge);
+        assert_eq!(SizePreset::ExtraLarge.next(), SizePreset::ExtraLarge);
+        assert_eq!(SizePreset::ExtraLarge.prev(), SizePreset::Large);
+        assert_eq!(SizePreset::ExtraLarge.cycle(), SizePreset::Compact);
+        for (idx, preset) in SizePreset::ALL.iter().copied().enumerate() {
+            assert_eq!(preset.index(), idx);
+            assert_eq!(SizePreset::from_index(idx), preset);
+        }
+        assert_eq!(
+            SizePreset::parse_cli_spec("compact"),
+            Some(SizePreset::Compact)
+        );
+        assert_eq!(
+            SizePreset::parse_cli_spec("default"),
+            Some(SizePreset::Default)
+        );
+        assert_eq!(SizePreset::parse_cli_spec("133%"), Some(SizePreset::Large));
+        assert_eq!(
+            SizePreset::parse_cli_spec("extra-large"),
+            Some(SizePreset::ExtraLarge)
+        );
+        assert_eq!(
+            SizePreset::parse_cli_spec("xl"),
+            Some(SizePreset::ExtraLarge)
+        );
+        assert_eq!(SizePreset::parse_cli_spec("bogus"), None);
     }
 
     #[test]

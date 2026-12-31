@@ -671,7 +671,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                                     .step(15.0)
                                     .precision(0)
                                     .build()
-                                    .with_style(|s| s.width(74.0)),
+                                    .with_style(|s| s.width(crate::theme::scaled_px(74.0))),
                             )
                             .build(),
                         ])
@@ -2911,7 +2911,7 @@ fn param_length_row(
             .precision(precision)
             .on_change(move |v| on_commit_angstrom(unit.to_angstrom_f64(v)))
             .build()
-            .with_style(|s| s.width(96.0)),
+            .with_style(|s| s.width(crate::theme::scaled_px(96.0))),
     ])
     .gap(Space::Sm)
     .align(AlignItems::Center)
@@ -2940,7 +2940,7 @@ fn param_number_row(
             .step(step)
             .on_change(on_commit)
             .build()
-            .with_style(|s| s.width(96.0)),
+            .with_style(|s| s.width(crate::theme::scaled_px(96.0))),
     ])
     .gap(Space::Sm)
     .align(AlignItems::Center)

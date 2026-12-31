@@ -196,12 +196,13 @@ pub fn build_new_machine_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .build()
     });
 
+    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(560.0, 504.0, 760.0, 680.0);
     dialog_shell("New Nanomechanical Machine", body)
         .subtitle(
             "Start an editable parametric assembly recipe ready for visual CAD, DRC, and simulation.",
         )
         .body_padding(Space::Md)
-        .size(560.0, 504.0)
+        .size(dlg_w, dlg_h)
         .confirm_label("Create Machine")
         .cancel_label("Cancel")
         .on_cancel(clone!([ui], move || {

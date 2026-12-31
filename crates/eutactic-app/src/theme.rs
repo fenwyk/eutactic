@@ -32,7 +32,7 @@ use lumina_ui::theme::{
     resolve_builtin_theme,
 };
 
-use crate::preferences::ThemeChoice;
+use crate::preferences::{SizePreset, ThemeChoice};
 
 /// Default custom accent seed color (Lattice Optical Interferometer Teal `#38C6D4`).
 pub const DEFAULT_ACCENT_COLOR: Color = Color::hex(0x38C6D4);
@@ -53,6 +53,50 @@ pub fn parse_hex_color(raw: &str) -> Option<Color> {
 pub fn format_hex_color(color: Color) -> String {
     let [r, g, b, _] = color.to_rgba8();
     format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Scales a base logical pixel size (`100%` Compact baseline) by the active theme's
+/// `density().scale` so explicit icons and chrome padding grow proportionally with UI
+/// magnification.
+#[must_use]
+pub fn scaled_px(base: f32) -> f32 {
+    let density = ThemeContext::current_theme().density().scale.max(0.5);
+    (base * density).round()
+}
+
+/// Scales a base logical pixel width (`100%` Compact `12 px` body baseline) by the active
+/// theme's typography scale so fixed-width text readouts (such as the status-bar view span)
+/// never wrap onto two lines at `Large` or `Extra Large` magnification.
+#[must_use]
+pub fn text_scaled_px(base: f32) -> f32 {
+    let body = ThemeContext::current_theme()
+        .text_style(TextTier::Body)
+        .size;
+    let ratio = (body / 12.0).max(0.75);
+    (base * ratio).round()
+}
+
+/// Computes density-compensated base `(width, height)` arguments for
+/// `lumina_ui::widgets::dialog_shell` so modals scale smoothly with UI magnification
+/// while never overflowing the active window bounds.
+#[must_use]
+pub fn clamped_dialog_size(base_w: f32, base_h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let density = ThemeContext::current_theme().density().scale.max(0.5);
+    let vp = lumina_ui::viewport().get();
+    let cap_w = if vp.width > 0.0 {
+        max_w.min((vp.width * 0.92).floor())
+    } else {
+        max_w
+    };
+    let cap_h = if vp.height > 0.0 {
+        max_h.min((vp.height * 0.88).floor())
+    } else {
+        max_h
+    };
+    (
+        base_w.min((cap_w / density).max(320.0)),
+        base_h.min((cap_h / density).max(240.0)),
+    )
 }
 
 /// Resolved visual metrics returned after installing a theme into [`ThemeContext`].
@@ -435,6 +479,7 @@ impl Palette {
 #[derive(Debug, Clone)]
 pub struct LatticeTheme {
     variant: LatticeVariant,
+    size: SizePreset,
     colors: ThemeColors,
     spacing: SpacingScale,
     radii: RadiusScale,
@@ -499,26 +544,25 @@ impl LatticeTheme {
     /// Installs the complete Lattice theme context (Light + Dark + High-Contrast
     /// Light/Dark pair) as the active [`ThemeContext`].
     pub fn install_context() {
-        ThemeContext::set_current(
-            ThemeContext::new(Self::light(), Self::dark())
-                .with_high_contrast(Self::high_contrast_light(), Self::high_contrast_dark()),
-        );
+        Self::install_context_with_size_and_accent(SizePreset::Compact, None);
     }
 
     /// Installs the complete Lattice theme context with an optional custom accent color.
     pub fn install_context_with_accent(accent: Option<Color>) {
-        if accent.is_none() {
-            Self::install_context();
-            return;
-        }
+        Self::install_context_with_size_and_accent(SizePreset::Compact, accent);
+    }
+
+    /// Installs the complete Lattice theme context with the requested [`SizePreset`] and
+    /// optional custom accent color.
+    pub fn install_context_with_size_and_accent(size: SizePreset, accent: Option<Color>) {
         ThemeContext::set_current(
             ThemeContext::new(
-                Self::with_accent(LatticeVariant::Light, accent),
-                Self::with_accent(LatticeVariant::Dark, accent),
+                Self::with_size_and_accent(LatticeVariant::Light, size, accent),
+                Self::with_size_and_accent(LatticeVariant::Dark, size, accent),
             )
             .with_high_contrast(
-                Self::with_accent(LatticeVariant::HighContrastLight, accent),
-                Self::with_accent(LatticeVariant::HighContrastDark, accent),
+                Self::with_size_and_accent(LatticeVariant::HighContrastLight, size, accent),
+                Self::with_size_and_accent(LatticeVariant::HighContrastDark, size, accent),
             ),
         );
     }
@@ -526,13 +570,24 @@ impl LatticeTheme {
     /// Builds a [`LatticeTheme`] for the requested [`LatticeVariant`].
     #[must_use]
     pub fn new(variant: LatticeVariant) -> Self {
-        Self::with_accent(variant, None)
+        Self::with_size_and_accent(variant, SizePreset::Compact, None)
     }
 
     /// Builds a [`LatticeTheme`] for `variant`, optionally re-tinting accent, focus,
     /// selection, and interactive highlight tokens to a WCAG-verified `accent`.
     #[must_use]
     pub fn with_accent(variant: LatticeVariant, accent: Option<Color>) -> Self {
+        Self::with_size_and_accent(variant, SizePreset::Compact, accent)
+    }
+
+    /// Builds a [`LatticeTheme`] for `variant` at `size`, optionally re-tinting accent,
+    /// focus, selection, and interactive highlight tokens to a WCAG-verified `accent`.
+    #[must_use]
+    pub fn with_size_and_accent(
+        variant: LatticeVariant,
+        size: SizePreset,
+        accent: Option<Color>,
+    ) -> Self {
         let base = Palette::for_variant(variant);
         let p = match accent {
             Some(c) => base.with_accent(variant, c),
@@ -540,8 +595,16 @@ impl LatticeTheme {
         };
         let is_dark = variant.is_dark();
         let is_hc = variant.is_high_contrast();
+        let text_k = size.lattice_scale();
+        let k = size.lattice_density_scale();
         let ctrl_r = if is_hc { 2.0 } else { 3.0 };
         let panel_r = if is_hc { 2.0 } else { 4.0 };
+        let small_btn_h = 25.0_f32.max(12.0 * text_k + 10.0) * k;
+        let status_bar_h = if size == SizePreset::Compact {
+            24.0
+        } else {
+            (24.0 * k).max(small_btn_h + 2.0).round()
+        };
 
         let shadow_sm = Self::make_shadow(variant, ShadowLevel::Sm);
         let shadow_md = Self::make_shadow(variant, ShadowLevel::Md);
@@ -579,6 +642,7 @@ impl LatticeTheme {
 
         Self {
             variant,
+            size,
             colors: ThemeColors::build(|c| {
                 c.primary = p.accent;
                 c.secondary = p.text_secondary;
@@ -691,12 +755,12 @@ impl LatticeTheme {
                 cb.text = TextTier::Control;
             }),
             slider: SliderTheme::build(|sl| {
-                sl.track_height = 3.0;
-                sl.track_radius = 1.5;
+                sl.track_height = (3.0 * k).round().max(3.0);
+                sl.track_radius = (1.5 * k).max(1.5);
                 sl.track_background = Some(p.border);
                 sl.track_fill = Some(p.accent);
                 sl.thumb = InteractionStates::uniform(ThumbVisuals::build(|tv| {
-                    tv.size = 14.0;
+                    tv.size = (14.0 * k).round();
                     tv.color = if is_dark {
                         p.text_primary
                     } else {
@@ -711,7 +775,7 @@ impl LatticeTheme {
                 }))
                 .with(|st| {
                     st.pressed = Some(ThumbVisuals::build(|tv| {
-                        tv.size = 16.0;
+                        tv.size = (16.0 * k).round();
                         tv.color = p.accent;
                         tv.border_width = 0.0;
                         tv.border_color = Color::TRANSPARENT;
@@ -725,7 +789,7 @@ impl LatticeTheme {
                         tv.material = ThumbMaterial::Solid;
                     }));
                     st.disabled = Some(ThumbVisuals::build(|tv| {
-                        tv.size = 14.0;
+                        tv.size = (14.0 * k).round();
                         tv.color = p.disabled_bg;
                         tv.border_width = 1.0;
                         tv.border_color = p.border;
@@ -757,8 +821,8 @@ impl LatticeTheme {
                 pn.content_border_width = None;
             }),
             list: ListTheme::build(|ls| {
-                ls.item_height = 28.0;
-                ls.item_padding = 8.0;
+                ls.item_height = (28.0 * k).round();
+                ls.item_padding = (8.0 * k).round();
                 ls.gap = 1.0;
                 ls.item_radius = ctrl_r;
                 ls.highlight_inset = 4.0;
@@ -773,8 +837,8 @@ impl LatticeTheme {
                 sel.trigger_min_width = 132.0;
             }),
             scroll_view: ScrollViewTheme::build(|sv| {
-                sv.scrollbar_width = 6.0;
-                sv.min_thumb_height = 28.0;
+                sv.scrollbar_width = (6.0 * k).round();
+                sv.min_thumb_height = (28.0 * k).round();
                 sv.scrollbar_radius = 3.0;
                 sv.track_color = Some(Color::TRANSPARENT);
                 sv.thumb_color = Some(if is_dark {
@@ -813,16 +877,16 @@ impl LatticeTheme {
                 tb.text = TextTier::Control;
             }),
             toast: ToastTheme::build(|ts| {
-                ts.min_height = 34.0;
-                ts.padding_horizontal = 12.0;
-                ts.padding_vertical = 7.0;
+                ts.min_height = (34.0 * k).round();
+                ts.padding_horizontal = (12.0 * k).round();
+                ts.padding_vertical = (7.0 * k).round();
                 ts.corner_radius = panel_r;
                 ts.background = Some(p.elevated);
                 ts.text_color = Some(p.text_primary);
                 ts.shadow = shadow_md.softness;
                 ts.shadow_color = Some(shadow_md.color);
                 ts.text = TextTier::Body;
-                ts.max_width = 360.0;
+                ts.max_width = (360.0 * k).round();
                 ts.dismiss_placement = ControlPlacement::Inline;
                 ts.dismiss_inset = 6.0;
                 ts.info_background = Some(p.accent_subtle);
@@ -836,7 +900,7 @@ impl LatticeTheme {
                 m.corner_radius = panel_r;
                 m.border_width = 1.0;
                 m.padding = 4.0;
-                m.min_width = 148.0;
+                m.min_width = (148.0 * k).round();
                 m.shadow = shadow_lg.softness;
                 m.shadow_color = shadow_lg.color;
                 m.background = Some(p.elevated);
@@ -844,8 +908,8 @@ impl LatticeTheme {
                 m.border_color = Some(p.border);
                 m.glass_blur = 0.0;
                 m.material = None;
-                m.item_height = 28.0;
-                m.item_padding = 8.0;
+                m.item_height = (28.0 * k).round();
+                m.item_padding = (8.0 * k).round();
                 m.item_radius = ctrl_r;
                 m.highlight_inset = 4.0;
                 m.hover_background = Some(p.hover);
@@ -869,11 +933,12 @@ impl LatticeTheme {
                 m.checkmark_glyph = '\u{2713}';
             }),
             menu_bar: MenuBarTheme::build(|mb| {
-                mb.height = 28.0;
+                mb.height = (28.0 * k).round();
                 mb.background = Some(p.surface);
                 mb.border_width = 1.0;
                 mb.border_color = Some(p.divider);
-                mb.title_padding_horizontal = 10.0;
+                mb.title_padding_horizontal = (10.0 * k).round();
+                mb.icon_size = (16.0 * k).round();
                 mb.title_text = TextTier::Callout;
                 mb.title_color = Some(p.text_primary);
                 mb.active_background = Some(p.hover);
@@ -922,10 +987,10 @@ impl LatticeTheme {
                 tbl.header_text_color = Some(p.text_secondary);
                 tbl.header_text = TextTier::Caption;
                 tbl.cell_text = TextTier::Body;
-                tbl.header_height = 28.0;
-                tbl.row_height = 30.0;
-                tbl.cell_padding_h = 10.0;
-                tbl.cell_padding_v = 5.0;
+                tbl.header_height = (28.0 * k).round();
+                tbl.row_height = (30.0 * k).round();
+                tbl.cell_padding_h = (10.0 * k).round();
+                tbl.cell_padding_v = (5.0 * k).round();
                 tbl.border_color = Some(p.divider);
                 tbl.border_width = 1.0;
                 tbl.striped = false;
@@ -935,8 +1000,8 @@ impl LatticeTheme {
                 tbl.sort_indicator_color = Some(p.text_secondary);
             }),
             icon_button: IconButtonMetrics::build(|ib| {
-                ib.visual_size = 24.0;
-                ib.corner_radius = ctrl_r;
+                ib.visual_size = (24.0 * k).round();
+                ib.corner_radius = (ctrl_r * k).round();
                 ib.hover_opacity = if is_dark { 0.08 } else { 0.06 };
             }),
             badge: BadgeTheme::build(|bg| {
@@ -952,7 +1017,7 @@ impl LatticeTheme {
                 bg.chip_border_width = 1.0;
             }),
             toolbar: ToolbarTheme::build(|tb| {
-                tb.height = 38.0;
+                tb.height = (38.0 * k).max(small_btn_h + 10.0).round();
                 tb.background = Some(p.surface);
                 tb.border_width = 1.0;
                 tb.border_color = Some(p.divider);
@@ -961,9 +1026,9 @@ impl LatticeTheme {
                 tb.separator_color = Some(p.divider);
                 tb.separator_width = 1.0;
                 tb.separator_margin = 6.0;
-                tb.icon_size = 14.0;
+                tb.icon_size = (14.0 * text_k).round();
                 tb.text = TextTier::Callout;
-                tb.item_padding = 6.0;
+                tb.item_padding = (6.0 * k).round();
                 tb.item_radius = ctrl_r;
                 tb.active_background = Some(p.accent_subtle);
                 tb.active_text = Some(p.accent);
@@ -975,14 +1040,14 @@ impl LatticeTheme {
                 bc.gap = 4.0;
             }),
             status_bar: StatusBarTheme::build(|sb| {
-                sb.height = 24.0;
+                sb.height = status_bar_h;
                 sb.background = Some(p.background);
                 sb.border_width = 1.0;
                 sb.border_color = Some(p.divider);
                 sb.text_color = Some(p.text_secondary);
-                sb.padding_horizontal = 10.0;
+                sb.padding_horizontal = (10.0 * k).round();
                 sb.text = TextTier::Caption;
-                sb.item_gap = 10.0;
+                sb.item_gap = (10.0 * k).round();
                 sb.material = None;
             }),
             tooltip: TooltipTheme::build(|tt| {
@@ -1059,6 +1124,13 @@ impl LatticeTheme {
     #[must_use]
     pub const fn variant(&self) -> LatticeVariant {
         self.variant
+    }
+
+    /// Returns the active [`SizePreset`].
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn size_preset(&self) -> SizePreset {
+        self.size
     }
 
     fn make_shadow(variant: LatticeVariant, level: ShadowLevel) -> ShadowPreset {
@@ -1234,10 +1306,15 @@ impl Theme for LatticeTheme {
     }
 
     fn density(&self) -> Density {
+        let k = self.size.lattice_density_scale();
         Density::build(|d| {
-            d.scale = 1.0;
-            d.min_target_size = 24.0;
-            d.text = TextDensity::Compact;
+            d.scale = k;
+            d.min_target_size = (24.0 * k).round();
+            d.text = match self.size {
+                SizePreset::Compact => TextDensity::Compact,
+                SizePreset::Default => TextDensity::Standard,
+                SizePreset::Large | SizePreset::ExtraLarge => TextDensity::Comfortable,
+            };
         })
     }
 
@@ -1272,6 +1349,7 @@ impl Theme for LatticeTheme {
     }
 
     fn type_scale(&self) -> TypeScale {
+        let k = self.size.lattice_scale();
         let neutral = TypeRamp::neutral();
         TypeScale::build(|ts| {
             ts.body_weight = 400;
@@ -1285,9 +1363,10 @@ impl Theme for LatticeTheme {
                 .with_size(TextTier::Subheading, 13.0)
                 .with_size(TextTier::Body, 12.0)
                 .with_size(TextTier::Control, 12.0)
-                .with_size(TextTier::Callout, 11.5)
+                .with_size(TextTier::Callout, 12.0)
                 .with_size(TextTier::Caption, 11.0)
-                .with_size(TextTier::Footnote, 10.0);
+                .with_size(TextTier::Footnote, 10.0)
+                .scaled(k);
         })
     }
 
@@ -1303,12 +1382,82 @@ impl Theme for LatticeTheme {
     }
 }
 
-/// Applies the user's selected theme family, dark-mode preference, and optional custom
-/// accent color to `lumina-ui`'s global [`ThemeContext`] and returns the derived 3D
-/// viewport polarity, backdrop clear color, and selection rim accent.
+/// Applies `size` magnification to any serializable [`ThemeConfig`] so built-in
+/// `lumina-ui` themes and custom TOML/JSON themes respond uniformly to Preferences UI Size
+/// and UI magnification shortcuts (`⌘]` / `⌘[`).
+pub fn apply_size_to_config(size: SizePreset, cfg: &mut ThemeConfig) {
+    let k = size.theme_config_scale();
+    if (k - 1.0).abs() < f32::EPSILON {
+        return;
+    }
+    cfg.density.scale *= k;
+    cfg.density.min_target_size *= k;
+    cfg.type_scale.ramp = cfg.type_scale.ramp.scaled(k);
+
+    // Scale chrome bars, list/menu/table rows, slider geometry, icon buttons, scrollbars, and
+    // toasts that read their theme metrics directly rather than multiplying by `density.scale`.
+    cfg.menu_bar.height *= k;
+    cfg.menu_bar.title_padding_horizontal *= k;
+    cfg.menu_bar.icon_size *= k;
+    cfg.toolbar.height *= k;
+    cfg.toolbar.icon_size *= k;
+    cfg.toolbar.item_padding *= k;
+    cfg.toolbar.item_gap *= k;
+    cfg.status_bar.height *= k;
+    cfg.status_bar.padding_horizontal *= k;
+    cfg.status_bar.item_gap *= k;
+    cfg.list.item_height *= k;
+    cfg.list.item_padding *= k;
+    cfg.menu.item_height *= k;
+    cfg.menu.item_padding *= k;
+    cfg.menu.min_width *= k;
+    cfg.table.header_height *= k;
+    cfg.table.row_height *= k;
+    cfg.table.cell_padding_h *= k;
+    cfg.table.cell_padding_v *= k;
+    cfg.slider.track_height *= k;
+    cfg.slider.thumb.idle.size *= k;
+    if let Some(ref mut t) = cfg.slider.thumb.hover {
+        t.size *= k;
+    }
+    if let Some(ref mut t) = cfg.slider.thumb.pressed {
+        t.size *= k;
+    }
+    if let Some(ref mut t) = cfg.slider.thumb.disabled {
+        t.size *= k;
+    }
+    cfg.icon_button.visual_size *= k;
+    cfg.icon_button.corner_radius *= k;
+    cfg.scroll_view.scrollbar_width *= k;
+    cfg.scroll_view.min_thumb_height *= k;
+    cfg.toast.min_height *= k;
+    cfg.toast.max_width *= k;
+}
+
+fn scale_to_custom_theme(theme: &dyn Theme, size: SizePreset) -> CustomTheme {
+    let mut cfg = ThemeConfig::from_theme(theme);
+    apply_size_to_config(size, &mut cfg);
+    cfg.into_theme()
+}
+
+fn scale_boxed_theme(theme: Box<dyn Theme>, size: SizePreset) -> Box<dyn Theme> {
+    if (size.theme_config_scale() - 1.0).abs() < f32::EPSILON {
+        return theme;
+    }
+    Box::new(scale_to_custom_theme(theme.as_ref(), size))
+}
+
+fn scale_concrete_theme<T: Theme + 'static>(theme: T, size: SizePreset) -> Box<dyn Theme> {
+    scale_boxed_theme(Box::new(theme), size)
+}
+
+/// Applies the user's selected theme family, dark-mode preference, UI magnification preset,
+/// and optional custom accent color to `lumina-ui`'s global [`ThemeContext`] and returns the
+/// derived 3D viewport polarity, backdrop clear color, and selection rim accent.
 pub fn apply_theme(
     choice: &ThemeChoice,
     dark_mode: bool,
+    size: SizePreset,
     accent: Option<Color>,
     custom_source: Option<(&str, &str)>,
 ) -> AppliedTheme {
@@ -1325,24 +1474,25 @@ pub fn apply_theme(
 
     match choice {
         ThemeChoice::Lattice => {
-            LatticeTheme::install_context_with_accent(accent);
+            LatticeTheme::install_context_with_size_and_accent(size, accent);
             use_lattice_stage = true;
         }
         ThemeChoice::Builtin(slug) => {
-            if !install_builtin_theme(slug, accent) {
-                LatticeTheme::install_context_with_accent(accent);
+            if !install_builtin_theme(slug, size, accent) {
+                LatticeTheme::install_context_with_size_and_accent(size, accent);
                 use_lattice_stage = true;
                 error = Some(format!(
                     "Built-in theme \"{slug}\" was not found; using Lattice instead."
                 ));
             }
         }
-        ThemeChoice::CustomFile(path) => match load_custom_theme(path, custom_source, accent) {
+        ThemeChoice::CustomFile(path) => match load_custom_theme(path, size, custom_source, accent)
+        {
             Ok(custom) => {
                 ThemeContext::set_current(ThemeContext::new(custom.clone(), custom));
             }
             Err(msg) => {
-                LatticeTheme::install_context_with_accent(accent);
+                LatticeTheme::install_context_with_size_and_accent(size, accent);
                 use_lattice_stage = true;
                 if !path.trim().is_empty() || custom_source.is_some() {
                     error = Some(msg);
@@ -1420,42 +1570,42 @@ fn builtin_with_accent(base_slug: &str, accent: Option<Color>) -> Option<Box<dyn
         .map(|cfg| Box::new(cfg.into_theme()) as Box<dyn Theme>)
 }
 
-fn install_builtin_theme(slug: &str, accent: Option<Color>) -> bool {
+fn install_builtin_theme(slug: &str, size: SizePreset, accent: Option<Color>) -> bool {
     let norm = slug.trim().to_ascii_lowercase().replace('-', "_");
+    let hc_light = scale_to_custom_theme(&HighContrastTheme::new(), size);
+    let hc_dark = scale_to_custom_theme(&HighContrastTheme::dark(), size);
     match norm.as_str() {
         "frosted_obsidian" => {
             let light = match accent {
-                Some(c) => FrostedTheme::with_accent(c),
-                None => FrostedTheme::new(),
+                Some(c) => scale_concrete_theme(FrostedTheme::with_accent(c), size),
+                None => scale_concrete_theme(FrostedTheme::new(), size),
             };
             let dark = match accent {
-                Some(c) => ObsidianTheme::with_accent(c),
-                None => ObsidianTheme::new(),
+                Some(c) => scale_concrete_theme(ObsidianTheme::with_accent(c), size),
+                None => scale_concrete_theme(ObsidianTheme::new(), size),
             };
             ThemeContext::set_current(
-                ThemeContext::new(light, dark)
-                    .with_high_contrast(HighContrastTheme::new(), HighContrastTheme::dark()),
+                ThemeContext::from_boxed(light, dark).with_high_contrast(hc_light, hc_dark),
             );
             true
         }
         "glass" => {
             let light = match accent {
-                Some(c) => GlassTheme::with_accent(c),
-                None => GlassTheme::light(),
+                Some(c) => scale_concrete_theme(GlassTheme::with_accent(c), size),
+                None => scale_concrete_theme(GlassTheme::light(), size),
             };
             let dark = match accent {
-                Some(c) => GlassTheme::dark_with_accent(c),
-                None => GlassTheme::dark(),
+                Some(c) => scale_concrete_theme(GlassTheme::dark_with_accent(c), size),
+                None => scale_concrete_theme(GlassTheme::dark(), size),
             };
             ThemeContext::set_current(
-                ThemeContext::new(light, dark)
-                    .with_high_contrast(HighContrastTheme::new(), HighContrastTheme::dark()),
+                ThemeContext::from_boxed(light, dark).with_high_contrast(hc_light, hc_dark),
             );
             true
         }
-        "win11" => install_paired_builtin("win11_light", "win11_dark", accent),
-        "breeze" => install_paired_builtin("breeze_light", "breeze_dark", accent),
-        "adwaita" => install_paired_builtin("adwaita_light", "adwaita_dark", accent),
+        "win11" => install_paired_builtin("win11_light", "win11_dark", size, accent),
+        "breeze" => install_paired_builtin("breeze_light", "breeze_dark", size, accent),
+        "adwaita" => install_paired_builtin("adwaita_light", "adwaita_dark", size, accent),
         "high_contrast" => {
             let Some(light) = builtin_with_accent("high_contrast", accent) else {
                 return false;
@@ -1463,31 +1613,46 @@ fn install_builtin_theme(slug: &str, accent: Option<Color>) -> bool {
             let Some(dark) = builtin_with_accent("high_contrast_dark", accent) else {
                 return false;
             };
-            ThemeContext::set_current(ThemeContext::from_boxed(light, dark));
+            ThemeContext::set_current(ThemeContext::from_boxed(
+                scale_boxed_theme(light, size),
+                scale_boxed_theme(dark, size),
+            ));
             true
         }
         "ember" => {
-            let t = match accent {
-                Some(c) => EmberTheme::with_accent(c),
-                None => EmberTheme::new(),
+            let a = match accent {
+                Some(c) => scale_concrete_theme(EmberTheme::with_accent(c), size),
+                None => scale_concrete_theme(EmberTheme::new(), size),
             };
-            ThemeContext::set_current(ThemeContext::new(t.clone(), t));
+            let b = match accent {
+                Some(c) => scale_concrete_theme(EmberTheme::with_accent(c), size),
+                None => scale_concrete_theme(EmberTheme::new(), size),
+            };
+            ThemeContext::set_current(ThemeContext::from_boxed(a, b));
             true
         }
         "solstice" => {
-            let t = match accent {
-                Some(c) => SolsticeTheme::with_accent(c),
-                None => SolsticeTheme::new(),
+            let a = match accent {
+                Some(c) => scale_concrete_theme(SolsticeTheme::with_accent(c), size),
+                None => scale_concrete_theme(SolsticeTheme::new(), size),
             };
-            ThemeContext::set_current(ThemeContext::new(t.clone(), t));
+            let b = match accent {
+                Some(c) => scale_concrete_theme(SolsticeTheme::with_accent(c), size),
+                None => scale_concrete_theme(SolsticeTheme::new(), size),
+            };
+            ThemeContext::set_current(ThemeContext::from_boxed(a, b));
             true
         }
         "default" => {
-            let t = match accent {
-                Some(c) => DefaultTheme::with_accent(c),
-                None => DefaultTheme::new(),
+            let a = match accent {
+                Some(c) => scale_concrete_theme(DefaultTheme::with_accent(c), size),
+                None => scale_concrete_theme(DefaultTheme::new(), size),
             };
-            ThemeContext::set_current(ThemeContext::new(t.clone(), t));
+            let b = match accent {
+                Some(c) => scale_concrete_theme(DefaultTheme::with_accent(c), size),
+                None => scale_concrete_theme(DefaultTheme::new(), size),
+            };
+            ThemeContext::set_current(ThemeContext::from_boxed(a, b));
             true
         }
         other => {
@@ -1497,28 +1662,42 @@ fn install_builtin_theme(slug: &str, accent: Option<Color>) -> bool {
             let Some(b) = builtin_with_accent(other, accent) else {
                 return false;
             };
-            ThemeContext::set_current(ThemeContext::from_boxed(a, b));
+            ThemeContext::set_current(ThemeContext::from_boxed(
+                scale_boxed_theme(a, size),
+                scale_boxed_theme(b, size),
+            ));
             true
         }
     }
 }
 
-fn install_paired_builtin(light_slug: &str, dark_slug: &str, accent: Option<Color>) -> bool {
+fn install_paired_builtin(
+    light_slug: &str,
+    dark_slug: &str,
+    size: SizePreset,
+    accent: Option<Color>,
+) -> bool {
     let Some(light) = builtin_with_accent(light_slug, accent) else {
         return false;
     };
     let Some(dark) = builtin_with_accent(dark_slug, accent) else {
         return false;
     };
+    let hc_light = scale_to_custom_theme(&HighContrastTheme::new(), size);
+    let hc_dark = scale_to_custom_theme(&HighContrastTheme::dark(), size);
     ThemeContext::set_current(
-        ThemeContext::from_boxed(light, dark)
-            .with_high_contrast(HighContrastTheme::new(), HighContrastTheme::dark()),
+        ThemeContext::from_boxed(
+            scale_boxed_theme(light, size),
+            scale_boxed_theme(dark, size),
+        )
+        .with_high_contrast(hc_light, hc_dark),
     );
     true
 }
 
 fn load_custom_theme(
     path: &str,
+    size: SizePreset,
     custom_source: Option<(&str, &str)>,
     accent: Option<Color>,
 ) -> Result<CustomTheme, String> {
@@ -1543,7 +1722,7 @@ fn load_custom_theme(
         }
     };
 
-    if let Some(c) = accent {
+    let custom = if let Some(c) = accent {
         let is_json = hint
             .rsplit('.')
             .next()
@@ -1568,10 +1747,18 @@ fn load_custom_theme(
         }
         ThemeConfig::from_overlay_value(raw)
             .map(ThemeConfig::into_theme)
-            .map_err(|e| format!("Theme file validation failed: {e}"))
+            .map_err(|e| format!("Theme file validation failed: {e}"))?
     } else {
         CustomTheme::from_str_auto(&content, Some(&hint))
-            .map_err(|e| format!("Could not load theme file: {e}"))
+            .map_err(|e| format!("Could not load theme file: {e}"))?
+    };
+
+    if (size.theme_config_scale() - 1.0).abs() < f32::EPSILON {
+        Ok(custom)
+    } else {
+        let mut cfg = custom.config().clone();
+        apply_size_to_config(size, &mut cfg);
+        Ok(cfg.into_theme())
     }
 }
 
@@ -1711,6 +1898,7 @@ mod tests {
         let lattice = apply_theme(
             &ThemeChoice::Lattice,
             true,
+            SizePreset::Compact,
             Some(Color::hex(0x7C3AED)),
             None,
         );
@@ -1730,6 +1918,7 @@ mod tests {
             let applied = apply_theme(
                 &ThemeChoice::Builtin(slug.to_owned()),
                 true,
+                SizePreset::Large,
                 Some(Color::hex(0xE11D48)),
                 None,
             );
@@ -1746,6 +1935,7 @@ mod tests {
         let from_toml = apply_theme(
             &ThemeChoice::CustomFile("exported.theme.toml".to_owned()),
             true,
+            SizePreset::Default,
             None,
             Some(("exported.theme.toml", &toml_text)),
         );
@@ -1758,6 +1948,7 @@ mod tests {
         let from_json = apply_theme(
             &ThemeChoice::CustomFile("exported.theme.json".to_owned()),
             true,
+            SizePreset::ExtraLarge,
             Some(Color::hex(0x22C55E)),
             Some(("exported.theme.json", &json_text)),
         );
@@ -1771,10 +1962,70 @@ mod tests {
         let broken = apply_theme(
             &ThemeChoice::CustomFile("broken.theme.toml".to_owned()),
             true,
+            SizePreset::Compact,
             None,
             Some(("broken.theme.toml", "not valid = [toml")),
         );
         assert!(broken.error.is_some());
         assert!(broken.clear_color.is_none());
+    }
+
+    #[test]
+    fn size_preset_scales_lattice_and_theme_config_monotonically() {
+        let mut prev_body = 0.0_f32;
+        let mut prev_callout = 0.0_f32;
+        let mut prev_density = 0.0_f32;
+        let mut prev_toolbar = 0.0_f32;
+        let mut prev_status = 0.0_f32;
+        let mut prev_cfg_body = 0.0_f32;
+        let mut prev_cfg_density = 0.0_f32;
+
+        for size in SizePreset::ALL {
+            let t = LatticeTheme::with_size_and_accent(LatticeVariant::Dark, size, None);
+            assert_eq!(t.size_preset(), size);
+            let body = t.text_style(TextTier::Body).size;
+            let callout = t.text_style(TextTier::Callout).size;
+            let density = t.density().scale;
+            let toolbar_h = t.toolbar().height;
+            let status_h = t.status_bar().height;
+            assert!(body > prev_body, "{size:?} body {body} <= {prev_body}");
+            assert!(
+                callout > prev_callout,
+                "{size:?} callout {callout} <= {prev_callout}"
+            );
+            assert!(
+                density > prev_density,
+                "{size:?} density {density} <= {prev_density}"
+            );
+            assert!(
+                toolbar_h > prev_toolbar,
+                "{size:?} toolbar {toolbar_h} <= {prev_toolbar}"
+            );
+            assert!(
+                status_h > prev_status,
+                "{size:?} status_bar {status_h} <= {prev_status}"
+            );
+            prev_body = body;
+            prev_callout = callout;
+            prev_density = density;
+            prev_toolbar = toolbar_h;
+            prev_status = status_h;
+
+            let mut cfg = ThemeConfig::from_theme(&ObsidianTheme::new());
+            apply_size_to_config(size, &mut cfg);
+            let cfg_theme = cfg.into_theme();
+            let cfg_body = cfg_theme.text_style(TextTier::Body).size;
+            let cfg_density = cfg_theme.density().scale;
+            assert!(
+                cfg_body > prev_cfg_body,
+                "{size:?} cfg body {cfg_body} <= {prev_cfg_body}"
+            );
+            assert!(
+                cfg_density > prev_cfg_density,
+                "{size:?} cfg density {cfg_density} <= {prev_cfg_density}"
+            );
+            prev_cfg_body = cfg_body;
+            prev_cfg_density = cfg_density;
+        }
     }
 }

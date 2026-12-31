@@ -13,9 +13,9 @@ use lumina_ui::widgets::{
     segmented_control_controlled, select_with_state, toggle, with_control_size,
 };
 
-use crate::preferences::{FrameRateLimit, ThemeChoice, UserPreferences};
+use crate::preferences::{FrameRateLimit, SizePreset, ThemeChoice, UserPreferences};
 use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi};
-use crate::theme::format_hex_color;
+use crate::theme::{clamped_dialog_size, format_hex_color, scaled_px};
 
 const FORCE_MODEL_DEFAULT_OPTIONS: &[&str] = &[
     ForceModelKind::UffBaseline.display_name(),
@@ -59,6 +59,18 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
     let accent_hex = format_hex_color(ui.prefs_accent_swatch.hsv.get().to_color());
     let theme_error = ui.prefs_theme_error.get();
     let tc = ThemeContext::current_theme().colors().clone();
+    let _actions_rev = ui.actions.revision().get();
+    let scale_hint = match (
+        ui.actions
+            .shortcut_display(crate::keybindings::VIEW_UI_SCALE_UP),
+        ui.actions
+            .shortcut_display(crate::keybindings::VIEW_UI_SCALE_DOWN),
+    ) {
+        (Some(up), Some(down)) => format!(
+            "Magnifies toolbars, icon-only controls, inspectors, and dialogs ({up} / {down})."
+        ),
+        _ => "Magnifies toolbars, icon-only controls, inspectors, and dialogs.".to_owned(),
+    };
 
     let body = with_control_size(ControlSize::Small, || {
         let mut theme_items: Vec<View> = vec![
@@ -73,7 +85,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                         ui.preview_preferences_draft(&state);
                     }))
                     .build()
-                    .with_style(|s| s.width(230.0))
+                    .with_style(|s| s.width(scaled_px(230.0)))
                     .key("prefs-theme-select"),
             ])
             .gap(Space::Sm)
@@ -163,6 +175,27 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     .build(),
             );
         }
+
+        theme_items.push(
+            hstack([
+                label("UI size")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                select_with_state(SizePreset::LABELS, &ui.prefs_ui_size_select)
+                    .on_change(clone!([state, ui], move |_, _| {
+                        ui.preview_preferences_draft(&state);
+                    }))
+                    .build()
+                    .with_style(|s| s.width(scaled_px(230.0)))
+                    .key("prefs-ui-size-select"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+        theme_items.push(label(scale_hint).caption().secondary().wrap().build());
 
         theme_items.push(
             hstack([
@@ -366,7 +399,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .key("prefs-profile-select")
                 .label("Authoring experience")
                 .build()
-                .with_style(|s| s.width(220.0).flex_shrink(0.0)),
+                .with_style(|s| s.width(scaled_px(220.0)).flex_shrink(0.0)),
             ])
             .gap(Space::Sm)
             .align(AlignItems::Center)
@@ -437,10 +470,11 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         .build()
         .key("prefs-reset-btn");
 
+    let (dlg_w, dlg_h) = clamped_dialog_size(560.0, 568.0, 760.0, 680.0);
     dialog_shell("Preferences", body)
-        .subtitle("Configure theme, accent color, 3D gizmos, units, and physics behavior.")
+        .subtitle("Configure theme, UI magnification, accent color, 3D gizmos, units, and physics behavior.")
         .body_padding(Space::Md)
-        .size(560.0, 568.0)
+        .size(dlg_w, dlg_h)
         .footer_leading(reset_btn)
         .cancel_label("Cancel")
         .confirm_label("Save")
@@ -491,7 +525,7 @@ fn select_row(
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         select_with_state(options, sel)
             .build()
-            .with_style(|s| s.width(230.0))
+            .with_style(|s| s.width(scaled_px(230.0)))
             .key(key),
     ])
     .gap(Space::Sm)

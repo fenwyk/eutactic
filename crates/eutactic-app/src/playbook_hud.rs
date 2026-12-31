@@ -74,7 +74,7 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                         } else {
                             icons::CROSSHAIR
                         })
-                        .size(14.0)
+                        .size(crate::theme::scaled_px(14.0))
                         .color(check_col)
                         .build()
                         .no_shrink(),

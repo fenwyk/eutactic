@@ -183,7 +183,7 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             vec![
                 hstack([
                     lumina_ui::widgets::icon(icons::CHECK_CIRCLE)
-                        .size(16.0)
+                        .size(crate::theme::scaled_px(16.0))
                         .color(tc.success)
                         .build(),
                     label(format!(
@@ -241,7 +241,7 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
                         let row_inner = hstack([
                             lumina_ui::widgets::icon(sev_icon)
-                                .size(15.0)
+                                .size(crate::theme::scaled_px(15.0))
                                 .color(sev_color)
                                 .build()
                                 .no_shrink(),

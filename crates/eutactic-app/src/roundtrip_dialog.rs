@@ -325,11 +325,12 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
     )
     .build();
 
+    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(640.0, 490.0, 820.0, 680.0);
     dialog_shell("Relaxed-Structure Verification", body)
         .subtitle(
             "Quantitative LAMMPS / SAMSON round-trip check against ideal CAD geometry and Atomic DRC.",
         )
-        .size(640.0, 490.0)
+        .size(dlg_w, dlg_h)
         .body_padding(Space::Md)
         .footer_leading(
             hstack([inspect_btn, drift_lens_btn, spacer().build()])

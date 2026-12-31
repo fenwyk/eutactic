@@ -30,6 +30,12 @@ pub const VIEW_MATE_GIZMO: ActionId = ActionId("view.mate_gizmo");
 pub const VIEW_CALIPER: ActionId = ActionId("view.caliper");
 /// Toggle the bottom analysis / DRC drawer (`D`).
 pub const VIEW_DRAWER: ActionId = ActionId("view.drawer");
+/// Step global UI magnification up one preset (`⌘]` / `Ctrl+]`, alternate `⌘=` / `Ctrl+=`).
+pub const VIEW_UI_SCALE_UP: ActionId = ActionId("view.ui_scale_up");
+/// Step global UI magnification down one preset (`⌘[` / `Ctrl+[`, alternate `⌘-` / `Ctrl+-`).
+pub const VIEW_UI_SCALE_DOWN: ActionId = ActionId("view.ui_scale_down");
+/// Reset global UI magnification to Compact `100%` (`⌘0` / `Ctrl+0`).
+pub const VIEW_UI_SCALE_RESET: ActionId = ActionId("view.ui_scale_reset");
 
 /// Open the New Machine starter wizard (`⌘N` / `Ctrl+N`).
 pub const FILE_NEW_MACHINE: ActionId = ActionId("file.new_machine");
@@ -117,6 +123,9 @@ pub const ALL_ACTION_IDS: &[ActionId] = &[
     VIEW_MATE_GIZMO,
     VIEW_CALIPER,
     VIEW_DRAWER,
+    VIEW_UI_SCALE_UP,
+    VIEW_UI_SCALE_DOWN,
+    VIEW_UI_SCALE_RESET,
     // Files & Dialogs
     FILE_NEW_MACHINE,
     FILE_SAVE_PROJECT,
@@ -180,6 +189,17 @@ pub fn spec_for(id: ActionId) -> ActionSpec {
         "view.drawer" => ActionSpec::new(VIEW_DRAWER, "Toggle analysis drawer")
             .category(CAT_VIEWPORT)
             .default_shortcut(Shortcut::key_only(Key::D)),
+        "view.ui_scale_up" => ActionSpec::new(VIEW_UI_SCALE_UP, "Increase UI size")
+            .category(CAT_VIEWPORT)
+            .default_shortcut(Shortcut::new(Modifier::Primary, Key::BracketRight))
+            .alternate_shortcut(Shortcut::new(Modifier::Primary, Key::Equal)),
+        "view.ui_scale_down" => ActionSpec::new(VIEW_UI_SCALE_DOWN, "Decrease UI size")
+            .category(CAT_VIEWPORT)
+            .default_shortcut(Shortcut::new(Modifier::Primary, Key::BracketLeft))
+            .alternate_shortcut(Shortcut::new(Modifier::Primary, Key::Minus)),
+        "view.ui_scale_reset" => ActionSpec::new(VIEW_UI_SCALE_RESET, "Reset UI size")
+            .category(CAT_VIEWPORT)
+            .default_shortcut(Shortcut::new(Modifier::Primary, Key::Num0)),
 
         // Files & Dialogs
         "file.new_machine" => ActionSpec::new(FILE_NEW_MACHINE, "New nanomechanical machine")

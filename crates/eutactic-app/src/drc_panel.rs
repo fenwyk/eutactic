@@ -184,7 +184,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .no_shrink();
                 let header_title = hstack([
                     lumina_ui::widgets::icon(icons::ATOM_PLACE)
-                        .size(15.0)
+                        .size(crate::theme::scaled_px(15.0))
                         .color(tc.primary)
                         .build()
                         .no_shrink(),
@@ -215,7 +215,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .no_shrink();
                 let header_title = hstack([
                     lumina_ui::widgets::icon(icons::MACHINE)
-                        .size(15.0)
+                        .size(crate::theme::scaled_px(15.0))
                         .color(tc.primary)
                         .build()
                         .no_shrink(),
@@ -246,7 +246,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .no_shrink();
                 let header_title = hstack([
                     lumina_ui::widgets::icon(icons::FACTORY)
-                        .size(15.0)
+                        .size(crate::theme::scaled_px(15.0))
                         .color(tc.primary)
                         .build()
                         .no_shrink(),
@@ -345,7 +345,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 } else {
                     icons::ALERT_OCTAGON
                 })
-                .size(15.0)
+                .size(crate::theme::scaled_px(15.0))
                 .color(if env_ok { tc.success } else { tc.error })
                 .build()
                 .no_shrink(),
@@ -399,7 +399,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 let spoken = format!("Dynamic {}: {}", sf.severity.display_name(), sf.summary);
                 let row_inner = hstack([
                     lumina_ui::widgets::icon(sev_icon)
-                        .size(15.0)
+                        .size(crate::theme::scaled_px(15.0))
                         .color(sev_color)
                         .build()
                         .no_shrink(),
@@ -444,7 +444,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             rows.push(
                 hstack([
                     lumina_ui::widgets::icon(icons::CHECK_CIRCLE)
-                        .size(16.0)
+                        .size(crate::theme::scaled_px(16.0))
                         .color(tc.success)
                         .build(),
                     label("All Atomic DRC checks passed with zero violations.")
@@ -604,7 +604,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
 
                 let mut inner_cells: Vec<View> = vec![
                     lumina_ui::widgets::icon(sev_icon)
-                        .size(15.0)
+                        .size(crate::theme::scaled_px(15.0))
                         .color(sev_color)
                         .build()
                         .no_shrink(),

@@ -580,12 +580,13 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
         }
     });
 
+    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(740.0, 560.0, 900.0, 680.0);
     dialog_shell("Keyboard Shortcuts", body)
         .subtitle(
             "Click any shortcut to remap it. Press Esc to cancel, or right-click a binding to reset or unbind.",
         )
         .body_padding(Space::Md)
-        .size(740.0, 560.0)
+        .size(dlg_w, dlg_h)
         .footer_leading(reset_all_btn)
         .confirm_label("Done")
         .on_confirm(clone!([ui], move || {

@@ -887,7 +887,7 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                 if is_sel {
                     row_items.push(
                         icon(icons::CHEVRON_RIGHT)
-                            .size(12.0)
+                            .size(crate::theme::scaled_px(12.0))
                             .color(tc.primary)
                             .build()
                             .no_shrink(),
@@ -1753,7 +1753,7 @@ fn build_machine_telemetry_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
                 .no_shrink();
             hstack([
                 icon(icons::ALERT_TRIANGLE)
-                    .size(14.0)
+                    .size(crate::theme::scaled_px(14.0))
                     .color(tc.warning)
                     .build()
                     .no_shrink(),

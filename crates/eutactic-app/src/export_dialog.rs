@@ -633,9 +633,10 @@ pub fn build_export_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .build()
     });
 
+    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(640.0, 500.0, 820.0, 680.0);
     let mut shell = dialog_shell("Export Assembly", body)
         .subtitle("Stream LAMMPS decks, SAMSON bundles, MD topologies, or atomic CAD files")
-        .size(640.0, 500.0)
+        .size(dlg_w, dlg_h)
         .body_padding(Space::Md)
         .cancel_label(if active_tab == 0 { "Cancel" } else { "Close" })
         .on_cancel(clone!([state, ui], move || {

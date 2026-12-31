@@ -19,7 +19,7 @@ use lumina_ui::widgets::{
 
 use crate::icons;
 use crate::keybindings;
-use crate::preferences::WorkspaceProfile;
+use crate::preferences::{SizePreset, WorkspaceProfile};
 use crate::renderer::{TransformGizmoMode, ViewportLens};
 use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi};
 
@@ -144,6 +144,20 @@ pub enum CommandId {
     ClearSelection,
     /// Toggle between Dark and Light appearance.
     ToggleTheme,
+    /// Step global UI magnification up one preset (`⌘]`).
+    IncreaseUiSize,
+    /// Step global UI magnification down one preset (`⌘[`).
+    DecreaseUiSize,
+    /// Reset global UI magnification to Compact (`100%`, `⌘0`).
+    ResetUiSize,
+    /// Set global UI magnification directly to Compact (`100%`).
+    SetUiSizeCompact,
+    /// Set global UI magnification directly to Default (`117%`).
+    SetUiSizeDefault,
+    /// Set global UI magnification directly to Large (`133%`).
+    SetUiSizeLarge,
+    /// Set global UI magnification directly to Extra Large (`150%`).
+    SetUiSizeExtraLarge,
     /// Open the Preferences dialog.
     OpenPreferences,
     /// Open Keyboard Shortcuts directory (`?`).
@@ -634,6 +648,62 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         keywords: "theme dark light appearance color mode",
     },
     PaletteCommand {
+        id: CommandId::IncreaseUiSize,
+        title: "Increase UI Size",
+        subtitle: "Step UI magnification up for larger icons, controls, and text",
+        category: "View",
+        shortcut: "⌘]",
+        keywords: "ui size magnification zoom scale bigger larger icons text accessibility",
+    },
+    PaletteCommand {
+        id: CommandId::DecreaseUiSize,
+        title: "Decrease UI Size",
+        subtitle: "Step UI magnification down for denser workbench chrome",
+        category: "View",
+        shortcut: "⌘[",
+        keywords: "ui size magnification zoom scale smaller compact density",
+    },
+    PaletteCommand {
+        id: CommandId::ResetUiSize,
+        title: "Reset UI Size (Compact 100%)",
+        subtitle: "Return UI magnification to the default 100% compact CAD scale",
+        category: "View",
+        shortcut: "⌘0",
+        keywords: "ui size magnification zoom scale reset 100 compact default",
+    },
+    PaletteCommand {
+        id: CommandId::SetUiSizeCompact,
+        title: "UI Size: Compact (100%)",
+        subtitle: "Switch UI magnification directly to Compact (12 px body)",
+        category: "View",
+        shortcut: "",
+        keywords: "ui size magnification zoom scale compact 100 dense",
+    },
+    PaletteCommand {
+        id: CommandId::SetUiSizeDefault,
+        title: "UI Size: Default (117%)",
+        subtitle: "Switch UI magnification directly to Default (14 px body)",
+        category: "View",
+        shortcut: "",
+        keywords: "ui size magnification zoom scale default standard medium 117",
+    },
+    PaletteCommand {
+        id: CommandId::SetUiSizeLarge,
+        title: "UI Size: Large (133%)",
+        subtitle: "Switch UI magnification directly to Large (16 px body)",
+        category: "View",
+        shortcut: "",
+        keywords: "ui size magnification zoom scale large big 133 icons",
+    },
+    PaletteCommand {
+        id: CommandId::SetUiSizeExtraLarge,
+        title: "UI Size: Extra Large (150%)",
+        subtitle: "Switch UI magnification directly to Extra Large (18 px body)",
+        category: "View",
+        shortcut: "",
+        keywords: "ui size magnification zoom scale extra large xl 150 accessibility",
+    },
+    PaletteCommand {
         id: CommandId::OpenPreferences,
         title: "Open Preferences…",
         subtitle: "Configure theme, display units, render style, frame rate limit, and workspace mode",
@@ -682,6 +752,9 @@ pub fn command_action_id(id: CommandId) -> Option<ActionId> {
         CommandId::RedoEdit => Some(keybindings::EDIT_REDO),
         CommandId::FitCamera => Some(keybindings::VIEW_FIT_CAMERA),
         CommandId::ClearSelection => Some(keybindings::APP_DISMISS),
+        CommandId::IncreaseUiSize => Some(keybindings::VIEW_UI_SCALE_UP),
+        CommandId::DecreaseUiSize => Some(keybindings::VIEW_UI_SCALE_DOWN),
+        CommandId::ResetUiSize => Some(keybindings::VIEW_UI_SCALE_RESET),
         CommandId::OpenPreferences => Some(keybindings::APP_PREFERENCES),
         CommandId::OpenShortcuts => Some(keybindings::APP_KEYBOARD_SHORTCUTS),
         _ => None,
@@ -1091,6 +1164,13 @@ pub fn execute_palette_command(
             ui.bump_scene();
         }
         CommandId::ToggleTheme => ui.toggle_theme(state),
+        CommandId::IncreaseUiSize => ui.increase_ui_size(state),
+        CommandId::DecreaseUiSize => ui.decrease_ui_size(state),
+        CommandId::ResetUiSize => ui.reset_ui_size(state),
+        CommandId::SetUiSizeCompact => ui.set_ui_size(SizePreset::Compact, state),
+        CommandId::SetUiSizeDefault => ui.set_ui_size(SizePreset::Default, state),
+        CommandId::SetUiSizeLarge => ui.set_ui_size(SizePreset::Large, state),
+        CommandId::SetUiSizeExtraLarge => ui.set_ui_size(SizePreset::ExtraLarge, state),
         CommandId::OpenPreferences => ui.open_preferences_dialog(state),
         CommandId::OpenShortcuts => ui.shortcuts.open(&ui.shortcuts_open),
     }
@@ -1275,7 +1355,7 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
 
     let search_bar = hstack([
         icon(icons::SEARCH)
-            .size(16.0)
+            .size(crate::theme::scaled_px(16.0))
             .color(tc.text_secondary)
             .build()
             .no_shrink(),

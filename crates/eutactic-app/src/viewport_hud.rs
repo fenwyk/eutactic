@@ -186,7 +186,7 @@ pub fn build_viewport_simulate_gizmo_chip(
                 let hint_card = with_control_size(ControlSize::Small, || {
                     hstack([
                         lumina_ui::widgets::icon(icons::CROSSHAIR)
-                            .size(13.0)
+                            .size(crate::theme::scaled_px(13.0))
                             .color(tc.text_secondary)
                             .build()
                             .no_shrink(),
