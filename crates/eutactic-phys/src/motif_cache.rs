@@ -223,6 +223,8 @@ pub struct FactoryExecutionConfig {
     pub mlip_url: String,
     /// Optional explicit LAMMPS potential directory override.
     pub potential_dir: Option<PathBuf>,
+    /// Optional explicit path to a custom `.ereact` / `.json` reactive neural weight pack.
+    pub reactive_weights_path: Option<PathBuf>,
     /// Working directory for temporary LAMMPS reactive verification decks.
     pub work_dir: PathBuf,
     /// Temperature (`K`) used for Freitas/Merkle `p_err = exp(-ΔΔE‡ / k_B T)` reliability auditing.
@@ -239,14 +241,16 @@ pub struct FactoryExecutionConfig {
 
 impl Default for FactoryExecutionConfig {
     fn default() -> Self {
+        let default_backend = ReactiveBackendKind::default_for_build();
         Self {
-            backend: ReactiveBackendKind::LammpsAirebo,
+            backend: default_backend,
             mlip_url: "http://127.0.0.1:8765/evaluate".to_string(),
             potential_dir: None,
+            reactive_weights_path: None,
             work_dir: std::env::temp_dir().join("eutactic_m12_factory"),
             temperature_k: 300.0,
             stiffness_scale: 1.0,
-            use_heteroatomic_ge_tips: false,
+            use_heteroatomic_ge_tips: default_backend.supports_germanium_tips(),
             enable_kmc_defects: false,
             kmc_seed: 0xE07A_C71C_0012_0001,
         }
@@ -643,6 +647,7 @@ fn run_live_motif_verification(
             .potential_dir
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
+        reactive_weights_path: cfg.reactive_weights_path.clone(),
         stiffness_scale: cfg.stiffness_scale,
         use_heteroatomic_ge_tips: cfg.use_heteroatomic_ge_tips,
         ..MechanosynthConfig::default()
@@ -953,6 +958,8 @@ mod tests {
         let plan = compile_atomic_cam(&target, &cam_cfg).expect("compile cam");
         let mut cache = MotifCache::new();
         let exec_cfg = FactoryExecutionConfig {
+            backend: ReactiveBackendKind::LammpsAirebo,
+            use_heteroatomic_ge_tips: false,
             work_dir: std::env::temp_dir().join("eutactic_m12_unit_test_factory"),
             ..FactoryExecutionConfig::default()
         };
@@ -1011,6 +1018,8 @@ mod tests {
         let plan = compile_atomic_cam(&target, &cam_cfg).expect("compile cam");
         let mut cache = MotifCache::new();
         let exec_cfg = FactoryExecutionConfig {
+            backend: ReactiveBackendKind::LammpsAirebo,
+            use_heteroatomic_ge_tips: false,
             work_dir: std::env::temp_dir().join("eutactic_m12_unit_test_degraded"),
             stiffness_scale: 0.002,
             ..FactoryExecutionConfig::default()
@@ -1032,6 +1041,53 @@ mod tests {
                 .iter()
                 .all(|e| e.verdict.is_success()),
             "failed live verifications must never be cached as passing motifs"
+        );
+    }
+
+    #[cfg(feature = "bundled-reactive-mechanosynth")]
+    #[test]
+    fn offline_neural_factory_grows_1000_atom_part_and_fails_degraded_arm() {
+        let target = build_1000_atom_target();
+        assert!(target.atoms.len() >= 1_000);
+        let cam_cfg = CamConfig {
+            check_dfm_reach: false,
+            ..CamConfig::default()
+        };
+        let plan = compile_atomic_cam(&target, &cam_cfg).expect("compile cam");
+
+        // Nominal 1.0x stiffness -> 0 defects, 0 DRC errors, >90% cache hit rate!
+        let mut cache = MotifCache::new();
+        let exec_cfg = FactoryExecutionConfig {
+            backend: ReactiveBackendKind::NeuralMechanosynth,
+            use_heteroatomic_ge_tips: true,
+            ..FactoryExecutionConfig::default()
+        };
+        let report =
+            execute_cam_plan_with_cache(&plan, &mut cache, &exec_cfg).expect("offline factory");
+        assert!(report.final_atoms >= 1_000);
+        assert_eq!(report.final_drc_errors, 0);
+        assert_eq!(report.defect_count, 0);
+        assert!(report.live_reactive_steps >= 3);
+        assert!(report.cache_hit_rate > 0.90);
+        assert!(report.expected_yield_fraction > 0.9999);
+
+        // Degraded 0.002x stiffness -> honest defects, zero fake passes cached!
+        let mut deg_cache = MotifCache::new();
+        let deg_cfg = FactoryExecutionConfig {
+            backend: ReactiveBackendKind::NeuralMechanosynth,
+            use_heteroatomic_ge_tips: true,
+            stiffness_scale: 0.002,
+            ..FactoryExecutionConfig::default()
+        };
+        let deg_report =
+            execute_cam_plan_with_cache(&plan, &mut deg_cache, &deg_cfg).expect("degraded factory");
+        assert!(deg_report.defect_count > 0);
+        assert!(deg_report.expected_yield_fraction < 0.01);
+        assert!(
+            deg_cache
+                .entries_sorted()
+                .iter()
+                .all(|e| e.verdict.is_success())
         );
     }
 }

@@ -18,6 +18,7 @@ pub mod motif_cache;
 pub mod multibody;
 pub mod polar_charges;
 pub mod reactive;
+pub mod reactive_nn;
 pub mod roundtrip;
 pub mod samson_export;
 pub mod sculpt;
@@ -121,10 +122,18 @@ pub use reactive::{
     BoundarySpringCalibration, EV_PER_A_TO_NN, NM_PER_RAD_TO_EV_PER_RAD2, NPM_TO_EV_PER_A2,
     ReactiveBackendKind, ReactiveDriveProtocol, ReactiveError, ReactiveLammpsDeck,
     ReactiveRunReport, analyze_trajectory_bond_evolution, export_reactive_subbox_lammps_deck,
-    run_lammps_reactive_subbox, run_mlip_reactive_subbox, write_reactive_lammps_deck,
+    run_lammps_reactive_subbox, run_mlip_reactive_subbox, run_neural_reactive_subbox,
+    write_reactive_lammps_deck,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use reactive::{discover_lammps_potential_dir, discover_local_lammps_binary};
+#[cfg(feature = "bundled-reactive-mechanosynth")]
+pub use reactive_nn::BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V1_EREACT;
+pub use reactive_nn::{
+    EREACT_MAGIC, EnvEncoderMlp, REACTIVE_NN_SCHEMA_VERSION, REACTIVE_NN_UI_EXPLANATION,
+    ReactiveAcePotential, ReactiveEnergyMlp, ReactiveEvaluation, ReactivePotentialError,
+    ReactivePotentialMetadata, evaluate_zbl_pair,
+};
 pub use roundtrip::{
     PartDriftRow, RelaxedComparisonReport, RoundTripVerdict, apply_relaxed_positions,
     compare_relaxed_structure,

@@ -32,9 +32,9 @@ use eutactic_phys::{
     measure_part_com_drift_a, measure_part_rotation_deg, parse_trajectory_bytes_auto,
     relax_fire_cpu, relax_fire_cpu_with_delta, relax_fire_cpu_with_delta_and_warmstart,
     relax_fire_cpu_with_warmstart, run_lammps_reactive_subbox, run_langevin_md_cpu,
-    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
-    write_lammps_deck_streaming, write_mmp_file, write_pdb_file, write_psf_pdb_streaming,
-    write_reactive_lammps_deck, write_samson_bundle,
+    run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, run_neural_reactive_subbox,
+    write_gromacs_streaming, write_lammps_deck_streaming, write_mmp_file, write_pdb_file,
+    write_psf_pdb_streaming, write_reactive_lammps_deck, write_samson_bundle,
 };
 
 fn main() -> ExitCode {
@@ -127,10 +127,10 @@ fn print_usage() {
     println!("  inspect-trajectory --input <dump.lammpstrj|traj.dcd|traj.gro|traj.xyz> [--json]");
     println!("  stewart-report     [--full-20nm] [--json]");
     println!(
-        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--radius <Å>] [--arm-scale interactive|full-20nm] [--backend export|lammps|mlip] [--potential-dir <dir>] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
+        "  reactive-subbox    [--scenario h-abstraction|c2-deposition|carved-stewart] [--preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--radius <Å>] [--arm-scale interactive|full-20nm] [--backend export|neural|lammps|mlip] [--reactive-weights <path.ereact>] [--no-reactive-nn] [--potential-dir <dir>] [--mlip-url <url>] [--out <dir>] [--steps <n>] [--json]"
     );
     println!(
-        "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend lammps|mlip] [--ge-tips] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
+        "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend neural|lammps|mlip] [--no-reactive-nn] [--reactive-weights <path.ereact>] [--ge-tips | --no-ge-tips] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
     );
     println!(
         "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file> | --project <path> | --input <file> [--revolute-part <id>]] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--charges <neural|gasteiger|off|weights.epolr>] [--no-polar-charges] [--check-envelope] [--envelope-samples <n>] [--json]"
@@ -139,7 +139,7 @@ fn print_usage() {
         "  cam                [--target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--compliance 12nm|20nm|degraded] [--check-dfm] [--out <plan.eutactic-build.json>] [--json]"
     );
     println!(
-        "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend lammps|mlip] [--ge-tips] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
+        "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend neural|lammps|mlip] [--no-reactive-nn] [--reactive-weights <path.ereact>] [--ge-tips | --no-ge-tips] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
     );
     println!(
         "  report             (--preset <slug> | --recipe <file> | --project <path> | --input <file>) --out <dir> [--set key=val ...] [--skip-dfm] [--swept-samples <n>] [--json]"
@@ -1852,6 +1852,31 @@ fn run_reactive_subbox_cli(args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "neural" | "offline-neural" => {
+            if has_flag(args, "--no-reactive-nn") {
+                eprintln!(
+                    "--no-reactive-nn conflicts with --backend neural; choose --backend lammps, mlip, or export."
+                );
+                return ExitCode::from(2);
+            }
+            let weights_path = flag_value(args, "--reactive-weights")
+                .filter(|v| !v.eq_ignore_ascii_case("bundled"))
+                .map(PathBuf::from);
+            let report = match run_neural_reactive_subbox(
+                &subbox,
+                &calibration,
+                &protocol,
+                weights_path.as_deref(),
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(1);
+                }
+            };
+            print_reactive_run_report(&subbox, &report, has_flag(args, "--json"));
+            ExitCode::SUCCESS
+        }
         "lammps" => {
             let report = match run_lammps_reactive_subbox(
                 &subbox,
@@ -1895,7 +1920,7 @@ fn run_reactive_subbox_cli(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         other => {
-            eprintln!("Unknown backend '{other}'. Use export, lammps, or mlip.");
+            eprintln!("Unknown backend '{other}'. Use export, neural, lammps, or mlip.");
             ExitCode::from(2)
         }
     }
@@ -1990,11 +2015,28 @@ fn run_mechanosynth_cli(args: &[String]) -> ExitCode {
         }
     };
 
-    let backend = match flag_value(args, "--backend").unwrap_or("lammps") {
+    let no_reactive_nn = has_flag(args, "--no-reactive-nn");
+    let default_backend_slug = if no_reactive_nn {
+        "lammps"
+    } else if ReactiveBackendKind::default_for_build() == ReactiveBackendKind::NeuralMechanosynth {
+        "neural"
+    } else {
+        "lammps"
+    };
+    let backend = match flag_value(args, "--backend").unwrap_or(default_backend_slug) {
+        "neural" | "offline-neural" => {
+            if no_reactive_nn {
+                eprintln!(
+                    "--no-reactive-nn conflicts with --backend neural; use --backend lammps or --backend mlip."
+                );
+                return ExitCode::from(2);
+            }
+            ReactiveBackendKind::NeuralMechanosynth
+        }
         "lammps" => ReactiveBackendKind::LammpsAirebo,
         "mlip" => ReactiveBackendKind::MlipHttp,
         other => {
-            eprintln!("Unknown backend '{other}'. Use lammps or mlip.");
+            eprintln!("Unknown backend '{other}'. Use neural, lammps, or mlip.");
             return ExitCode::from(2);
         }
     };
@@ -2009,22 +2051,36 @@ fn run_mechanosynth_cli(args: &[String]) -> ExitCode {
         .unwrap_or("http://127.0.0.1:8765/evaluate")
         .to_string();
     let potential_dir = flag_value(args, "--potential-dir").map(str::to_string);
+    let reactive_weights_path = flag_value(args, "--reactive-weights")
+        .filter(|v| !v.eq_ignore_ascii_case("bundled"))
+        .map(PathBuf::from);
     let work_dir = flag_value(args, "--work-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("eutactic_mechanosynth_cli"));
     let out_xyz = flag_value(args, "--out").map(PathBuf::from);
     let as_json = has_flag(args, "--json");
-    let use_heteroatomic_ge_tips = has_flag(args, "--ge-tips");
-    if use_heteroatomic_ge_tips && backend != ReactiveBackendKind::MlipHttp {
-        eprintln!("--ge-tips requires --backend mlip (LAMMPS CH.airebo only supports C and H).");
+    let explicit_ge = has_flag(args, "--ge-tips");
+    let no_ge = has_flag(args, "--no-ge-tips");
+    if explicit_ge && !backend.supports_germanium_tips() {
+        eprintln!(
+            "--ge-tips requires --backend neural or --backend mlip (LAMMPS CH.airebo only supports C and H)."
+        );
         return ExitCode::from(2);
     }
+    let use_heteroatomic_ge_tips = if no_ge {
+        false
+    } else if explicit_ge {
+        true
+    } else {
+        backend == ReactiveBackendKind::NeuralMechanosynth
+    };
 
     let cfg = MechanosynthConfig {
         stiffness_scale,
         backend,
         mlip_endpoint_url: mlip_url,
         potential_dir,
+        reactive_weights_path,
         use_heteroatomic_ge_tips,
         ..MechanosynthConfig::default()
     };
@@ -3206,11 +3262,28 @@ fn run_factory_cli(args: &[String]) -> ExitCode {
         }
     };
 
-    let backend = match flag_value(args, "--backend").unwrap_or("lammps") {
+    let no_reactive_nn = has_flag(args, "--no-reactive-nn");
+    let default_backend_slug = if no_reactive_nn {
+        "lammps"
+    } else if ReactiveBackendKind::default_for_build() == ReactiveBackendKind::NeuralMechanosynth {
+        "neural"
+    } else {
+        "lammps"
+    };
+    let backend = match flag_value(args, "--backend").unwrap_or(default_backend_slug) {
+        "neural" | "offline-neural" => {
+            if no_reactive_nn {
+                eprintln!(
+                    "--no-reactive-nn conflicts with --backend neural; use --backend lammps or --backend mlip."
+                );
+                return ExitCode::from(2);
+            }
+            ReactiveBackendKind::NeuralMechanosynth
+        }
         "lammps" | "airebo" => ReactiveBackendKind::LammpsAirebo,
         "mlip" => ReactiveBackendKind::MlipHttp,
         other => {
-            eprintln!("Unknown reactive backend '{other}'. Use lammps or mlip.");
+            eprintln!("Unknown reactive backend '{other}'. Use neural, lammps, or mlip.");
             return ExitCode::from(2);
         }
     };
@@ -3252,11 +3325,24 @@ fn run_factory_cli(args: &[String]) -> ExitCode {
         MotifCache::new()
     };
 
-    let use_heteroatomic_ge_tips = has_flag(args, "--ge-tips");
-    if use_heteroatomic_ge_tips && backend != ReactiveBackendKind::MlipHttp {
-        eprintln!("--ge-tips requires --backend mlip (LAMMPS CH.airebo only supports C and H).");
+    let explicit_ge = has_flag(args, "--ge-tips");
+    let no_ge = has_flag(args, "--no-ge-tips");
+    if explicit_ge && !backend.supports_germanium_tips() {
+        eprintln!(
+            "--ge-tips requires --backend neural or --backend mlip (LAMMPS CH.airebo only supports C and H)."
+        );
         return ExitCode::from(2);
     }
+    let use_heteroatomic_ge_tips = if no_ge {
+        false
+    } else if explicit_ge {
+        true
+    } else {
+        backend == ReactiveBackendKind::NeuralMechanosynth
+    };
+    let reactive_weights_path = flag_value(args, "--reactive-weights")
+        .filter(|v| !v.eq_ignore_ascii_case("bundled"))
+        .map(PathBuf::from);
 
     let exec_cfg = FactoryExecutionConfig {
         backend,
@@ -3264,6 +3350,7 @@ fn run_factory_cli(args: &[String]) -> ExitCode {
             .unwrap_or("http://127.0.0.1:8765/evaluate")
             .to_string(),
         potential_dir: flag_value(args, "--potential-dir").map(PathBuf::from),
+        reactive_weights_path,
         work_dir: flag_value(args, "--work-dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("eutactic_m12_cli_factory")),

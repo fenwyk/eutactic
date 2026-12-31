@@ -4,43 +4,39 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, FactoryTargetKind, PresetParams, ReactiveArmScale,
-    ReactiveScenario,
+    AssemblyRecipe, BuildOutput, FactoryTargetKind, FactoryTargetParams, PresetParams,
+    ReactiveArmScale, ReactiveScenario, StewartWorkstationParams, attach_factory_downward_tooltip,
+    build_factory_target, build_stewart_workstation, compile_and_execute_factory,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use eutactic_cad::{
-    FactoryTargetParams, ReactiveSubboxParams, StewartWorkstationParams,
-    attach_factory_downward_tooltip, build_factory_target, build_preset,
-    build_reactive_subbox_full, build_recipe, build_stewart_workstation,
-    compile_and_execute_factory,
-};
+use eutactic_cad::{ReactiveSubboxParams, build_preset, build_reactive_subbox_full, build_recipe};
 use eutactic_core::{
-    Assembly, AtomicCamPlan, BuildBudget, CarvedSubbox, DfmConfig, DfmReport, DrcConfig, DrcReport,
-    MaterializeError, MechanosyntheticOp, SweptDrcReport, run_drc,
+    Assembly, AtomicCamPlan, BuildBudget, CamConfig, CarvedSubbox, ComplianceClass, DfmConfig,
+    DfmReport, DrcConfig, DrcReport, MaterializeError, MechanosyntheticOp, SweptDrcReport, run_drc,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use eutactic_core::{
-    CamConfig, ComplianceClass, SubboxConfig, SubboxShape, SweptPoseSource, carve_reactive_subbox,
-    run_atomic_dfm, run_swept_drc, suggested_subbox_center,
+    SubboxConfig, SubboxShape, SweptPoseSource, carve_reactive_subbox, run_atomic_dfm,
+    run_swept_drc, suggested_subbox_center,
 };
 use eutactic_phys::{
-    BoundarySpringCalibration, FactoryExecutionReport, FireConfig, FlexureCalibrationSummary,
-    ForceFieldTopology, GpuFireSolver, LammpsPotential, LangevinConfig, LangevinResult,
-    MachineSpec, MechanosynthConfig, MechanosynthStrokeReport, MlipClientConfig, MlipHttpClient,
-    ModalPartBasis, MotifCache, PartStiffnessReport, PmfCurve, ReactiveBackendKind,
+    BoundarySpringCalibration, FactoryExecutionConfig, FactoryExecutionReport, FireConfig,
+    FlexureCalibrationSummary, ForceFieldTopology, GpuFireSolver, LammpsPotential, LangevinConfig,
+    LangevinResult, MachineSpec, MechanosynthConfig, MechanosynthStrokeReport, MlipClientConfig,
+    MlipHttpClient, ModalPartBasis, MotifCache, PartStiffnessReport, PmfCurve, ReactiveBackendKind,
     ReactiveDriveProtocol, ReactiveRunReport, RelaxationResult, StiffnessProbeConfig, Trajectory,
     TwoScaleDeltaPotential, evaluate_forces, evaluate_forces_with_two_scale_delta,
     execute_mechanosynthetic_stroke, export_reactive_subbox_lammps_deck,
-    run_lammps_reactive_subbox, run_mlip_reactive_subbox,
+    run_lammps_reactive_subbox, run_mlip_reactive_subbox, run_neural_reactive_subbox,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use eutactic_phys::{
-    FactoryExecutionConfig, FlexureProbeConfig, ModalElasticConfig, StericCalibrationConfig,
-    calibrate_machine_compliance, calibrate_steric_cell, calibrate_steric_cell_with_delta,
-    compute_mate_pmf, compute_mate_pmf_with_delta, compute_part_stiffness_6x6,
-    compute_part_stiffness_6x6_with_delta, enable_modal_elasticity, relax_fire_cpu,
-    relax_fire_cpu_recorded, relax_fire_cpu_recorded_with_delta, run_langevin_md_cpu,
-    run_langevin_md_cpu_with_delta, select_bundled_delta_for_assembly,
+    FlexureProbeConfig, ModalElasticConfig, StericCalibrationConfig, calibrate_machine_compliance,
+    calibrate_steric_cell, calibrate_steric_cell_with_delta, compute_mate_pmf,
+    compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
+    enable_modal_elasticity, relax_fire_cpu, relax_fire_cpu_recorded,
+    relax_fire_cpu_recorded_with_delta, run_langevin_md_cpu, run_langevin_md_cpu_with_delta,
+    select_bundled_delta_for_assembly,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1022,6 +1018,7 @@ impl BuildWorker {
         mlip_url: String,
     ) -> u64 {
         let lbl = match backend {
+            ReactiveBackendKind::NeuralMechanosynth => "Running Offline Neural (C/H/Ge)…",
             ReactiveBackendKind::LammpsAirebo => "Running LAMMPS AIREBO…",
             ReactiveBackendKind::MlipHttp => "Querying MLIP Server…",
             ReactiveBackendKind::ExportOnly => "Preparing Deck…",
@@ -1034,6 +1031,15 @@ impl BuildWorker {
             let protocol = ReactiveDriveProtocol::default();
             let drc = run_drc(&subbox.assembly, &DrcConfig::default());
             match backend {
+                ReactiveBackendKind::NeuralMechanosynth => {
+                    let report = run_neural_reactive_subbox(&subbox, &calibration, &protocol, None)
+                        .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
+                    Ok(WorkerPayload::ReactiveSubboxCompleted {
+                        subbox,
+                        drc,
+                        report: Box::new(report),
+                    })
+                }
                 ReactiveBackendKind::LammpsAirebo => {
                     let work_dir = std::env::temp_dir().join(format!("eutactic_m5b_{job_id}"));
                     let report = run_lammps_reactive_subbox(
@@ -1192,10 +1198,10 @@ impl BuildWorker {
         mlip_url: String,
         mut cache: MotifCache,
     ) -> u64 {
-        let label = if backend == ReactiveBackendKind::MlipHttp {
-            "Verifying Factory (Live MLIP)…"
-        } else {
-            "Verifying Factory (Live LAMMPS)…"
+        let label = match backend {
+            ReactiveBackendKind::NeuralMechanosynth => "Verifying Factory (Offline Neural)…",
+            ReactiveBackendKind::MlipHttp => "Verifying Factory (Live MLIP)…",
+            _ => "Verifying Factory (Live LAMMPS)…",
         };
         let (job_id, cancel) = self.alloc_job(label);
         let budget = BuildBudget {
@@ -1207,22 +1213,12 @@ impl BuildWorker {
                 return Err(MaterializeError::Cancelled);
             }
             #[cfg(target_arch = "wasm32")]
-            {
-                let _ = (
-                    active_target,
-                    preset_kind,
-                    stiffness_scale,
-                    backend,
-                    mlip_url,
-                    &mut cache,
-                    &budget,
-                );
+            if backend != ReactiveBackendKind::NeuralMechanosynth {
                 return Err(MaterializeError::InvalidParameters(
-                    "Live reactive motif verification requires desktop LAMMPS AIREBO or a localhost MLIP server."
+                    "In the browser, select Offline Neural (C/H/Ge) for live motif verification (LAMMPS and localhost MLIP sockets require desktop)."
                         .to_string(),
                 ));
             }
-            #[cfg(not(target_arch = "wasm32"))]
             {
                 let target_assembly = if let Some(asm) = active_target {
                     asm
@@ -1245,7 +1241,7 @@ impl BuildWorker {
                     backend,
                     mlip_url,
                     stiffness_scale,
-                    use_heteroatomic_ge_tips: backend == ReactiveBackendKind::MlipHttp,
+                    use_heteroatomic_ge_tips: backend.supports_germanium_tips(),
                     work_dir: std::env::temp_dir().join("eutactic_m12_app_factory"),
                     ..FactoryExecutionConfig::default()
                 };

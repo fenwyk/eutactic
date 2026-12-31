@@ -17,6 +17,7 @@ use thiserror::Error;
 use crate::lammps::parse_thermo_log;
 use crate::lammps::{LammpsPotential, ThermoSample};
 use crate::mlip_client::{MlipError, MlipEvaluateRequest, MlipEvaluator};
+use crate::reactive_nn::{ReactiveAcePotential, ReactivePotentialError};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::trajectory::parse_lammps_dump;
 use crate::trajectory::{Trajectory, TrajectoryError};
@@ -35,6 +36,9 @@ pub const NM_PER_RAD_TO_EV_PER_RAD2: f64 = 1.0 / 1.602_176_634e-19;
 /// Reactive backend selection for multiscale sub-box simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReactiveBackendKind {
+    /// Bundled offline conservative `ZBL + 1-hop ACE-MLP` reactive specialist (`C, H, Ge`; pure
+    /// Rust + WebAssembly, zero Python/CUDA/LAMMPS install, supports real `DCB6Ge` & `GeH₃` tips).
+    NeuralMechanosynth,
     /// Local LAMMPS reactive bond-order potential (`CH.airebo`, zero cloud/GPU requirement).
     LammpsAirebo,
     /// Pluggable localhost HTTP/JSON MLIP server (MACE, ORB, Meta UMA, SevenNet).
@@ -45,25 +49,89 @@ pub enum ReactiveBackendKind {
 
 impl ReactiveBackendKind {
     /// Ordered list of backends for UI selectors.
-    pub const ALL: [Self; 3] = [Self::LammpsAirebo, Self::MlipHttp, Self::ExportOnly];
+    pub const ALL: [Self; 4] = [
+        Self::NeuralMechanosynth,
+        Self::LammpsAirebo,
+        Self::MlipHttp,
+        Self::ExportOnly,
+    ];
+
+    /// Ordered list of live reactive execution backends (excluding `ExportOnly`).
+    pub const LIVE_ALL: [Self; 3] = [Self::NeuralMechanosynth, Self::LammpsAirebo, Self::MlipHttp];
+
+    /// Default reactive backend for this build (`NeuralMechanosynth` when the bundled offline
+    /// specialist feature is enabled, otherwise `LammpsAirebo`).
+    #[must_use]
+    pub const fn default_for_build() -> Self {
+        #[cfg(feature = "bundled-reactive-mechanosynth")]
+        {
+            Self::NeuralMechanosynth
+        }
+        #[cfg(not(feature = "bundled-reactive-mechanosynth"))]
+        {
+            Self::LammpsAirebo
+        }
+    }
+
+    /// Returns `true` when this backend natively supports Germanium (`Ge`) tooltips (`DCB6Ge`, `GeH₃`).
+    #[must_use]
+    pub const fn supports_germanium_tips(self) -> bool {
+        matches!(self, Self::NeuralMechanosynth | Self::MlipHttp)
+    }
 
     /// Plain-language display label for UI controls.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::NeuralMechanosynth => "Offline Neural (C/H/Ge)",
             Self::LammpsAirebo => "LAMMPS AIREBO (Local)",
             Self::MlipHttp => "MLIP Server (Localhost HTTP)",
             Self::ExportOnly => "Export Calibrated Deck",
         }
     }
 
-    /// Converts a dropdown index into a [`ReactiveBackendKind`].
+    /// Dropdown index corresponding to [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::NeuralMechanosynth => 0,
+            Self::LammpsAirebo => 1,
+            Self::MlipHttp => 2,
+            Self::ExportOnly => 3,
+        }
+    }
+
+    /// Converts a dropdown index (matching [`Self::ALL`]) into a [`ReactiveBackendKind`].
     #[must_use]
     pub const fn from_index(idx: usize) -> Self {
         match idx {
-            1 => Self::MlipHttp,
-            2 => Self::ExportOnly,
-            _ => Self::LammpsAirebo,
+            0 => Self::NeuralMechanosynth,
+            1 => Self::LammpsAirebo,
+            2 => Self::MlipHttp,
+            3 => Self::ExportOnly,
+            _ => Self::default_for_build(),
+        }
+    }
+
+    /// Dropdown index corresponding to [`Self::LIVE_ALL`].
+    #[must_use]
+    pub const fn live_index(self) -> usize {
+        match self {
+            Self::NeuralMechanosynth => 0,
+            Self::LammpsAirebo => 1,
+            Self::MlipHttp => 2,
+            Self::ExportOnly => Self::default_for_build().live_index(),
+        }
+    }
+
+    /// Converts a live-only dropdown index (matching [`Self::LIVE_ALL`]) into a [`ReactiveBackendKind`].
+    #[must_use]
+    pub const fn from_live_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::NeuralMechanosynth,
+            1 => Self::LammpsAirebo,
+            2 => Self::MlipHttp,
+            _ => Self::default_for_build(),
         }
     }
 }
@@ -410,6 +478,9 @@ pub enum ReactiveError {
     /// MLIP HTTP transport or protocol error.
     #[error(transparent)]
     Mlip(#[from] MlipError),
+    /// Offline reactive neural specialist error (e.g. unsupported element or missing custom pack).
+    #[error(transparent)]
+    Neural(#[from] ReactivePotentialError),
     /// Trajectory parse error.
     #[error(transparent)]
     Trajectory(#[from] TrajectoryError),
@@ -949,6 +1020,25 @@ pub fn run_lammps_reactive_subbox(
     }
 }
 
+/// Runs the calibrated multiscale reactive sub-box offline using the compact pure-Rust
+/// `ZBL + 1-hop ACE-MLP` reactive mechanosynthesis specialist (`C, H, Ge`), requiring zero
+/// Python, CUDA, or LAMMPS installation and working identically on desktop and WebAssembly.
+pub fn run_neural_reactive_subbox(
+    subbox: &CarvedSubbox,
+    calibration: &BoundarySpringCalibration,
+    protocol: &ReactiveDriveProtocol,
+    weights_path: Option<&Path>,
+) -> Result<ReactiveRunReport, ReactiveError> {
+    let pot = ReactiveAcePotential::load_or_bundled(weights_path)?;
+    run_evaluator_reactive_subbox(
+        subbox,
+        calibration,
+        protocol,
+        &pot,
+        ReactiveBackendKind::NeuralMechanosynth.display_name(),
+    )
+}
+
 /// Runs the calibrated multiscale reactive sub-box coupled to any [`MlipEvaluator`] (e.g.
 /// [`crate::MlipHttpClient`] talking to a localhost MACE/ORB/UMA server) using exact `6×6`
 /// boundary spring wrenches and BAOAB Langevin MD across approach, dwell, and retract stages.
@@ -957,6 +1047,22 @@ pub fn run_mlip_reactive_subbox<E: MlipEvaluator>(
     calibration: &BoundarySpringCalibration,
     protocol: &ReactiveDriveProtocol,
     evaluator: &E,
+) -> Result<ReactiveRunReport, ReactiveError> {
+    run_evaluator_reactive_subbox(
+        subbox,
+        calibration,
+        protocol,
+        evaluator,
+        ReactiveBackendKind::MlipHttp.display_name(),
+    )
+}
+
+fn run_evaluator_reactive_subbox<E: MlipEvaluator>(
+    subbox: &CarvedSubbox,
+    calibration: &BoundarySpringCalibration,
+    protocol: &ReactiveDriveProtocol,
+    evaluator: &E,
+    backend_label: &str,
 ) -> Result<ReactiveRunReport, ReactiveError> {
     if subbox.assembly.atoms.is_empty() {
         return Err(ReactiveError::EmptySubbox);
@@ -1181,9 +1287,9 @@ pub fn run_mlip_reactive_subbox<E: MlipEvaluator>(
     }
     raw_frames.push((total_steps as u64, Some(cur_energy), cur_positions.clone()));
 
-    let traj = Trajectory::from_frames(format!("MLIP Coupled ({reported_model})"), raw_frames)?;
+    let traj = Trajectory::from_frames(format!("{backend_label} ({reported_model})"), raw_frames)?;
     Ok(finalize_reactive_report(
-        "MLIP Server (Localhost HTTP)",
+        backend_label,
         &reported_model,
         subbox,
         calibration.clone(),

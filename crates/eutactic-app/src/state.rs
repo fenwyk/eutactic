@@ -815,7 +815,7 @@ impl WorkbenchState {
             tooltip_rack: TooltipRack::new_loaded(),
             mechanosynth_op_idx: 0,
             mechanosynth_stiffness_idx: 0,
-            mechanosynth_backend: ReactiveBackendKind::LammpsAirebo,
+            mechanosynth_backend: prefs.default_reactive_backend,
             mechanosynth_preview_parent: None,
             mechanosynth_report: None,
             mechanosynth_history: Vec::new(),
@@ -868,7 +868,7 @@ impl WorkbenchState {
             wasm_capture_cancel: None,
             reactive_scenario: Some(ReactiveScenario::C2Deposition),
             reactive_arm_scale: ReactiveArmScale::Interactive12nm,
-            reactive_backend: ReactiveBackendKind::LammpsAirebo,
+            reactive_backend: prefs.default_reactive_backend,
             mlip_endpoint_url: "http://127.0.0.1:8765/evaluate".to_string(),
             dynamic_bonds_enabled: true,
             ref_dynamic_bonds: Vec::new(),
@@ -1250,6 +1250,10 @@ impl WorkbenchState {
             .polar_charge_mode
             .effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some());
         self.cached_charges_key = None;
+        if self.preferences.default_reactive_backend != prefs.default_reactive_backend {
+            self.reactive_backend = prefs.default_reactive_backend;
+            self.mechanosynth_backend = prefs.default_reactive_backend;
+        }
         self.mate_gizmo_until = None;
         self.view.show_mate_gizmo = prefs.mate_gizmo_mode == MateGizmoMode::Always;
         self.preferences = prefs;
@@ -5655,7 +5659,7 @@ impl WorkbenchState {
             stiffness_scale: self.mechanosynth_stiffness_scale(),
             backend: self.mechanosynth_backend,
             mlip_endpoint_url: self.mlip_endpoint_url.clone(),
-            use_heteroatomic_ge_tips: self.mechanosynth_backend == ReactiveBackendKind::MlipHttp,
+            use_heteroatomic_ge_tips: self.mechanosynth_backend.supports_germanium_tips(),
             ..MechanosynthConfig::default()
         }
     }
@@ -8858,6 +8862,8 @@ pub struct WorkbenchUiInner {
     pub prefs_force_select: SelectState,
     /// Preferences draft toggle for the neural FIRE warm-starter & preconditioner.
     pub prefs_fire_warmstart_toggle: Signal<bool>,
+    /// Preferences dialog default reactive backend selector (`Offline Neural`, `LAMMPS`, `MLIP`).
+    pub prefs_reactive_select: SelectState,
     /// Preferences dialog mate axis gizmo mode dropdown state.
     pub prefs_gizmo_select: SelectState,
     /// Preferences dialog viewport frame-rate limit dropdown state.
@@ -9259,6 +9265,9 @@ impl WorkbenchUi {
             prefs_style_select: SelectState::new(Some(prefs.default_render_style as usize)),
             prefs_force_select: SelectState::new(Some(prefs.default_force_model.index())),
             prefs_fire_warmstart_toggle: Signal::new(prefs.use_neural_fire_warmstart),
+            prefs_reactive_select: SelectState::new(Some(
+                prefs.default_reactive_backend.live_index(),
+            )),
             prefs_gizmo_select: SelectState::new(Some(prefs.mate_gizmo_mode.index())),
             prefs_fps_limit_select: SelectState::new(Some(prefs.frame_rate_limit.index())),
             prefs_cut_frame_toggle: Signal::new(prefs.show_cutaway_frame),
@@ -9295,10 +9304,12 @@ impl WorkbenchUi {
             dfm_mode_select: SelectState::new(Some(0)),
             reactive_scenario_select: SelectState::new(Some(0)),
             reactive_arm_select: SelectState::new(Some(0)),
-            reactive_backend_select: SelectState::new(Some(0)),
+            reactive_backend_select: SelectState::new(Some(prefs.default_reactive_backend.index())),
             mechanosynth_op_select: SelectState::new(Some(0)),
             mechanosynth_stiffness_select: SelectState::new(Some(0)),
-            mechanosynth_backend_select: SelectState::new(Some(0)),
+            mechanosynth_backend_select: SelectState::new(Some(
+                prefs.default_reactive_backend.live_index(),
+            )),
             machine_temp_select: SelectState::new(Some(0)),
             machine_drive_select: SelectState::new(Some(2)),
             factory_target_select: SelectState::new(Some(0)),
@@ -9701,6 +9712,12 @@ impl WorkbenchUi {
             .set(Some(prefs.default_force_model.index()));
         self.fire_warmstart_toggle
             .set(prefs.use_neural_fire_warmstart);
+        self.reactive_backend_select
+            .selected_signal()
+            .set(Some(prefs.default_reactive_backend.index()));
+        self.mechanosynth_backend_select
+            .selected_signal()
+            .set(Some(prefs.default_reactive_backend.live_index()));
         self.show_cutaway_frame_toggle.set(prefs.show_cutaway_frame);
         self.hide_h_toggle.set(prefs.hide_hydrogens);
         self.cut_housing_toggle.set(prefs.cut_housing_only);
@@ -9763,6 +9780,9 @@ impl WorkbenchUi {
             .set(Some(prefs.default_force_model.index()));
         self.prefs_fire_warmstart_toggle
             .set(prefs.use_neural_fire_warmstart);
+        self.prefs_reactive_select
+            .selected_signal()
+            .set(Some(prefs.default_reactive_backend.live_index()));
         self.prefs_gizmo_select
             .selected_signal()
             .set(Some(prefs.mate_gizmo_mode.index()));
@@ -9860,6 +9880,12 @@ impl WorkbenchUi {
                 .get_untracked()
                 .unwrap_or(0),
         );
+        let reactive_backend = ReactiveBackendKind::from_live_index(
+            self.prefs_reactive_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or_else(|| ReactiveBackendKind::default_for_build().live_index()),
+        );
         UserPreferences {
             theme,
             accent_color,
@@ -9869,6 +9895,7 @@ impl WorkbenchUi {
             default_render_style: render_style,
             default_force_model: force_model,
             use_neural_fire_warmstart: self.prefs_fire_warmstart_toggle.get_untracked(),
+            default_reactive_backend: reactive_backend,
             mate_gizmo_mode: gizmo_mode,
             show_cutaway_frame: self.prefs_cut_frame_toggle.get_untracked(),
             hide_hydrogens: self.prefs_hide_h_toggle.get_untracked(),

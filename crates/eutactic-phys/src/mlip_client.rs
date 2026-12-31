@@ -156,6 +156,9 @@ pub enum MlipError {
     /// Attempted to invoke native TCP MLIP transport in a WebAssembly build.
     #[error("Direct localhost MLIP sockets are only available in the native desktop app and CLI.")]
     UnsupportedOnWasm,
+    /// In-process reactive evaluator returned an error (e.g. unsupported element).
+    #[error("{0}")]
+    Evaluator(String),
 }
 
 /// Trait abstracting an interatomic potential evaluator (live HTTP MLIP server or in-process oracle).

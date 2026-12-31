@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use eutactic_cad::{FactoryTarget, FactoryTargetKind};
 use eutactic_core::CamStepOp;
-use eutactic_phys::ExecutionProvenance;
+use eutactic_phys::{ExecutionProvenance, ReactiveBackendKind};
 use lumina::{AlignItems, Overflow, Space, View, clone};
 use lumina_ui::layout::{columns, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
@@ -33,6 +33,11 @@ const STIFFNESS_OPTIONS: &[&str] = &[
     "12 nm Arm (1.0×)",
     "20 nm Arm (0.35×)",
     "Degraded Arm (0.002×)",
+];
+const BACKEND_OPTIONS: &[&str] = &[
+    ReactiveBackendKind::NeuralMechanosynth.display_name(),
+    "LAMMPS REBO-2 (Local)",
+    "Localhost MLIP Server",
 ];
 
 /// Builds the **Factory** bottom drawer tab body (`drawer_tab == 8`).
@@ -172,6 +177,15 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 state.borrow_mut().factory_stiffness_idx = idx;
+                ui.bump_scene();
+            }))
+            .build()
+            .no_shrink();
+
+        let backend_sel = select_with_state(BACKEND_OPTIONS, &ui.mechanosynth_backend_select)
+            .in_toolbar()
+            .on_change(clone!([state, ui], move |idx, _| {
+                state.borrow_mut().mechanosynth_backend = ReactiveBackendKind::from_live_index(idx);
                 ui.bump_scene();
             }))
             .build()
@@ -370,6 +384,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         let row_setup = hstack([
             target_sel,
             stiff_sel,
+            backend_sel,
             compile_btn,
             spacer().build(),
             open_design_btn,

@@ -33,7 +33,11 @@ const STIFFNESS_OPTIONS: &[&str] = &[
     "Degraded Arm (0.002×)",
 ];
 
-const BACKEND_OPTIONS: &[&str] = &["LAMMPS REBO-2 (Local)", "Localhost MLIP Server"];
+const BACKEND_OPTIONS: &[&str] = &[
+    ReactiveBackendKind::NeuralMechanosynth.display_name(),
+    "LAMMPS REBO-2 (Local)",
+    "Localhost MLIP Server",
+];
 
 /// Builds the **Build / Place** mechanosynthesis tab body inside the bottom analysis drawer.
 pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
@@ -101,11 +105,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         let backend_picker = select_with_state(BACKEND_OPTIONS, &ui.mechanosynth_backend_select)
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
-                state.borrow_mut().mechanosynth_backend = if idx == 1 {
-                    ReactiveBackendKind::MlipHttp
-                } else {
-                    ReactiveBackendKind::LammpsAirebo
-                };
+                state.borrow_mut().mechanosynth_backend = ReactiveBackendKind::from_live_index(idx);
                 ui.bump_scene();
             }))
             .build();
@@ -285,6 +285,22 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 .key("mechanosynth-controls-bar")
                 .no_shrink(),
         ];
+        if backend == ReactiveBackendKind::NeuralMechanosynth {
+            control_rows.push(
+                hstack([
+                    label("Offline ZBL+ACE reactive neural specialist (C, H, Ge · 171 KB · live DCB6Ge & GeH3 tips). Exact bond-graph & DRC checks still gate every commit; switch to LAMMPS or MLIP Server to opt out.")
+                        .caption()
+                        .secondary()
+                        .wrap()
+                        .build()
+                        .with_style(|s| s.flex(1.0).min_width(0.0)),
+                ])
+                .padding_edges(Space::Px(0.0), Space::Md, Space::Xs, Space::Md)
+                .build()
+                .fill_width()
+                .no_shrink(),
+            );
+        }
         if backend == ReactiveBackendKind::MlipHttp {
             let url_box = text_input(&ui.mlip_url_state)
                 .placeholder("http://127.0.0.1:8765/evaluate")

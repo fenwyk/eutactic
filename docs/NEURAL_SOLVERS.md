@@ -5,6 +5,8 @@
 This guide documents the mathematical architecture, teacher provenance and license hygiene, dataset generation, constrained fitting methodology, hard-won `v1 → v2` physics design lessons, and exact end-to-end commands so anyone can reproduce, audit, or train custom `.edelta` / `.json` weight packs for their own element palettes or DFT functionals.
 
 > **Companion neural models (all opt-out):**
+> - **Offline Reactive Mechanosynthesis Specialist** (`reactive_mechanosynth_chge_v1.ereact`, `171.3 KB`, topology-free `ZBL + 1-hop ACE-MLP` on `{C, H, Ge}` for offline & browser WebGPU `DCB6Ge`/`GeH₃`/`H-Abstraction` & M12 Factory): **[`REACTIVE_MECHANOSYNTH.md`](REACTIVE_MECHANOSYNTH.md)**.
+> - **Environment-Aware Polar Surface Physics** (`polar_charges_v1.epolr`, `15.02 KB`, `PBE/def2-SVP` DFT-trained $O(3)$-invariant partial charges & 3D Surface Charge lens): **[`POLAR_CHARGES.md`](POLAR_CHARGES.md)**.
 > - **Neural FIRE Warm-Starter & Preconditioner** (`fire_warmstart_v1.efire`, `13.55 KB`, accelerating relaxation & sculpting without altering the conservative energy surface): **[`FIRE_WARMSTART.md`](FIRE_WARMSTART.md)**.
 > - **WGSL Studio Path-Tracer Denoiser** (`pathtrace_denoiser_v1.edenoise`, `79.7 KB`, cleaning 4–16 spp GI stills & live path-traced viewport): **[`DENOISER.md`](DENOISER.md)**.
 > - **Learned Multi-Bounce Cavity AO** (`cavity_ao_v1.ecao`, `2.58 KB`, live GPU `64³` crevice & contact shadows across `Simulate`/`Sculpt`/`MD`/`177k+` scenes): **[`CAVITY_AO.md`](CAVITY_AO.md)**.

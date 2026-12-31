@@ -535,6 +535,9 @@ pub struct UserPreferences {
     /// Enable the compact equivariant neural FIRE warm-starter & preconditioner for relaxation
     /// and live sculpting (`false` runs plain standard FIRE).
     pub use_neural_fire_warmstart: bool,
+    /// Default reactive backend for M5b Reactive Sub-Box, M10 Build/Place, and M12 Factory
+    /// (`NeuralMechanosynth` runs offline C/H/Ge ZBL+ACE; choose `LammpsAirebo` or `MlipHttp` to opt out).
+    pub default_reactive_backend: eutactic_phys::ReactiveBackendKind,
     /// 3D kinematic mate axis gizmo visibility policy.
     pub mate_gizmo_mode: MateGizmoMode,
     /// Whether the 3D cutaway plane boundary frame renders while a slice plane is active.
@@ -569,6 +572,7 @@ impl Default for UserPreferences {
             default_render_style: RenderStyle::SpaceFilling,
             default_force_model: ForceModelKind::UffBaseline,
             use_neural_fire_warmstart: true,
+            default_reactive_backend: eutactic_phys::ReactiveBackendKind::default_for_build(),
             mate_gizmo_mode: MateGizmoMode::WhileScrubbing,
             show_cutaway_frame: true,
             hide_hydrogens: false,
@@ -609,6 +613,12 @@ impl UserPreferences {
             .map(crate::theme::format_hex_color);
         if matches!(self.default_force_model, ForceModelKind::CustomDelta) {
             self.default_force_model = ForceModelKind::UffBaseline;
+        }
+        if matches!(
+            self.default_reactive_backend,
+            eutactic_phys::ReactiveBackendKind::ExportOnly
+        ) {
+            self.default_reactive_backend = eutactic_phys::ReactiveBackendKind::default_for_build();
         }
         self
     }
@@ -745,6 +755,7 @@ mod tests {
             default_render_style: RenderStyle::BallAndStick,
             default_force_model: ForceModelKind::CustomDelta,
             use_neural_fire_warmstart: false,
+            default_reactive_backend: eutactic_phys::ReactiveBackendKind::LammpsAirebo,
             mate_gizmo_mode: MateGizmoMode::Always,
             show_cutaway_frame: false,
             hide_hydrogens: true,
@@ -765,6 +776,10 @@ mod tests {
         assert_eq!(parsed.default_render_style, RenderStyle::BallAndStick);
         assert_eq!(parsed.default_force_model, ForceModelKind::UffBaseline);
         assert!(!parsed.use_neural_fire_warmstart);
+        assert_eq!(
+            parsed.default_reactive_backend,
+            eutactic_phys::ReactiveBackendKind::LammpsAirebo
+        );
         assert_eq!(parsed.mate_gizmo_mode, MateGizmoMode::Always);
         assert!(!parsed.show_cutaway_frame);
         assert!(parsed.hide_hydrogens);

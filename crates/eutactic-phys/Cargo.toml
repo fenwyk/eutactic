@@ -16,11 +16,13 @@ default = [
     "bundled-dft-hetero",
     "bundled-fire-warmstart",
     "bundled-polar-charges",
+    "bundled-reactive-mechanosynth",
 ]
 bundled-airebo = []
 bundled-dft-hetero = []
 bundled-fire-warmstart = []
 bundled-polar-charges = []
+bundled-reactive-mechanosynth = []
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:futures-channel"]
 
 [dependencies]

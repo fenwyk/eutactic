@@ -300,7 +300,7 @@ fn build_training_templates() -> Result<Vec<(String, String, Assembly)>, String>
     let mut h_idx = 0usize;
     for a in &mut hetero.atoms {
         if a.element == Element::H {
-            if h_idx % 5 == 0 {
+            if h_idx.is_multiple_of(5) {
                 a.element = Element::F;
             } else if h_idx % 5 == 2 {
                 a.element = Element::Cl;

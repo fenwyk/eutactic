@@ -26,6 +26,7 @@ use crate::mlip_client::{MlipClientConfig, MlipEvaluator, MlipHttpClient};
 use crate::reactive::{
     BoundarySpringCalibration, ReactiveBackendKind, ReactiveDriveProtocol, ReactiveError,
     ReactiveRunReport, run_lammps_reactive_subbox, run_mlip_reactive_subbox,
+    run_neural_reactive_subbox,
 };
 use crate::stewart_ik::{BOLTZMANN_J_PER_K, StewartGeometry, StewartPose, solve_stewart_mechanics};
 
@@ -55,7 +56,12 @@ pub struct MechanosynthConfig {
     pub lammps_bin: Option<PathBuf>,
     /// Optional explicit directory containing `CH.airebo`.
     pub potential_dir: Option<String>,
-    /// Use germanium-anchored `DCB6Ge` / `GeH3` tooltips when the backend supports `Ge` (MLIP).
+    /// Optional explicit path to a custom `.ereact` / `.json` reactive neural weight pack
+    /// (uses the bundled `{C, H, Ge}` pack when `None`).
+    #[serde(default)]
+    pub reactive_weights_path: Option<PathBuf>,
+    /// Use germanium-anchored `DCB6Ge` / `GeH3` tooltips when the backend supports `Ge`
+    /// (`NeuralMechanosynth` or `MlipHttp`).
     pub use_heteroatomic_ge_tips: bool,
     /// Base MD/MLIP reactive drive protocol (approach axis and distances are tuned per operation).
     pub protocol: ReactiveDriveProtocol,
@@ -65,6 +71,7 @@ impl Default for MechanosynthConfig {
     fn default() -> Self {
         let geom = StewartGeometry::symmetric_hexapod(52.0, 36.0, 66.0, 18.0, 10, 5, 16.0);
         let mech = solve_stewart_mechanics(&geom, StewartPose::default(), 300.0);
+        let default_backend = ReactiveBackendKind::default_for_build();
         Self {
             arm_stiffness_6x6: mech.stiffness_6x6,
             stiffness_scale: 1.0,
@@ -73,11 +80,12 @@ impl Default for MechanosynthConfig {
             jitter_seed: 20_261_226,
             subbox_radius_angstrom: 5.8,
             boundary_shell_angstrom: 2.2,
-            backend: ReactiveBackendKind::LammpsAirebo,
+            backend: default_backend,
             mlip_endpoint_url: "http://127.0.0.1:8765/evaluate".to_string(),
             lammps_bin: None,
             potential_dir: None,
-            use_heteroatomic_ge_tips: false,
+            reactive_weights_path: None,
+            use_heteroatomic_ge_tips: default_backend.supports_germanium_tips(),
             protocol: ReactiveDriveProtocol {
                 temperature_k: 80.0,
                 timestep_ps: 0.0005,
@@ -347,7 +355,7 @@ pub fn prepare_mechanosynthetic_subbox(
     }
 
     // 4. Construct and orient the physical diamondoid tooltip along `approach_dir`.
-    let use_ge = config.use_heteroatomic_ge_tips && config.backend == ReactiveBackendKind::MlipHttp;
+    let use_ge = config.use_heteroatomic_ge_tips && config.backend.supports_germanium_tips();
     let tip_part_id = wp_sub_asm
         .parts
         .iter()
@@ -480,6 +488,12 @@ pub fn execute_mechanosynthetic_stroke(
 ) -> Result<MechanosynthStrokeReport, MechanosynthPhysError> {
     let plan = prepare_mechanosynthetic_subbox(parent, op, config)?;
     let reactive = match config.backend {
+        ReactiveBackendKind::NeuralMechanosynth => run_neural_reactive_subbox(
+            &plan.subbox,
+            &plan.calibration,
+            &plan.protocol,
+            config.reactive_weights_path.as_deref(),
+        )?,
         ReactiveBackendKind::LammpsAirebo => run_lammps_reactive_subbox(
             &plan.subbox,
             &plan.calibration,
@@ -829,6 +843,9 @@ fn build_oriented_tooltip(
             payload_local_indices.push(h_donor);
 
             if use_ge {
+                // Closed-shell methylgermane anchor (H3Ge–CH3): tetrahedral Ge(sp3) carrying the
+                // weak H_donor (1.53 Å, BDE ~3.6 eV) and two spectator H atoms, bonded to a fully
+                // H-passivated methyl carbon anchor (eliminating bare-carbon radical rearrangements).
                 let ge = push_bonded_atom(
                     &mut atoms,
                     h_donor,
@@ -858,7 +875,22 @@ fn build_oriented_tooltip(
                     let _ = push_bonded_atom(
                         &mut atoms,
                         ge,
-                        DVec3::new(ang.cos() * 1.44, ang.sin() * 1.44, 2.05),
+                        DVec3::new(ang.cos() * 1.44, ang.sin() * 1.44, 2.04),
+                        Element::H,
+                        Hybridization::Terminal,
+                        BondOrder::Single,
+                        part_id,
+                        next_uid,
+                        AtomFlags::PASSIVANT.with(AtomFlags::SURFACE),
+                    );
+                }
+                for k in 0..3 {
+                    let ang =
+                        (k as f64) * std::f64::consts::TAU / 3.0 + std::f64::consts::FRAC_PI_6;
+                    let _ = push_bonded_atom(
+                        &mut atoms,
+                        anc,
+                        DVec3::new(ang.cos() * 1.03, ang.sin() * 1.03, 3.83),
                         Element::H,
                         Hybridization::Terminal,
                         BondOrder::Single,
@@ -1244,6 +1276,8 @@ mod tests {
 
         // 0. Degraded-stiffness honesty gate: drop arm stiffness so 300 K jitter exceeds capture funnel!
         let degraded_cfg = MechanosynthConfig {
+            backend: ReactiveBackendKind::LammpsAirebo,
+            use_heteroatomic_ge_tips: false,
             stiffness_scale: 0.002,
             ..MechanosynthConfig::default()
         };
@@ -1268,7 +1302,11 @@ mod tests {
             degraded_run.outcome
         );
 
-        let nominal_cfg = MechanosynthConfig::default();
+        let nominal_cfg = MechanosynthConfig {
+            backend: ReactiveBackendKind::LammpsAirebo,
+            use_heteroatomic_ge_tips: false,
+            ..MechanosynthConfig::default()
+        };
 
         // Step 1: H-Abstraction #1 on dimer carbon A
         let step1 = execute_mechanosynthetic_stroke(
@@ -1390,5 +1428,147 @@ mod tests {
             final_drc.findings
         );
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[cfg(feature = "bundled-reactive-mechanosynth")]
+    #[test]
+    fn offline_neural_5_stroke_ge_diamond_100_growth_and_degraded_stiffness_gate() {
+        let mut seed = build_diamond_100_2x1_seed_for_test();
+        let mut rack = TooltipRack::new_loaded();
+        let tmp_root = std::env::temp_dir().join("eutactic_m10_offline_neural_test");
+
+        let dimers = eutactic_core::find_diamond_100_epitaxial_pairs(&seed);
+        assert!(!dimers.is_empty());
+        let target_dimer = dimers[0];
+        let c_a_stable = seed.atoms[target_dimer.carbon_a].stable_id;
+        let c_b_stable = seed.atoms[target_dimer.carbon_b].stable_id;
+        let h_a = target_dimer.hydrogen_a.expect("H_a");
+
+        // 0. Degraded-stiffness honesty gate: 0.002x arm must honestly fail.
+        let degraded_cfg = MechanosynthConfig {
+            backend: ReactiveBackendKind::NeuralMechanosynth,
+            use_heteroatomic_ge_tips: true,
+            stiffness_scale: 0.002,
+            ..MechanosynthConfig::default()
+        };
+        let degraded = execute_mechanosynthetic_stroke(
+            &seed,
+            MechanosyntheticOp::AbstractHydrogen { target_atom: h_a },
+            &degraded_cfg,
+            &tmp_root,
+        )
+        .expect("degraded neural run");
+        assert!(
+            !degraded.outcome.verdict.is_success(),
+            "degraded arm unexpectedly succeeded: {:?}",
+            degraded.outcome
+        );
+
+        let nominal_cfg = MechanosynthConfig {
+            backend: ReactiveBackendKind::NeuralMechanosynth,
+            use_heteroatomic_ge_tips: true,
+            stiffness_scale: 1.0,
+            ..MechanosynthConfig::default()
+        };
+
+        // Step 1: H-Abstraction A
+        let s1 = execute_mechanosynthetic_stroke(
+            &seed,
+            MechanosyntheticOp::AbstractHydrogen { target_atom: h_a },
+            &nominal_cfg,
+            &tmp_root,
+        )
+        .expect("step1");
+        assert_eq!(
+            s1.outcome.verdict,
+            MechanosyntheticVerdict::TransferSucceeded
+        );
+        s1.commit_to_assembly(&mut seed, &mut rack)
+            .expect("commit1");
+        rack.recharge(TooltipKind::HAbstraction);
+
+        // Step 2: H-Abstraction B
+        let cb_idx = seed
+            .atoms
+            .iter()
+            .position(|a| a.stable_id == c_b_stable)
+            .expect("c_b");
+        let s2 = execute_mechanosynthetic_stroke(
+            &seed,
+            MechanosyntheticOp::AbstractHydrogen {
+                target_atom: cb_idx,
+            },
+            &nominal_cfg,
+            &tmp_root,
+        )
+        .expect("step2");
+        assert_eq!(
+            s2.outcome.verdict,
+            MechanosyntheticVerdict::TransferSucceeded
+        );
+        s2.commit_to_assembly(&mut seed, &mut rack)
+            .expect("commit2");
+        rack.recharge(TooltipKind::HAbstraction);
+
+        // Step 3: Real Germanium DCB6Ge C2 dimer deposition
+        let ca_idx = seed
+            .atoms
+            .iter()
+            .position(|a| a.stable_id == c_a_stable)
+            .expect("c_a");
+        let cb_idx = seed
+            .atoms
+            .iter()
+            .position(|a| a.stable_id == c_b_stable)
+            .expect("c_b");
+        let pre_n = seed.atoms.len();
+        let s3 = execute_mechanosynthetic_stroke(
+            &seed,
+            MechanosyntheticOp::DepositDimer {
+                site_a: ca_idx,
+                site_b: cb_idx,
+            },
+            &nominal_cfg,
+            &tmp_root,
+        )
+        .expect("step3");
+        assert_eq!(
+            s3.outcome.verdict,
+            MechanosyntheticVerdict::TransferSucceeded
+        );
+        s3.commit_to_assembly(&mut seed, &mut rack)
+            .expect("commit3");
+        let new_c1 = seed.atoms[pre_n].stable_id;
+        let new_c2 = seed.atoms[pre_n + 1].stable_id;
+
+        // Steps 4a & 4b: Real Germanium GeH3 H-donation passivation
+        for sid in [new_c1, new_c2] {
+            let idx = seed
+                .atoms
+                .iter()
+                .position(|a| a.stable_id == sid)
+                .expect("new C");
+            let s4 = execute_mechanosynthetic_stroke(
+                &seed,
+                MechanosyntheticOp::DonateHydrogen { target_atom: idx },
+                &nominal_cfg,
+                &tmp_root,
+            )
+            .expect("step4");
+            assert_eq!(
+                s4.outcome.verdict,
+                MechanosyntheticVerdict::TransferSucceeded
+            );
+            s4.commit_to_assembly(&mut seed, &mut rack)
+                .expect("commit4");
+            rack.recharge(TooltipKind::HDonation);
+        }
+
+        let final_drc = run_drc(&seed, &DrcConfig::default());
+        assert_eq!(
+            final_drc.error_count, 0,
+            "grown diamond layer has DRC errors: {:?}",
+            final_drc.findings
+        );
     }
 }

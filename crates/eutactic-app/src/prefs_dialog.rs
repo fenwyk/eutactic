@@ -23,6 +23,12 @@ const FORCE_MODEL_DEFAULT_OPTIONS: &[&str] = &[
     ForceModelKind::BundledDftHeteroDelta.display_name(),
 ];
 
+const REACTIVE_BACKEND_DEFAULT_OPTIONS: &[&str] = &[
+    eutactic_phys::ReactiveBackendKind::NeuralMechanosynth.display_name(),
+    eutactic_phys::ReactiveBackendKind::LammpsAirebo.display_name(),
+    eutactic_phys::ReactiveBackendKind::MlipHttp.display_name(),
+];
+
 /// Builds the Preferences modal overlay when `ui.prefs_open` is `true`.
 pub fn build_preferences_modal(
     state: &Rc<RefCell<WorkbenchState>>,
@@ -412,6 +418,17 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 "prefs-polar-charge-select",
             ),
             label(eutactic_phys::POLAR_CHARGES_UI_EXPLANATION)
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
+            select_row(
+                "Default reactive backend",
+                REACTIVE_BACKEND_DEFAULT_OPTIONS,
+                &ui.prefs_reactive_select,
+                "prefs-reactive-select",
+            ),
+            label(eutactic_phys::REACTIVE_NN_UI_EXPLANATION)
                 .caption()
                 .secondary()
                 .wrap()

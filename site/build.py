@@ -61,6 +61,12 @@ NAV_GROUPS = [
                 "15.02 KB PBE/def2-SVP DFT-trained O(3)-invariant bond-transfer partial charges, Surface Charge lens & opt-out controls.",
             ),
             (
+                "REACTIVE_MECHANOSYNTH.md",
+                "reactive-mechanosynth",
+                "Offline Reactive Mechanosynthesis NN",
+                "171.3 KB topology-free ZBL + 1-hop ACE-MLP (C, H, Ge) for offline & WebGPU DCB6Ge/GeH₃ strokes and M12 Factory verification.",
+            ),
+            (
                 "RECIPES.md",
                 "recipes",
                 "Declarative Recipes",
