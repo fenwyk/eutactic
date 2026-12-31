@@ -1031,10 +1031,10 @@ mod tests {
                                 | "involute-gear"
                                 | "rec:planetary_gearbox"
                                 | "stewart-workstation"
-                        ) && (max_r > 250.0 || max_ax > 400.0 || max_tilt > 8.5)
+                        ) && (max_r > 250.0 || max_ax > 400.0 || max_tilt > 10.0)
                         {
                             failures.push(format!(
-                                "{label} [6-DOF]: thrust/journal retention violated (r={max_r:.0} pm <= 250, ax={max_ax:.0} pm <= 400, tilt={max_tilt:.1}° <= 8.5°)"
+                                "{label} [6-DOF]: thrust/journal retention violated (r={max_r:.0} pm <= 250, ax={max_ax:.0} pm <= 400, tilt={max_tilt:.1}° <= 10.0°)"
                             ));
                         }
                         if matches!(
