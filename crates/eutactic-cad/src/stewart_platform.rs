@@ -738,18 +738,16 @@ pub fn generate_stewart_pick_and_place_trajectory(
                 frame_pos.push(pc + pr * lp);
             }
 
-            for k in 0..6 {
-                let st = &mech.struts[k];
+            for (st, locals) in mech.struts.iter().zip(&sleeve_locals) {
                 let rot_up = DQuat::from_rotation_arc(DVec3::Z, st.axis);
-                for &lp in &sleeve_locals[k] {
+                for &lp in locals {
                     frame_pos.push(st.base_anchor + rot_up * lp);
                 }
             }
 
-            for k in 0..6 {
-                let st = &mech.struts[k];
+            for (st, locals) in mech.struts.iter().zip(&piston_locals) {
                 let rot_down = DQuat::from_rotation_arc(DVec3::Z, -st.axis);
-                for &lp in &piston_locals[k] {
+                for &lp in locals {
                     frame_pos.push(st.platform_anchor + rot_down * lp);
                 }
             }

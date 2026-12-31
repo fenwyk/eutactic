@@ -3192,14 +3192,13 @@ mod tests {
         assert_eq!(gpu_strain.len(), cpu.per_atom_strain_ev.len());
 
         let mut max_force_err = 0.0_f64;
-        for i in 0..cpu.forces.len() {
-            let cf = cpu.forces[i];
+        for (cf, gf_raw) in cpu.forces.iter().zip(&gpu_forces) {
             let gf = DVec3::new(
-                f64::from(gpu_forces[i][0]),
-                f64::from(gpu_forces[i][1]),
-                f64::from(gpu_forces[i][2]),
+                f64::from(gf_raw[0]),
+                f64::from(gf_raw[1]),
+                f64::from(gf_raw[2]),
             );
-            max_force_err = max_force_err.max((cf - gf).length());
+            max_force_err = max_force_err.max((*cf - gf).length());
         }
         let gpu_e_tot: f64 = gpu_strain.iter().map(|&v| f64::from(v)).sum();
         let total_e_err = (gpu_e_tot - cpu.energy.total_ev).abs();
@@ -3342,14 +3341,13 @@ mod tests {
             .evaluate_delta_only_sync(&positions, &elements, &part_ids, &no_frozen, &delta)
             .expect("GPU delta-only eval");
         let mut max_df_err = 0.0_f64;
-        for i in 0..positions.len() {
-            let cf = cpu_delta.forces[i];
+        for (cf, gf_raw) in cpu_delta.forces.iter().zip(&gpu_df) {
             let gf = DVec3::new(
-                f64::from(gpu_df[i][0]),
-                f64::from(gpu_df[i][1]),
-                f64::from(gpu_df[i][2]),
+                f64::from(gf_raw[0]),
+                f64::from(gf_raw[1]),
+                f64::from(gf_raw[2]),
             );
-            max_df_err = max_df_err.max((cf - gf).length());
+            max_df_err = max_df_err.max((*cf - gf).length());
         }
         let gpu_de_tot: f64 = gpu_de.iter().map(|&v| f64::from(v)).sum();
         let de_err = (gpu_de_tot - cpu_delta.total_energy_ev).abs();
@@ -3370,14 +3368,13 @@ mod tests {
             .evaluate_forces_with_delta_sync(&topo, &positions, &elements, &part_ids, &delta)
             .expect("GPU fused UFF+delta eval");
         let mut max_fused_f_err = 0.0_f64;
-        for i in 0..positions.len() {
-            let cf = cpu_fused.forces[i];
+        for (cf, gf_raw) in cpu_fused.forces.iter().zip(&gpu_f) {
             let gf = DVec3::new(
-                f64::from(gpu_f[i][0]),
-                f64::from(gpu_f[i][1]),
-                f64::from(gpu_f[i][2]),
+                f64::from(gf_raw[0]),
+                f64::from(gf_raw[1]),
+                f64::from(gf_raw[2]),
             );
-            max_fused_f_err = max_fused_f_err.max((cf - gf).length());
+            max_fused_f_err = max_fused_f_err.max((*cf - gf).length());
         }
         let gpu_e_tot: f64 = gpu_e.iter().map(|&v| f64::from(v)).sum();
         let fused_e_err = (gpu_e_tot - cpu_fused.energy.total_ev).abs();
@@ -3402,14 +3399,13 @@ mod tests {
             .evaluate_delta_only_sync(&positions, &elements, &part_ids, &no_frozen, &delta)
             .expect("GPU delta+inter_manybody eval");
         let mut max_mb_f_err = 0.0_f64;
-        for i in 0..positions.len() {
-            let cf = cpu_mb.forces[i];
+        for (cf, gf_raw) in cpu_mb.forces.iter().zip(&gpu_mb_f) {
             let gf = DVec3::new(
-                f64::from(gpu_mb_f[i][0]),
-                f64::from(gpu_mb_f[i][1]),
-                f64::from(gpu_mb_f[i][2]),
+                f64::from(gf_raw[0]),
+                f64::from(gf_raw[1]),
+                f64::from(gf_raw[2]),
             );
-            max_mb_f_err = max_mb_f_err.max((cf - gf).length());
+            max_mb_f_err = max_mb_f_err.max((*cf - gf).length());
         }
         let gpu_mb_e_tot: f64 = gpu_mb_e.iter().map(|&v| f64::from(v)).sum();
         let mb_e_err = (gpu_mb_e_tot - cpu_mb.total_energy_ev).abs();
@@ -3557,13 +3553,13 @@ mod tests {
             .evaluate_delta_only_sync(&positions, &elements, &part_ids, &no_frozen, &delta)
             .expect("GPU 9-species delta eval");
         let mut max_f_err = 0.0_f64;
-        for i in 0..positions.len() {
+        for (cf, gf_raw) in cpu.forces.iter().zip(&gpu_f) {
             let gf = DVec3::new(
-                f64::from(gpu_f[i][0]),
-                f64::from(gpu_f[i][1]),
-                f64::from(gpu_f[i][2]),
+                f64::from(gf_raw[0]),
+                f64::from(gf_raw[1]),
+                f64::from(gf_raw[2]),
             );
-            max_f_err = max_f_err.max((cpu.forces[i] - gf).length());
+            max_f_err = max_f_err.max((*cf - gf).length());
         }
         let gpu_e_tot: f64 = gpu_e.iter().map(|&v| f64::from(v)).sum();
         let e_err = (gpu_e_tot - cpu.total_energy_ev).abs();

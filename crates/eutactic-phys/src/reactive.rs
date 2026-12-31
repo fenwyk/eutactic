@@ -222,12 +222,12 @@ impl BoundarySpringCalibration {
             dtheta.z,
         ];
         let mut kq = [0.0_f64; 6];
-        for r in 0..6 {
+        for (out, row) in kq.iter_mut().zip(&self.target_stiffness_6x6) {
             let mut acc = 0.0;
-            for c in 0..6 {
-                acc += self.target_stiffness_6x6[r][c] * q[c];
+            for (cell, &qv) in row.iter().zip(&q) {
+                acc += cell * qv;
             }
-            kq[r] = acc;
+            *out = acc;
         }
         let mut energy_j = 0.0;
         for i in 0..6 {
@@ -1417,9 +1417,9 @@ mod tests {
             dtheta.z,
         ];
         let mut expected = [0.0_f64; 6];
-        for r in 0..6 {
-            for c in 0..6 {
-                expected[r] -= mech.stiffness_6x6[r][c] * q[c];
+        for (out, row) in expected.iter_mut().zip(&mech.stiffness_6x6) {
+            for (cell, &qv) in row.iter().zip(&q) {
+                *out -= cell * qv;
             }
         }
         assert!((sum_f_n.x - expected[0]).abs() < 1e-16);

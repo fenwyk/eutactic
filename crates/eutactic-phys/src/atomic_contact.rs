@@ -2012,9 +2012,9 @@ impl AtomicContactEngine {
             }
         }
 
-        for pid in 0..num_parts {
-            if self.parts[pid].movable && !active_atoms[pid].is_empty() {
-                active_atoms[pid].sort_unstable();
+        for (pid, atoms) in active_atoms.iter_mut().enumerate().take(num_parts) {
+            if self.parts[pid].movable && !atoms.is_empty() {
+                atoms.sort_unstable();
             }
         }
         if is_long {

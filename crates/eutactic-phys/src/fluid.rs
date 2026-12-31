@@ -1590,9 +1590,8 @@ impl FluidEngine {
             let mut f_w_ev = DVec3::ZERO;
             let mut tau_w_ev = DVec3::ZERO;
 
-            for i in 0..m.n_sites {
+            for (i, &si) in tpl.iter().enumerate().take(m.n_sites) {
                 let pi = m.world_sites_a[i];
-                let si = tpl[i];
 
                 // Static frozen chamber walls
                 if !static_walls.is_empty() {
