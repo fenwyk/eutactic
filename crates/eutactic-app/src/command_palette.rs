@@ -106,6 +106,10 @@ pub enum CommandId {
     ExportModal,
     /// Toggle real-time Studio PCF shadows and hemisphere lighting.
     ToggleStudioShadows,
+    /// Toggle live interactive WGSL path-traced viewport (fast impostors while orbiting, denoised GI on pause).
+    ToggleLivePathTrace,
+    /// Toggle the compact WebGPU neural denoiser on/off (turn off for raw unbiased Monte Carlo).
+    TogglePathTraceDenoiser,
     /// Open Studio Still (`F9`) & Deterministic Turntable / Simulation Capture modal.
     OpenStudioCapture,
     /// Render a progressive WGSL path-traced studio still immediately (`.png`).
@@ -502,6 +506,22 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "View",
         shortcut: "",
         keywords: "studio shadow lighting pcf realistic depth presentation render",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleLivePathTrace,
+        title: "Toggle Live Path-Traced Viewport (WGSL GI)",
+        subtitle: "Fast impostors while orbiting, automatic 4–16 spp denoised multi-bounce GI on pause",
+        category: "View",
+        shortcut: "",
+        keywords: "pathtrace raytrace gi studio live viewport denoise global illumination",
+    },
+    PaletteCommand {
+        id: CommandId::TogglePathTraceDenoiser,
+        title: "Toggle Neural Path-Trace Denoiser",
+        subtitle: "Switch between the compact 79 KB WebGPU U-Net denoiser and raw unbiased Monte Carlo",
+        category: "View",
+        shortcut: "",
+        keywords: "denoise denoiser neural unet monte carlo raw pathtrace opt-out",
     },
     PaletteCommand {
         id: CommandId::OpenStudioCapture,
@@ -1077,6 +1097,32 @@ pub fn execute_palette_command(
                 st.view.studio_shadows = !st.view.studio_shadows;
                 st.gpu_dirty = true;
             }
+            ui.bump_scene();
+        }
+        CommandId::ToggleLivePathTrace => {
+            {
+                let mut st = state.borrow_mut();
+                st.view.live_pathtrace = !st.view.live_pathtrace;
+                st.gpu_dirty = true;
+            }
+            ui.bump_scene();
+        }
+        CommandId::TogglePathTraceDenoiser => {
+            let next = {
+                let mut st = state.borrow_mut();
+                let next = !st.preferences.pathtrace_denoiser;
+                st.preferences.pathtrace_denoiser = next;
+                st.view.pathtrace_denoiser = if next && cfg!(feature = "bundled-denoiser") {
+                    crate::pathtracer_denoiser::DenoiserMode::Neural
+                } else {
+                    crate::pathtracer_denoiser::DenoiserMode::Off
+                };
+                st.save_preferences_if_enabled();
+                st.gpu_dirty = true;
+                next
+            };
+            ui.studio_denoise_toggle.set(next);
+            ui.prefs_denoise_toggle.set(next);
             ui.bump_scene();
         }
         CommandId::OpenStudioCapture => ui.open_studio_capture_dialog(state),

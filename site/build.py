@@ -37,6 +37,12 @@ NAV_GROUPS = [
                 "Two-scale ACE-MLP architecture, ORB-v3 + PBE-D3(BJ) & AIREBO training pipelines, single-well constraints & verification gates.",
             ),
             (
+                "DENOISER.md",
+                "denoiser",
+                "WGSL Path-Tracer Denoiser",
+                "Compact 79.7 KB f16 WebGPU U-Net denoiser, G-buffer demodulation, live path-traced viewport & opt-out controls.",
+            ),
+            (
                 "RECIPES.md",
                 "recipes",
                 "Declarative Recipes",

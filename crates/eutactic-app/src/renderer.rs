@@ -495,6 +495,11 @@ pub struct ViewportSettings {
     /// Opt-in `Studio` lighting mode adding directional analytical PCF cast shadows + studio
     /// hemisphere fill (zero extra draw calls when `false` in `Interactive` default).
     pub studio_shadows: bool,
+    /// Opt-in live interactive WGSL path-traced viewport: renders fast impostors while orbiting
+    /// and automatically refines to denoised multi-bounce studio GI ~90 ms after release.
+    pub live_pathtrace: bool,
+    /// Neural WGSL path-tracer denoiser mode (`Off` yields raw unbiased Monte Carlo output).
+    pub pathtrace_denoiser: crate::pathtracer_denoiser::DenoiserMode,
 }
 
 impl Default for ViewportSettings {
@@ -521,6 +526,12 @@ impl Default for ViewportSettings {
             overlay_joint_drives: true,
             overlay_reactive_events: true,
             studio_shadows: false,
+            live_pathtrace: false,
+            pathtrace_denoiser: if cfg!(feature = "bundled-denoiser") {
+                crate::pathtracer_denoiser::DenoiserMode::Neural
+            } else {
+                crate::pathtracer_denoiser::DenoiserMode::Off
+            },
         }
     }
 }
@@ -629,7 +640,11 @@ impl RenderStateKey {
         let overlay_mask = u32::from(settings.overlay_bearing_clearance)
             | (u32::from(settings.overlay_joint_drives) << 1)
             | (u32::from(settings.overlay_reactive_events) << 2)
-            | (u32::from(settings.studio_shadows) << 3);
+            | (u32::from(settings.studio_shadows) << 3)
+            | (u32::from(settings.live_pathtrace) << 4)
+            | (u32::from(
+                settings.pathtrace_denoiser == crate::pathtracer_denoiser::DenoiserMode::Neural,
+            ) << 5);
         Self {
             width,
             height,
@@ -692,8 +707,10 @@ pub struct AtomicRenderer {
     gizmo_arc_pipeline: wgpu::RenderPipeline,
     atom_shadow_pipeline: wgpu::RenderPipeline,
     bond_shadow_pipeline: wgpu::RenderPipeline,
-    #[cfg(not(target_arch = "wasm32"))]
     pathtracer: Option<crate::pathtracer::StudioPathTracer>,
+    live_pt_idle_since: Option<web_time::Instant>,
+    live_pt_spp_done: u32,
+    live_pt_scene_key: u64,
     /// Interactive orbit camera.
     pub camera: OrbitCamera,
     scene_bounds: Option<Aabb>,
@@ -1121,8 +1138,10 @@ impl AtomicRenderer {
             gizmo_arc_pipeline,
             atom_shadow_pipeline,
             bond_shadow_pipeline,
-            #[cfg(not(target_arch = "wasm32"))]
             pathtracer: None,
+            live_pt_idle_since: None,
+            live_pt_spp_done: 0,
+            live_pt_scene_key: 0,
             camera: OrbitCamera::default(),
             scene_bounds: None,
             cached_positions: Vec::new(),
@@ -2664,6 +2683,58 @@ impl AtomicRenderer {
     /// Encodes one 3D impostor frame only when camera, viewport size, scene upload, or
     /// shading/cutaway settings changed since the previous frame (`0 ms` GPU when static).
     pub fn render_if_dirty(&mut self, settings: ViewportSettings) -> Option<wgpu::CommandBuffer> {
+        self.render_if_dirty_with_activity(settings, false)
+    }
+
+    /// Target sample count for live interactive path-traced viewport convergence.
+    #[must_use]
+    pub const fn live_pathtrace_target_spp(settings: ViewportSettings) -> u32 {
+        match settings.pathtrace_denoiser {
+            crate::pathtracer_denoiser::DenoiserMode::Neural
+                if cfg!(feature = "bundled-denoiser") =>
+            {
+                16
+            }
+            _ => 64,
+        }
+    }
+
+    /// Returns `(spp_done, target_spp, denoiser_active)` when live path-traced viewport is enabled.
+    #[must_use]
+    pub fn live_pathtrace_status(&self, settings: ViewportSettings) -> Option<(u32, u32, bool)> {
+        if !settings.live_pathtrace {
+            return None;
+        }
+        let denoiser_active = settings.pathtrace_denoiser
+            == crate::pathtracer_denoiser::DenoiserMode::Neural
+            && (self
+                .pathtracer
+                .as_ref()
+                .map_or(cfg!(feature = "bundled-denoiser"), |pt| pt.has_denoiser()));
+        let target = if denoiser_active { 16 } else { 64 };
+        Some((self.live_pt_spp_done.min(target), target, denoiser_active))
+    }
+
+    /// Returns `true` while live interactive path-tracing is debouncing or accumulating toward target spp.
+    #[must_use]
+    pub fn needs_live_pathtrace_step(&self, settings: ViewportSettings) -> bool {
+        if !settings.live_pathtrace {
+            return false;
+        }
+        let target = self
+            .live_pathtrace_status(settings)
+            .map_or(16, |(_, t, _)| t);
+        self.live_pt_spp_done < target
+    }
+
+    /// Encodes either an analytical impostor frame (when camera/scene changed) or one progressive
+    /// live WGSL path-tracing + neural-denoising step directly into `color_texture` after ~90 ms
+    /// of stillness (`0%` idle GPU once converged).
+    pub fn render_if_dirty_with_activity(
+        &mut self,
+        settings: ViewportSettings,
+        animating: bool,
+    ) -> Option<wgpu::CommandBuffer> {
         let key = RenderStateKey::from_state(
             self.width,
             self.height,
@@ -2671,11 +2742,77 @@ impl AtomicRenderer {
             &self.camera,
             settings,
         );
-        if self.last_render_key == Some(key) {
+        if self.last_render_key != Some(key) {
+            self.last_render_key = Some(key);
+            self.live_pt_spp_done = 0;
+            self.live_pt_idle_since = if settings.live_pathtrace && !animating {
+                Some(web_time::Instant::now())
+            } else {
+                None
+            };
+            return Some(self.render(settings));
+        }
+
+        if !settings.live_pathtrace || animating {
+            self.live_pt_spp_done = 0;
+            self.live_pt_idle_since = None;
             return None;
         }
-        self.last_render_key = Some(key);
-        Some(self.render(settings))
+
+        let target_spp = self
+            .live_pathtrace_status(settings)
+            .map_or(16, |(_, t, _)| t);
+        if self.live_pt_spp_done >= target_spp {
+            return None;
+        }
+
+        let idle_since = self
+            .live_pt_idle_since
+            .get_or_insert_with(web_time::Instant::now);
+        if self.live_pt_spp_done == 0 && idle_since.elapsed() < web_time::Duration::from_millis(90)
+        {
+            return None;
+        }
+
+        let scene_key = self.upload_rev.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (u64::from(settings.render_style as u32) << 40)
+            ^ (u64::from(settings.slice_x.to_bits()) << 8)
+            ^ (u64::from(settings.slice_y.to_bits()).rotate_left(17))
+            ^ (u64::from(settings.slice_z.to_bits()).rotate_left(33))
+            ^ u64::from(settings.cut_housing_only);
+        if self.live_pt_scene_key != scene_key || self.pathtracer.is_none() {
+            let scene = self.build_pathtrace_scene(settings);
+            let dev = Arc::clone(&self.device);
+            let q = Arc::clone(&self.queue);
+            let pt = self
+                .pathtracer
+                .get_or_insert_with(|| crate::pathtracer::StudioPathTracer::new(dev, q));
+            pt.upload_live_scene(&scene, scene_key);
+            self.live_pt_scene_key = scene_key;
+        }
+
+        let chunk_spp = if self.live_pt_spp_done == 0 {
+            4.min(target_spp)
+        } else {
+            (target_spp - self.live_pt_spp_done).min(4)
+        };
+        let reset = self.live_pt_spp_done == 0;
+        let offset = self.live_pt_spp_done;
+        let cfg = Self::pathtrace_config_for(settings, self.width, self.height, target_spp);
+        let cmd = self.pathtracer.as_mut().and_then(|pt| {
+            pt.step_live_to_texture(
+                self.camera,
+                cfg,
+                &self.color_texture,
+                reset,
+                offset,
+                chunk_spp,
+            )
+        });
+        if cmd.is_some() {
+            self.live_pt_spp_done = self.live_pt_spp_done.saturating_add(chunk_spp);
+        }
+        cmd
     }
 
     /// Encodes one 3D impostor frame into a `wgpu::CommandBuffer` for `lumina-ui`'s pre-render hook.
@@ -3033,6 +3170,7 @@ impl AtomicRenderer {
             is_dark: settings.is_dark,
             backdrop_linear_rgb: [clear.r as f32, clear.g as f32, clear.b as f32],
             floor_enabled: true,
+            denoiser: settings.pathtrace_denoiser,
         }
     }
 
@@ -4557,7 +4695,8 @@ fn create_targets(
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });

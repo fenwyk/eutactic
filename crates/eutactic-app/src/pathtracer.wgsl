@@ -1,6 +1,8 @@
 // Progressive WGSL ray/path-traced studio still renderer for eutactic-app (wgpu 31 / WebGPU).
 // Traces directly against world-space atomic spheres & covalent bond capsules accelerated by a
-// compact 3D uniform spatial grid (Amanatides-Woo DDA, 0 recursion, <= 6 storage buffers).
+// compact 3D uniform spatial grid (Amanatides-Woo DDA, 0 recursion, 7 storage buffers <= 8 limit)
+// and emits analytical primary G-buffers (albedo, surface mask, camera-space normal, relative depth)
+// for real-time neural denoising.
 
 struct PtUniforms {
     cam_eye: vec4<f32>,        // xyz = eye, w = tan(fov_y * 0.5)
@@ -11,7 +13,8 @@ struct PtUniforms {
     grid_dims: vec4<u32>,      // xyz = (nx, ny, nz), w = sphere_count
     img_params: vec4<u32>,     // x = width, y = height, z = sample_offset, w = samples_this_pass
     scene_params: vec4<f32>,   // x = is_dark (0/1), y = floor_enabled (0/1), z = key_intensity, w = max_bounces
-    backdrop_rgb: vec4<f32>,   // xyz = linear backdrop RGB, w = bond_count (bitcast/f32)
+    backdrop_rgb: vec4<f32>,   // xyz = linear backdrop RGB, w = cam_dist (Å, >= 1.0)
+    out_params: vec4<u32>,     // x = out_row_stride_pixels (>= width), y = reset_accum (0/1), z = unused, w = unused
 }
 
 struct RtSphere {
@@ -31,7 +34,8 @@ struct RtBond {
 @group(0) @binding(3) var<storage, read> cell_ranges: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> cell_prims: array<u32>;
 @group(0) @binding(5) var<storage, read_write> accum: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> out_pixels: array<u32>;
+@group(0) @binding(6) var<storage, read_write> gbuf_albedo: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> gbuf_normal: array<vec4<f32>>;
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -294,7 +298,7 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, shadow_only: bool) -> HitInfo {
     return hit;
 }
 
-fn eval_studio_sky(rd: vec3<f32>, is_primary: bool) -> vec3<f32> {
+fn eval_studio_sky(rd: vec3<f32>, is_primary: bool, is_spec_bounce: bool) -> vec3<f32> {
     let is_dark = u.scene_params.x > 0.5;
     if (is_primary) {
         // Subtle vertical vignette matching the Lattice workbench optical bench.
@@ -304,18 +308,22 @@ fn eval_studio_sky(rd: vec3<f32>, is_primary: bool) -> vec3<f32> {
         return u.backdrop_rgb.xyz * mix(bot_dim, top_boost, grad);
     }
     // Environment studio dome illumination for indirect bounces & dielectric reflections.
-    let key_dir = normalize(vec3<f32>(0.55, 0.45, 0.70));
-    let rim_dir = normalize(vec3<f32>(-0.62, -0.34, 0.68));
+    // Diffuse bounces already evaluate key & rim softboxes via NEE; only glossy clearcoat
+    // bounces sample the studio softbox lobes so direct lights are never double-counted.
     let up_t = clamp(rd.z * 0.5 + 0.5, 0.0, 1.0);
     var env = select(
-        mix(vec3<f32>(0.38, 0.40, 0.44), vec3<f32>(0.72, 0.78, 0.86), up_t),
-        mix(vec3<f32>(0.10, 0.12, 0.16), vec3<f32>(0.34, 0.42, 0.54), up_t),
+        mix(vec3<f32>(0.22, 0.24, 0.27), vec3<f32>(0.42, 0.46, 0.52), up_t),
+        mix(vec3<f32>(0.06, 0.075, 0.10), vec3<f32>(0.20, 0.25, 0.33), up_t),
         is_dark,
     );
-    let key_spot = pow(max(dot(rd, key_dir), 0.0), 16.0);
-    let rim_spot = pow(max(dot(rd, rim_dir), 0.0), 10.0);
-    env += vec3<f32>(1.05, 1.00, 0.94) * key_spot * 1.45;
-    env += vec3<f32>(0.68, 0.84, 1.08) * rim_spot * 0.75;
+    if (is_spec_bounce) {
+        let key_dir = normalize(vec3<f32>(0.55, 0.45, 0.70));
+        let rim_dir = normalize(vec3<f32>(-0.62, -0.34, 0.68));
+        let key_spot = pow(max(dot(rd, key_dir), 0.0), 20.0);
+        let rim_spot = pow(max(dot(rd, rim_dir), 0.0), 12.0);
+        env += vec3<f32>(1.04, 1.00, 0.94) * key_spot * 0.72;
+        env += vec3<f32>(0.68, 0.84, 1.08) * rim_spot * 0.36;
+    }
     return env;
 }
 
@@ -337,16 +345,28 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let aspect = u.cam_right.w;
     let up = u.cam_up.xyz;
     let forward = u.cam_forward.xyz;
+    let inv_cam_dist = 1.0 / max(u.backdrop_rgb.w, 1.0);
 
     let key_dir = normalize(vec3<f32>(0.55, 0.45, 0.70));
     let rim_dir = normalize(vec3<f32>(-0.62, -0.34, 0.68));
 
+    // Per-pixel Cranley-Patterson shift for stratified R2 low-discrepancy sub-pixel AA.
+    let cp_hash = pcg_hash(pix_idx * 374761393u + 668265263u);
+    let cp_x = f32(cp_hash & 0xFFFFu) * (1.0 / 65536.0);
+    let cp_y = f32((cp_hash >> 16u) & 0xFFFFu) * (1.0 / 65536.0);
+
     var sum_rad = vec3<f32>(0.0);
+    var sum_albedo = vec3<f32>(0.0);
+    var sum_surface = 0.0;
+    var sum_cam_n = vec3<f32>(0.0);
+    var sum_rel_depth = 0.0;
 
     for (var s = 0u; s < spp_pass; s = s + 1u) {
-        var seed = pcg_hash(pix_idx * 1973u + (sample_offset + s) * 9277u + 26699u);
-        let jx = rand_f32(&seed);
-        let jy = rand_f32(&seed);
+        let global_s = sample_offset + s;
+        var seed = pcg_hash(pix_idx * 1973u + global_s * 9277u + 26699u);
+        let sf = f32(global_s);
+        let jx = fract(cp_x + sf * 0.7548776662);
+        let jy = fract(cp_y + sf * 0.5698402910);
         let ndc_x = ((f32(gid.x) + jx) / f32(w)) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((f32(gid.y) + jy) / f32(h)) * 2.0;
 
@@ -354,11 +374,16 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var rd = normalize(forward + right * (ndc_x * aspect * tan_half_fov) + up * (ndc_y * tan_half_fov));
         var throughput = vec3<f32>(1.0);
         var rad = vec3<f32>(0.0);
+        var last_was_spec = false;
 
         for (var bounce = 0u; bounce <= max_bounces; bounce = bounce + 1u) {
             let hit = trace_scene(ro, rd, false);
             if (hit.t >= T_MAX_INF * 0.5) {
-                rad += throughput * eval_studio_sky(rd, bounce == 0u);
+                let sky = eval_studio_sky(rd, bounce == 0u, last_was_spec);
+                rad += throughput * sky;
+                if (bounce == 0u) {
+                    sum_albedo += sky;
+                }
                 break;
             }
 
@@ -381,10 +406,22 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let ao_hit = trace_scene(hp + n * 0.04, ao_dir, true);
                 let ao_vis = select(0.0, 1.0, ao_hit.t >= T_MAX_INF * 0.5);
                 let shadow_factor = mix(0.26, 1.0, 0.58 * ao_vis + 0.42 * key_vis);
-                let bg = eval_studio_sky(rd, true);
+                let bg = eval_studio_sky(rd, true, false);
                 let bench_col = bg * shadow_factor;
                 rad += throughput * mix(bench_col, bg, edge_fade);
+
+                // Emit primary G-buffer: floor albedo = unshadowed bg so rad/albedo == shadow_factor.
+                sum_albedo += bg;
+                sum_cam_n += vec3<f32>(dot(n, right), dot(n, up), dot(n, -forward));
+                sum_rel_depth += hit.t * inv_cam_dist;
                 break;
+            }
+
+            if (bounce == 0u) {
+                sum_albedo += hit.albedo;
+                sum_surface += 1.0;
+                sum_cam_n += vec3<f32>(dot(n, right), dot(n, up), dot(n, -forward));
+                sum_rel_depth += hit.t * inv_cam_dist;
             }
 
             // Next-Event Estimation: warm overhead softbox area light (silky soft shadows).
@@ -409,7 +446,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (ndl_rim > 0.0) {
                 let sh_r = trace_scene(hp + n * 0.03, l_rim, true);
                 if (sh_r.t >= T_MAX_INF * 0.5) {
-                    let rim_radiance = vec3<f32>(0.72, 0.86, 1.08) * (u.scene_params.z * 0.34);
+                    let rim_radiance = vec3<f32>(0.72, 0.86, 1.08) * (u.scene_params.z * 0.30);
                     rad += throughput * rim_radiance * ndl_rim * hit.albedo * (1.0 / PI);
                 }
             }
@@ -430,11 +467,13 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 throughput *= vec3<f32>(fresnel / spec_prob) * 0.85;
                 ro = hp + n * 0.03;
                 rd = next_dir;
+                last_was_spec = true;
             } else {
                 let next_dir = sample_cosine_hemisphere(n, &seed);
                 throughput *= hit.albedo * ((1.0 - fresnel) / (1.0 - spec_prob));
                 ro = hp + n * 0.03;
                 rd = next_dir;
+                last_was_spec = false;
             }
 
             // Clamp fireflies for clean low-sample convergence.
@@ -444,43 +483,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum_rad += min(rad, vec3<f32>(8.0));
     }
 
-    if (sample_offset == 0u) {
+    if (u.out_params.y != 0u) {
         accum[pix_idx] = vec4<f32>(sum_rad, f32(spp_pass));
+        gbuf_albedo[pix_idx] = vec4<f32>(sum_albedo, sum_surface);
+        gbuf_normal[pix_idx] = vec4<f32>(sum_cam_n, sum_rel_depth);
     } else {
         let prev = accum[pix_idx];
         accum[pix_idx] = vec4<f32>(prev.rgb + sum_rad, prev.w + f32(spp_pass));
+        gbuf_albedo[pix_idx] = gbuf_albedo[pix_idx] + vec4<f32>(sum_albedo, sum_surface);
+        gbuf_normal[pix_idx] = gbuf_normal[pix_idx] + vec4<f32>(sum_cam_n, sum_rel_depth);
     }
-}
-
-fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    let lo = c * 12.92;
-    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
-    return select(hi, lo, c <= vec3<f32>(0.0031308));
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn cs_tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u.img_params.x;
-    let h = u.img_params.y;
-    if (gid.x >= w || gid.y >= h) {
-        return;
-    }
-    let pix_idx = gid.y * w + gid.x;
-    let acc = accum[pix_idx];
-    let inv_n = 1.0 / max(acc.w, 1.0);
-    let hdr = acc.rgb * inv_n * 1.05;
-    let mapped = linear_to_srgb(aces_filmic(hdr));
-    let r = u32(clamp(mapped.r * 255.0 + 0.5, 0.0, 255.0));
-    let g = u32(clamp(mapped.g * 255.0 + 0.5, 0.0, 255.0));
-    let b = u32(clamp(mapped.b * 255.0 + 0.5, 0.0, 255.0));
-    out_pixels[pix_idx] = r | (g << 8u) | (b << 16u) | (255u << 24u);
 }

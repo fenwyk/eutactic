@@ -144,7 +144,7 @@ eutactic export-pdb --preset heteroatomic-bearing --out ./bearing.pdb
 
 - **`Interactive` (default):** Analytical ray-impostors with baked cavity ambient occlusion (`60–120 fps`, zero shadow pass overhead).
 - **`Studio` (real-time opt-in):** Toggle **`Studio`** in the viewport overlay chip (`View → Studio Shadows (PCF)`) for a `2048×2048` exact analytical-sphere depth shadow map with 9-tap soft PCF shadows, camera-relative 3/4 key lighting, and studio hemisphere fill at `60 fps`.
-- **`Path-Traced Studio` (`F9`):** Progressive multi-bounce WGSL compute path tracer (`<= 6` storage buffers, native & browser WebGPU `wasm32`) using a 3D uniform spatial grid + Amanatides–Woo DDA traversal across posed atoms, bonds, live working-fluid gas molecules, and growing Factory crystals for soft area-light shadows, dielectric satin global illumination, optical-bench contact shadows, and ACES Filmic tone mapping (`~646 ms` for `1600×1000 × 48 spp` on Apple M4 Metal).
+- **`Path-Traced Studio` (`F9` & Live `Path Trace` Viewport):** Progressive multi-bounce WGSL compute path tracer (`<= 7` storage buffers, native & browser WebGPU `wasm32`) using a 3D uniform spatial grid + Amanatides–Woo DDA traversal across posed atoms, bonds, live working-fluid gas molecules, and growing Factory crystals for soft area-light shadows, dielectric satin global illumination, optical-bench contact shadows, and ACES Filmic tone mapping. Includes an opt-out **`79.7 KB` WebGPU neural path-tracer denoiser** (`docs/DENOISER.md`, `35.90 dB` / SSIM `0.9906` at `4 spp`, `~29–34 ms` at `1600×1000` on RTX 5090), unlocking a **live interactive path-traced viewport** (fast impostors while orbiting → automatic denoised `4–16 spp` GI on pause, zero CPU readback) and `4–8×` faster studio stills & turntables. Disable denoising at any time via UI toggles, `--no-denoise`, `DenoiserMode::Off`, or `--no-default-features` for raw unbiased Monte Carlo output.
 - **Non-Blocking Simulation & Turntable Videos (`F9`):** Switch to **`Simulate`**, **`Factory`**, or load/record a **`Trajectory`** to enable **`Capture Simulation…`** (or use **`Capture 360° Turntable…`** in any mode). Choose **MP4 Video (AV1, `.mp4`)** (default), **Animated PNG (Lossless, `.apng`)**, or **PNG Frame Sequence**, target resolution (`Viewport`, `1280×720`, `1920×1080`, `2560×1600`), up to `600` frames at `10–60 fps`, optional smooth camera orbit (`0–360°`), and the **`Simulation clock overlay (fs / ps)`** burn-in. Progress and **Cancel** appear live in the status bar while the viewport animates.
 
 ### Headless Offscreen GPU CLI (`eutactic-app`)
@@ -152,10 +152,10 @@ eutactic export-pdb --preset heteroatomic-bearing --out ./bearing.pdb
 Render deterministic stills (`.png`), 360° camera turntables, or live multibody simulation videos (`.mp4` AV1, `.apng`, or numbered PNG folders) without opening a GUI window:
 
 ```bash
-# 1600x1000 48-spp WGSL path-traced studio still of a cutaway bearing
+# 1600x1000 8-spp denoised WGSL path-traced studio still of a cutaway bearing (pass --no-denoise for raw Monte Carlo, or --denoiser-weights <path.edenoise>)
 cargo run --release -p eutactic-app -- \
   --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace \
-  --width 1600 --height 1000 --spp 48 --render-still ./bearing_studio.png
+  --width 1600 --height 1000 --spp 8 --denoise --render-still ./bearing_studio.png
 
 # 960x540 24 fps royalty-free AV1 MP4 simulation video of the CO₂ cam filter with live gas, clock burn-in & 25° orbit
 cargo run --release -p eutactic-app -- \

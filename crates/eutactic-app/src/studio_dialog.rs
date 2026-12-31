@@ -16,6 +16,7 @@ use crate::capture_job::{CaptureJobConfig, CaptureJobKind, detect_sim_capture_so
 use crate::clock_overlay::stamp_simulation_clock_rgba;
 use crate::icons;
 use crate::pathtracer::StudioCaptureMode;
+use crate::pathtracer_denoiser::{DENOISER_UI_EXPLANATION, DenoiserMode};
 use crate::platform_io;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::renderer::encode_rgba8_png;
@@ -169,7 +170,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
             columns([
                 hstack([
                     Tooltip::new(if is_path_traced {
-                        "Samples per pixel for Path-Traced renders (24–32 is clean and fast; 64–128 is publication-grade)."
+                        "Samples per pixel for Path-Traced renders (4–16 is clean with the neural denoiser; 32–128 for raw Monte Carlo)."
                     } else {
                         "Only applies when Render engine is set to Path-Traced."
                     })
@@ -179,8 +180,8 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                     number_input(&ui.studio_spp_input)
                         .key("studio-spp-input")
                         .disabled(!is_path_traced)
-                        .range(8.0, 128.0)
-                        .step(8.0)
+                        .range(4.0, 128.0)
+                        .step(4.0)
                         .precision(0)
                         .build()
                         .with_style(|s| s.width(84.0)),
@@ -283,6 +284,55 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
             ])
             .gap(Space::Sm)
             .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+
+        rows.push(
+            vstack([
+                hstack([
+                    Tooltip::new(DENOISER_UI_EXPLANATION)
+                        .trigger(
+                            label("Neural WGSL denoiser (opt-out for raw Monte Carlo)")
+                                .caption()
+                                .secondary()
+                                .build(),
+                        )
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    toggle(&ui.studio_denoise_toggle, "")
+                        .on_change(clone!([state, ui], move |enabled| {
+                            let mut st = state.borrow_mut();
+                            st.view.pathtrace_denoiser =
+                                if enabled && cfg!(feature = "bundled-denoiser") {
+                                    DenoiserMode::Neural
+                                } else {
+                                    DenoiserMode::Off
+                                };
+                            st.preferences.pathtrace_denoiser = enabled;
+                            st.gpu_dirty = true;
+                            drop(st);
+                            ui.prefs_denoise_toggle.set(enabled);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("studio-denoise-switch"),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+                label(DENOISER_UI_EXPLANATION)
+                    .caption()
+                    .tertiary()
+                    .wrap()
+                    .build()
+                    .key("studio-denoise-explanation")
+                    .fill_width()
+                    .no_shrink()
+                    .with_style(|s| s.min_height(28.0)),
+            ])
+            .gap(Space::Xs)
             .build()
             .fill_width(),
         );
@@ -408,7 +458,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
             crate::keybindings::FILE_STUDIO_CAPTURE,
         )
     );
-    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(580.0, 488.0, 780.0, 680.0);
+    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(580.0, 560.0, 780.0, 720.0);
     dialog_shell("Studio Still & Video Capture", body)
         .subtitle(still_subtitle)
         .size(dlg_w, dlg_h)
@@ -461,7 +511,7 @@ fn read_capture_job_config(
         .selected_signal()
         .get_untracked()
         .unwrap_or(1);
-    let spp = (ui.studio_spp_input.signal().get_untracked().round() as u32).clamp(8, 128);
+    let spp = (ui.studio_spp_input.signal().get_untracked().round() as u32).clamp(4, 128);
     let frames = (ui.studio_frames_input.signal().get_untracked().round() as u32).clamp(12, 600);
     let fps = (ui.studio_fps_input.signal().get_untracked().round() as u16).clamp(10, 60);
     let orbit_deg_total = match kind {
@@ -473,6 +523,11 @@ fn read_capture_job_config(
             .clamp(0.0, 360.0),
     };
     let burn_clock = ui.studio_burn_clock.get_untracked();
+    let denoiser = if ui.studio_denoise_toggle.get_untracked() {
+        DenoiserMode::Neural
+    } else {
+        DenoiserMode::Off
+    };
 
     let (slug, vp_w, vp_h) = {
         let st = state.borrow();
@@ -491,6 +546,7 @@ fn read_capture_job_config(
         width,
         height,
         spp,
+        denoiser,
         frames,
         fps,
         orbit_deg_total,
@@ -512,8 +568,13 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
         .selected_signal()
         .get_untracked()
         .unwrap_or(1);
-    let spp = (ui.studio_spp_input.signal().get_untracked().round() as u32).clamp(8, 128);
+    let spp = (ui.studio_spp_input.signal().get_untracked().round() as u32).clamp(4, 128);
     let burn_clock = ui.studio_burn_clock.get_untracked();
+    let denoiser = if ui.studio_denoise_toggle.get_untracked() {
+        DenoiserMode::Neural
+    } else {
+        DenoiserMode::Off
+    };
 
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -521,6 +582,7 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             let mut st = state.borrow_mut();
             let slug = st.active_export_slug();
             let mut view_settings = st.view;
+            view_settings.pathtrace_denoiser = denoiser;
             if mode == StudioCaptureMode::StudioShadows {
                 view_settings.studio_shadows = true;
             } else if mode == StudioCaptureMode::Interactive {
@@ -614,9 +676,11 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             };
             let (vp_w, vp_h) = renderer.dimensions();
             let (w, h) = resolve_capture_dimensions(res_idx, vp_w, vp_h);
-            let scene = renderer.build_pathtrace_scene(st.view);
+            let mut vs = st.view;
+            vs.pathtrace_denoiser = denoiser;
+            let scene = renderer.build_pathtrace_scene(vs);
             let cfg = crate::renderer::AtomicRenderer::pathtrace_config_for(
-                st.view,
+                vs,
                 w,
                 h,
                 if mode == StudioCaptureMode::PathTraced {
@@ -640,7 +704,7 @@ pub fn trigger_still_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             .info("Rendering Studio still on WebGPU… download will start automatically.");
         wasm_bindgen_futures::spawn_local(async move {
             let (dev, q, scene, cam, cfg) = dev_q_scene_cam_cfg;
-            let pt = crate::pathtracer::StudioPathTracer::new(dev, q);
+            let mut pt = crate::pathtracer::StudioPathTracer::new(dev, q);
             match pt.render_still_rgba_async(&scene, cam, cfg).await {
                 Ok((w, h, mut rgba)) => {
                     if let Some(t_fs) = still_clock_fs {
@@ -814,6 +878,7 @@ fn launch_wasm_capture_job(
         }
         st.wasm_capture_cancel = Some(Rc::clone(&cancel_flag));
         let mut vs = st.view;
+        vs.pathtrace_denoiser = cfg.denoiser;
         match cfg.mode {
             StudioCaptureMode::StudioShadows => vs.studio_shadows = true,
             StudioCaptureMode::Interactive => vs.studio_shadows = false,
@@ -928,7 +993,7 @@ fn launch_wasm_capture_job(
                     };
                     match prep {
                         Some((dev, q, pt_cfg, owned_scene)) => {
-                            let pt = crate::pathtracer::StudioPathTracer::new(dev, q);
+                            let mut pt = crate::pathtracer::StudioPathTracer::new(dev, q);
                             if let Some(ref scene) = cached_turntable_scene {
                                 pt.render_still_rgba_async(scene, cam, pt_cfg).await
                             } else if let Some(ref scene) = owned_scene {

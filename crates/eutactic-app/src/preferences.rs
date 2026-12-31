@@ -544,6 +544,9 @@ pub struct UserPreferences {
     pub workspace_profile: WorkspaceProfile,
     /// Maximum interactive viewport frame rate (`240 fps` default to avoid unbounded Mailbox spin).
     pub frame_rate_limit: FrameRateLimit,
+    /// Whether the compact WebGPU neural denoiser cleans path-traced stills, videos, and live GI
+    /// (turn `false` for raw unbiased Monte Carlo output).
+    pub pathtrace_denoiser: bool,
 }
 
 impl Default for UserPreferences {
@@ -562,6 +565,7 @@ impl Default for UserPreferences {
             cut_housing_only: false,
             workspace_profile: WorkspaceProfile::Full,
             frame_rate_limit: FrameRateLimit::Fps240,
+            pathtrace_denoiser: cfg!(feature = "bundled-denoiser"),
         }
     }
 }
@@ -730,6 +734,7 @@ mod tests {
             cut_housing_only: true,
             workspace_profile: WorkspaceProfile::Simple,
             frame_rate_limit: FrameRateLimit::Fps120,
+            pathtrace_denoiser: false,
         };
         let json = prefs.to_json_pretty().expect("serialize");
         let parsed = UserPreferences::from_json_str(&json);

@@ -20,6 +20,8 @@ use crate::clock_overlay::stamp_simulation_clock_rgba;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pathtracer::{StudioCaptureMode, StudioPathTracer};
 #[cfg(not(target_arch = "wasm32"))]
+use crate::pathtracer_denoiser::{DenoiserMode, PathTraceDenoiserWeights};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::renderer::{
     AtomicRenderer, RenderStyle, SceneDiagnostics, ViewportSettings, encode_rgba8_apng,
     encode_rgba8_png,
@@ -49,6 +51,8 @@ struct HeadlessCaptureCli {
     light_mode: bool,
     clock_fs: Option<f64>,
     burn_clock: bool,
+    denoiser: DenoiserMode,
+    denoiser_weights: Option<PathBuf>,
 }
 
 /// Checks `std::env::args()` for `--render-still`, `--render-turntable`, or `--render-simulation`.
@@ -82,6 +86,12 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
     let mut light_mode = false;
     let mut clock_fs = None;
     let mut burn_clock = true;
+    let mut denoiser = if cfg!(feature = "bundled-denoiser") {
+        DenoiserMode::Neural
+    } else {
+        DenoiserMode::Off
+    };
+    let mut denoiser_weights = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -186,6 +196,15 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
                     i += 1;
                 }
             }
+            "--denoise" => denoiser = DenoiserMode::Neural,
+            "--no-denoise" => denoiser = DenoiserMode::Off,
+            "--denoiser-weights" => {
+                if let Some(p) = args.get(i + 1) {
+                    denoiser_weights = Some(PathBuf::from(p));
+                    denoiser = DenoiserMode::Neural;
+                    i += 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -216,6 +235,8 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
         light_mode,
         clock_fs,
         burn_clock,
+        denoiser,
+        denoiser_weights,
     })
 }
 
@@ -298,6 +319,10 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
 
     let (cap_w, cap_h) = even_video_dimensions(cli.width, cli.height);
     let mut renderer = AtomicRenderer::new(Arc::new(device), Arc::new(queue), cap_w, cap_h);
+    let custom_weights = match cli.denoiser_weights {
+        Some(ref p) => Some(PathTraceDenoiserWeights::from_file(p)?),
+        None => PathTraceDenoiserWeights::bundled(),
+    };
     let settings = ViewportSettings {
         is_dark: !cli.light_mode,
         render_style: if cli.ball_and_stick {
@@ -308,6 +333,7 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
         slice_x: cli.slice_x,
         cut_housing_only: cli.cut_housing_only,
         studio_shadows: cli.mode == StudioCaptureMode::StudioShadows,
+        pathtrace_denoiser: cli.denoiser,
         ..ViewportSettings::default()
     };
 
@@ -346,7 +372,8 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
                 let cfg =
                     AtomicRenderer::pathtrace_config_for(settings, cli.width, cli.height, cli.spp);
                 let (dev, q) = renderer.device_queue();
-                StudioPathTracer::new(dev, q).render_still_rgba(&scene, renderer.camera, cfg)?
+                StudioPathTracer::with_denoiser_weights(dev, q, custom_weights.clone())
+                    .render_still_rgba(&scene, renderer.camera, cfg)?
             }
             StudioCaptureMode::StudioShadows | StudioCaptureMode::Interactive => {
                 renderer.capture_view_rgba_sized(settings, None, Some((cli.width, cli.height)))?
@@ -381,7 +408,7 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
         };
         let pt_cfg = AtomicRenderer::pathtrace_config_for(settings, cap_w, cap_h, cli.spp);
         let (dev, q) = renderer.device_queue();
-        let pt = StudioPathTracer::new(dev, q);
+        let mut pt = StudioPathTracer::with_denoiser_weights(dev, q, custom_weights.clone());
 
         run_headless_sequence(
             out_path,
@@ -432,7 +459,7 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
         let t0 = web_time::Instant::now();
         let pt_cfg = AtomicRenderer::pathtrace_config_for(settings, cap_w, cap_h, cli.spp);
         let (dev, q) = renderer.device_queue();
-        let pt = StudioPathTracer::new(dev, q);
+        let mut pt = StudioPathTracer::with_denoiser_weights(dev, q, custom_weights.clone());
 
         run_headless_sequence(
             out_path,

@@ -1074,13 +1074,15 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
     let theme = ThemeContext::current_theme();
     let tc = theme.colors().clone();
     let inset = theme.spacing().sm;
-    let (clr_on, drv_on, rxn_on, studio_on, render_style, active_mode) = {
+    let (clr_on, drv_on, rxn_on, studio_on, live_pt_on, denoise_on, render_style, active_mode) = {
         let st = state.borrow();
         (
             st.view.overlay_bearing_clearance,
             st.view.overlay_joint_drives,
             st.view.overlay_reactive_events,
             st.view.studio_shadows,
+            st.view.live_pathtrace,
+            st.view.pathtrace_denoiser == crate::pathtracer_denoiser::DenoiserMode::Neural,
             st.view.render_style,
             st.active_mode,
         )
@@ -1210,6 +1212,34 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         )
         .build();
 
+        let live_pt_tip = if denoise_on {
+            "Live Path-Traced GI: fast impostors while orbiting, then automatic 4–16 spp multi-bounce WGSL path tracing cleaned by the compact 79 KB neural denoiser (~100 ms on pause). Turn denoiser off in View, Preferences, or Studio Capture for raw Monte Carlo."
+        } else {
+            "Live Path-Traced GI (Raw Monte Carlo): fast impostors while orbiting, then unbiased progressive multi-bounce WGSL path tracing up to 64 spp on pause (neural denoiser is off)."
+        };
+        let live_pt_btn = Tooltip::new(live_pt_tip)
+            .trigger(
+                button("Path Trace")
+                    .variant(if live_pt_on {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .icon(icons::SUN)
+                    .active(live_pt_on)
+                    .on_click(clone!([state, ui], move || {
+                        let mut st = state.borrow_mut();
+                        st.view.live_pathtrace = !st.view.live_pathtrace;
+                        st.gpu_dirty = true;
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("viewport-overlay-pathtrace")
+                    .no_shrink(),
+            )
+            .build();
+
         let _actions_rev = ui.actions.revision().get();
         let capture_tip = format!(
             "{}: progressive WGSL path-traced stills, 360° turntables & simulation APNGs",
@@ -1235,10 +1265,18 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
 
         let is_simple = ui.workspace_profile.get_untracked().is_simple();
         let chip_items = if is_simple {
-            vec![style_seg, studio_btn, capture_btn]
+            vec![style_seg, studio_btn, live_pt_btn, capture_btn]
         } else {
             match active_mode {
-                WorkbenchMode::Design => vec![style_seg, clearance_btn, studio_btn, capture_btn],
+                WorkbenchMode::Design => {
+                    vec![
+                        style_seg,
+                        clearance_btn,
+                        studio_btn,
+                        live_pt_btn,
+                        capture_btn,
+                    ]
+                }
                 WorkbenchMode::Simulate => {
                     vec![
                         style_seg,
@@ -1249,7 +1287,13 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     ]
                 }
                 WorkbenchMode::Place | WorkbenchMode::Factory => {
-                    vec![style_seg, reactive_btn, studio_btn, capture_btn]
+                    vec![
+                        style_seg,
+                        reactive_btn,
+                        studio_btn,
+                        live_pt_btn,
+                        capture_btn,
+                    ]
                 }
             }
         };
@@ -4485,7 +4529,11 @@ mod headless_tests {
         let mut tree = ViewTree::new(root).expect("track3 workbench tree");
         tree.compute_layout(1360.0, 840.0)
             .expect("track3 workbench layout");
-        for key in ["viewport-overlay-studio", "viewport-overlay-capture"] {
+        for key in [
+            "viewport-overlay-studio",
+            "viewport-overlay-pathtrace",
+            "viewport-overlay-capture",
+        ] {
             let b = tree
                 .find_view_by_key(key)
                 .and_then(|id| tree.get_bounds(id))
@@ -4500,7 +4548,7 @@ mod headless_tests {
         let shell = crate::studio_dialog::build_studio_capture_shell(&state, &ui);
         let mut modal_tree = ViewTree::new(shell).expect("track3 modal tree");
         modal_tree
-            .compute_layout(560.0, 464.0)
+            .compute_layout(560.0, 540.0)
             .expect("track3 modal layout");
         for key in [
             "studio-mode-select",
@@ -4510,6 +4558,8 @@ mod headless_tests {
             "studio-frames-input",
             "studio-fps-input",
             "studio-orbit-input",
+            "studio-denoise-switch",
+            "studio-denoise-explanation",
             "studio-turntable-btn",
             "studio-sim-capture-btn",
         ] {

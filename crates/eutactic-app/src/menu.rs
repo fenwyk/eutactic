@@ -61,6 +61,8 @@ pub fn build_app_menu_bar(
         overlay_drives,
         overlay_reactive,
         studio_shadows,
+        live_pathtrace,
+        pathtrace_denoiser,
         has_selection,
         is_busy,
         has_mate,
@@ -84,6 +86,8 @@ pub fn build_app_menu_bar(
             st.view.overlay_joint_drives,
             st.view.overlay_reactive_events,
             st.view.studio_shadows,
+            st.view.live_pathtrace,
+            st.view.pathtrace_denoiser == crate::pathtracer_denoiser::DenoiserMode::Neural,
             has_sel,
             st.worker.is_busy(),
             st.clamped_mate_index().is_some(),
@@ -400,6 +404,36 @@ pub fn build_app_menu_bar(
                     st.view.studio_shadows = !st.view.studio_shadows;
                     st.gpu_dirty = true;
                     drop(st);
+                    ui.bump_scene();
+                }))
+                .into(),
+            menu_item("Live Path-Traced Viewport (WGSL GI)")
+                .checked(live_pathtrace)
+                .action(clone!([state, ui], move || {
+                    let mut st = state.borrow_mut();
+                    st.view.live_pathtrace = !st.view.live_pathtrace;
+                    st.gpu_dirty = true;
+                    drop(st);
+                    ui.bump_scene();
+                }))
+                .into(),
+            menu_item("Neural Path-Trace Denoiser")
+                .checked(pathtrace_denoiser)
+                .action(clone!([state, ui], move || {
+                    let next = !pathtrace_denoiser;
+                    {
+                        let mut st = state.borrow_mut();
+                        st.view.pathtrace_denoiser = if next && cfg!(feature = "bundled-denoiser") {
+                            crate::pathtracer_denoiser::DenoiserMode::Neural
+                        } else {
+                            crate::pathtracer_denoiser::DenoiserMode::Off
+                        };
+                        st.preferences.pathtrace_denoiser = next;
+                        st.save_preferences_if_enabled();
+                        st.gpu_dirty = true;
+                    }
+                    ui.studio_denoise_toggle.set(next);
+                    ui.prefs_denoise_toggle.set(next);
                     ui.bump_scene();
                 }))
                 .into(),
