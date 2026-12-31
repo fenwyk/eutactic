@@ -707,16 +707,47 @@ fn build_viewport_transform_gizmo_chip(
                     crate::renderer::TransformGizmoMode::Translate => 5,
                     crate::renderer::TransformGizmoMode::Rotate => 6,
                 };
+                let _actions_rev = ui.actions.revision().get();
+                let tool_labels = [
+                    crate::keybindings::label_with_shortcut(
+                        "Orbit / Pick",
+                        &ui.actions,
+                        crate::keybindings::APP_DISMISS,
+                    ),
+                    crate::keybindings::label_with_shortcut(
+                        "Freehand Draw",
+                        &ui.actions,
+                        crate::keybindings::TOOL_DRAW,
+                    ),
+                    crate::keybindings::label_with_shortcut(
+                        "3D Box / Shape Fill",
+                        &ui.actions,
+                        crate::keybindings::TOOL_SHAPE_FILL,
+                    ),
+                    crate::keybindings::label_with_shortcut(
+                        "Box Select",
+                        &ui.actions,
+                        crate::keybindings::TOOL_BOX_SELECT,
+                    ),
+                    crate::keybindings::label_with_shortcut(
+                        "Sculpt Atoms",
+                        &ui.actions,
+                        crate::keybindings::TOOL_SCULPT,
+                    ),
+                    crate::keybindings::label_with_shortcut(
+                        "Move Part",
+                        &ui.actions,
+                        crate::keybindings::TOOL_MOVE,
+                    ),
+                    crate::keybindings::label_with_shortcut(
+                        "Rotate Part",
+                        &ui.actions,
+                        crate::keybindings::TOOL_ROTATE,
+                    ),
+                ];
+                let tool_label_refs: Vec<&str> = tool_labels.iter().map(String::as_str).collect();
                 let tool_seg = segmented_control_controlled(
-                    &[
-                        "Orbit / Pick (Esc)",
-                        "Freehand Draw (A)",
-                        "3D Box / Shape Fill (B)",
-                        "Box Select (Q)",
-                        "Sculpt Atoms (S)",
-                        "Move Part (W)",
-                        "Rotate Part (E)",
-                    ],
+                    &tool_label_refs,
                     Some(active_tool_idx),
                     clone!([state, ui], move |idx| {
                         let next = match idx {
@@ -1174,21 +1205,28 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         )
         .build();
 
-        let capture_btn = Tooltip::new(
-            "Studio Still & Turntable Capture (F9): progressive WGSL path-traced stills, 360° turntables & simulation APNGs",
-        )
-        .trigger(
-            button("Still")
-                .variant(ButtonVariant::Ghost)
-                .icon(icons::CAMERA)
-                .on_click(clone!([state, ui], move || {
-                    ui.open_studio_capture_dialog(&state);
-                }))
-                .build()
-                .key("viewport-overlay-capture")
-                .no_shrink(),
-        )
-        .build();
+        let _actions_rev = ui.actions.revision().get();
+        let capture_tip = format!(
+            "{}: progressive WGSL path-traced stills, 360° turntables & simulation APNGs",
+            crate::keybindings::label_with_shortcut(
+                "Studio Still & Turntable Capture",
+                &ui.actions,
+                crate::keybindings::FILE_STUDIO_CAPTURE,
+            )
+        );
+        let capture_btn = Tooltip::new(capture_tip)
+            .trigger(
+                button("Still")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::CAMERA)
+                    .on_click(clone!([state, ui], move || {
+                        ui.open_studio_capture_dialog(&state);
+                    }))
+                    .build()
+                    .key("viewport-overlay-capture")
+                    .no_shrink(),
+            )
+            .build();
 
         let is_simple = ui.workspace_profile.get_untracked().is_simple();
         let chip_items = if is_simple {
@@ -1341,24 +1379,41 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .key("toolbar-lens-select")
             .with_style(|s| s.min_width(76.0).max_width(132.0));
 
-        let fit_btn = Tooltip::new("Fit camera to assembly (R)")
-            .trigger(
-                icon_button(icons::FIT_VIEW, "Fit camera to assembly")
-                    .on_click(clone!([state, ui], move || {
-                        ui.fit_camera(&state);
-                    }))
-                    .build(),
-            )
-            .build();
+        let _actions_rev = ui.actions.revision().get();
+        let fit_btn = Tooltip::new(crate::keybindings::label_with_shortcut(
+            "Fit camera to assembly",
+            &ui.actions,
+            crate::keybindings::VIEW_FIT_CAMERA,
+        ))
+        .trigger(
+            icon_button(icons::FIT_VIEW, "Fit camera to assembly")
+                .on_click(clone!([state, ui], move || {
+                    ui.fit_camera(&state);
+                }))
+                .build(),
+        )
+        .build();
 
         let relaxed_with_clashes = !is_busy && is_relaxed && errors > 0;
+        let relax_label_sc = crate::keybindings::label_with_shortcut(
+            "Relax geometry",
+            &ui.actions,
+            crate::keybindings::PHYSICS_RELAX,
+        );
         let relax_tooltip = if relaxed_with_clashes {
+            let relax_again = crate::keybindings::label_with_shortcut(
+                "relax again",
+                &ui.actions,
+                crate::keybindings::PHYSICS_RELAX,
+            );
             format!(
-                "Locally relaxed, but {errors} steric DRC {} remain (frozen or interpenetrating parts cannot separate under local FIRE minimization). Separate overlapping parts, then relax again (F).",
+                "Locally relaxed, but {errors} steric DRC {} remain (frozen or interpenetrating parts cannot separate under local FIRE minimization). Separate overlapping parts, then {relax_again}.",
                 if errors == 1 { "clash" } else { "clashes" }
             )
         } else {
-            "Relax geometry (F): run GPU FIRE energy minimization to relieve bond strain and settle atoms into equilibrium".to_string()
+            format!(
+                "{relax_label_sc}: run GPU FIRE energy minimization to relieve bond strain and settle atoms into equilibrium"
+            )
         };
         let relax_btn = Tooltip::new(relax_tooltip)
             .trigger(
@@ -1392,9 +1447,14 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
-        let md_btn = Tooltip::new(
-            "Thermal MD (M): run 300 K room-temperature Langevin molecular dynamics to test thermal stability and vibration",
-        )
+        let md_btn = Tooltip::new(format!(
+            "{}: run 300 K room-temperature Langevin molecular dynamics to test thermal stability and vibration",
+            crate::keybindings::label_with_shortcut(
+                "Thermal MD",
+                &ui.actions,
+                crate::keybindings::PHYSICS_THERMAL_MD,
+            )
+        ))
             .trigger(
                 button("MD")
                     .variant(ButtonVariant::Ghost)
@@ -1429,9 +1489,14 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         } else {
             icons::CHECK_CIRCLE
         };
-        let drc_btn = Tooltip::new(
-            "Atomic Design Rule Check (D): inspect steric clashes, dangling bonds, over-coordination, and bond-strain diagnostics",
-        )
+        let drc_btn = Tooltip::new(format!(
+            "{}: inspect steric clashes, dangling bonds, over-coordination, and bond-strain diagnostics",
+            crate::keybindings::label_with_shortcut(
+                "Atomic Design Rule Check",
+                &ui.actions,
+                crate::keybindings::VIEW_DRAWER,
+            )
+        ))
             .trigger(
                 button(&drc_label)
                     .variant(ButtonVariant::Ghost)
@@ -1457,30 +1522,39 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .build();
 
-        let cmd_palette_sc = lumina::Shortcut::new(lumina::Modifier::Primary, Key::K).display();
-        let cmd_palette_btn = Tooltip::new(format!(
-            "Command Palette ({cmd_palette_sc}): search any tool, surface chemistry, lens, or export"
-        ))
-        .trigger(
-            icon_button(icons::SEARCH, "Command Palette")
-                .on_click(clone!([ui], move || {
-                    ui.open_command_palette();
-                }))
-                .build()
-                .key("toolbar-cmd-palette-btn"),
-        )
-        .build();
-
-        let prefs_btn = Tooltip::new("Preferences")
+        let cmd_palette_tip = format!(
+            "{}: search any tool, surface chemistry, lens, or export",
+            crate::keybindings::label_with_shortcut(
+                "Command Palette",
+                &ui.actions,
+                crate::keybindings::VIEW_COMMAND_PALETTE,
+            )
+        );
+        let cmd_palette_btn = Tooltip::new(cmd_palette_tip)
             .trigger(
-                icon_button(icons::SETTINGS, "Open preferences")
-                    .on_click(clone!([state, ui], move || {
-                        ui.open_preferences_dialog(&state);
+                icon_button(icons::SEARCH, "Command Palette")
+                    .on_click(clone!([ui], move || {
+                        ui.open_command_palette();
                     }))
                     .build()
-                    .key("toolbar-prefs-btn"),
+                    .key("toolbar-cmd-palette-btn"),
             )
             .build();
+
+        let prefs_btn = Tooltip::new(crate::keybindings::label_with_shortcut(
+            "Preferences",
+            &ui.actions,
+            crate::keybindings::APP_PREFERENCES,
+        ))
+        .trigger(
+            icon_button(icons::SETTINGS, "Open preferences")
+                .on_click(clone!([state, ui], move || {
+                    ui.open_preferences_dialog(&state);
+                }))
+                .build()
+                .key("toolbar-prefs-btn"),
+        )
+        .build();
 
         let theme_tip = if is_dark {
             "Switch to Lattice Light mode"
@@ -1944,19 +2018,24 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     .build()
             });
 
+            let _actions_rev = ui.actions.revision().get();
             let shortcuts_btn = with_control_size(ControlSize::Small, || {
-                Tooltip::new("Keyboard shortcuts directory (?)")
-                    .trigger(
-                        button("Shortcuts")
-                            .variant(ButtonVariant::Ghost)
-                            .icon(icons::KEYBOARD)
-                            .on_click(clone!([state, ui], move || {
-                                ui.toggle_shortcuts_dialog(&state);
-                            }))
-                            .build()
-                            .key("status-shortcuts-btn"),
-                    )
-                    .build()
+                Tooltip::new(crate::keybindings::label_with_shortcut(
+                    "Keyboard shortcuts",
+                    &ui.actions,
+                    crate::keybindings::APP_KEYBOARD_SHORTCUTS,
+                ))
+                .trigger(
+                    button("Shortcuts")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::KEYBOARD)
+                        .on_click(clone!([state, ui], move || {
+                            ui.toggle_shortcuts_dialog(&state);
+                        }))
+                        .build()
+                        .key("status-shortcuts-btn"),
+                )
+                .build()
             });
 
             let unit_btn = with_control_size(ControlSize::Small, || {
@@ -2084,8 +2163,14 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     } else {
                         format!("{fps:.0} fps")
                     };
+                    let _actions_rev = ui.actions.revision().get();
+                    let prefs_hint = crate::keybindings::label_with_shortcut(
+                        "Preferences",
+                        &ui.actions,
+                        crate::keybindings::APP_PREFERENCES,
+                    );
                     Tooltip::new(format!(
-                        "Viewport frame rate limit: {cap_label} (change in Preferences ⌘,)"
+                        "Viewport frame rate limit: {cap_label} (change in {prefs_hint})"
                     ))
                     .trigger(
                         label(text)

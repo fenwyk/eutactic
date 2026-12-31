@@ -713,9 +713,20 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                 .key("ctx-focus-part-btn"),
         ));
 
+        let _actions_rev = ui.actions.revision().get();
+        let move_label = crate::keybindings::label_with_shortcut(
+            "Move",
+            &ui.actions,
+            crate::keybindings::TOOL_MOVE,
+        );
+        let rot_label = crate::keybindings::label_with_shortcut(
+            "Rotate",
+            &ui.actions,
+            crate::keybindings::TOOL_ROTATE,
+        );
         rows.push(
             hstack([
-                button("Move (W)")
+                button(move_label)
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::AXIS)
                     .on_click(clone!([state, ui], move || {
@@ -729,7 +740,7 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                     }))
                     .build()
                     .with_style(|s| s.flex(1.0)),
-                button("Rotate (E)")
+                button(rot_label)
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::ROTATE_CW)
                     .on_click(clone!([state, ui], move || {

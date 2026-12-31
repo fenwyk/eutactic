@@ -15,6 +15,7 @@ pub mod freehand_author;
 pub mod headless_capture;
 pub mod icons;
 pub mod inspector;
+pub mod keybindings;
 pub mod machine_panel;
 pub mod mechanosynth_panel;
 pub mod menu;
@@ -52,7 +53,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use lumina::{ForeignTextureId, Key, Modifier, Shortcut, Signal, StandardCommand, clone};
+use lumina::{ForeignTextureId, Signal, StandardCommand, clone};
 use web_time::Instant;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,11 +76,14 @@ pub fn run() {
     }
 
     let prefs = UserPreferences::load();
+    let actions = keybindings::default_registry();
+    let saved_overrides = keybindings::load_overrides();
+    let _collisions = actions.apply_overrides(&saved_overrides);
     let state = Rc::new(RefCell::new(WorkbenchState::new_with_preferences(
         prefs.clone(),
         true,
     )));
-    let ui = WorkbenchUi::new_with_preferences(prefs.clone());
+    let ui = WorkbenchUi::new_with_preferences_and_actions(prefs.clone(), actions.clone(), true);
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(fps_spec) = parse_startup_max_fps_arg() {
@@ -302,6 +306,7 @@ pub fn run() {
     ui.apply_theme_preferences(&prefs, &state);
 
     let app_builder = lumina_ui::app("eutactic — Atomic CAD & Nanomechanics Workbench")
+        .with_actions(actions)
         .size(1360, 840)
         .min_size(960, 600);
     // On `wasm32`, `requestAnimationFrame` is browser-VSynced; on native desktop, avoid
@@ -343,6 +348,50 @@ pub fn run() {
     }));
 
     let app_result = app_builder
+        .on_shortcut_key(clone!([state, ui], move |key, mods| {
+            if ui
+                .shortcuts
+                .handle_key_capture(&ui.shortcuts_open, key, mods, &ui.toasts)
+            {
+                return true;
+            }
+            // Honor factory alternate shortcuts for menu-owned actions while they
+            // remain on their default binding (`Z` = Undo, `Y` = Redo, `?` = Shortcuts).
+            if !ui.any_modal_open()
+                && keybindings::matches_uncustomized_alternate(
+                    &ui.actions,
+                    keybindings::EDIT_UNDO,
+                    key,
+                    mods,
+                )
+            {
+                let _ = ui.undo_and_sync(&state);
+                return true;
+            }
+            if !ui.any_modal_open()
+                && keybindings::matches_uncustomized_alternate(
+                    &ui.actions,
+                    keybindings::EDIT_REDO,
+                    key,
+                    mods,
+                )
+            {
+                let _ = ui.redo_and_sync(&state);
+                return true;
+            }
+            if (!ui.any_modal_open() || ui.shortcuts_open.get_untracked())
+                && keybindings::matches_uncustomized_alternate(
+                    &ui.actions,
+                    keybindings::APP_KEYBOARD_SHORTCUTS,
+                    key,
+                    mods,
+                )
+            {
+                ui.toggle_shortcuts_dialog(&state);
+                return true;
+            }
+            false
+        }))
         .menu_bar(clone!([state, ui], move |_cx| {
             menu::build_app_menu_bar(&state, &ui)
         }))
@@ -387,29 +436,8 @@ pub fn run() {
             }
             _ => false,
         }))
-        .shortcut(
-            Shortcut::key_only(Key::Z),
-            "Undo Last Direct Atomic Edit",
-            clone!([state, ui], move || {
-                if ui.any_modal_open() {
-                    return;
-                }
-                ui.undo_and_sync(&state);
-            }),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::Y),
-            "Redo Last Direct Atomic Edit",
-            clone!([state, ui], move || {
-                if ui.any_modal_open() {
-                    return;
-                }
-                ui.redo_and_sync(&state);
-            }),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::Space),
-            "Play or Pause Active Simulation / Trajectory",
+        .action(
+            keybindings::spec_for(keybindings::PHYSICS_PLAY_PAUSE),
             clone!([state, ui], move || {
                 if ui.any_modal_open() {
                     return;
@@ -417,9 +445,8 @@ pub fn run() {
                 let _ = ui.toggle_playback_space(&state);
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::W),
-            "Toggle 3D Move Part Gizmo",
+        .action(
+            keybindings::spec_for(keybindings::TOOL_MOVE),
             clone!([state, ui], move || {
                 if ui.any_modal_open()
                     || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
@@ -432,9 +459,8 @@ pub fn run() {
                 ui.bump_scene();
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::E),
-            "Toggle 3D Rotate Part Gizmo",
+        .action(
+            keybindings::spec_for(keybindings::TOOL_ROTATE),
             clone!([state, ui], move || {
                 if ui.any_modal_open()
                     || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
@@ -447,9 +473,8 @@ pub fn run() {
                 ui.bump_scene();
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::S),
-            "Toggle 3D Sculpt / Live FIRE Displacer Mode",
+        .action(
+            keybindings::spec_for(keybindings::TOOL_SCULPT),
             clone!([state, ui], move || {
                 if ui.any_modal_open()
                     || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
@@ -462,9 +487,8 @@ pub fn run() {
                 ui.bump_scene();
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::A),
-            "Toggle Freehand Atom & Bond Draw Mode",
+        .action(
+            keybindings::spec_for(keybindings::TOOL_DRAW),
             clone!([state, ui], move || {
                 if ui.any_modal_open()
                     || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
@@ -477,9 +501,8 @@ pub fn run() {
                 ui.bump_scene();
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::B),
-            "Toggle 3D Box / Shape Crystal Fill Mode",
+        .action(
+            keybindings::spec_for(keybindings::TOOL_SHAPE_FILL),
             clone!([state, ui], move || {
                 if ui.any_modal_open()
                     || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
@@ -492,9 +515,8 @@ pub fn run() {
                 ui.bump_scene();
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::Q),
-            "Toggle 2D Drag Box / Marquee Selection Mode",
+        .action(
+            keybindings::spec_for(keybindings::TOOL_BOX_SELECT),
             clone!([state, ui], move || {
                 if ui.any_modal_open()
                     || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
@@ -507,9 +529,8 @@ pub fn run() {
                 ui.bump_scene();
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::Enter),
-            "Commit Active 3D Box / Shape Fill",
+        .action(
+            keybindings::spec_for(keybindings::TOOL_COMMIT_SHAPE_FILL),
             clone!([state, ui], move || {
                 if ui.any_modal_open()
                     || ui.workbench_mode.get_untracked() != crate::state::WorkbenchMode::Design
@@ -523,9 +544,8 @@ pub fn run() {
                 }
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::Backspace),
-            "Erase Hovered or Selected Atoms",
+        .action(
+            keybindings::spec_for(keybindings::EDIT_ERASE_ATOMS),
             clone!([state, ui], move || {
                 if ui.any_modal_open() {
                     return;
@@ -537,23 +557,8 @@ pub fn run() {
                 }
             }),
         )
-        .shortcut(
-            Shortcut::key_only(Key::Delete),
-            "Erase Hovered or Selected Atoms",
-            clone!([state, ui], move || {
-                if ui.any_modal_open() {
-                    return;
-                }
-                let msg = state.borrow_mut().erase_hovered_or_selected_atoms();
-                if let Some(msg) = msg {
-                    let _ = ui.toasts.info(msg);
-                    ui.bump_scene();
-                }
-            }),
-        )
-        .shortcut(
-            Shortcut::new(Modifier::Primary, Key::D),
-            "Duplicate Selected Atom Cluster",
+        .action(
+            keybindings::spec_for(keybindings::EDIT_DUPLICATE_CLUSTER),
             clone!([state, ui], move || {
                 if ui.any_modal_open() {
                     return;
@@ -561,17 +566,13 @@ pub fn run() {
                 ui.duplicate_selected_cluster(&state);
             }),
         )
-        .shortcut(
-            Shortcut::new(Modifier::Shift, Key::Slash),
-            "Keyboard Shortcuts Directory",
+        .action(
+            keybindings::spec_for(keybindings::APP_DISMISS),
             clone!([state, ui], move || {
-                ui.toggle_shortcuts_dialog(&state);
-            }),
-        )
-        .global_shortcut(
-            Shortcut::key_only(Key::Escape),
-            "Dismiss Modal / Clear Selection",
-            clone!([state, ui], move || {
+                if ui.shortcuts.is_capturing(&ui.shortcuts_open) {
+                    ui.shortcuts.cancel_capture();
+                    return;
+                }
                 if ui.is_part_context_menu_open() {
                     ui.close_part_context_menu();
                     return;
@@ -601,7 +602,11 @@ pub fn run() {
                     return;
                 }
                 if ui.shortcuts_open.get_untracked() {
-                    ui.shortcuts_open.set(false);
+                    if !ui.shortcuts.search.get_untracked().trim().is_empty() {
+                        ui.shortcuts.search.set("");
+                    } else {
+                        ui.shortcuts.close(&ui.shortcuts_open);
+                    }
                     return;
                 }
                 if ui.playbook_open.get_untracked() {

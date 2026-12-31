@@ -1597,3 +1597,149 @@ fn simple_mode_pauses_sim_viewport_pause_pill_seized_banner_and_part_deselection
 
     Ok(())
 }
+
+/// Verifies end-to-end interactive keyboard shortcut customization through real pointer & key
+/// events: Preferences handoff, live search filtering, click-to-record capture, Escape priority,
+/// direct collision Swap, menu-bar accelerator suppression during capture, and Reset All Defaults.
+#[test]
+fn e2e_interactive_custom_keybindings_capture_swap_and_reset() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1440, 900)?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    // 1. Open Keyboard Shortcuts modal via status-bar Shortcuts button.
+    harness.click(&by_key("status-shortcuts-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.shortcuts_open.get());
+    assert_bounds_inside_viewport(
+        &harness,
+        "shortcuts-search-input",
+        1440.0,
+        900.0,
+        "shortcuts search input",
+    )?;
+    assert_bounds_inside_viewport(
+        &harness,
+        "dialog-shell-header",
+        1440.0,
+        900.0,
+        "shortcuts dialog header",
+    )?;
+    assert_bounds_inside_viewport(
+        &harness,
+        "dialog-shell-footer",
+        1440.0,
+        900.0,
+        "shortcuts dialog footer",
+    )?;
+    let grid_rect = harness.find(&by_key("shortcuts-directory-grid"))?.bounds;
+    assert!(
+        grid_rect.width >= 500.0 && grid_rect.width <= 740.0 && grid_rect.height >= 200.0,
+        "shortcuts directory grid should have clean two-column layout inside scroll view: {grid_rect:?}"
+    );
+
+    // 2. Filter shortcuts by query and verify unrelated actions disappear.
+    ui.shortcuts.search.set("relax");
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let _relax_badge = harness.find(&by_key("shortcut-badge-physics.relax"))?;
+    assert!(
+        harness.find(&by_key("shortcut-badge-tool.move")).is_err(),
+        "non-matching action should be filtered out"
+    );
+
+    // Clear search via the clear icon button.
+    harness.click(&by_key("shortcuts-clear-search-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.shortcuts.search.get().is_empty());
+    let _move_badge = harness.find(&by_key("shortcut-badge-tool.move"))?;
+
+    // 3. Click Relax badge to enter capture mode; menu accelerators must temporarily clear so
+    //    macOS NSMenu does not steal chords during recording.
+    harness.click(&by_key("shortcut-badge-physics.relax"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        ui.shortcuts.capturing.get(),
+        Some(crate::keybindings::PHYSICS_RELAX)
+    );
+    let _unbind_btn = harness.find(&by_key("shortcuts-capture-unbind"))?;
+    assert!(
+        crate::menu::effective_menu_shortcut(&ui, crate::keybindings::FILE_SAVE_PROJECT).is_none(),
+        "menu bar must suppress accelerators while recording a shortcut"
+    );
+    assert!(
+        crate::menu::effective_menu_shortcut(&ui, crate::keybindings::PHYSICS_RELAX).is_none(),
+        "physics menu must suppress accelerators while recording a shortcut"
+    );
+    let _menus = crate::menu::build_app_menu_bar(&state, &ui);
+
+    // Pressing bare Escape must cancel capture without closing the modal.
+    harness.press_key(Key::Escape, Modifiers::none())?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.shortcuts.capturing.get().is_none());
+    assert!(
+        ui.shortcuts_open.get(),
+        "Escape during capture must not dismiss the Keyboard Shortcuts modal"
+    );
+
+    // 4. Re-enter capture for Relax and press a clean unbound key (H) to remap live.
+    harness.click(&by_key("shortcut-badge-physics.relax"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.press_key(Key::H, Modifiers::none())?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        ui.actions.shortcut(crate::keybindings::PHYSICS_RELAX),
+        Some(lumina::Shortcut::key_only(Key::H))
+    );
+    assert!(ui.actions.has_overrides());
+
+    // 5. Re-bind Move Part to M (collides with Thermal MD) -> inline Swap prompt -> click Swap.
+    harness.click(&by_key("shortcut-badge-tool.move"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.press_key(Key::M, Modifiers::none())?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let _swap_btn = harness.find(&by_key("shortcuts-collision-swap"))?;
+    harness.click(&by_key("shortcuts-collision-swap"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        ui.actions.shortcut(crate::keybindings::TOOL_MOVE),
+        Some(lumina::Shortcut::key_only(Key::M))
+    );
+    assert_eq!(
+        ui.actions.shortcut(crate::keybindings::PHYSICS_THERMAL_MD),
+        None
+    );
+
+    // 6. Two-step Reset All Defaults restores every factory shortcut cleanly.
+    harness.click(&by_key("shortcuts-reset-all-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("shortcuts-reset-all-confirm"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!ui.actions.has_overrides());
+    assert_eq!(
+        ui.actions.shortcut(crate::keybindings::PHYSICS_RELAX),
+        Some(lumina::Shortcut::key_only(Key::F))
+    );
+    assert_eq!(
+        ui.actions.shortcut(crate::keybindings::TOOL_MOVE),
+        Some(lumina::Shortcut::key_only(Key::W))
+    );
+    assert_eq!(
+        ui.actions.shortcut(crate::keybindings::PHYSICS_THERMAL_MD),
+        Some(lumina::Shortcut::key_only(Key::M))
+    );
+
+    // 7. Escape with empty search & no capture closes the modal cleanly.
+    harness.press_key(Key::Escape, Modifiers::none())?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!ui.shortcuts_open.get());
+
+    // 8. Preferences modal's Customize Shortcuts button jumps straight into the shortcuts modal.
+    ui.open_preferences_dialog(&state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let _prefs_btn = harness.find(&by_key("prefs-customize-shortcuts-btn"))?;
+    ui.toggle_shortcuts_dialog(&state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!ui.prefs_open.get());
+    assert!(ui.shortcuts_open.get());
+
+    Ok(())
+}

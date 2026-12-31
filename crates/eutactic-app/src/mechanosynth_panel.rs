@@ -449,10 +449,16 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .build()
             .fill_width(),
             label(last).caption().build(),
-            label(format!(
-                "Press Z (or {}) at any time to undo the last committed stroke.",
-                lumina::Shortcut::undo().display()
-            ))
+            label(
+                match ui.actions.shortcut_display(crate::keybindings::EDIT_UNDO) {
+                    Some(sc) => {
+                        format!("Press {sc} at any time to undo the last committed stroke.")
+                    }
+                    None => {
+                        "Use Edit → Undo at any time to undo the last committed stroke.".to_owned()
+                    }
+                },
+            )
             .caption()
             .secondary()
             .build(),

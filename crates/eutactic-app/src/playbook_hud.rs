@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lumina::{AlignItems, Key, Modifier, Position, Radius, Shortcut, Space, View, clone};
+use lumina::{AlignItems, Position, Radius, Space, View, clone};
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::theme::ThemeContext;
@@ -214,7 +214,17 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     .build()
                     .no_shrink();
 
-                let sc_new = Shortcut::new(Modifier::Primary, Key::N).display();
+                let _actions_rev = ui.actions.revision().get();
+                let new_hint = crate::keybindings::label_with_shortcut(
+                    "New Machine…",
+                    &ui.actions,
+                    crate::keybindings::FILE_NEW_MACHINE,
+                );
+                let fire_hint = crate::keybindings::label_with_shortcut(
+                    "GPU FIRE",
+                    &ui.actions,
+                    crate::keybindings::PHYSICS_RELAX,
+                );
                 let unit = state.borrow().length_unit;
                 vstack([
                     header,
@@ -223,7 +233,7 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                         0,
                         step1_machine,
                         "1. Create a Machine",
-                        format!("New Machine… ({sc_new}) or Fork preset"),
+                        format!("{new_hint} or Fork preset"),
                         go_1,
                     ),
                     make_step_row(
@@ -254,7 +264,7 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                         4,
                         step5_verify,
                         "5. Verify & Export",
-                        "GPU FIRE (F) + LAMMPS / SAMSON".to_string(),
+                        format!("{fire_hint} + LAMMPS / SAMSON"),
                         go_5,
                     ),
                 ])

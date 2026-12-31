@@ -423,18 +423,22 @@ pub fn build_viewport_empty_canvas_hint(
                         .build()
                         .key("empty-canvas-ch4-btn")
                         .no_shrink(),
-                    button("3D Box (B)")
-                        .variant(ButtonVariant::Primary)
-                        .icon(icons::BOX_SHAPE)
-                        .on_click(clone!([state, ui], move || {
-                            state
-                                .borrow_mut()
-                                .activate_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("empty-canvas-box-btn")
-                        .no_shrink(),
+                    button(crate::keybindings::label_with_shortcut(
+                        "3D Box",
+                        &ui.actions,
+                        crate::keybindings::TOOL_SHAPE_FILL,
+                    ))
+                    .variant(ButtonVariant::Primary)
+                    .icon(icons::BOX_SHAPE)
+                    .on_click(clone!([state, ui], move || {
+                        state
+                            .borrow_mut()
+                            .activate_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("empty-canvas-box-btn")
+                    .no_shrink(),
                 ])
                 .gap(Space::Xs)
                 .align(AlignItems::Center)
@@ -1634,18 +1638,22 @@ pub fn build_simple_inspector_sections(
                     .build(),
             );
             sections.push(
-                button("Resume Freehand Draw (A)")
-                    .variant(ButtonVariant::Secondary)
-                    .icon(icons::PENCIL_DRAW)
-                    .on_click(clone!([state, ui], move || {
-                        state
-                            .borrow_mut()
-                            .activate_transform_gizmo_mode(TransformGizmoMode::Draw);
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("simple-resume-draw-btn")
-                    .fill_width(),
+                button(crate::keybindings::label_with_shortcut(
+                    "Resume Freehand Draw",
+                    &ui.actions,
+                    crate::keybindings::TOOL_DRAW,
+                ))
+                .variant(ButtonVariant::Secondary)
+                .icon(icons::PENCIL_DRAW)
+                .on_click(clone!([state, ui], move || {
+                    state
+                        .borrow_mut()
+                        .activate_transform_gizmo_mode(TransformGizmoMode::Draw);
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("simple-resume-draw-btn")
+                .fill_width(),
             );
         }
         TransformGizmoMode::Draw => {

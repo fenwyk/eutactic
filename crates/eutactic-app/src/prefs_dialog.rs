@@ -318,6 +318,30 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         .build()
         .fill_width();
 
+        let shortcuts_rows = vstack([
+            section_heading("KEYBOARD SHORTCUTS"),
+            hstack([
+                label("Remap viewport, editing, file, and physics shortcuts")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                button("Customize Shortcuts…")
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(clone!([state, ui], move || {
+                        ui.toggle_shortcuts_dialog(&state);
+                    }))
+                    .build()
+                    .key("prefs-customize-shortcuts-btn"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        ])
+        .gap(Space::Sm)
+        .build()
+        .fill_width();
+
         let content = vstack([
             workspace_rows,
             divider().build(),
@@ -326,6 +350,8 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             viewport_rows,
             divider().build(),
             solver_rows,
+            divider().build(),
+            shortcuts_rows,
         ])
         .gap(Space::Md)
         .build()

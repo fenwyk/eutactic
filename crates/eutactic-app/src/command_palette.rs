@@ -8,10 +8,8 @@ use eutactic_cad::{
     NewMachineTemplate, RecipePassivantKind, VisualDopingPreset, VisualPartTemplate,
     VisualSurfaceZone,
 };
-use lumina::{
-    AlignItems, EventResult, Key, KeyEvent, Modifier, Overflow, Radius, Role, Shortcut, Space,
-    View, clone,
-};
+use lumina::{AlignItems, EventResult, Key, KeyEvent, Overflow, Radius, Role, Space, View, clone};
+use lumina_ui::ActionId;
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::Modal;
 use lumina_ui::theme::ThemeContext;
@@ -20,6 +18,7 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
+use crate::keybindings;
 use crate::preferences::WorkspaceProfile;
 use crate::renderer::{TransformGizmoMode, ViewportLens};
 use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi};
@@ -660,18 +659,32 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     },
 ];
 
-fn format_palette_shortcut(spec: &str) -> String {
-    match spec {
-        "⌘N" => Shortcut::new(Modifier::Primary, Key::N).display(),
-        "⌘E" => Shortcut::new(Modifier::Primary, Key::E).display(),
-        "⌘S" => Shortcut::new(Modifier::Primary, Key::S).display(),
-        "⌘Z" => Shortcut::undo().display(),
-        "⇧⌘Z" => Shortcut::redo().display(),
-        "⇧⌘L" => {
-            Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::L).display()
-        }
-        "⌘," => Shortcut::new(Modifier::Primary, Key::Comma).display(),
-        other => other.to_string(),
+/// Returns the remappable [`ActionId`] associated with a Command Palette entry, if any.
+#[must_use]
+pub fn command_action_id(id: CommandId) -> Option<ActionId> {
+    match id {
+        CommandId::NewMachineWizard => Some(keybindings::FILE_NEW_MACHINE),
+        CommandId::ToggleMoveGizmo => Some(keybindings::TOOL_MOVE),
+        CommandId::ToggleRotateGizmo => Some(keybindings::TOOL_ROTATE),
+        CommandId::ToggleSculptMode => Some(keybindings::TOOL_SCULPT),
+        CommandId::ToggleDrawMode => Some(keybindings::TOOL_DRAW),
+        CommandId::ToggleShapeFillMode => Some(keybindings::TOOL_SHAPE_FILL),
+        CommandId::ToggleBoxSelectMode => Some(keybindings::TOOL_BOX_SELECT),
+        CommandId::RelaxFire => Some(keybindings::PHYSICS_RELAX),
+        CommandId::ThermalMd300K => Some(keybindings::PHYSICS_THERMAL_MD),
+        CommandId::ToggleDrcDrawer => Some(keybindings::VIEW_DRAWER),
+        CommandId::ExportModal => Some(keybindings::FILE_EXPORT),
+        CommandId::OpenStudioCapture => Some(keybindings::FILE_STUDIO_CAPTURE),
+        CommandId::CompareRelaxed => Some(keybindings::FILE_COMPARE_RELAXED),
+        CommandId::SaveProject => Some(keybindings::FILE_SAVE_PROJECT),
+        CommandId::PlayPauseSimulation => Some(keybindings::PHYSICS_PLAY_PAUSE),
+        CommandId::UndoEdit => Some(keybindings::EDIT_UNDO),
+        CommandId::RedoEdit => Some(keybindings::EDIT_REDO),
+        CommandId::FitCamera => Some(keybindings::VIEW_FIT_CAMERA),
+        CommandId::ClearSelection => Some(keybindings::APP_DISMISS),
+        CommandId::OpenPreferences => Some(keybindings::APP_PREFERENCES),
+        CommandId::OpenShortcuts => Some(keybindings::APP_KEYBOARD_SHORTCUTS),
+        _ => None,
     }
 }
 
@@ -1064,7 +1077,7 @@ pub fn execute_palette_command(
         }
         CommandId::ToggleTheme => ui.toggle_theme(state),
         CommandId::OpenPreferences => ui.open_preferences_dialog(state),
-        CommandId::OpenShortcuts => ui.shortcuts_open.set(true),
+        CommandId::OpenShortcuts => ui.shortcuts.open(&ui.shortcuts_open),
     }
 }
 
@@ -1234,6 +1247,7 @@ pub fn build_command_palette_modal(
 /// Builds the inner Command Palette panel (exposed directly for headless layout tests).
 pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let tc = ThemeContext::current_theme().colors().clone();
+    let _actions_rev = ui.actions.revision().get();
     let query = ui.cmd_palette_query.get();
     let matches = filter_palette_commands(&query);
     let sel_idx = ui
@@ -1286,14 +1300,10 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                     tc.surface
                 };
                 let mut right_badges: Vec<View> = vec![badge(cmd.category).build().no_shrink()];
-                if !cmd.shortcut.is_empty() {
-                    right_badges.push(
-                        label(format_palette_shortcut(cmd.shortcut))
-                            .caption()
-                            .secondary()
-                            .build()
-                            .no_shrink(),
-                    );
+                let live_shortcut =
+                    command_action_id(cmd.id).and_then(|aid| ui.actions.shortcut_display(aid));
+                if let Some(sc_text) = live_shortcut {
+                    right_badges.push(label(sc_text).caption().secondary().build().no_shrink());
                 }
                 let inner = hstack([
                     vstack([

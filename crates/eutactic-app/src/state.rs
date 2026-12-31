@@ -8685,6 +8685,10 @@ pub struct WorkbenchUiInner {
     pub prefs_open: Signal<bool>,
     /// Keyboard Shortcuts directory modal open state.
     pub shortcuts_open: Signal<bool>,
+    /// Shared, runtime-remappable keyboard shortcut registry.
+    pub actions: lumina_ui::ActionRegistry,
+    /// Interactive state for the Keyboard Shortcuts editor modal.
+    pub shortcuts: crate::shortcuts_dialog::ShortcutsDialogState,
     /// Preferences dialog theme family dropdown state.
     pub prefs_theme_select: SelectState,
     /// Preferences dialog custom theme file path (or session filename on web).
@@ -9019,8 +9023,22 @@ impl WorkbenchUi {
     }
 
     /// Initializes all UI signals synchronized with persisted [`UserPreferences`].
+    ///
+    /// Uses factory-default keybindings with disk persistence disabled so unit and headless
+    /// tests never read or modify the host user's `keybindings.json`.
     #[must_use]
     pub fn new_with_preferences(prefs: UserPreferences) -> Self {
+        Self::new_with_preferences_and_actions(prefs, crate::keybindings::default_registry(), false)
+    }
+
+    /// Initializes all UI signals synchronized with persisted [`UserPreferences`] and a
+    /// shared [`lumina_ui::ActionRegistry`].
+    #[must_use]
+    pub fn new_with_preferences_and_actions(
+        prefs: UserPreferences,
+        actions: lumina_ui::ActionRegistry,
+        persist_keybindings: bool,
+    ) -> Self {
         let prefs = prefs.sanitized();
         let hetero = eutactic_cad::HeteroatomicBearingParams::default();
         let draft = ExportDraft::default();
@@ -9055,6 +9073,11 @@ impl WorkbenchUi {
             capture_progress: Signal::new(None),
             prefs_open: Signal::new(false),
             shortcuts_open: Signal::new(false),
+            shortcuts: crate::shortcuts_dialog::ShortcutsDialogState::new(
+                actions.clone(),
+                persist_keybindings,
+            ),
+            actions,
             prefs_theme_select: SelectState::new(Some(prefs.theme.to_index())),
             prefs_custom_theme_path: Signal::new(
                 prefs.theme.custom_file_path().unwrap_or("").to_owned(),
@@ -9738,10 +9761,10 @@ impl WorkbenchUi {
         self.preview_preferences_draft(state);
     }
 
-    /// Opens or toggles the Keyboard Shortcuts directory modal.
+    /// Opens or toggles the interactive Keyboard Shortcuts modal.
     pub fn toggle_shortcuts_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
         if self.shortcuts_open.get_untracked() {
-            self.shortcuts_open.set(false);
+            self.shortcuts.close(&self.shortcuts_open);
             return;
         }
         if self.export_open.get_untracked() {
@@ -9750,7 +9773,7 @@ impl WorkbenchUi {
         if self.prefs_open.get_untracked() {
             self.cancel_preferences_dialog(state);
         }
-        self.shortcuts_open.set(true);
+        self.shortcuts.open(&self.shortcuts_open);
     }
 
     /// Bumps the reactive scene revision signal.

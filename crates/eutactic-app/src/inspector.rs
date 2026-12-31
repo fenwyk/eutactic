@@ -292,8 +292,14 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         }
 
         let caliper_mode = ui.caliper_mode.get();
+        let _actions_rev = ui.actions.revision().get();
+        let caliper_tip = crate::keybindings::label_with_shortcut(
+            "Toggle click-to-measure 3D caliper mode",
+            &ui.actions,
+            crate::keybindings::VIEW_CALIPER,
+        );
         let make_caliper_toggle_btn = || {
-            Tooltip::new("Toggle click-to-measure 3D caliper mode (C)")
+            Tooltip::new(caliper_tip.clone())
                 .trigger(
                     button(if caliper_mode {
                         "Caliper On"
@@ -2298,19 +2304,23 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 hstack([
                     section_heading("KINEMATIC MATE"),
                     spacer().build(),
-                    Tooltip::new("Pin 3D mate axis gizmo on or auto-hide when idle (G)")
-                        .trigger(
-                            button(if axis_pinned { "Axis On" } else { "Axis" })
-                                .variant(ButtonVariant::Ghost)
-                                .icon(icons::AXIS)
-                                .active(axis_pinned)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.toggle_mate_gizmo_with_toast(&state);
-                                }))
-                                .build()
-                                .key("inspector-axis-gizmo-btn"),
-                        )
-                        .build(),
+                    Tooltip::new(crate::keybindings::label_with_shortcut(
+                        "Pin 3D mate axis gizmo on or auto-hide when idle",
+                        &ui.actions,
+                        crate::keybindings::VIEW_MATE_GIZMO,
+                    ))
+                    .trigger(
+                        button(if axis_pinned { "Axis On" } else { "Axis" })
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::AXIS)
+                            .active(axis_pinned)
+                            .on_click(clone!([state, ui], move || {
+                                ui.toggle_mate_gizmo_with_toast(&state);
+                            }))
+                            .build()
+                            .key("inspector-axis-gizmo-btn"),
+                    )
+                    .build(),
                 ])
                 .align(AlignItems::Center)
                 .build()

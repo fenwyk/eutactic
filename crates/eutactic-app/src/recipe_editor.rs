@@ -8,8 +8,7 @@ use std::rc::Rc;
 
 use eutactic_cad::{RecipeFormat, RecipeTemplate};
 use lumina::{
-    AlignItems, EventResult, Key, KeyEvent, Modifier, Overflow, Shortcut, Space, SpanStyle,
-    StyledSpan, View, clone,
+    AlignItems, EventResult, KeyEvent, Overflow, Space, SpanStyle, StyledSpan, View, clone,
 };
 use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
@@ -21,6 +20,7 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
+use crate::keybindings;
 use crate::platform_io;
 use crate::state::{WorkbenchState, WorkbenchUi, recipe_fingerprint};
 
@@ -360,12 +360,17 @@ pub fn build_recipe_editor_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
     let status = ui.recipe_editor_status.get();
-    let build_shortcut = Shortcut::new(Modifier::Primary, Key::Enter).display();
+    let _actions_rev = ui.actions.revision().get();
+    let build_shortcut = ui.actions.shortcut_display(keybindings::RECIPE_BUILD);
 
     let status_badge = match &status {
-        RecipeCompileStatus::Idle => badge(format!("Edit TOML · {build_shortcut} to build"))
-            .variant(BadgeVariant::Default)
-            .build(),
+        RecipeCompileStatus::Idle => {
+            let text = match build_shortcut.as_deref() {
+                Some(sc) => format!("Edit TOML · {sc} to build"),
+                None => "Edit TOML · click Build & Load".to_owned(),
+            };
+            badge(text).variant(BadgeVariant::Default).build()
+        }
         RecipeCompileStatus::Success(msg) => badge(msg).variant(BadgeVariant::Success).build(),
         RecipeCompileStatus::Error(msg) => Tooltip::new(msg)
             .trigger(badge(msg).variant(BadgeVariant::Error).build())
@@ -383,8 +388,11 @@ pub fn build_recipe_editor_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
             }))
             .build();
 
-        let build_btn = Tooltip::new("Parse recipe and build 3D atomic assembly")
-            .shortcut(build_shortcut.clone())
+        let mut build_tip = Tooltip::new("Parse recipe and build 3D atomic assembly");
+        if let Some(sc) = build_shortcut.clone() {
+            build_tip = build_tip.shortcut(sc);
+        }
+        let build_btn = build_tip
             .trigger(
                 button("Build & Load")
                     .variant(ButtonVariant::Primary)
@@ -485,12 +493,15 @@ pub fn build_recipe_editor_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
         .tab_width(2)
         .insert_spaces(true)
         .on_key_override(clone!([state, ui], move |ev: &KeyEvent, _ed| {
-            if let KeyEvent::Down {
-                key: Key::Enter,
-                modifiers,
-                ..
-            } = ev
-                && (modifiers.ctrl || modifiers.meta)
+            if let KeyEvent::Down { key, modifiers, .. } = ev
+                && ui.actions.matches_action(
+                    keybindings::RECIPE_BUILD,
+                    *key,
+                    modifiers.ctrl,
+                    modifiers.shift,
+                    modifiers.alt,
+                    modifiers.meta,
+                )
             {
                 compile_and_load_recipe_from_editor(&state, &ui, false);
                 return EventResult::Consume;

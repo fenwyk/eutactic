@@ -381,8 +381,17 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         vstack(rows).gap(Space::Sm).build().fill_width()
     });
 
+    let _actions_rev = ui.actions.revision().get();
+    let still_subtitle = format!(
+        "{}, Studio PCF shadows & royalty-free AV1 MP4 / APNG video",
+        crate::keybindings::label_with_shortcut(
+            "Path-traced stills",
+            &ui.actions,
+            crate::keybindings::FILE_STUDIO_CAPTURE,
+        )
+    );
     dialog_shell("Studio Still & Video Capture", body)
-        .subtitle("Path-traced stills (F9), Studio PCF shadows & royalty-free AV1 MP4 / APNG video")
+        .subtitle(still_subtitle)
         .size(560.0, 464.0)
         .body_padding(Space::Md)
         .cancel_label("Close")

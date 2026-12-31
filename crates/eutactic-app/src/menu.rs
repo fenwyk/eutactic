@@ -7,14 +7,30 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lumina::{Key, Modifier, Shortcut, clone};
-use lumina_ui::widgets::{
-    MenuBarItem, MenuEntry, edit_menu_entries, menu_bar_item, menu_item, menu_separator,
-};
+use lumina::{StandardCommand, clone};
+use lumina_ui::widgets::{MenuBarItem, MenuEntry, menu_bar_item, menu_item, menu_separator};
+
+use crate::keybindings;
 
 use crate::preferences::{MateGizmoMode, WorkspaceProfile};
 use crate::renderer::{RenderStyle, ViewportLens};
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi};
+
+/// Returns the live menu accelerator for `id`, returning `None` while the user is
+/// recording a new shortcut so macOS `NSMenu` never intercepts chords during capture.
+pub(crate) fn effective_menu_shortcut(
+    ui: &WorkbenchUi,
+    id: lumina_ui::ActionId,
+) -> Option<lumina::Shortcut> {
+    let shortcuts_open = ui.shortcuts_open.get();
+    let _actions_rev = ui.actions.revision().get();
+    let capturing_shortcut = shortcuts_open && ui.shortcuts.capturing.get().is_some();
+    if capturing_shortcut {
+        None
+    } else {
+        ui.actions.shortcut(id)
+    }
+}
 
 /// Builds the reactive platform menu bar items from current workbench state & UI signals.
 pub fn build_app_menu_bar(
@@ -30,7 +46,7 @@ pub fn build_app_menu_bar(
     let _export_open = ui.export_open.get();
     let _studio_open = ui.studio_open.get();
     let _prefs_open = ui.prefs_open.get();
-    let _shortcuts_open = ui.shortcuts_open.get();
+    let sc = |id: lumina_ui::ActionId| effective_menu_shortcut(ui, id);
 
     let (
         unit,
@@ -79,7 +95,7 @@ pub fn build_app_menu_bar(
         "File",
         vec![
             menu_item("New Machine…")
-                .shortcut(Shortcut::new(Modifier::Primary, Key::N))
+                .shortcut_opt(sc(keybindings::FILE_NEW_MACHINE))
                 .action(clone!([state, ui], move || {
                     ui.open_new_machine_dialog(&state);
                 }))
@@ -96,41 +112,32 @@ pub fn build_app_menu_bar(
                 .into(),
             menu_separator(),
             menu_item("Save Project…")
-                .shortcut(Shortcut::new(Modifier::Primary, Key::S))
+                .shortcut_opt(sc(keybindings::FILE_SAVE_PROJECT))
                 .action(clone!([state, ui], move || {
                     ui.save_project_via_dialog(&state);
                 }))
                 .into(),
             menu_item("Save Project As…")
-                .shortcut(Shortcut::with_modifiers(
-                    [Modifier::Primary, Modifier::Shift],
-                    Key::S,
-                ))
+                .shortcut_opt(sc(keybindings::FILE_SAVE_PROJECT_AS))
                 .action(clone!([state, ui], move || {
                     ui.save_project_as_via_dialog(&state);
                 }))
                 .into(),
             menu_item("Open Project…")
-                .shortcut(Shortcut::with_modifiers(
-                    [Modifier::Primary, Modifier::Shift],
-                    Key::O,
-                ))
+                .shortcut_opt(sc(keybindings::FILE_OPEN_PROJECT))
                 .action(clone!([state, ui], move || {
                     ui.open_project_via_dialog(&state);
                 }))
                 .into(),
             menu_separator(),
             menu_item("Open Recipe…")
-                .shortcut(Shortcut::open())
+                .shortcut_opt(sc(keybindings::FILE_OPEN_RECIPE))
                 .action(clone!([state, ui], move || {
                     ui.open_recipe_via_dialog(&state);
                 }))
                 .into(),
             menu_item("Live Recipe Editor")
-                .shortcut(Shortcut::with_modifiers(
-                    [Modifier::Primary, Modifier::Shift],
-                    Key::R,
-                ))
+                .shortcut_opt(sc(keybindings::FILE_RECIPE_EDITOR))
                 .action(clone!([state, ui], move || {
                     if ui.any_modal_open() {
                         return;
@@ -139,57 +146,45 @@ pub fn build_app_menu_bar(
                 }))
                 .into(),
             menu_item("Import Structure…")
-                .shortcut(Shortcut::with_modifiers(
-                    [Modifier::Primary, Modifier::Shift],
-                    Key::I,
-                ))
+                .shortcut_opt(sc(keybindings::FILE_IMPORT))
                 .action(clone!([state, ui], move || {
                     ui.import_structure_via_dialog(&state);
                 }))
                 .into(),
             menu_item("Load Trajectory…")
-                .shortcut(Shortcut::with_modifiers(
-                    [Modifier::Primary, Modifier::Shift],
-                    Key::T,
-                ))
+                .shortcut_opt(sc(keybindings::FILE_LOAD_TRAJECTORY))
                 .action(clone!([state, ui], move || {
                     ui.load_trajectory_via_dialog(&state);
                 }))
                 .into(),
             menu_item("Compare Relaxed Structure…")
-                .shortcut(Shortcut::with_modifiers(
-                    [Modifier::Primary, Modifier::Shift],
-                    Key::L,
-                ))
+                .shortcut_opt(sc(keybindings::FILE_COMPARE_RELAXED))
                 .action(clone!([state, ui], move || {
                     ui.compare_relaxed_structure_via_dialog(&state);
                 }))
                 .into(),
             menu_separator(),
             menu_item("Export Engineering Package…")
-                .shortcut(Shortcut::with_modifiers(
-                    [Modifier::Primary, Modifier::Shift],
-                    Key::P,
-                ))
+                .shortcut_opt(sc(keybindings::FILE_REVIEW_PACKAGE))
                 .action(clone!([state, ui], move || {
                     ui.export_engineering_package_via_dialog(&state);
                 }))
                 .into(),
             menu_item("Studio Still & Video Capture…")
-                .shortcut(Shortcut::key_only(Key::F9))
+                .shortcut_opt(sc(keybindings::FILE_STUDIO_CAPTURE))
                 .action(clone!([state, ui], move || {
                     ui.open_studio_capture_dialog(&state);
                 }))
                 .into(),
             menu_item("Export…")
-                .shortcut(Shortcut::new(Modifier::Primary, Key::E))
+                .shortcut_opt(sc(keybindings::FILE_EXPORT))
                 .action(clone!([state, ui], move || {
                     ui.open_export_dialog(&state);
                 }))
                 .into(),
             menu_separator(),
             menu_item("Preferences…")
-                .shortcut(Shortcut::new(Modifier::Primary, Key::Comma))
+                .shortcut_opt(sc(keybindings::APP_PREFERENCES))
                 .action(clone!([state, ui], move || {
                     ui.open_preferences_dialog(&state);
                 }))
@@ -198,18 +193,40 @@ pub fn build_app_menu_bar(
     );
 
     // Edit menu: standard responder-chain items (text fields first, AppBuilder::on_command
-    // handles Undo/Redo fallback for direct atomic edits) + Clear Selection.
-    let mut edit_entries = edit_menu_entries();
-    edit_entries.push(menu_separator());
-    edit_entries.push(
+    // handles Undo/Redo/Copy/Paste fallback for direct atomic edits) + Command Palette + Clear Selection.
+    let edit_entries = vec![
+        menu_item("Undo")
+            .shortcut_opt(sc(keybindings::EDIT_UNDO))
+            .action(|| lumina_ui::dispatch_command(StandardCommand::Undo))
+            .into(),
+        menu_item("Redo")
+            .shortcut_opt(sc(keybindings::EDIT_REDO))
+            .action(|| lumina_ui::dispatch_command(StandardCommand::Redo))
+            .into(),
+        menu_separator(),
+        menu_item("Cut")
+            .shortcut_opt(sc(keybindings::EDIT_CUT))
+            .action(|| lumina_ui::dispatch_command(StandardCommand::Cut))
+            .into(),
+        menu_item("Copy")
+            .shortcut_opt(sc(keybindings::EDIT_COPY))
+            .action(|| lumina_ui::dispatch_command(StandardCommand::Copy))
+            .into(),
+        menu_item("Paste")
+            .shortcut_opt(sc(keybindings::EDIT_PASTE))
+            .action(|| lumina_ui::dispatch_command(StandardCommand::Paste))
+            .into(),
+        menu_item("Select All")
+            .shortcut_opt(sc(keybindings::EDIT_SELECT_ALL))
+            .action(|| lumina_ui::dispatch_command(StandardCommand::SelectAll))
+            .into(),
+        menu_separator(),
         menu_item("Command Palette…")
-            .shortcut(Shortcut::new(Modifier::Primary, Key::K))
+            .shortcut_opt(sc(keybindings::VIEW_COMMAND_PALETTE))
             .action(clone!([ui], move || {
                 ui.open_command_palette();
             }))
             .into(),
-    );
-    edit_entries.push(
         menu_item("Clear Selection")
             .disabled(!has_selection && !caliper_on)
             .action(clone!([state, ui], move || {
@@ -222,7 +239,7 @@ pub fn build_app_menu_bar(
                 ui.bump_scene();
             }))
             .into(),
-    );
+    ];
     let edit_menu = menu_bar_item("Edit", edit_entries);
 
     // View menu
@@ -370,7 +387,7 @@ pub fn build_app_menu_bar(
                 .into(),
             menu_separator(),
             menu_item("Show Mate Axis Gizmo")
-                .shortcut(Shortcut::key_only(Key::G))
+                .shortcut_opt(sc(keybindings::VIEW_MATE_GIZMO))
                 .checked(mate_gizmo_pinned)
                 .action(clone!([state, ui], move || {
                     if ui.any_modal_open() {
@@ -418,7 +435,7 @@ pub fn build_app_menu_bar(
                 }))
                 .into(),
             menu_item("3D Caliper Mode")
-                .shortcut(Shortcut::key_only(Key::C))
+                .shortcut_opt(sc(keybindings::VIEW_CALIPER))
                 .checked(caliper_on)
                 .action(clone!([ui], move || {
                     if ui.any_modal_open() {
@@ -431,7 +448,7 @@ pub fn build_app_menu_bar(
                 .into(),
             menu_separator(),
             menu_item("Fit Camera to Assembly")
-                .shortcut(Shortcut::key_only(Key::R))
+                .shortcut_opt(sc(keybindings::VIEW_FIT_CAMERA))
                 .action(clone!([state, ui], move || {
                     if ui.any_modal_open() {
                         return;
@@ -440,7 +457,7 @@ pub fn build_app_menu_bar(
                 }))
                 .into(),
             menu_item("Analysis Drawer")
-                .shortcut(Shortcut::key_only(Key::D))
+                .shortcut_opt(sc(keybindings::VIEW_DRAWER))
                 .checked(drawer_open)
                 .action(clone!([ui], move || {
                     if ui.any_modal_open() {
@@ -457,7 +474,7 @@ pub fn build_app_menu_bar(
         "Physics",
         vec![
             menu_item("Relax Geometry (FIRE)")
-                .shortcut(Shortcut::key_only(Key::F))
+                .shortcut_opt(sc(keybindings::PHYSICS_RELAX))
                 .disabled(is_busy)
                 .action(clone!([state, ui], move || {
                     if ui.any_modal_open() {
@@ -472,7 +489,7 @@ pub fn build_app_menu_bar(
                 }))
                 .into(),
             menu_item("Run 300 K Thermal MD")
-                .shortcut(Shortcut::key_only(Key::M))
+                .shortcut_opt(sc(keybindings::PHYSICS_THERMAL_MD))
                 .disabled(is_busy)
                 .action(clone!([state, ui], move || {
                     if ui.any_modal_open() {
@@ -561,7 +578,7 @@ pub fn build_app_menu_bar(
                 }))
                 .into(),
             menu_item("Keyboard Shortcuts…")
-                .shortcut(Shortcut::new(Modifier::Primary, Key::Slash))
+                .shortcut_opt(sc(keybindings::APP_KEYBOARD_SHORTCUTS))
                 .action(clone!([state, ui], move || {
                     ui.toggle_shortcuts_dialog(&state);
                 }))

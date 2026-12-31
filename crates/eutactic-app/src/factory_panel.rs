@@ -209,12 +209,21 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             )
             .build();
 
+        let _actions_rev = ui.actions.revision().get();
         let play_tip = if !has_plan {
-            "Click Compile & Verify first to generate an atomic build schedule."
+            "Click Compile & Verify first to generate an atomic build schedule.".to_owned()
         } else if is_playing {
-            "Pause additive build playback (Space)"
+            crate::keybindings::label_with_shortcut(
+                "Pause additive build playback",
+                &ui.actions,
+                crate::keybindings::PHYSICS_PLAY_PAUSE,
+            )
         } else {
-            "Animate layer-by-layer atomic assembly (Space)"
+            crate::keybindings::label_with_shortcut(
+                "Animate layer-by-layer atomic assembly",
+                &ui.actions,
+                crate::keybindings::PHYSICS_PLAY_PAUSE,
+            )
         };
         let play_btn = Tooltip::new(play_tip)
             .trigger(

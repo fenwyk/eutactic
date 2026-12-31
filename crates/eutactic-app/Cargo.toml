@@ -60,6 +60,7 @@ web-sys = { version = "0.3", features = [
     "HtmlLinkElement",
     "Location",
     "MessageEvent",
+    "Storage",
     "Url",
     "Window",
     "Worker",

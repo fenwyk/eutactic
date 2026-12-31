@@ -507,8 +507,9 @@ impl UserPreferences {
     }
 }
 
+/// Returns the platform-standard configuration directory for `eutactic`.
 #[cfg(not(target_arch = "wasm32"))]
-fn preferences_path() -> Option<std::path::PathBuf> {
+pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME").map(|home| {
@@ -516,35 +517,31 @@ fn preferences_path() -> Option<std::path::PathBuf> {
                 .join("Library")
                 .join("Application Support")
                 .join("eutactic")
-                .join("preferences.json")
         })
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|appdata| {
-            std::path::PathBuf::from(appdata)
-                .join("eutactic")
-                .join("preferences.json")
-        })
+        std::env::var_os("APPDATA")
+            .map(|appdata| std::path::PathBuf::from(appdata).join("eutactic"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
             && !xdg.is_empty()
         {
-            return Some(
-                std::path::PathBuf::from(xdg)
-                    .join("eutactic")
-                    .join("preferences.json"),
-            );
+            return Some(std::path::PathBuf::from(xdg).join("eutactic"));
         }
         std::env::var_os("HOME").map(|home| {
             std::path::PathBuf::from(home)
                 .join(".config")
                 .join("eutactic")
-                .join("preferences.json")
         })
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn preferences_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|dir| dir.join("preferences.json"))
 }
 
 #[cfg(test)]
