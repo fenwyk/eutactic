@@ -4,6 +4,10 @@
 
 This guide documents the mathematical architecture, teacher provenance and license hygiene, dataset generation, constrained fitting methodology, hard-won `v1 → v2` physics design lessons, and exact end-to-end commands so anyone can reproduce, audit, or train custom `.edelta` / `.json` weight packs for their own element palettes or DFT functionals.
 
+> **Companion neural solver:** For `eutactic`'s compact $O(3)$-equivariant **Neural FIRE Warm-Starter & Preconditioner** (`fire_warmstart_v1.efire`, `13.55 KB`, accelerating relaxation and live sculpting without altering the conservative energy surface — with full UI/CLI/API opt-out controls), see **[`FIRE_WARMSTART.md`](FIRE_WARMSTART.md)**.
+>
+> **Turning off neural force-field weights:** Select **UFF Baseline** in the Workbench Inspector or Preferences **Force model** picker, omit `--delta-potential` on the CLI, or build `eutactic-phys` with `--no-default-features`.
+
 ---
 
 ## 1. Why Two-Scale Conservative Δ-Learning?

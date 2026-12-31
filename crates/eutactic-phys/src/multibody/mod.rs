@@ -1346,9 +1346,11 @@ impl MultibodySimulation {
                             continue;
                         }
                         let progress = vel_ema / target_v;
+                        let inst_progress = vel / target_v;
                         let effort = self.instantaneous_servo_effort(joint_index, vel).abs();
                         if (self.step_count >= 5 && progress < 0.08 && effort >= 0.80 * cap)
-                            || (self.initial_severe_overlap && progress < 0.15)
+                            || (self.initial_severe_overlap
+                                && (progress < 0.15 || inst_progress < 0.15))
                         {
                             return true;
                         }

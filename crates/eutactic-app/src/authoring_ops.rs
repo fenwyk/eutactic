@@ -14,7 +14,7 @@ use eutactic_core::{
     NanomechMotif, PartMeta, Passivant, apply_atomic_edit, connected_component_atoms,
     predict_ghost_sites, run_drc,
 };
-use eutactic_phys::settle_local_patch;
+use eutactic_phys::settle_local_patch_with_warmstart;
 use glam::{DVec3, Vec3};
 
 use crate::freehand_author::{shape_motif_to_index, shape_passivant_to_index};
@@ -581,7 +581,14 @@ impl WorkbenchState {
                 self.view.selected_atom = Some(idx);
                 if auto_relax && self.assembly.atoms.len() >= 2 {
                     let (delta, _) = self.active_delta_for_assembly(&self.assembly);
-                    if let Ok(rep) = settle_local_patch(&self.assembly, &[idx], 2, 48, delta) {
+                    if let Ok(rep) = settle_local_patch_with_warmstart(
+                        &self.assembly,
+                        &[idx],
+                        2,
+                        48,
+                        delta,
+                        self.use_neural_fire_warmstart,
+                    ) {
                         for (gi, pos) in rep.updates {
                             if let Some(a) = self.assembly.atoms.get_mut(gi) {
                                 a.pos = [pos.x, pos.y, pos.z];

@@ -218,31 +218,44 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 st.undo_stack.len(),
                 st.redo_stack.len(),
             );
-            let fm_meta = match st.force_model {
-                ForceModelKind::UffBaseline => None,
-                ForceModelKind::BundledAireboDelta => st.bundled_delta.as_ref().map(|d| {
-                    format!(
-                        "{} · {} params",
-                        d.supported_species_label(),
-                        format_count(d.parameter_count())
-                    )
-                }),
-                ForceModelKind::BundledDftHeteroDelta => st.bundled_dft_delta.as_ref().map(|d| {
-                    format!(
-                        "{} · {} params (ORB-v3 + PBE-D3)",
-                        d.supported_species_label(),
-                        format_count(d.parameter_count())
-                    )
-                }),
-                ForceModelKind::CustomDelta => st.custom_delta.as_ref().map(|d| {
-                    let lbl = st.custom_delta_label.as_deref().unwrap_or(&d.metadata.name);
-                    format!(
-                        "{lbl} ({}, {} params)",
-                        d.supported_species_label(),
-                        format_count(d.parameter_count())
-                    )
-                }),
+            let (fm_meta, fm_desc) = match st.force_model {
+                ForceModelKind::UffBaseline => (
+                    None,
+                    "Classical analytical UFF bonds, angles, and shifted-force Lennard-Jones (no neural weights active).",
+                ),
+                ForceModelKind::BundledAireboDelta => (
+                    st.bundled_delta.as_ref().map(|d| {
+                        format!(
+                            "{} · {} params",
+                            d.supported_species_label(),
+                            format_count(d.parameter_count())
+                        )
+                    }),
+                    "Conservative two-scale neural residual layered on UFF for hydrocarbon diamondoids and CNTs. Switch to UFF Baseline to turn off.",
+                ),
+                ForceModelKind::BundledDftHeteroDelta => (
+                    st.bundled_dft_delta.as_ref().map(|d| {
+                        format!(
+                            "{} · {} params (ORB-v3 + PBE-D3)",
+                            d.supported_species_label(),
+                            format_count(d.parameter_count())
+                        )
+                    }),
+                    "Conservative 9-element DFT-class neural residual layered on UFF for heteroatomic mechanisms. Switch to UFF Baseline to turn off.",
+                ),
+                ForceModelKind::CustomDelta => (
+                    st.custom_delta.as_ref().map(|d| {
+                        let lbl = st.custom_delta_label.as_deref().unwrap_or(&d.metadata.name);
+                        format!(
+                            "{lbl} ({}, {} params)",
+                            d.supported_species_label(),
+                            format_count(d.parameter_count())
+                        )
+                    }),
+                    "Custom conservative two-scale neural residual layered on UFF. Switch to UFF Baseline to turn off.",
+                ),
             };
+            let warmstart_on = st.use_neural_fire_warmstart;
             (
                 st.params,
                 st.active_recipe.clone(),
@@ -261,7 +274,9 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 (
                     st.custom_delta.is_some(),
                     fm_meta,
+                    fm_desc,
                     st.force_model_notice.clone(),
+                    warmstart_on,
                 ),
                 st.stiffness_report.clone(),
                 if st.factory_scene_mounted {
@@ -2671,7 +2686,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             "ENERGETICS (AS BUILT)"
         }));
         {
-            let (has_custom, fm_meta, fm_notice) = force_model_info;
+            let (has_custom, fm_meta, fm_desc, fm_notice, warmstart_on) = force_model_info;
             let opts = if has_custom {
                 FORCE_MODEL_CUSTOM_OPTIONS
             } else {
@@ -2719,6 +2734,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .build(),
                 );
             }
+            fm_rows.push(label(fm_desc).caption().secondary().wrap().build());
             if let Some(notice_txt) = fm_notice {
                 fm_rows.push(
                     lumina_ui::widgets::alert(notice_txt)
@@ -2727,6 +2743,40 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         .key("force-model-fallback-alert"),
                 );
             }
+            let warmstart_help = if warmstart_on {
+                "Preconditions relaxation and live sculpting with a 13.5 KB equivariant stiffness network for faster convergence. Exact conservative forces still gate every step and stopping tolerance."
+            } else {
+                "Disabled — relaxation and sculpting run plain unpreconditioned FIRE directly on the active force model."
+            };
+            fm_rows.push(
+                hstack([
+                    Tooltip::new(
+                        "Uses a compact equivariant local stiffness network to precondition FIRE relaxation and sculpting. Turn off anytime to run plain standard FIRE."
+                            .to_string(),
+                    )
+                    .trigger(label("Neural FIRE warm-start").caption().secondary().build())
+                    .build(),
+                    spacer().build(),
+                    toggle(&ui.fire_warmstart_toggle, "")
+                        .on_change(clone!([state, ui], move |enabled| {
+                            {
+                                let mut st = state.borrow_mut();
+                                st.use_neural_fire_warmstart = enabled;
+                                st.preferences.use_neural_fire_warmstart = enabled;
+                                st.save_preferences_if_enabled();
+                            }
+                            ui.prefs_fire_warmstart_toggle.set(enabled);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("inspector-fire-warmstart-toggle"),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+            fm_rows.push(label(warmstart_help).caption().secondary().wrap().build());
             sections.push(
                 vstack(fm_rows)
                     .gap(Space::Xs)

@@ -20,17 +20,18 @@ use eutactic_core::{
     run_drc, suggested_subbox_center,
 };
 use eutactic_phys::{
-    BoundarySpringCalibration, FactoryExecutionConfig, FireConfig, ForceFieldTopology,
-    LammpsExportOptions, LammpsPotential, LangevinConfig, MachineSpec, MdDrive, MdDriveKind,
-    MechanosynthConfig, MlipClientConfig, MlipHttpClient, MotifCache, MultibodySimulation,
-    ReactiveBackendKind, ReactiveDriveProtocol, RoundTripVerdict, StericCalibrationConfig,
-    StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
+    BoundarySpringCalibration, FactoryExecutionConfig, FireConfig, FireWarmStartModel,
+    ForceFieldTopology, LammpsExportOptions, LammpsPotential, LangevinConfig, MachineSpec, MdDrive,
+    MdDriveKind, MechanosynthConfig, MlipClientConfig, MlipHttpClient, MotifCache,
+    MultibodySimulation, ReactiveBackendKind, ReactiveDriveProtocol, RoundTripVerdict,
+    StericCalibrationConfig, StiffnessProbeConfig, TwoScaleDeltaPotential, calibrate_steric_cell,
     calibrate_steric_cell_with_delta, compare_relaxed_structure, compute_mate_pmf,
     compute_mate_pmf_with_delta, compute_part_stiffness_6x6, compute_part_stiffness_6x6_with_delta,
     execute_cam_plan_with_cache, execute_mechanosynthetic_stroke, export_extxyz,
     export_reactive_subbox_lammps_deck, md_drives_from_assembly_mates_with_options,
     measure_part_com_drift_a, measure_part_rotation_deg, parse_trajectory_bytes_auto,
-    relax_fire_cpu, relax_fire_cpu_with_delta, run_lammps_reactive_subbox, run_langevin_md_cpu,
+    relax_fire_cpu, relax_fire_cpu_with_delta, relax_fire_cpu_with_delta_and_warmstart,
+    relax_fire_cpu_with_warmstart, run_lammps_reactive_subbox, run_langevin_md_cpu,
     run_langevin_md_cpu_with_delta, run_mlip_reactive_subbox, write_gromacs_streaming,
     write_lammps_deck_streaming, write_mmp_file, write_pdb_file, write_psf_pdb_streaming,
     write_reactive_lammps_deck, write_samson_bundle,
@@ -109,7 +110,7 @@ fn print_usage() {
         "  dfm                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
     );
     println!(
-        "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <relaxed.xyz>] [--json]"
+        "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--warmstart <bundled|off|weights.efire>] [--no-warmstart] [--out <relaxed.xyz>] [--json]"
     );
     println!(
         "  md                 (--preset <slug> | --recipe <file> | --project <path> | --input <file>) [--set key=val ...] [--temp <K>] [--steps <n>] [--dt <fs>] [--damp <fs>] [--drive-mates] [--omega <rad/ps> | --period-ps <ps>] [--hub-fraction <0.15..0.70>] [--torque <eV>] [--max-frames <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out <traj.xyz>] [--json]"
@@ -928,8 +929,41 @@ fn run_relax(args: &[String]) -> ExitCode {
         }
     };
     let topo = ForceFieldTopology::from_assembly(&out.assembly, &[]);
+    let warmstart_spec = if has_flag(args, "--no-warmstart") {
+        "off"
+    } else {
+        flag_value(args, "--warmstart").unwrap_or("bundled")
+    };
+    let (use_warmstart, custom_warmstart, warmstart_label): (
+        bool,
+        Option<FireWarmStartModel>,
+        String,
+    ) = if warmstart_spec.eq_ignore_ascii_case("off")
+        || warmstart_spec.eq_ignore_ascii_case("none")
+        || warmstart_spec.eq_ignore_ascii_case("false")
+    {
+        (false, None, "Off (Standard FIRE)".to_owned())
+    } else if warmstart_spec.eq_ignore_ascii_case("bundled")
+        || warmstart_spec.eq_ignore_ascii_case("on")
+    {
+        let m = FireWarmStartModel::default_active();
+        let lbl = format!("{} ({} params)", m.metadata.name, m.parameter_count());
+        (true, None, lbl)
+    } else {
+        match FireWarmStartModel::from_file(warmstart_spec) {
+            Ok(m) => {
+                let lbl = format!("{} ({} params)", m.metadata.name, m.parameter_count());
+                (true, Some(m), lbl)
+            }
+            Err(err) => {
+                eprintln!("Failed to load FIRE warm-start model '{warmstart_spec}': {err}");
+                return ExitCode::from(1);
+            }
+        }
+    };
     let fire_cfg = FireConfig {
         max_steps: steps,
+        use_neural_warmstart: use_warmstart,
         ..FireConfig::default()
     };
     let res = if let Some(pot_spec) = flag_value(args, "--delta-potential") {
@@ -942,20 +976,35 @@ fn run_relax(args: &[String]) -> ExitCode {
         };
         let elements: Vec<_> = out.assembly.atoms.iter().map(|a| a.element).collect();
         let part_ids: Vec<_> = out.assembly.atoms.iter().map(|a| a.part_id).collect();
-        match relax_fire_cpu_with_delta(
-            &topo,
-            &out.assembly.posed_positions(),
-            &elements,
-            &part_ids,
-            &delta,
-            &fire_cfg,
-        ) {
+        let r = if let Some(ref wm) = custom_warmstart {
+            relax_fire_cpu_with_delta_and_warmstart(
+                &topo,
+                &out.assembly.posed_positions(),
+                &elements,
+                &part_ids,
+                &delta,
+                &fire_cfg,
+                wm,
+            )
+        } else {
+            relax_fire_cpu_with_delta(
+                &topo,
+                &out.assembly.posed_positions(),
+                &elements,
+                &part_ids,
+                &delta,
+                &fire_cfg,
+            )
+        };
+        match r {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("Delta relaxation failed: {err}");
                 return ExitCode::from(1);
             }
         }
+    } else if let Some(ref wm) = custom_warmstart {
+        relax_fire_cpu_with_warmstart(&topo, &out.assembly.posed_positions(), &fire_cfg, wm)
     } else {
         relax_fire_cpu(&topo, &out.assembly.posed_positions(), &fire_cfg)
     };
@@ -975,6 +1024,7 @@ fn run_relax(args: &[String]) -> ExitCode {
         let payload = serde_json::json!({
             "name": out.assembly.name,
             "atoms": out.assembly.atoms.len(),
+            "warmstart": warmstart_label,
             "steps_taken": res.steps_taken,
             "converged": res.converged,
             "initial_energy": res.initial_energy,
@@ -985,6 +1035,7 @@ fn run_relax(args: &[String]) -> ExitCode {
         }
     } else {
         println!("Assembly:     {}", out.assembly.name);
+        println!("Warm-start:   {warmstart_label}");
         println!(
             "Steps:        {} (converged={})",
             res.steps_taken, res.converged

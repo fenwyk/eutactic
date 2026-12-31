@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::delta_mlp::{
     DeltaPotentialError, TwoScaleDeltaPotential, evaluate_forces_with_two_scale_delta,
 };
+use crate::fire_warmstart::{FireWarmStartModel, relax_pfire_cpu_generic};
 use crate::forcefield::ForceFieldTopology;
 use crate::trajectory::Trajectory;
 
@@ -41,10 +42,14 @@ pub struct ForceEvaluation {
     pub energy: EnergyBreakdown,
 }
 
+const fn default_neural_warmstart() -> bool {
+    cfg!(feature = "bundled-fire-warmstart")
+}
+
 /// Configuration for the FIRE (Fast Inertial Relaxation Engine) minimizer.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FireConfig {
-    /// Maximum relaxation iterations (default `200`).
+    /// Maximum relaxation iterations (default `180`).
     pub max_steps: usize,
     /// Force convergence threshold on `max |F_i|` in `eV / Å` (default `0.03`).
     pub force_tol_ev_a: f64,
@@ -54,6 +59,12 @@ pub struct FireConfig {
     pub dt_max: f64,
     /// Maximum single-step atomic displacement clamp in Ångströms (guards severe clashes).
     pub max_disp_angstrom: f64,
+    /// Enable the compact `$O(3)$`-equivariant neural FIRE warm-starter & SPD preconditioner
+    /// (`FireWarmStartModel`, default `true` when `bundled-fire-warmstart` is enabled).
+    ///
+    /// Set to `false` to run plain unpreconditioned FIRE directly on the active force model.
+    #[serde(default = "default_neural_warmstart")]
+    pub use_neural_warmstart: bool,
 }
 
 impl Default for FireConfig {
@@ -64,6 +75,7 @@ impl Default for FireConfig {
             dt_init: 0.08,
             dt_max: 0.22,
             max_disp_angstrom: 0.12,
+            use_neural_warmstart: default_neural_warmstart(),
         }
     }
 }
@@ -353,6 +365,45 @@ pub fn relax_fire_cpu_with_delta(
     Ok(res)
 }
 
+/// Relaxes `initial_positions` via Neural-Preconditioned L-BFGS using a caller-supplied
+/// [`FireWarmStartModel`] weight pack on top of `eutactic`'s UFF baseline.
+#[must_use]
+pub fn relax_fire_cpu_with_warmstart(
+    topo: &ForceFieldTopology,
+    initial_positions: &[DVec3],
+    config: &FireConfig,
+    model: &FireWarmStartModel,
+) -> RelaxationResult {
+    match relax_pfire_cpu_generic::<_, std::convert::Infallible>(
+        topo,
+        initial_positions,
+        config,
+        model,
+        None,
+        |pos| Ok(evaluate_forces(topo, pos)),
+    ) {
+        Ok((res, _)) => res,
+        Err(never) => match never {},
+    }
+}
+
+/// Relaxes `initial_positions` via Neural-Preconditioned L-BFGS using a caller-supplied
+/// [`FireWarmStartModel`] weight pack on top of UFF + [`TwoScaleDeltaPotential`].
+pub fn relax_fire_cpu_with_delta_and_warmstart(
+    topo: &ForceFieldTopology,
+    initial_positions: &[DVec3],
+    elements: &[Element],
+    part_ids: &[u16],
+    delta: &TwoScaleDeltaPotential,
+    config: &FireConfig,
+    model: &FireWarmStartModel,
+) -> Result<RelaxationResult, DeltaPotentialError> {
+    let (res, _) = relax_pfire_cpu_generic(topo, initial_positions, config, model, None, |pos| {
+        evaluate_forces_with_two_scale_delta(topo, pos, elements, part_ids, delta)
+    })?;
+    Ok(res)
+}
+
 /// Relaxes `initial_positions` via FIRE combining UFF + [`TwoScaleDeltaPotential`] and records
 /// up to `max_frames` intermediate coordinate snapshots as a [`Trajectory`] for playback.
 pub fn relax_fire_cpu_recorded_with_delta(
@@ -416,6 +467,17 @@ pub(crate) fn relax_fire_cpu_generic<F, E>(
 where
     F: FnMut(&[DVec3]) -> Result<ForceEvaluation, E>,
 {
+    if config.use_neural_warmstart {
+        let model = FireWarmStartModel::default_active();
+        return relax_pfire_cpu_generic(
+            topo,
+            initial_positions,
+            config,
+            &model,
+            record_stride,
+            eval_fn,
+        );
+    }
     let n = topo.atom_count.min(initial_positions.len());
     let mut pos = initial_positions[..n].to_vec();
     let mut vel = vec![DVec3::ZERO; n];

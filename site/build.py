@@ -37,6 +37,12 @@ NAV_GROUPS = [
                 "Two-scale ACE-MLP architecture, ORB-v3 + PBE-D3(BJ) & AIREBO training pipelines, single-well constraints & verification gates.",
             ),
             (
+                "FIRE_WARMSTART.md",
+                "fire-warmstart",
+                "Neural FIRE Warm-Starter",
+                "13.55 KB O(3)-equivariant SPD Hessian-Laplacian preconditioner, EFIRE001 codec, opt-out controls & self-supervised MLX training.",
+            ),
+            (
                 "RECIPES.md",
                 "recipes",
                 "Declarative Recipes",

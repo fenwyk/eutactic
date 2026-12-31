@@ -6,6 +6,7 @@ pub mod delta_mlp;
 pub mod dynamics;
 pub mod extxyz;
 pub mod fire;
+pub mod fire_warmstart;
 pub mod fluid;
 pub mod forcefield;
 #[cfg(feature = "gpu")]
@@ -57,7 +58,15 @@ pub use fire::{
     EnergyBreakdown, FireConfig, ForceEvaluation, PmfCurve, PmfSample, RelaxationResult,
     compute_mate_pmf, compute_mate_pmf_with_delta, evaluate_forces, relax_fire_cpu,
     relax_fire_cpu_recorded, relax_fire_cpu_recorded_with_delta, relax_fire_cpu_with_delta,
-    shifted_force_lj,
+    relax_fire_cpu_with_delta_and_warmstart, relax_fire_cpu_with_warmstart, shifted_force_lj,
+};
+#[cfg(feature = "bundled-fire-warmstart")]
+pub use fire_warmstart::BUNDLED_FIRE_WARMSTART_V1_EFIRE;
+pub use fire_warmstart::{
+    EDGE_FEATURE_DIM, EDGE_OUTPUT_DIM, EFIRE_MAGIC, FIRE_WARMSTART_SCHEMA_VERSION,
+    FireGraphFeatures, FirePreconditionerOperator, FireWarmStartError, FireWarmStartMetadata,
+    FireWarmStartModel, Mlp2Layer, NB_CLOSE_CUTOFF_A, NB_CUTOFF_A, NODE_FEATURE_DIM,
+    NODE_OUTPUT_DIM, PcgScratch, SymMat3, extract_fire_graph_features, relax_pfire_cpu_generic,
 };
 pub use fluid::{
     FLUID_CUTOFF_A, FluidEngine, FluidPortPlane, FluidSiteRender, FluidSpecies, FluidTelemetry,
@@ -115,7 +124,7 @@ pub use samson_export::{
 };
 pub use sculpt::{
     DisplacerStepReport, LocalPatchConfig, LocalPatchDisplacer, LocalSettleReport,
-    settle_local_patch,
+    settle_local_patch, settle_local_patch_with_warmstart,
 };
 pub use steric_bridge::{
     AMU_TO_KG, AnharmonicPmfFit, EV_PER_ANGSTROM_TO_NEWTON, InclineFrictionFit, MacroFrictionFit,

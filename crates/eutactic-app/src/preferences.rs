@@ -368,6 +368,9 @@ pub struct UserPreferences {
     pub default_render_style: RenderStyle,
     /// Default interatomic force model (`CustomDelta` is never persisted as a default).
     pub default_force_model: ForceModelKind,
+    /// Enable the compact equivariant neural FIRE warm-starter & preconditioner for relaxation
+    /// and live sculpting (`false` runs plain standard FIRE).
+    pub use_neural_fire_warmstart: bool,
     /// 3D kinematic mate axis gizmo visibility policy.
     pub mate_gizmo_mode: MateGizmoMode,
     /// Whether the 3D cutaway plane boundary frame renders while a slice plane is active.
@@ -391,6 +394,7 @@ impl Default for UserPreferences {
             length_unit: LengthUnit::Nanometers,
             default_render_style: RenderStyle::SpaceFilling,
             default_force_model: ForceModelKind::UffBaseline,
+            use_neural_fire_warmstart: true,
             mate_gizmo_mode: MateGizmoMode::WhileScrubbing,
             show_cutaway_frame: true,
             hide_hydrogens: false,
@@ -558,6 +562,7 @@ mod tests {
             length_unit: LengthUnit::Angstroms,
             default_render_style: RenderStyle::BallAndStick,
             default_force_model: ForceModelKind::CustomDelta,
+            use_neural_fire_warmstart: false,
             mate_gizmo_mode: MateGizmoMode::Always,
             show_cutaway_frame: false,
             hide_hydrogens: true,
@@ -573,6 +578,7 @@ mod tests {
         assert_eq!(parsed.length_unit, LengthUnit::Angstroms);
         assert_eq!(parsed.default_render_style, RenderStyle::BallAndStick);
         assert_eq!(parsed.default_force_model, ForceModelKind::UffBaseline);
+        assert!(!parsed.use_neural_fire_warmstart);
         assert_eq!(parsed.mate_gizmo_mode, MateGizmoMode::Always);
         assert!(!parsed.show_cutaway_frame);
         assert!(parsed.hide_hydrogens);
