@@ -65,7 +65,8 @@ pub fn build_new_machine_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         .build()
         .fill_width();
 
-        let mut cards: Vec<View> = Vec::with_capacity(NewMachineTemplate::ALL.len());
+        let empty_canvas_idx = NewMachineTemplate::ALL.len();
+        let mut cards: Vec<View> = Vec::with_capacity(NewMachineTemplate::ALL.len() + 1);
         for (idx, tmpl) in NewMachineTemplate::ALL.iter().enumerate() {
             let is_selected = idx == sel_idx;
             let border_col = if is_selected { tc.primary } else { tc.border };
@@ -91,7 +92,7 @@ pub fn build_new_machine_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     .fill_width(),
                 label(tmpl.summary()).caption().secondary().build(),
             ])
-            .gap(Space::Px(3.0))
+            .gap(Space::Xs)
             .build()
             .fill_width()
             .with_style(move |s| {
@@ -110,6 +111,64 @@ pub fn build_new_machine_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     .selected(is_selected)
                     .on_click(clone!([ui], move || {
                         ui.new_machine_template.set(idx);
+                    }))
+                    .build()
+                    .fill_width(),
+            );
+        }
+
+        // Empty Freehand Canvas starter option so beginners & pros can start blank from ⌘N too.
+        {
+            let is_selected = sel_idx == empty_canvas_idx;
+            let border_col = if is_selected { tc.primary } else { tc.border };
+            let bg_col = if is_selected {
+                tc.primary.with_alpha(0.14)
+            } else {
+                tc.surface_elevated
+            };
+            let mut title_items = vec![
+                label("Empty Freehand Canvas").body().build(),
+                spacer().build(),
+            ];
+            if is_selected {
+                title_items.push(
+                    badge("Selected")
+                        .variant(BadgeVariant::Info)
+                        .build()
+                        .no_shrink(),
+                );
+            }
+            let card_inner = vstack([
+                hstack(title_items)
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                label("Blank 0-atom sandbox ready for click-to-drop atoms, fragment stamps, or 3D Box Fill.")
+                    .caption()
+                    .secondary()
+                    .wrap()
+                    .build(),
+            ])
+            .gap(Space::Xs)
+            .build()
+            .fill_width()
+            .with_style(move |s| {
+                s.background(bg_col)
+                    .border(1.0, border_col)
+                    .corner_radius(Radius::Sm)
+                    .min_height(48.0)
+                    .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+            });
+
+            cards.push(
+                interactive_surface(card_inner)
+                    .key("new-machine-card-empty-canvas")
+                    .role(Role::Button)
+                    .label("Empty Freehand Canvas")
+                    .selected(is_selected)
+                    .on_click(clone!([ui], move || {
+                        ui.new_machine_template.set(empty_canvas_idx);
                     }))
                     .build()
                     .fill_width(),
@@ -149,7 +208,20 @@ pub fn build_new_machine_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             ui.new_machine_open.set(false);
         }))
         .on_confirm(clone!([state, ui], move || {
-            let tmpl = NewMachineTemplate::from_index(ui.new_machine_template.get_untracked());
+            let sel = ui.new_machine_template.get_untracked();
+            if sel == NewMachineTemplate::ALL.len() {
+                state.borrow_mut().start_empty_freehand_canvas();
+                ui.preset_select.selected_signal().set(None);
+                ui.style_select.selected_signal().set(Some(1));
+                ui.sync_selected_part_inputs(&state.borrow());
+                ui.new_machine_open.set(false);
+                let _ = ui.toasts.info(
+                    "Started empty canvas — click to drop an atom or use 3D Box Fill (B).",
+                );
+                ui.bump_scene();
+                return;
+            }
+            let tmpl = NewMachineTemplate::from_index(sel);
             let custom = ui.new_machine_name.get_untracked();
             let custom_opt = (!custom.trim().is_empty()).then_some(custom.as_str());
             let res = state.borrow_mut().create_new_machine(tmpl, custom_opt);

@@ -16,13 +16,6 @@ use lumina_ui::widgets::{ButtonVariant, button, icon_button, number_input, selec
 use crate::icons;
 use crate::state::{WorkbenchState, WorkbenchUi};
 
-const SURFACE_ZONE_OPTIONS: &[&str] = &[
-    "Inner Bore ≤ R (Å)",
-    "Outer Rim ≥ R (Å)",
-    "Top Cap z ≥ (Å)",
-    "Bottom Cap z ≤ (Å)",
-];
-
 const REGION_PASSIVANT_OPTIONS: &[&str] = &[
     "Fluorine (F)",
     "Chlorine (Cl)",
@@ -44,7 +37,7 @@ pub fn build_chemistry_weld_and_links_section(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
 ) -> Vec<View> {
-    let (snap_opt, is_busy, other_parts, other_crystal_parts) = {
+    let (snap_opt, is_busy, other_parts, other_crystal_parts, unit) = {
         let st = state.borrow();
         let Some(ref rec) = st.active_recipe else {
             return Vec::new();
@@ -70,7 +63,13 @@ pub fn build_chemistry_weld_and_links_section(
                 }
             }
         }
-        (snap, st.worker.is_busy(), others, other_crystals)
+        (
+            snap,
+            st.worker.is_busy(),
+            others,
+            other_crystals,
+            st.length_unit,
+        )
     };
 
     let Some(snap) = snap_opt else {
@@ -147,15 +146,24 @@ pub fn build_chemistry_weld_and_links_section(
                 "Spatial zone to modify: inner bearing bore (≤ R, emerald preview), outer rim (≥ R, amber preview), or top/bottom end caps (cyan z plane).",
             )
             .trigger(
-                select_with_state(SURFACE_ZONE_OPTIONS, &ui.chem_zone_select)
+                select_with_state(
+                    &[
+                        &format!("Inner Bore ≤ R ({})", unit.suffix()),
+                        &format!("Outer Rim ≥ R ({})", unit.suffix()),
+                        &format!("Top Cap z ≥ ({})", unit.suffix()),
+                        &format!("Bottom Cap z ≤ ({})", unit.suffix()),
+                    ],
+                    &ui.chem_zone_select,
+                )
                     .on_change(clone!([state, ui], move |idx, _| {
-                        let default_val = match idx {
-                            1 => 14.5_f32,
+                        let default_a = match idx {
+                            1 => 14.5_f64,
                             2 => 4.0,
                             3 => -4.0,
                             _ => 12.5,
                         };
-                        ui.chem_zone_value.sync(default_val);
+                        let u = ui.length_unit.get_untracked();
+                        ui.chem_zone_value.sync(u.from_angstrom_f32(default_a));
                         ui.sync_chemistry_preview(&state);
                         ui.bump_scene();
                     }))
@@ -165,12 +173,18 @@ pub fn build_chemistry_weld_and_links_section(
             )
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            Tooltip::new("Zone radial or axial boundary in Ångströms (10 Å = 1 nm) — updates the 3D boundary ring live")
+            Tooltip::new(format!(
+                "Zone radial or axial boundary in {} — updates the 3D boundary ring live",
+                unit.suffix()
+            ))
                 .trigger(
                     number_input(&ui.chem_zone_value)
                         .key("chem-zone-value")
-                        .range(z_min, z_max)
-                        .step(0.5)
+                        .range(
+                            unit.from_angstrom_f32(f64::from(z_min)),
+                            unit.from_angstrom_f32(f64::from(z_max)),
+                        )
+                        .step(unit.from_angstrom_f32(0.5).max(0.05))
                         .on_change(clone!([state, ui], move |_| {
                             ui.sync_chemistry_preview(&state);
                         }))
@@ -211,7 +225,10 @@ pub fn build_chemistry_weld_and_links_section(
                             .selected_signal()
                             .get_untracked()
                             .unwrap_or(0);
-                        let z_val = f64::from(ui.chem_zone_value.get_untracked());
+                        let z_val = ui
+                            .length_unit
+                            .get_untracked()
+                            .to_angstrom_f64(ui.chem_zone_value.get_untracked());
                         let zone = VisualSurfaceZone::from_index(z_idx, z_val);
                         let p_idx = ui
                             .chem_passivant_select
@@ -428,22 +445,25 @@ pub fn build_chemistry_weld_and_links_section(
         );
         rows.push(
             hstack([
-                label("Fillet (Å)")
+                label(format!("Fillet ({})", unit.suffix()))
                     .caption()
                     .secondary()
                     .build()
                     .no_shrink(),
-                Tooltip::new("SmoothUnion fillet radius in Å for Weld (0 = hard union)")
-                    .trigger(
-                        number_input(&ui.chem_weld_fillet)
-                            .key("chem-weld-fillet")
-                            .range(0.0, 8.0)
-                            .step(0.5)
-                            .build()
-                            .with_style(|s| s.width(80.0).flex_shrink(0.0)),
-                    )
-                    .build()
-                    .no_shrink(),
+                Tooltip::new(format!(
+                    "Covalent blend fillet radius in {} for Weld (0 = sharp union)",
+                    unit.suffix()
+                ))
+                .trigger(
+                    number_input(&ui.chem_weld_fillet)
+                        .key("chem-weld-fillet")
+                        .range(0.0, unit.from_angstrom_f32(8.0))
+                        .step(unit.from_angstrom_f32(0.5).max(0.05))
+                        .build()
+                        .with_style(|s| s.width(80.0).flex_shrink(0.0)),
+                )
+                .build()
+                .no_shrink(),
             ])
             .gap(Space::Xs)
             .align(AlignItems::Center)
@@ -453,7 +473,7 @@ pub fn build_chemistry_weld_and_links_section(
         rows.push(
             hstack([
                 Tooltip::new(
-                    "Covalently fuse two overlapping crystals into one continuous lattice with a smooth filleted joint (undoable via CSG Feature Stack).",
+                    "Covalently fuse two overlapping crystals into one continuous lattice with a smooth filleted joint (undoable via Boolean Feature History).",
                 )
                 .trigger(
                     button("Weld")
@@ -469,7 +489,10 @@ pub fn build_chemistry_weld_and_links_section(
                             let Some(&src_idx) = weld_indices.get(w_sel) else {
                                 return;
                             };
-                            let fillet = f64::from(ui.chem_weld_fillet.get_untracked());
+                            let fillet = ui
+                                .length_unit
+                                .get_untracked()
+                                .to_angstrom_f64(ui.chem_weld_fillet.get_untracked());
                             let res = state
                                 .borrow_mut()
                                 .visual_weld_crystal_parts(part_idx, src_idx, fillet);
@@ -569,15 +592,23 @@ pub fn build_chemistry_weld_and_links_section(
         );
         rows.push(
             hstack([
-                label("Gap (Å)").caption().secondary().build().no_shrink(),
-                Tooltip::new(
-                    "Target radial van der Waals clearance (Å) locked via shared [params]",
-                )
+                label(format!("Gap ({})", unit.suffix()))
+                    .caption()
+                    .secondary()
+                    .build()
+                    .no_shrink(),
+                Tooltip::new(format!(
+                    "Target radial van der Waals clearance ({}) locked via shared [params]",
+                    unit.suffix()
+                ))
                 .trigger(
                     number_input(&ui.chem_link_gap)
                         .key("chem-link-gap")
-                        .range(2.4, 8.0)
-                        .step(0.1)
+                        .range(
+                            unit.from_angstrom_f32(2.4),
+                            unit.from_angstrom_f32(8.0),
+                        )
+                        .step(unit.from_angstrom_f32(0.1).max(0.01))
                         .build()
                         .with_style(|s| s.width(74.0).flex_shrink(0.0)),
                 )
@@ -599,7 +630,10 @@ pub fn build_chemistry_weld_and_links_section(
                             let Some(&partner_idx) = link_indices.get(l_sel) else {
                                 return;
                             };
-                            let gap = f64::from(ui.chem_link_gap.get_untracked());
+                            let gap = ui
+                                .length_unit
+                                .get_untracked()
+                                .to_angstrom_f64(ui.chem_link_gap.get_untracked());
                             let res = state.borrow_mut().visual_link_concentric_clearance(
                                 part_idx,
                                 partner_idx,

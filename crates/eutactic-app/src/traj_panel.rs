@@ -5,10 +5,11 @@ use std::rc::Rc;
 
 use lumina::{AlignItems, JustifyContent, Overflow, Role, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::{ThemeContext, tinted_surface};
 use lumina_ui::widgets::{
-    BadgeVariant, ButtonVariant, ControlSize, badge, button, interactive_surface, slider, toggle,
-    with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, badge, button, icon_button, interactive_surface,
+    slider, toggle, with_control_size,
 };
 
 use crate::icons;
@@ -19,7 +20,18 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (traj_opt, active_idx, playing, unit, bond_diff, dyn_enabled, contact_gap_a, mate_rots) = {
+    let (
+        traj_opt,
+        active_idx,
+        playing,
+        unit,
+        bond_diff,
+        dyn_enabled,
+        contact_gap_a,
+        mate_rots,
+        is_busy,
+        has_atoms,
+    ) = {
         let st = state.borrow();
         (
             st.trajectory.clone(),
@@ -30,6 +42,8 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             st.dynamic_bonds_enabled,
             st.traj_frame_contact_gap_a,
             st.traj_frame_mate_rotations.clone(),
+            st.worker.is_busy(),
+            !st.assembly.atoms.is_empty(),
         )
     };
     ui.dynamic_bonds_toggle.set(dyn_enabled);
@@ -40,44 +54,58 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         .on_click(clone!([state, ui], move || {
             ui.load_trajectory_via_dialog(&state);
         }))
-        .build();
+        .build()
+        .no_shrink();
 
     let Some(traj) = traj_opt else {
-        let top = with_control_size(ControlSize::Small, || {
-            hstack([load_btn, spacer().build()])
-                .gap(Space::Md)
-                .align(AlignItems::Center)
-                .padding_edges(Space::Sm, Space::Md, Space::Xs, Space::Md)
-                .build()
-                .no_shrink()
-        });
-        let empty = View::new()
-            .key("traj-empty-hint")
-            .with_style(|s| {
-                s.column()
-                    .flex_grow(1.0)
+        let empty = with_control_size(ControlSize::Small, || {
+            View::new()
+                .key("traj-empty-hint")
+                .with_style(|s| {
+                    s.column()
+                        .flex_grow(1.0)
+                        .align(AlignItems::Center)
+                        .justify(JustifyContent::Center)
+                        .gap(Space::Sm)
+                        .padding(Space::Md)
+                })
+                .children(vec![
+                    label(
+                        "Record a live relaxation or 300 K thermal trajectory, or import an external LAMMPS/DCD/GRO/XYZ trajectory.",
+                    )
+                    .caption()
+                    .secondary()
+                    .wrap()
+                    .build(),
+                    hstack([
+                        button("Run Relax (FIRE)")
+                            .variant(ButtonVariant::Primary)
+                            .icon(icons::RELAX)
+                            .disabled(is_busy || !has_atoms)
+                            .on_click(clone!([state, ui], move || {
+                                state.borrow_mut().request_relax();
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .no_shrink(),
+                        button("Run 300 K MD")
+                            .variant(ButtonVariant::Secondary)
+                            .icon(icons::THERMOMETER)
+                            .disabled(is_busy || !has_atoms)
+                            .on_click(clone!([state, ui], move || {
+                                state.borrow_mut().request_thermal_md();
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .no_shrink(),
+                        load_btn,
+                    ])
+                    .gap(Space::Sm)
                     .align(AlignItems::Center)
-                    .justify(JustifyContent::Center)
-                    .padding(Space::Md)
-            })
-            .child(
-                label(
-                    "Run Relax (FIRE), toolbar MD (M), or Simulate Atom MD to record a trajectory, or click Load Trajectory… to import a DCD, LAMMPS dump, GRO, or Extended XYZ file.",
-                )
-                .caption()
-                .secondary()
-                .build(),
-            );
-        return vstack([top, empty])
-            .gap(Space::Px(0.0))
-            .build()
-            .with_style(|s| {
-                s.flex_grow(1.0)
-                    .min_width(0.0)
-                    .min_height(0.0)
-                    .width_percent(100.0)
-                    .overflow(Overflow::Hidden)
-            });
+                    .build(),
+                ])
+        });
+        return empty;
     };
 
     let n_frames = traj.frames.len().max(1);
@@ -112,6 +140,46 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
     );
 
     let action_bar = with_control_size(ControlSize::Small, || {
+        let prev_btn = Tooltip::new("Previous frame")
+            .trigger(
+                icon_button(icons::CHEVRON_LEFT, "Previous frame")
+                    .disabled(clamped_idx == 0)
+                    .on_click(clone!([state, ui], move || {
+                        let target = clamped_idx.saturating_sub(1);
+                        ui.traj_frame_sig.set(target as f32);
+                        let mut st = state.borrow_mut();
+                        st.traj_playing = false;
+                        st.apply_trajectory_frame(target);
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("traj-prev-frame-btn")
+                    .no_shrink(),
+            )
+            .build()
+            .no_shrink();
+
+        let next_btn = Tooltip::new("Next frame")
+            .trigger(
+                icon_button(icons::CHEVRON_RIGHT, "Next frame")
+                    .disabled(clamped_idx + 1 >= n_frames)
+                    .on_click(clone!([state, ui], move || {
+                        let target = (clamped_idx + 1).min(n_frames.saturating_sub(1));
+                        ui.traj_frame_sig.set(target as f32);
+                        let mut st = state.borrow_mut();
+                        st.traj_playing = false;
+                        st.apply_trajectory_frame(target);
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("traj-next-frame-btn")
+                    .no_shrink(),
+            )
+            .build()
+            .no_shrink();
+
         let play_btn = button(if playing { "Pause" } else { "Play" })
             .variant(ButtonVariant::Primary)
             .icon(if playing { icons::PAUSE } else { icons::PLAY })
@@ -123,7 +191,8 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 drop(st);
                 ui.bump_scene();
             }))
-            .build();
+            .build()
+            .no_shrink();
 
         let scrubber = slider(&ui.traj_frame_sig)
             .key("traj-frame-slider")
@@ -146,7 +215,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 }
             }))
             .build()
-            .with_style(|s| s.width(180.0).flex_shrink(0.0));
+            .with_style(|s| s.width(160.0).flex_shrink(0.0));
 
         let dyn_toggle = toggle(&ui.dynamic_bonds_toggle, "Dynamic bonds")
             .on_change(clone!([state, ui], move |enabled| {
@@ -161,7 +230,39 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             .build()
             .no_shrink();
 
-        let mut bar_items: Vec<View> = vec![play_btn, scrubber, load_btn, dyn_toggle];
+        let video_btn =
+            Tooltip::new("Open Studio Capture to render this trajectory as an MP4 or APNG video")
+                .trigger(
+                    button("Video…")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::FILM)
+                        .on_click(clone!([ui], move || {
+                            ui.studio_open.set(true);
+                        }))
+                        .build()
+                        .no_shrink(),
+                )
+                .build()
+                .no_shrink();
+
+        let top_controls = hstack([
+            play_btn,
+            prev_btn,
+            scrubber,
+            next_btn,
+            dyn_toggle,
+            spacer().build(),
+            video_btn,
+            load_btn,
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .padding_edges(Space::Xs, Space::Md, Space::Px(2.0), Space::Md)
+        .build()
+        .fill_width()
+        .no_shrink();
+
+        let mut meta_items: Vec<View> = Vec::new();
         if let Some(gap_a) = contact_gap_a {
             let (lbl, variant) = if gap_a < 1.80 {
                 (
@@ -179,7 +280,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     BadgeVariant::Warning,
                 )
             };
-            bar_items.push(badge(lbl).variant(variant).build().no_shrink());
+            meta_items.push(badge(lbl).variant(variant).build().no_shrink());
         }
         if let Some(ref diff) = bond_diff {
             let n_formed = diff.formed.len();
@@ -189,7 +290,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             } else {
                 BadgeVariant::Default
             };
-            bar_items.push(
+            meta_items.push(
                 badge(format!(
                     "{} bonds (+{} / -{})",
                     diff.total_bonds, n_formed, n_broken
@@ -199,7 +300,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 .no_shrink(),
             );
         }
-        bar_items.push(
+        meta_items.push(
             label(summary)
                 .caption()
                 .secondary()
@@ -209,11 +310,19 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         );
 
-        hstack(bar_items)
-            .gap(Space::Md)
+        let meta_row = hstack(meta_items)
+            .gap(Space::Sm)
             .align(AlignItems::Center)
-            .padding_edges(Space::Sm, Space::Md, Space::Xs, Space::Md)
+            .padding_edges(Space::Px(0.0), Space::Md, Space::Xs, Space::Md)
             .build()
+            .fill_width()
+            .no_shrink();
+
+        vstack([top_controls, meta_row])
+            .gap(Space::Px(2.0))
+            .align(AlignItems::Stretch)
+            .build()
+            .fill_width()
             .no_shrink()
     });
 
@@ -267,25 +376,30 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         .with_style(|s| s.height(94.0).width_percent(100.0));
 
         cols.push(
-            interactive_surface(col_inner)
-                .key(format!("traj-col-{idx}"))
-                .role(Role::Button)
-                .label(spoken)
-                .on_click(clone!([state, ui], move || {
-                    ui.traj_frame_sig.set(idx as f32);
-                    let mut st = state.borrow_mut();
-                    st.traj_playing = false;
-                    st.apply_trajectory_frame(idx);
-                    drop(st);
-                    ui.bump_scene();
-                }))
+            Tooltip::new(spoken.clone())
+                .trigger(
+                    interactive_surface(col_inner)
+                        .key(format!("traj-col-{idx}"))
+                        .role(Role::Button)
+                        .label(spoken)
+                        .on_click(clone!([state, ui], move || {
+                            ui.traj_frame_sig.set(idx as f32);
+                            let mut st = state.borrow_mut();
+                            st.traj_playing = false;
+                            st.apply_trajectory_frame(idx);
+                            drop(st);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .fill_width(),
+                )
                 .build()
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
         );
     }
 
     let chart = hstack(cols)
-        .gap(Space::Px(3.0))
+        .gap(Space::Xs)
         .align(AlignItems::End)
         .padding_edges(Space::Xs, Space::Md, Space::Sm, Space::Md)
         .build()

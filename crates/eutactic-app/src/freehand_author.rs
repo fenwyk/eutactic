@@ -659,9 +659,11 @@ pub fn build_viewport_authoring_subbar(
                             .key("draw-bond-segmented")
                             .label("Bond order")
                             .build()
+                            .with_style(|s| s.align_self(AlignItems::Center))
                             .no_shrink(),
                         )
-                        .build();
+                        .build()
+                        .with_style(|s| s.align_self(AlignItems::Center));
                     row1.push(bond_seg);
 
                     let mut row2: Vec<View> = Vec::new();
@@ -814,6 +816,7 @@ pub fn build_viewport_authoring_subbar(
                     .key("shape-kind-segmented")
                     .label("3D shape geometry")
                     .build()
+                    .with_style(|s| s.align_self(AlignItems::Center))
                     .no_shrink();
 
                     let mode_seg = segmented_control_controlled(
@@ -840,6 +843,7 @@ pub fn build_viewport_authoring_subbar(
                     .key("shape-mode-segmented")
                     .label("3D shape fill mode")
                     .build()
+                    .with_style(|s| s.align_self(AlignItems::Center))
                     .no_shrink();
 
                     let mut row2: Vec<View> = vec![
@@ -1021,6 +1025,253 @@ pub fn build_viewport_authoring_subbar(
     )
 }
 
+/// Contextual **3D Shape Fill** Inspector card shared by both Simple Mode and Pro Mode so power
+/// users can configure crystal material, passivant, hollow shell wall thickness, and exact
+/// Size/Center coordinates whenever `Box Fill (B)` is active.
+pub fn build_shape_fill_inspector_card(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> Vec<View> {
+    let (shape_spec, unit, is_busy) = {
+        let st = state.borrow();
+        (
+            st.authoring.shape_spec.clone(),
+            st.length_unit,
+            st.worker.is_busy(),
+        )
+    };
+    ui.sync_shape_fill_inputs(&shape_spec, unit);
+
+    let unit_lbl = unit.suffix();
+    let step = match unit {
+        crate::state::LengthUnit::Nanometers => 0.05_f32,
+        crate::state::LengthUnit::Angstroms => 0.5_f32,
+    };
+    let size_min = match unit {
+        crate::state::LengthUnit::Nanometers => 0.3_f32,
+        crate::state::LengthUnit::Angstroms => 3.0_f32,
+    };
+    let size_max = match unit {
+        crate::state::LengthUnit::Nanometers => 12.0_f32,
+        crate::state::LengthUnit::Angstroms => 120.0_f32,
+    };
+    let center_lim = match unit {
+        crate::state::LengthUnit::Nanometers => 20.0_f32,
+        crate::state::LengthUnit::Angstroms => 200.0_f32,
+    };
+
+    let mut sections: Vec<View> = Vec::new();
+    sections.push(
+        hstack([
+            label("3D BOX & SHAPE FILL")
+                .caption()
+                .secondary()
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            Tooltip::new("Frame the 3D shape wireframe in the viewport")
+                .trigger(
+                    button("Fit Box")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::FIT_VIEW)
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().frame_shape_fill_in_view();
+                            ui.bump_hud();
+                        }))
+                        .build()
+                        .key("simple-shape-fit-btn")
+                        .no_shrink(),
+                )
+                .build()
+                .no_shrink(),
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build()
+        .fill_width(),
+    );
+
+    let kind_idx = match shape_spec.kind {
+        ShapeFillKind::Box => 0,
+        ShapeFillKind::Cylinder => 1,
+        ShapeFillKind::Sphere => 2,
+    };
+    let shape_kind_row = segmented_control_controlled(
+        ShapeFillKind::LABELS,
+        Some(kind_idx),
+        clone!([state, ui], move |idx| {
+            let k = ShapeFillKind::from_index(idx);
+            {
+                let mut st = state.borrow_mut();
+                st.authoring.shape_spec.kind = k;
+                st.frame_shape_fill_in_view();
+            }
+            ui.bump_scene();
+        }),
+    )
+    .full_width(true)
+    .key("simple-shape-kind-segmented")
+    .label("Shape geometry")
+    .build()
+    .fill_width();
+    sections.push(shape_kind_row);
+
+    let mode_idx = match shape_spec.mode {
+        ShapeFillMode::SolidCrystal => 0,
+        ShapeFillMode::HollowShell => 1,
+        ShapeFillMode::CarveFromSelected => 2,
+    };
+    let shape_mode_row = segmented_control_controlled(
+        &["Solid Fill", "Hollow Shell", "Carve Cut"],
+        Some(mode_idx),
+        clone!([state, ui], move |idx| {
+            let m = ShapeFillMode::from_index(idx);
+            {
+                let mut st = state.borrow_mut();
+                st.authoring.shape_spec.mode = m;
+                if m == ShapeFillMode::HollowShell {
+                    let min_h = st.authoring.shape_spec.wall_thickness_a + 2.0;
+                    for h in &mut st.authoring.shape_spec.half_extents_a {
+                        if *h < min_h {
+                            *h = min_h;
+                        }
+                    }
+                }
+                st.frame_shape_fill_in_view();
+            }
+            ui.bump_scene();
+        }),
+    )
+    .full_width(true)
+    .key("simple-shape-mode-segmented")
+    .label("Shape fill mode")
+    .build()
+    .fill_width();
+    sections.push(shape_mode_row);
+
+    sections.push(
+        hstack([
+            select_with_state(SHAPE_MOTIF_LABELS, &ui.shape_motif_select)
+                .on_change(clone!([state, ui], move |idx, _| {
+                    state.borrow_mut().authoring.shape_spec.motif = shape_motif_from_index(idx);
+                    ui.bump_hud();
+                }))
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            select_with_state(SHAPE_PASSIVANT_LABELS, &ui.shape_passivant_select)
+                .on_change(clone!([state, ui], move |idx, _| {
+                    state.borrow_mut().authoring.shape_spec.passivant =
+                        shape_passivant_from_index(idx);
+                    ui.bump_hud();
+                }))
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        ])
+        .gap(Space::Xs)
+        .build()
+        .fill_width(),
+    );
+
+    sections.push(shape_num_row(
+        &format!("Size X / Y / Z ({unit_lbl})"),
+        &ui.shape_width_x,
+        &ui.shape_depth_y,
+        &ui.shape_height_z,
+        size_min,
+        size_max,
+        step,
+        state,
+        ui,
+        false,
+    ));
+    sections.push(shape_num_row(
+        &format!("Center X / Y / Z ({unit_lbl})"),
+        &ui.shape_center_x,
+        &ui.shape_center_y,
+        &ui.shape_center_z,
+        -center_lim,
+        center_lim,
+        step,
+        state,
+        ui,
+        true,
+    ));
+
+    if shape_spec.mode == ShapeFillMode::HollowShell {
+        let wall_min = match unit {
+            crate::state::LengthUnit::Nanometers => 0.22_f32,
+            crate::state::LengthUnit::Angstroms => 2.2_f32,
+        };
+        let wall_max = match unit {
+            crate::state::LengthUnit::Nanometers => 3.0_f32,
+            crate::state::LengthUnit::Angstroms => 30.0_f32,
+        };
+        let apply_wall = clone!([state, ui], move || {
+            ui.apply_shape_fill_inputs(&state);
+        });
+        sections.push(
+            hstack([
+                label(format!("Wall Thickness ({unit_lbl})"))
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                number_input(&ui.shape_wall_thickness)
+                    .range(wall_min, wall_max)
+                    .step(step)
+                    .on_change(move |_| apply_wall())
+                    .build()
+                    .key("shape-wall-input")
+                    .with_style(|s| s.width(96.0).flex_shrink(0.0)),
+            ])
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+        sections.push(
+            label("Inner emerald wireframe previews the exact hollow cavity before filling.")
+                .caption()
+                .tertiary()
+                .wrap()
+                .build(),
+        );
+    }
+
+    let est = shape_spec.estimate_atoms();
+    let commit_label = if shape_spec.mode == ShapeFillMode::CarveFromSelected {
+        "Carve Cut Selected Part"
+    } else {
+        "Fill Shape With Crystal"
+    };
+    sections.push(
+        hstack([
+            badge(format!("~{} atoms", format_count(est)))
+                .variant(if est > 25_000 {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Info
+                })
+                .build()
+                .no_shrink(),
+            button(commit_label)
+                .variant(ButtonVariant::Primary)
+                .icon(icons::BOX_SHAPE)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    ui.commit_active_shape_fill(&state);
+                }))
+                .build()
+                .key("simple-shape-fill-commit-btn")
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build()
+        .fill_width(),
+    );
+    sections
+}
+
 /// Builds the streamlined, contextual right-hand Inspector used when `WorkspaceProfile::Simple`
 /// is active.
 ///
@@ -1052,8 +1303,19 @@ pub fn build_simple_inspector_sections(
         drc_errors,
         min_gap_a,
         unit,
+        part_summaries,
+        active_part_id,
     ) = {
         let st = state.borrow();
+        let parts: Vec<(u16, String, bool)> = st
+            .assembly
+            .parts
+            .iter()
+            .map(|p| (p.id, p.name.clone(), st.is_part_isolated(p.id)))
+            .collect();
+        let active_pid = st
+            .selected_part
+            .or_else(|| st.assembly.parts.last().map(|p| p.id));
         (
             st.transform_gizmo_mode,
             st.authoring.draw_element,
@@ -1074,6 +1336,8 @@ pub fn build_simple_inspector_sections(
             st.drc.error_count,
             st.drc.min_inter_part_clearance_angstrom,
             st.length_unit,
+            parts,
+            active_pid,
         )
     };
 
@@ -1197,6 +1461,72 @@ pub fn build_simple_inspector_sections(
         .build()
         .fill_width(),
     ];
+    if part_summaries.len() >= 2 {
+        let active_idx = active_part_id
+            .and_then(|pid| part_summaries.iter().position(|(id, _, _)| *id == pid))
+            .unwrap_or(0);
+        let (cur_pid, ref cur_name, is_isolated) = part_summaries[active_idx];
+        let next_idx = (active_idx + 1) % part_summaries.len();
+        let next_pid = part_summaries[next_idx].0;
+        let next_name = part_summaries[next_idx].1.clone();
+        header_rows.push(
+            hstack([
+                label("Active part")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .no_shrink(),
+                Tooltip::new(format!(
+                    "Currently targeting '{cur_name}'. Click to cycle to '{next_name}'."
+                ))
+                .trigger(
+                    button(format!(
+                        "{cur_name} ({}/{})",
+                        active_idx + 1,
+                        part_summaries.len()
+                    ))
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(clone!([state, ui], move || {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.selected_part = Some(next_pid);
+                            st.gpu_dirty = true;
+                        }
+                        ui.sync_selected_part_inputs(&state.borrow());
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("simple-active-part-cycle-btn")
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                Tooltip::new(if is_isolated {
+                    "Show all parts"
+                } else {
+                    "Solo this part (hide others)"
+                })
+                .trigger(
+                    button(if is_isolated { "Show All" } else { "Solo" })
+                        .variant(ButtonVariant::Ghost)
+                        .active(is_isolated)
+                        .on_click(clone!([state, ui], move || {
+                            let msg = state.borrow_mut().toggle_isolate_part(cur_pid);
+                            let _ = ui.toasts.info(msg);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .no_shrink(),
+                )
+                .build()
+                .no_shrink(),
+            ])
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+    }
     let starter_card = vstack(header_rows.drain(..))
         .gap(Space::Xs)
         .padding(Space::Sm)
@@ -1245,230 +1575,7 @@ pub fn build_simple_inspector_sections(
     // 3. Contextual tool panel — expands only the currently active authoring workflow
     match mode {
         TransformGizmoMode::ShapeFill => {
-            let unit_lbl = unit.suffix();
-            let step = match unit {
-                crate::state::LengthUnit::Nanometers => 0.05_f32,
-                crate::state::LengthUnit::Angstroms => 0.5_f32,
-            };
-            let size_min = match unit {
-                crate::state::LengthUnit::Nanometers => 0.3_f32,
-                crate::state::LengthUnit::Angstroms => 3.0_f32,
-            };
-            let size_max = match unit {
-                crate::state::LengthUnit::Nanometers => 12.0_f32,
-                crate::state::LengthUnit::Angstroms => 120.0_f32,
-            };
-            let center_lim = match unit {
-                crate::state::LengthUnit::Nanometers => 20.0_f32,
-                crate::state::LengthUnit::Angstroms => 200.0_f32,
-            };
-
-            sections.push(
-                hstack([
-                    label("3D BOX & SHAPE FILL")
-                        .caption()
-                        .secondary()
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    button("Fit Box")
-                        .variant(ButtonVariant::Ghost)
-                        .icon(icons::FIT_VIEW)
-                        .on_click(clone!([state, ui], move || {
-                            state.borrow_mut().frame_shape_fill_in_view();
-                            ui.bump_hud();
-                        }))
-                        .build()
-                        .key("simple-shape-fit-btn")
-                        .no_shrink(),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .fill_width(),
-            );
-
-            let kind_idx = match shape_spec.kind {
-                ShapeFillKind::Box => 0,
-                ShapeFillKind::Cylinder => 1,
-                ShapeFillKind::Sphere => 2,
-            };
-            let shape_kind_row = segmented_control_controlled(
-                ShapeFillKind::LABELS,
-                Some(kind_idx),
-                clone!([state, ui], move |idx| {
-                    let k = ShapeFillKind::from_index(idx);
-                    {
-                        let mut st = state.borrow_mut();
-                        st.authoring.shape_spec.kind = k;
-                        st.frame_shape_fill_in_view();
-                    }
-                    ui.bump_scene();
-                }),
-            )
-            .full_width(true)
-            .key("simple-shape-kind-segmented")
-            .label("Shape geometry")
-            .build()
-            .fill_width();
-            sections.push(shape_kind_row);
-
-            let mode_idx = match shape_spec.mode {
-                ShapeFillMode::SolidCrystal => 0,
-                ShapeFillMode::HollowShell => 1,
-                ShapeFillMode::CarveFromSelected => 2,
-            };
-            let shape_mode_row = segmented_control_controlled(
-                &["Solid Fill", "Hollow Shell", "Carve Cut"],
-                Some(mode_idx),
-                clone!([state, ui], move |idx| {
-                    let m = ShapeFillMode::from_index(idx);
-                    {
-                        let mut st = state.borrow_mut();
-                        st.authoring.shape_spec.mode = m;
-                        if m == ShapeFillMode::HollowShell {
-                            let min_h = st.authoring.shape_spec.wall_thickness_a + 2.0;
-                            for h in &mut st.authoring.shape_spec.half_extents_a {
-                                if *h < min_h {
-                                    *h = min_h;
-                                }
-                            }
-                        }
-                        st.frame_shape_fill_in_view();
-                    }
-                    ui.bump_scene();
-                }),
-            )
-            .full_width(true)
-            .key("simple-shape-mode-segmented")
-            .label("Shape fill mode")
-            .build()
-            .fill_width();
-            sections.push(shape_mode_row);
-
-            sections.push(
-                hstack([
-                    select_with_state(SHAPE_MOTIF_LABELS, &ui.shape_motif_select)
-                        .on_change(clone!([state, ui], move |idx, _| {
-                            state.borrow_mut().authoring.shape_spec.motif =
-                                shape_motif_from_index(idx);
-                            ui.bump_hud();
-                        }))
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    select_with_state(SHAPE_PASSIVANT_LABELS, &ui.shape_passivant_select)
-                        .on_change(clone!([state, ui], move |idx, _| {
-                            state.borrow_mut().authoring.shape_spec.passivant =
-                                shape_passivant_from_index(idx);
-                            ui.bump_hud();
-                        }))
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                ])
-                .gap(Space::Xs)
-                .build()
-                .fill_width(),
-            );
-
-            sections.push(shape_num_row(
-                &format!("Size X / Y / Z ({unit_lbl})"),
-                &ui.shape_width_x,
-                &ui.shape_depth_y,
-                &ui.shape_height_z,
-                size_min,
-                size_max,
-                step,
-                state,
-                ui,
-                false,
-            ));
-            sections.push(shape_num_row(
-                &format!("Center X / Y / Z ({unit_lbl})"),
-                &ui.shape_center_x,
-                &ui.shape_center_y,
-                &ui.shape_center_z,
-                -center_lim,
-                center_lim,
-                step,
-                state,
-                ui,
-                true,
-            ));
-
-            if shape_spec.mode == ShapeFillMode::HollowShell {
-                let wall_min = match unit {
-                    crate::state::LengthUnit::Nanometers => 0.22_f32,
-                    crate::state::LengthUnit::Angstroms => 2.2_f32,
-                };
-                let wall_max = match unit {
-                    crate::state::LengthUnit::Nanometers => 3.0_f32,
-                    crate::state::LengthUnit::Angstroms => 30.0_f32,
-                };
-                let apply_wall = clone!([state, ui], move || {
-                    ui.apply_shape_fill_inputs(&state);
-                });
-                sections.push(
-                    hstack([
-                        label(format!("Wall Thickness ({unit_lbl})"))
-                            .caption()
-                            .secondary()
-                            .build()
-                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                        number_input(&ui.shape_wall_thickness)
-                            .range(wall_min, wall_max)
-                            .step(step)
-                            .on_change(move |_| apply_wall())
-                            .build()
-                            .key("shape-wall-input")
-                            .with_style(|s| s.width(96.0).flex_shrink(0.0)),
-                    ])
-                    .gap(Space::Xs)
-                    .align(AlignItems::Center)
-                    .build()
-                    .fill_width(),
-                );
-                sections.push(
-                    label(
-                        "Inner emerald wireframe previews the exact hollow cavity before filling.",
-                    )
-                    .caption()
-                    .tertiary()
-                    .wrap()
-                    .build(),
-                );
-            }
-
-            let est = shape_spec.estimate_atoms();
-            let commit_label = if shape_spec.mode == ShapeFillMode::CarveFromSelected {
-                "Carve Cut Selected Part"
-            } else {
-                "Fill Shape With Crystal"
-            };
-            sections.push(
-                hstack([
-                    badge(format!("~{} atoms", format_count(est)))
-                        .variant(if est > 25_000 {
-                            BadgeVariant::Warning
-                        } else {
-                            BadgeVariant::Info
-                        })
-                        .build()
-                        .no_shrink(),
-                    button(commit_label)
-                        .variant(ButtonVariant::Primary)
-                        .icon(icons::BOX_SHAPE)
-                        .disabled(is_busy)
-                        .on_click(clone!([state, ui], move || {
-                            ui.commit_active_shape_fill(&state);
-                        }))
-                        .build()
-                        .key("simple-shape-fill-commit-btn")
-                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .fill_width(),
-            );
+            sections.extend(build_shape_fill_inspector_card(state, ui));
         }
         TransformGizmoMode::BoxSelect => {
             sections.push(
@@ -1693,55 +1800,41 @@ pub fn build_simple_inspector_sections(
                 .fill_width(),
             );
 
+            let make_elem_btn = |el: Element, sym: &'static str| {
+                let active = !draw_erase && draw_stamp.is_none() && draw_elem == el;
+                let tip = format!("Place {} ({sym}) atoms", el.display_name());
+                Tooltip::new(tip)
+                    .trigger(
+                        button(sym)
+                            .variant(if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .active(active)
+                            .on_click(clone!([state, ui], move || {
+                                {
+                                    let mut st = state.borrow_mut();
+                                    st.authoring.draw_element = el;
+                                    st.authoring.draw_erase_mode = false;
+                                    st.authoring.draw_fragment_stamp = None;
+                                    st.activate_transform_gizmo_mode(TransformGizmoMode::Draw);
+                                }
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .with_style(|s| s.flex(1.0).min_width(0.0)),
+                    )
+                    .build()
+                    .with_style(|s| s.flex(1.0).min_width(0.0))
+            };
             let elem_row_1: Vec<View> = DRAW_ELEMENT_PALETTE[..4]
                 .iter()
-                .map(|&(el, sym)| {
-                    let active = !draw_erase && draw_stamp.is_none() && draw_elem == el;
-                    button(sym)
-                        .variant(if active {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .active(active)
-                        .on_click(clone!([state, ui], move || {
-                            {
-                                let mut st = state.borrow_mut();
-                                st.authoring.draw_element = el;
-                                st.authoring.draw_erase_mode = false;
-                                st.authoring.draw_fragment_stamp = None;
-                                st.activate_transform_gizmo_mode(TransformGizmoMode::Draw);
-                            }
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .with_style(|s| s.flex(1.0).min_width(0.0))
-                })
+                .map(|&(el, sym)| make_elem_btn(el, sym))
                 .collect();
             let elem_row_2: Vec<View> = DRAW_ELEMENT_PALETTE[4..]
                 .iter()
-                .map(|&(el, sym)| {
-                    let active = !draw_erase && draw_stamp.is_none() && draw_elem == el;
-                    button(sym)
-                        .variant(if active {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .active(active)
-                        .on_click(clone!([state, ui], move || {
-                            {
-                                let mut st = state.borrow_mut();
-                                st.authoring.draw_element = el;
-                                st.authoring.draw_erase_mode = false;
-                                st.authoring.draw_fragment_stamp = None;
-                                st.activate_transform_gizmo_mode(TransformGizmoMode::Draw);
-                            }
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .with_style(|s| s.flex(1.0).min_width(0.0))
-                })
+                .map(|&(el, sym)| make_elem_btn(el, sym))
                 .collect();
             sections.push(hstack(elem_row_1).gap(Space::Xs).build().fill_width());
             sections.push(hstack(elem_row_2).gap(Space::Xs).build().fill_width());

@@ -5,9 +5,10 @@ use std::rc::Rc;
 
 use lumina::{AlignItems, JustifyContent, Overflow, Role, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::{ThemeContext, tinted_surface};
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, button, interactive_surface, with_control_size,
+    ButtonVariant, ControlSize, button, interactive_surface, select_with_state, with_control_size,
 };
 
 use crate::icons;
@@ -18,8 +19,14 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (has_mate, mate_name, active_coord, pmf, is_busy, model_label) = {
+    let (has_mate, mate_names, mate_name, active_coord, pmf, is_busy, model_label, unit) = {
         let st = state.borrow();
+        let names: Vec<String> = st
+            .assembly
+            .mates
+            .iter()
+            .map(|m| m.name().to_string())
+            .collect();
         let mate = st
             .clamped_mate_index()
             .and_then(|idx| st.assembly.mates.get(idx));
@@ -28,11 +35,13 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         let coord = mate.and_then(|m| m.scalar_range()).map(|(v, _, _, _)| v);
         (
             has,
+            names,
             name,
             coord,
             st.pmf_curve.clone(),
             st.worker.is_busy(),
             st.effective_force_model_label(),
+            st.length_unit,
         )
     };
 
@@ -43,15 +52,34 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     .flex_grow(1.0)
                     .align(AlignItems::Center)
                     .justify(JustifyContent::Center)
+                    .gap(Space::Sm)
                     .padding(Space::Md)
             })
-            .child(
+            .children(vec![
                 label("This assembly has no movable kinematic mate to sweep.")
                     .body()
                     .secondary()
                     .build(),
-            );
+                with_control_size(ControlSize::Small, || {
+                    button("Open Click-to-Mate in Inspector")
+                        .variant(ButtonVariant::Secondary)
+                        .icon(icons::CROSSHAIR)
+                        .on_click(clone!([ui], move || {
+                            ui.sec_mate_open.set(true);
+                            ui.bump_scene();
+                        }))
+                        .build()
+                }),
+            ]);
     }
+
+    let format_coord = |val: f64, unit_lbl: &str| -> String {
+        if unit_lbl == "Å" {
+            unit.format_angstrom(val)
+        } else {
+            format!("{val:.1}{unit_lbl}")
+        }
+    };
 
     let action_bar = with_control_size(ControlSize::Small, || {
         let summary_txt = match &pmf {
@@ -63,14 +91,12 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     format!("{:.3} eV ({:.1} kT @ 300 K)", c.barrier_ev, kt)
                 };
                 format!(
-                    "[{}] {} · Barrier {} · Min {:.1}{} · Max {:.1}{}",
+                    "[{}] {} · Barrier {} · Min {} · Max {}",
                     model_label,
                     c.mate_name,
                     barrier_str,
-                    c.min_coordinate,
-                    c.unit_label,
-                    c.max_coordinate,
-                    c.unit_label
+                    format_coord(c.min_coordinate, &c.unit_label),
+                    format_coord(c.max_coordinate, &c.unit_label),
                 )
             }
             None => format!(
@@ -79,20 +105,52 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             ),
         };
 
-        hstack([
-            button(if is_busy {
-                "Computing…"
+        let mut items: Vec<View> = Vec::new();
+        if mate_names.len() > 1 {
+            let name_refs: Vec<&str> = mate_names.iter().map(String::as_str).collect();
+            items.push(
+                select_with_state(&name_refs, &ui.mate_select)
+                    .in_toolbar()
+                    .on_change(clone!([state, ui], move |idx, _| {
+                        let mut st = state.borrow_mut();
+                        st.active_mate_idx = idx;
+                        st.view.active_mate_idx = idx;
+                        st.pmf_curve = None;
+                        st.pulse_mate_gizmo();
+                        st.gpu_dirty = true;
+                        drop(st);
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("pmf-mate-select")
+                    .no_shrink(),
+            );
+        }
+        items.push(
+            Tooltip::new(if is_busy {
+                "Waiting for the active background calculation to finish"
             } else {
-                "Compute PMF Sweep"
+                "Sweep the active kinematic mate across 19 poses to measure its sliding energy barrier"
             })
-            .variant(ButtonVariant::Primary)
-            .icon(icons::ACTIVITY)
-            .disabled(is_busy)
-            .on_click(clone!([state, ui], move || {
-                state.borrow_mut().request_pmf_sweep(19);
-                ui.bump_scene();
-            }))
-            .build(),
+            .trigger(
+                button(if is_busy {
+                    "Computing…"
+                } else {
+                    "Compute PMF Sweep"
+                })
+                .variant(ButtonVariant::Primary)
+                .icon(icons::ACTIVITY)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().request_pmf_sweep(19);
+                    ui.bump_scene();
+                }))
+                .build(),
+            )
+            .build()
+            .no_shrink(),
+        );
+        items.push(
             label(summary_txt)
                 .caption()
                 .secondary()
@@ -100,13 +158,15 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 .tabular_nums()
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            spacer().build(),
-        ])
-        .gap(Space::Md)
-        .align(AlignItems::Center)
-        .padding_edges(Space::Sm, Space::Md, Space::Xs, Space::Md)
-        .build()
-        .no_shrink()
+        );
+        items.push(spacer().build());
+
+        hstack(items)
+            .gap(Space::Md)
+            .align(AlignItems::Center)
+            .padding_edges(Space::Sm, Space::Md, Space::Xs, Space::Md)
+            .build()
+            .no_shrink()
     });
 
     let chart = match pmf {
@@ -133,9 +193,8 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 };
                 let coord = sample.coordinate;
                 let spoken = format!(
-                    "Pose {:.1}{}: relative energy {:.2} meV",
-                    coord,
-                    curve.unit_label,
+                    "Pose {}: relative energy {:.2} meV",
+                    format_coord(coord, &curve.unit_label),
                     sample.delta_ev * 1_000.0
                 );
 
@@ -148,7 +207,7 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 let tick_lbl =
                     if idx == 0 || idx == curve.samples.len() - 1 || idx == curve.samples.len() / 2
                     {
-                        format!("{:.0}{}", coord, curve.unit_label)
+                        format_coord(coord, &curve.unit_label)
                     } else {
                         String::new()
                     };
@@ -164,32 +223,37 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                         .build()
                         .with_style(|s| s.height(16.0)),
                 ])
-                .gap(Space::Px(3.0))
+                .gap(Space::Xs)
                 .align(AlignItems::Center)
                 .build()
                 .with_style(|s| s.height(98.0).width_percent(100.0));
 
                 cols.push(
-                    interactive_surface(col_inner)
-                        .key(format!("pmf-col-{idx}"))
-                        .role(Role::Button)
-                        .label(spoken)
-                        .on_click(clone!([state, ui], move || {
-                            ui.mate_val.set(coord as f32);
-                            let mut st = state.borrow_mut();
-                            if let Some(m_idx) = st.clamped_mate_index() {
-                                st.jump_mate_scalar(m_idx, coord);
-                            }
-                            drop(st);
-                            ui.bump_scene();
-                        }))
+                    Tooltip::new(spoken.clone())
+                        .trigger(
+                            interactive_surface(col_inner)
+                                .key(format!("pmf-col-{idx}"))
+                                .role(Role::Button)
+                                .label(spoken)
+                                .on_click(clone!([state, ui], move || {
+                                    ui.mate_val.set(coord as f32);
+                                    let mut st = state.borrow_mut();
+                                    if let Some(m_idx) = st.clamped_mate_index() {
+                                        st.jump_mate_scalar(m_idx, coord);
+                                    }
+                                    drop(st);
+                                    ui.bump_scene();
+                                }))
+                                .build()
+                                .fill_width(),
+                        )
                         .build()
                         .with_style(|s| s.flex(1.0).min_width(0.0)),
                 );
             }
 
             hstack(cols)
-                .gap(Space::Px(3.0))
+                .gap(Space::Xs)
                 .align(AlignItems::End)
                 .padding_edges(Space::Xs, Space::Md, Space::Sm, Space::Md)
                 .build()

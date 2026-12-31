@@ -10,11 +10,12 @@ use eutactic_cad::PresetKind;
 use eutactic_core::{DfmSiteStatus, MechanosyntheticVerdict, TooltipKind};
 use eutactic_phys::ReactiveBackendKind;
 use lumina::{AlignItems, Overflow, Space, View, clone};
-use lumina_ui::layout::{hstack, label, spacer, vstack};
+use lumina_ui::layout::{columns, hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     BadgeVariant, ButtonVariant, ControlSize, badge, button, scroll_view, select_with_state,
-    with_control_size,
+    text_input, with_control_size,
 };
 
 use crate::icons;
@@ -53,6 +54,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         traj_playing,
         history,
         selected_atom,
+        backend,
     ) = {
         let st = state.borrow();
         let cfg = st.mechanosynth_config();
@@ -70,6 +72,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             st.traj_playing,
             st.mechanosynth_history.clone(),
             st.view.selected_atom,
+            st.mechanosynth_backend,
         )
     };
     let is_busy = busy_label.is_some();
@@ -107,51 +110,73 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             }))
             .build();
 
-        let auto_pick_btn = button("Auto-Pick Best Site")
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::CROSSHAIR)
-            .disabled(is_busy)
-            .on_click(clone!([state, ui], move || {
-                let res = state.borrow_mut().auto_pick_next_mechanosynth_site();
-                match res {
-                    Ok((op_idx, atom_idx)) => {
-                        ui.mechanosynth_op_select
-                            .selected_signal()
-                            .set(Some(op_idx));
-                        let _ = ui.toasts.info(format!(
-                            "Selected {} target at atom #{atom_idx} (3D approach cone active).",
-                            OP_OPTIONS.get(op_idx).copied().unwrap_or("surface")
-                        ));
+        let auto_pick_btn = Tooltip::new(
+            "Automatically pick the clearest surface atom for the selected tooltip operation",
+        )
+        .trigger(
+            button("Auto-Pick Best Site")
+                .variant(if target_res.is_err() && !active_spent && !preview_active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .icon(icons::CROSSHAIR)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    let res = state.borrow_mut().auto_pick_next_mechanosynth_site();
+                    match res {
+                        Ok((op_idx, atom_idx)) => {
+                            ui.mechanosynth_op_select
+                                .selected_signal()
+                                .set(Some(op_idx));
+                            let _ = ui.toasts.info(format!(
+                                "Selected {} target at atom #{} (3D approach cone active).",
+                                OP_OPTIONS.get(op_idx).copied().unwrap_or("surface"),
+                                atom_idx + 1,
+                            ));
+                        }
+                        Err(msg) => {
+                            let _ = ui.toasts.error(msg);
+                        }
                     }
-                    Err(msg) => {
-                        let _ = ui.toasts.error(msg);
-                    }
-                }
-                ui.bump_scene();
-            }))
-            .build()
-            .key("mechanosynth-auto-pick-btn");
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("mechanosynth-auto-pick-btn"),
+        )
+        .build();
 
         let run_label = if is_busy {
             busy_label.unwrap_or("Running…")
         } else {
             "Run Live Stroke"
         };
-        let run_btn = button(run_label)
-            .variant(if active_spent {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Primary
-            })
-            .icon(icons::ATOM_PLACE)
-            .disabled(is_busy || active_spent || target_res.is_err())
-            .on_click(clone!([state, ui], move || {
-                let res = state.borrow_mut().request_mechanosynth_stroke();
-                if let Err(msg) = res {
-                    let _ = ui.toasts.error(msg);
-                }
-                ui.bump_scene();
-            }))
+        let run_tip = if active_spent {
+            "Recharge the active tooltip at the feedstock station before running another stroke"
+        } else if target_res.is_err() {
+            "Click a surface atom in the 3D viewport (or press Auto-Pick Best Site) first"
+        } else {
+            "Execute a live reactive tooltip stroke on the selected surface site"
+        };
+        let run_btn = Tooltip::new(run_tip)
+            .trigger(
+                button(run_label)
+                    .variant(if active_spent || preview_active || target_res.is_err() {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Primary
+                    })
+                    .icon(icons::ATOM_PLACE)
+                    .disabled(is_busy || active_spent || target_res.is_err())
+                    .on_click(clone!([state, ui], move || {
+                        let res = state.borrow_mut().request_mechanosynth_stroke();
+                        if let Err(msg) = res {
+                            let _ = ui.toasts.error(msg);
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build(),
+            )
             .build();
 
         let mut items: Vec<View> = vec![
@@ -251,12 +276,47 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             items.push(load_seed_btn.no_shrink());
         }
 
-        hstack(items)
-            .gap(Space::Xs)
-            .align(AlignItems::Center)
-            .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+        let mut control_rows: Vec<View> = vec![
+            hstack(items)
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+                .build()
+                .key("mechanosynth-controls-bar")
+                .no_shrink(),
+        ];
+        if backend == ReactiveBackendKind::MlipHttp {
+            let url_box = text_input(&ui.mlip_url_state)
+                .placeholder("http://127.0.0.1:8765/evaluate")
+                .on_change(clone!([state], move |val| {
+                    state.borrow_mut().mlip_endpoint_url = val.to_string();
+                }))
+                .build()
+                .key("mechanosynth-mlip-url-input")
+                .with_style(|s| s.width(260.0));
+            control_rows.push(
+                hstack([
+                    label("MLIP endpoint")
+                        .caption()
+                        .secondary()
+                        .build()
+                        .no_shrink(),
+                    url_box,
+                    spacer().build(),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Px(0.0), Space::Md, Space::Xs, Space::Md)
+                .build()
+                .fill_width()
+                .no_shrink(),
+            );
+        }
+        vstack(control_rows)
+            .gap(Space::Px(0.0))
+            .align(AlignItems::Stretch)
             .build()
-            .key("mechanosynth-controls-bar")
+            .fill_width()
             .no_shrink()
     });
 
@@ -268,7 +328,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             format!(
                 "{} targeting atom #{}",
                 op.display_name(),
-                selected_atom.unwrap_or(0)
+                selected_atom.unwrap_or(0) + 1
             ),
         ),
         Err(msg) => (
@@ -488,13 +548,18 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 .border(1.0, tc.border)
         });
 
-    let summary_row = hstack([site_card, rack_card, outcome_card])
+    let summary_row = columns([site_card, rack_card, outcome_card])
         .gap(Space::Sm)
-        .align(AlignItems::Stretch)
-        .padding_edges(Space::Xs, Space::Md, Space::Sm, Space::Md)
         .build()
         .key("mechanosynth-summary-row")
-        .with_style(|s| s.flex_grow(1.0).min_width(0.0))
+        .with_style(|s| {
+            s.flex_grow(1.0).min_width(0.0).padding_edges(
+                Space::Xs,
+                Space::Md,
+                Space::Sm,
+                Space::Md,
+            )
+        })
         .fill_width();
 
     let scroller = scroll_view(summary_row)

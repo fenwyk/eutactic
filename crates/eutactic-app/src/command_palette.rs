@@ -929,7 +929,12 @@ pub fn execute_palette_command(
                 let _ = ui
                     .toasts
                     .info("Add atoms before running geometry relaxation.");
-            } else if !st.worker.is_busy() {
+            } else if st.worker.is_busy() {
+                drop(st);
+                let _ = ui
+                    .toasts
+                    .info("Wait for the active background task to finish before running Relax.");
+            } else {
                 st.request_relax();
                 drop(st);
                 ui.bump_scene();
@@ -942,7 +947,12 @@ pub fn execute_palette_command(
                 let _ = ui
                     .toasts
                     .info("Add atoms before running 300 K thermal dynamics.");
-            } else if !st.worker.is_busy() {
+            } else if st.worker.is_busy() {
+                drop(st);
+                let _ = ui
+                    .toasts
+                    .info("Wait for the active background task to finish before running 300 K MD.");
+            } else {
                 st.request_thermal_md();
                 drop(st);
                 ui.bump_scene();
@@ -955,7 +965,12 @@ pub fn execute_palette_command(
                 let _ = ui
                     .toasts
                     .info("Add atoms before running driven full-atom dynamics.");
-            } else if !st.worker.is_busy() {
+            } else if st.worker.is_busy() {
+                drop(st);
+                let _ = ui.toasts.info(
+                    "Wait for the active background task to finish before running Driven MD.",
+                );
+            } else {
                 st.request_driven_md();
                 drop(st);
                 ui.bump_scene();
@@ -1268,6 +1283,9 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .placeholder("Type a command or goal (e.g. teflon, weld, isolate, samson, drift)…")
             .on_change(clone!([ui], move |_| {
                 ui.cmd_palette_idx.set(0);
+                ui.cmd_palette_scroll
+                    .scroll_signal()
+                    .update(|s| s.scroll_to(0.0, false));
             }))
             .build()
             .key("cmd-palette-search-input")
@@ -1412,13 +1430,23 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             Key::Down => {
                 if match_len > 0 {
                     let cur = ui.cmd_palette_idx.get_untracked();
-                    ui.cmd_palette_idx.set((cur + 1).min(match_len - 1));
+                    let next = (cur + 1).min(match_len - 1);
+                    ui.cmd_palette_idx.set(next);
+                    ui.cmd_palette_scroll.scroll_signal().update(|s| {
+                        let vh = s.viewport_height().max(320.0);
+                        s.scroll_to_item(next, 52.0, vh);
+                    });
                 }
                 EventResult::Consume
             }
             Key::Up => {
                 let cur = ui.cmd_palette_idx.get_untracked();
-                ui.cmd_palette_idx.set(cur.saturating_sub(1));
+                let next = cur.saturating_sub(1);
+                ui.cmd_palette_idx.set(next);
+                ui.cmd_palette_scroll.scroll_signal().update(|s| {
+                    let vh = s.viewport_height().max(320.0);
+                    s.scroll_to_item(next, 52.0, vh);
+                });
                 EventResult::Consume
             }
             Key::Enter => {

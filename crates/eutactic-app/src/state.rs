@@ -1537,6 +1537,7 @@ impl WorkbenchState {
             .as_deref()
             .and_then(std::path::Path::parent)
             .map(std::path::Path::to_path_buf);
+        self.push_undo_snapshot();
         self.last_recipe_fingerprint = Some(recipe_fingerprint(text));
         self.active_recipe = Some(recipe.clone());
         self.active_recipe_path = path;
@@ -1544,12 +1545,10 @@ impl WorkbenchState {
         self.last_import_summary = None;
         self.last_import_filename = None;
         self.is_standalone_assembly = false;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
         self.active_mate_idx = 0;
         self.view.active_mate_idx = 0;
         self.clear_caliper();
-        self.request_rebuild(refit);
+        self.request_rebuild_preserving_undo(refit);
         Ok(recipe)
     }
 
@@ -1862,6 +1861,18 @@ impl WorkbenchState {
         if let Some(rec_opt) = prev_rec {
             self.active_recipe = rec_opt;
         }
+        if self.active_recipe.is_some()
+            || (!self.assembly.atoms.is_empty()
+                && self.last_import_filename.as_deref() == Some("Freehand Canvas"))
+        {
+            self.is_standalone_assembly = false;
+            self.last_import_filename = None;
+        }
+        if let Some(sel) = self.selected_part
+            && usize::from(sel) >= self.assembly.parts.len()
+        {
+            self.selected_part = self.assembly.parts.first().map(|p| p.id);
+        }
         self.caliper_atoms.clear();
         self.batch_selected_atoms.clear();
         self.is_relaxed = false;
@@ -1894,6 +1905,18 @@ impl WorkbenchState {
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
         if let Some(rec_opt) = next_rec {
             self.active_recipe = rec_opt;
+        }
+        if self.active_recipe.is_some() {
+            self.is_standalone_assembly = false;
+            self.last_import_filename = None;
+        } else if self.assembly.atoms.is_empty() && self.assembly.name == "Freehand Canvas" {
+            self.is_standalone_assembly = true;
+            self.last_import_filename = Some("Freehand Canvas".to_string());
+        }
+        if let Some(sel) = self.selected_part
+            && usize::from(sel) >= self.assembly.parts.len()
+        {
+            self.selected_part = self.assembly.parts.first().map(|p| p.id);
         }
         self.caliper_atoms.clear();
         self.batch_selected_atoms.clear();
@@ -2115,8 +2138,15 @@ impl WorkbenchState {
         self.is_relaxed = true;
         self.gpu_dirty = true;
         Ok(format!(
-            "Applied relaxed coordinates from '{}' (RMSD {:.3} Å · {} DRC errors).",
-            rep.source_filename, rep.overall_rmsd_a, self.drc.error_count
+            "Applied relaxed coordinates from '{}' (RMSD {} · {} DRC {}).",
+            rep.source_filename,
+            self.length_unit.format_angstrom(rep.overall_rmsd_a),
+            self.drc.error_count,
+            if self.drc.error_count == 1 {
+                "error"
+            } else {
+                "errors"
+            }
         ))
     }
 
@@ -2126,10 +2156,7 @@ impl WorkbenchState {
         template: NewMachineTemplate,
         custom_name: Option<&str>,
     ) -> Result<(String, String), String> {
-        let preserve_undo = template == NewMachineTemplate::FreehandSeed;
-        if preserve_undo {
-            self.push_undo_snapshot();
-        }
+        self.push_undo_snapshot();
         let rec = build_new_machine_recipe(template, custom_name);
         let name = rec.name.clone();
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
@@ -2143,11 +2170,7 @@ impl WorkbenchState {
         self.clear_machine_sim();
         self.machine_fluid_sites.clear();
         self.machine_playing = false;
-        if preserve_undo {
-            self.request_rebuild_preserving_undo(true);
-        } else {
-            self.request_rebuild(true);
-        }
+        self.request_rebuild_preserving_undo(true);
         Ok((name, toml))
     }
 
@@ -2239,7 +2262,7 @@ impl WorkbenchState {
             let built = match eutactic_cad::build_recipe(&single, &BuildBudget::default()) {
                 Ok(b) => b,
                 Err(err) => {
-                    self.undo_stack.pop();
+                    self.discard_last_undo_snapshot();
                     return Err(format!(
                         "Failed to build {}: {err}",
                         template.display_name()
@@ -2248,7 +2271,7 @@ impl WorkbenchState {
             };
             let new_part_idx = self.assembly.parts.len();
             let new_pid = u16::try_from(new_part_idx).map_err(|_| {
-                self.undo_stack.pop();
+                self.discard_last_undo_snapshot();
                 "Maximum part count exceeded.".to_string()
             })?;
             let mut new_meta =
@@ -8661,6 +8684,10 @@ pub struct WorkbenchUiInner {
     pub recipe_editor_status: Signal<RecipeCompileStatus>,
     /// Export to LAMMPS modal open state.
     pub export_open: Signal<bool>,
+    /// Active tab index inside the Export modal (`0` LAMMPS, `1` SAMSON/Review, `2` Topologies, `3` Atomic CAD).
+    pub export_tab: Signal<usize>,
+    /// Active severity filter in the Atomic DFM drawer (`0` All, `1` Blocked, `2` Tight).
+    pub dfm_filter: Signal<usize>,
     /// Studio Still (`F9`) & Video Capture modal open state.
     pub studio_open: Signal<bool>,
     /// Studio Capture render engine selector (`0` = Path-Traced, `1` = Studio PCF Shadows, `2` = Interactive).
@@ -9061,6 +9088,8 @@ impl WorkbenchUi {
             recipe_template_select: SelectState::new(Some(0)),
             recipe_editor_status: Signal::new(RecipeCompileStatus::Idle),
             export_open: Signal::new(false),
+            export_tab: Signal::new(0),
+            dfm_filter: Signal::new(0),
             studio_open: Signal::new(false),
             studio_mode_select: SelectState::new(Some(0)),
             studio_format_select: SelectState::new(Some(0)),
@@ -9204,17 +9233,17 @@ impl WorkbenchUi {
             mate_ref_part_select: SelectState::new(Some(0)),
             mate_kind_select: SelectState::new(Some(0)),
             mate_axis_select: SelectState::new(Some(0)),
-            mate_clearance_input: NumberInputState::new(3.4),
+            mate_clearance_input: NumberInputState::new(prefs.length_unit.from_angstrom_f32(3.4)),
             mate_param_input: NumberInputState::new(-1.0),
-            cad_bool_param: NumberInputState::new(4.5),
+            cad_bool_param: NumberInputState::new(prefs.length_unit.from_angstrom_f32(4.5)),
             new_machine_open: Signal::new(false),
             new_machine_template: Signal::new(1),
             new_machine_name: TextFieldState::new(""),
             new_machine_scroll: ScrollController::new(0.0, 0.0),
-            part_dim_a: NumberInputState::new(7.5),
-            part_dim_b: NumberInputState::new(18.0),
-            part_dim_c: NumberInputState::new(24.0),
-            part_dim_d: NumberInputState::new(9.0),
+            part_dim_a: NumberInputState::new(prefs.length_unit.from_angstrom_f32(7.5)),
+            part_dim_b: NumberInputState::new(prefs.length_unit.from_angstrom_f32(18.0)),
+            part_dim_c: NumberInputState::new(prefs.length_unit.from_angstrom_f32(24.0)),
+            part_dim_d: NumberInputState::new(prefs.length_unit.from_angstrom_f32(9.0)),
             part_tx: NumberInputState::new(0.0),
             part_ty: NumberInputState::new(0.0),
             part_tz: NumberInputState::new(0.0),
@@ -9225,13 +9254,13 @@ impl WorkbenchUi {
             part_polar_count: NumberInputState::new(1.0),
             synced_part_key: Rc::new(RefCell::new(None)),
             chem_zone_select: SelectState::new(Some(0)),
-            chem_zone_value: NumberInputState::new(12.5),
+            chem_zone_value: NumberInputState::new(prefs.length_unit.from_angstrom_f32(12.5)),
             chem_passivant_select: SelectState::new(Some(0)),
             chem_doping_select: SelectState::new(Some(0)),
             chem_weld_part_select: SelectState::new(Some(0)),
-            chem_weld_fillet: NumberInputState::new(2.0),
+            chem_weld_fillet: NumberInputState::new(prefs.length_unit.from_angstrom_f32(2.0)),
             chem_link_part_select: SelectState::new(Some(0)),
-            chem_link_gap: NumberInputState::new(3.4),
+            chem_link_gap: NumberInputState::new(prefs.length_unit.from_angstrom_f32(3.4)),
             sec_part_props_open: Signal::new(true),
             sec_mate_open: Signal::new(false),
             sec_chemistry_open: Signal::new(false),
@@ -9264,7 +9293,8 @@ impl WorkbenchUi {
             .selected_signal()
             .get_untracked()
             .unwrap_or(0);
-        let z_val = f64::from(self.chem_zone_value.get_untracked());
+        let unit = self.length_unit.get_untracked();
+        let z_val = unit.to_angstrom_f64(self.chem_zone_value.get_untracked());
         state
             .borrow_mut()
             .sync_chemistry_zone_preview(open, z_idx, z_val);
@@ -9392,40 +9422,43 @@ impl WorkbenchUi {
             return;
         }
         *self.synced_part_key.borrow_mut() = Some(key);
+        let unit = self.length_unit.get_untracked();
         match &snap.geometry {
             EditablePartGeometry::CrystalCylinder { radius_a, length_a } => {
-                self.part_dim_a.sync(*radius_a as f32);
-                self.part_dim_b.sync(*length_a as f32);
+                self.part_dim_a.sync(unit.from_angstrom_f32(*radius_a));
+                self.part_dim_b.sync(unit.from_angstrom_f32(*length_a));
             }
             EditablePartGeometry::CrystalTube {
                 inner_radius_a,
                 outer_radius_a,
                 length_a,
             } => {
-                self.part_dim_a.sync(*inner_radius_a as f32);
-                self.part_dim_b.sync(*outer_radius_a as f32);
-                self.part_dim_c.sync(*length_a as f32);
+                self.part_dim_a
+                    .sync(unit.from_angstrom_f32(*inner_radius_a));
+                self.part_dim_b
+                    .sync(unit.from_angstrom_f32(*outer_radius_a));
+                self.part_dim_c.sync(unit.from_angstrom_f32(*length_a));
             }
             EditablePartGeometry::CrystalBox {
                 size_x_a,
                 size_y_a,
                 size_z_a,
             } => {
-                self.part_dim_a.sync(*size_x_a as f32);
-                self.part_dim_b.sync(*size_y_a as f32);
-                self.part_dim_c.sync(*size_z_a as f32);
+                self.part_dim_a.sync(unit.from_angstrom_f32(*size_x_a));
+                self.part_dim_b.sync(unit.from_angstrom_f32(*size_y_a));
+                self.part_dim_c.sync(unit.from_angstrom_f32(*size_z_a));
             }
             EditablePartGeometry::CrystalCone {
                 base_radius_a,
                 top_radius_a,
                 length_a,
             } => {
-                self.part_dim_a.sync(*base_radius_a as f32);
-                self.part_dim_b.sync(*top_radius_a as f32);
-                self.part_dim_c.sync(*length_a as f32);
+                self.part_dim_a.sync(unit.from_angstrom_f32(*base_radius_a));
+                self.part_dim_b.sync(unit.from_angstrom_f32(*top_radius_a));
+                self.part_dim_c.sync(unit.from_angstrom_f32(*length_a));
             }
             EditablePartGeometry::CrystalSphere { radius_a } => {
-                self.part_dim_a.sync(*radius_a as f32);
+                self.part_dim_a.sync(unit.from_angstrom_f32(*radius_a));
             }
             EditablePartGeometry::CrystalGear {
                 hub_radius_a,
@@ -9433,10 +9466,11 @@ impl WorkbenchUi {
                 tooth_radius_a,
                 thickness_a,
             } => {
-                self.part_dim_a.sync(*hub_radius_a as f32);
+                self.part_dim_a.sync(unit.from_angstrom_f32(*hub_radius_a));
                 self.part_dim_b.sync(*teeth as f32);
-                self.part_dim_c.sync(*tooth_radius_a as f32);
-                self.part_dim_d.sync(*thickness_a as f32);
+                self.part_dim_c
+                    .sync(unit.from_angstrom_f32(*tooth_radius_a));
+                self.part_dim_d.sync(unit.from_angstrom_f32(*thickness_a));
             }
             EditablePartGeometry::Cnt {
                 n,
@@ -9446,19 +9480,23 @@ impl WorkbenchUi {
                 target_clearance_a,
             } => {
                 if let Some(ar) = around_radius_a {
-                    self.part_dim_a.sync(*ar as f32);
-                    self.part_dim_b.sync(*target_clearance_a as f32);
+                    self.part_dim_a.sync(unit.from_angstrom_f32(*ar));
+                    self.part_dim_b
+                        .sync(unit.from_angstrom_f32(*target_clearance_a));
                 } else {
                     self.part_dim_a.sync(*n as f32);
                     self.part_dim_b.sync(*m as f32);
                 }
-                self.part_dim_c.sync(*length_a as f32);
+                self.part_dim_c.sync(unit.from_angstrom_f32(*length_a));
             }
             EditablePartGeometry::Imported { .. } | EditablePartGeometry::CompoundCrystal => {}
         }
-        self.part_tx.sync(snap.translation_a[0] as f32);
-        self.part_ty.sync(snap.translation_a[1] as f32);
-        self.part_tz.sync(snap.translation_a[2] as f32);
+        self.part_tx
+            .sync(unit.from_angstrom_f32(snap.translation_a[0]));
+        self.part_ty
+            .sync(unit.from_angstrom_f32(snap.translation_a[1]));
+        self.part_tz
+            .sync(unit.from_angstrom_f32(snap.translation_a[2]));
         self.part_rx.sync(snap.rotation_deg[0] as f32);
         self.part_ry.sync(snap.rotation_deg[1] as f32);
         self.part_rz.sync(snap.rotation_deg[2] as f32);
@@ -9823,15 +9861,40 @@ impl WorkbenchUi {
 
     /// Sets the active length display unit (`nm` or `Å`) and persists the preference.
     pub fn set_length_unit(&self, unit: LengthUnit, state: &Rc<RefCell<WorkbenchState>>) {
+        let prev_unit = self.length_unit.get_untracked();
         self.length_unit.set(unit);
-        let params = {
+        let (params, rec_opt) = {
             let mut st = state.borrow_mut();
             st.length_unit = unit;
             st.preferences.length_unit = unit;
             st.save_preferences_if_enabled();
-            st.params
+            (st.params, st.active_recipe.clone())
         };
         self.sync_inspector_from_params(params);
+        if let Some(ref rec) = rec_opt {
+            self.sync_recipe_param_inputs(rec);
+        }
+        self.sync_selected_part_inputs(&state.borrow());
+        if prev_unit != unit {
+            let rescale = |input: &NumberInputState| {
+                let canonical_a = prev_unit.to_angstrom_f64(input.get_untracked());
+                input.sync(unit.from_angstrom_f32(canonical_a));
+            };
+            rescale(&self.chem_zone_value);
+            rescale(&self.chem_weld_fillet);
+            rescale(&self.chem_link_gap);
+            rescale(&self.mate_clearance_input);
+            rescale(&self.cad_bool_param);
+            let mate_kind = self
+                .mate_kind_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0);
+            if matches!(mate_kind, 1 | 2) {
+                rescale(&self.mate_param_input);
+            }
+            *self.sweep_last_param.borrow_mut() = None;
+        }
         self.bump_scene();
     }
 
@@ -10665,12 +10728,17 @@ impl WorkbenchUi {
 
     /// Synchronizes persistent `NumberInputState` slots for every `[params.*]` entry in `recipe`.
     pub fn sync_recipe_param_inputs(&self, recipe: &AssemblyRecipe) {
+        let unit = self.length_unit.get_untracked();
         let to_sync: Vec<(NumberInputState, f32)> = {
             let mut map = self.recipe_param_inputs.borrow_mut();
             map.retain(|k, _| recipe.params.contains_key(k));
             let mut pending = Vec::new();
             for (k, p) in &recipe.params {
-                let target = p.value as f32;
+                let target = if p.unit.as_deref() == Some("Å") {
+                    unit.from_angstrom_f32(p.value)
+                } else {
+                    p.value as f32
+                };
                 if let Some(existing) = map.get(k) {
                     if (existing.get_untracked() - target).abs() > 1e-5 {
                         pending.push((existing.clone(), target));

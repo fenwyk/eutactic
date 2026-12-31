@@ -105,10 +105,18 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 .fill_width()
                 .key("simple-inspector-content");
         }
-        if ui.workbench_mode.get() == WorkbenchMode::Factory {
+        let is_shape_fill_active =
+            state.borrow().transform_gizmo_mode == crate::renderer::TransformGizmoMode::ShapeFill;
+        if ui.workbench_mode.get() == WorkbenchMode::Factory || is_shape_fill_active {
             let _ = ui.hud_rev.get();
         }
         let mut sections: Vec<View> = Vec::new();
+        if is_shape_fill_active {
+            sections.extend(crate::freehand_author::build_shape_fill_inspector_card(
+                state, ui,
+            ));
+            sections.push(divider().build());
+        }
         let (
             params,
             active_recipe,
@@ -319,12 +327,14 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 .build()
         };
 
-        // Contextual Priority Section: whenever an atom/caliper is selected (or undo/redo is available),
-        // surface Selected Atom + 3D Caliper + Direct Atomic Edit immediately at the top of the Inspector!
+        // Contextual Priority Section: only surface SELECTED ATOM / DIRECT ATOMIC EDIT at the top
+        // of the Inspector when an atom or caliper chain is actually selected. Undo/Redo history
+        // alone renders as a compact history bar without a misleading SELECTED ATOM heading.
         let has_active_atom_selection = selected_atom_info.is_some()
             || !edit_context.0.is_empty()
-            || edit_context.5 > 0
-            || edit_context.6 > 0;
+            || !caliper_info.0.is_empty();
+        let has_history_only =
+            !has_active_atom_selection && (edit_context.5 > 0 || edit_context.6 > 0);
         let mut selection_views: Vec<View> = Vec::new();
         {
             let mut selected_part_for_passivate: Option<u16> = None;
@@ -435,7 +445,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         vdw_gap_angstrom,
                         bonded,
                     } => {
-                        cal_rows.push(kv_row("Chain", format!("#{a} ↔ #{b}")));
+                        cal_rows.push(kv_row("Chain", format!("#{} ↔ #{}", a + 1, b + 1)));
                         cal_rows.push(kv_row("Distance", unit.format_angstrom(distance_angstrom)));
                         cal_rows.push(kv_row(
                             "vdW clearance",
@@ -456,7 +466,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         leg_ab_angstrom,
                         leg_bc_angstrom,
                     } => {
-                        cal_rows.push(kv_row("Chain", format!("#{a} — #{b} — #{c}")));
+                        cal_rows.push(kv_row(
+                            "Chain",
+                            format!("#{} — #{} — #{}", a + 1, b + 1, c + 1),
+                        ));
                         cal_rows.push(kv_row("Angle", format!("{angle_deg:.2}°")));
                         cal_rows.push(kv_row(
                             "Legs |AB| / |BC|",
@@ -472,7 +485,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         dihedral_deg,
                         central_length_angstrom,
                     } => {
-                        cal_rows.push(kv_row("Chain", format!("#{a}–#{b}–#{c}–#{d}")));
+                        cal_rows.push(kv_row(
+                            "Chain",
+                            format!("#{}–#{}–#{}–#{}", a + 1, b + 1, c + 1, d + 1),
+                        ));
                         cal_rows.push(kv_row("Dihedral torsion", format!("{dihedral_deg:+.2}°")));
                         cal_rows.push(kv_row(
                             "Central bond |BC|",
@@ -509,7 +525,9 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             ) = edit_context;
             if !selected_ids.is_empty() || undo_depth > 0 || redo_depth > 0 {
                 let mut edit_rows: Vec<View> = Vec::new();
-                edit_rows.push(section_heading("DIRECT ATOMIC EDIT"));
+                if !selected_ids.is_empty() {
+                    edit_rows.push(section_heading("DIRECT ATOMIC EDIT"));
+                }
 
                 if is_batch_sel {
                     edit_rows.push(kv_row(
@@ -847,7 +865,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 if let Some(pid) = selected_part_for_passivate {
                     edit_rows.push(
                         hstack([
-                            button("Shift +1 Å Z")
+                            button(format!("Shift +{} Z", unit.format_angstrom(1.0)))
                                 .variant(ButtonVariant::Ghost)
                                 .disabled(is_busy)
                                 .on_click(clone!([state, ui], move || {
@@ -1055,7 +1073,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 );
             }
         }
-        if has_active_atom_selection {
+        if has_active_atom_selection || has_history_only {
             sections.extend(selection_views);
             sections.push(divider().build());
         }
@@ -2357,7 +2375,12 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     clone!([state, ui, mate_name], move || {
                         with_control_size(ControlSize::Small, || {
                             let live = ui.mate_val.get();
-                            let readout = format!("{live:.1}{unit_lbl}");
+                            let u = ui.length_unit.get();
+                            let readout = if unit_lbl == "Å" {
+                                u.format_angstrom(f64::from(live))
+                            } else {
+                                format!("{live:.1}{unit_lbl}")
+                            };
                             vstack([
                                 hstack([
                                     label(&mate_name).caption().secondary().build(),
@@ -2432,11 +2455,15 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                         ui.slice_x.set(1.0);
                         ui.slice_y.set(1.0);
                         ui.slice_z.set(1.0);
+                        ui.hide_h_toggle.set(false);
                         let mut st = state.borrow_mut();
                         st.view.slice_x = 1.0;
                         st.view.slice_y = 1.0;
                         st.view.slice_z = 1.0;
+                        st.view.hide_hydrogens = false;
+                        st.preferences.hide_hydrogens = false;
                         st.gpu_dirty = true;
+                        st.save_preferences_if_enabled();
                         drop(st);
                         ui.bump_scene();
                     }))
@@ -2752,7 +2779,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     format!("{} ({}/6 DOFs)", rep.part_name, rep.constrained_dof_count),
                 ));
                 st_rows.push(kv_row(
-                    "K_xyz",
+                    "Linear stiffness",
                     format!(
                         "{:.1} / {:.1} / {:.1} N/m",
                         rep.translational_stiffness_npm[0],
@@ -2761,7 +2788,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     ),
                 ));
                 st_rows.push(kv_row(
-                    "K_rot",
+                    "Rotational stiffness",
                     format!(
                         "{:.1} / {:.1} / {:.1} nN·nm",
                         rep.rotational_stiffness_nm_per_rad[0] * 1.0e18,

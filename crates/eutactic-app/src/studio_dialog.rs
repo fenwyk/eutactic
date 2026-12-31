@@ -22,18 +22,6 @@ use crate::renderer::encode_rgba8_png;
 use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 use crate::video_encoder::VideoExportFormat;
 
-const CAPTURE_MODE_OPTIONS: &[&str] = &[
-    StudioCaptureMode::PathTraced.display_name(),
-    StudioCaptureMode::StudioShadows.display_name(),
-    StudioCaptureMode::Interactive.display_name(),
-];
-
-const FORMAT_OPTIONS: &[&str] = &[
-    VideoExportFormat::Mp4Av1.display_name(),
-    VideoExportFormat::Apng.display_name(),
-    VideoExportFormat::PngSequence.display_name(),
-];
-
 const RESOLUTION_OPTIONS: &[&str] = &[
     "Viewport (1×)",
     "HD (1280×720)",
@@ -90,6 +78,10 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         )
     };
 
+    let mode_idx = ui.studio_mode_select.selected_signal().get().unwrap_or(0);
+    let format_idx = ui.studio_format_select.selected_signal().get().unwrap_or(0);
+    let is_path_traced = mode_idx == 0;
+
     let body = with_control_size(ControlSize::Small, || {
         let mut rows: Vec<View> = Vec::new();
         rows.push(
@@ -100,34 +92,68 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
             ))
             .body()
             .secondary()
+            .wrap()
             .build(),
+        );
+
+        rows.push(
+            vstack([
+                Tooltip::new(
+                    "Path-Traced uses multi-bounce GPU ray tracing with soft area shadows; Studio uses real-time soft shadows; Interactive uses fast analytical spheres.",
+                )
+                .trigger(label("Render engine").caption().secondary().build())
+                .build(),
+                lumina_ui::widgets::segmented_control_controlled(
+                    &["Path-Traced", "Studio Shadows", "Interactive"],
+                    Some(mode_idx),
+                    clone!([ui], move |idx| {
+                        ui.studio_mode_select.selected_signal().set(Some(idx));
+                    }),
+                )
+                .full_width(true)
+                .key("studio-mode-select")
+                .label("Render engine")
+                .build()
+                .fill_width(),
+            ])
+            .gap(Space::Xs)
+            .build()
+            .fill_width(),
         );
 
         rows.push(
             columns([
                 vstack([
                     Tooltip::new(
-                        "Path-Traced Studio uses progressive multi-bounce WGSL ray tracing with soft area shadows; Studio uses real-time 2048² PCF shadows; Interactive uses fast analytical impostors.",
+                        "Royalty-free AV1 inside a fast-start MP4 container, lossless animated PNG (APNG), or an individual PNG frame folder.",
                     )
-                    .trigger(label("Render engine").caption().secondary().build())
+                    .trigger(label("Video format").caption().secondary().build())
                     .build(),
-                    select_with_state(CAPTURE_MODE_OPTIONS, &ui.studio_mode_select)
-                        .build()
-                        .key("studio-mode-select")
-                        .fill_width(),
+                    lumina_ui::widgets::segmented_control_controlled(
+                        &["MP4 (AV1)", "APNG", "PNG Frames"],
+                        Some(format_idx),
+                        clone!([ui], move |idx| {
+                            ui.studio_format_select.selected_signal().set(Some(idx));
+                        }),
+                    )
+                    .full_width(true)
+                    .key("studio-format-select")
+                    .label("Video format")
+                    .build()
+                    .fill_width(),
                 ])
                 .gap(Space::Xs)
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 vstack([
                     Tooltip::new(
-                        "Royalty-free AV1 inside a fast-start MP4 container (plays natively in Chrome, Firefox, Safari/QuickTime on Apple Silicon, VLC, Discord & YouTube), lossless DEFLATE APNG, or a PNG frame folder.",
+                        "Output pixel resolution for stills, 360° turntables, and simulation videos across all three render engines.",
                     )
-                    .trigger(label("Video format").caption().secondary().build())
+                    .trigger(label("Output resolution").caption().secondary().build())
                     .build(),
-                    select_with_state(FORMAT_OPTIONS, &ui.studio_format_select)
+                    select_with_state(RESOLUTION_OPTIONS, &ui.studio_res_select)
                         .build()
-                        .key("studio-format-select")
+                        .key("studio-res-select")
                         .fill_width(),
                 ])
                 .gap(Space::Xs)
@@ -140,33 +166,19 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         );
 
         rows.push(
-            vstack([
-                Tooltip::new(
-                    "Output pixel resolution for stills, 360° turntables, and simulation videos across all three render engines.",
-                )
-                .trigger(label("Output resolution").caption().secondary().build())
-                .build(),
-                select_with_state(RESOLUTION_OPTIONS, &ui.studio_res_select)
-                    .build()
-                    .key("studio-res-select")
-                    .fill_width(),
-            ])
-            .gap(Space::Xs)
-            .build()
-            .fill_width(),
-        );
-
-        rows.push(
             columns([
                 hstack([
-                    Tooltip::new(
-                        "Monte Carlo samples per pixel for Path-Traced Studio renders (24–32 spp is clean and fast; 64–128 spp is publication-grade).",
-                    )
-                    .trigger(label("Path-trace spp").caption().secondary().build())
+                    Tooltip::new(if is_path_traced {
+                        "Samples per pixel for Path-Traced renders (24–32 is clean and fast; 64–128 is publication-grade)."
+                    } else {
+                        "Only applies when Render engine is set to Path-Traced."
+                    })
+                    .trigger(label("Path-trace samples").caption().secondary().build())
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     number_input(&ui.studio_spp_input)
                         .key("studio-spp-input")
+                        .disabled(!is_path_traced)
                         .range(8.0, 128.0)
                         .step(8.0)
                         .precision(0)
@@ -222,14 +234,17 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 hstack([
-                    Tooltip::new(
-                        "Optional smooth camera yaw orbit swept across a simulation capture (0° keeps the camera stationary).",
-                    )
+                    Tooltip::new(if can_capture_sim {
+                        "Optional smooth camera yaw orbit swept across a simulation capture (0° keeps the camera stationary)."
+                    } else {
+                        "Switch to Simulate, Factory, or load a Trajectory to configure simulation camera orbit."
+                    })
                     .trigger(label("Sim orbit (°)").caption().secondary().build())
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     number_input(&ui.studio_orbit_input)
                         .key("studio-orbit-input")
+                        .disabled(!can_capture_sim)
                         .range(0.0, 360.0)
                         .step(15.0)
                         .precision(0)
@@ -248,9 +263,11 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
 
         rows.push(
             hstack([
-                Tooltip::new(
-                    "Stamp a crisp bottom-left simulation timestamp (fs / ps / ns) onto every captured simulation frame and video.",
-                )
+                Tooltip::new(if can_capture_sim {
+                    "Stamp a crisp bottom-left simulation timestamp (fs / ps / ns) onto every captured simulation frame and video."
+                } else {
+                    "Switch to Simulate, Factory, or load a Trajectory to burn a simulation clock onto captured video frames."
+                })
                 .trigger(
                     label("Simulation clock overlay (fs / ps)")
                         .caption()
@@ -260,6 +277,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 toggle(&ui.studio_burn_clock, "")
+                    .disabled(!can_capture_sim)
                     .build()
                     .key("studio-burn-clock-switch"),
             ])
@@ -383,7 +401,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
 
     let _actions_rev = ui.actions.revision().get();
     let still_subtitle = format!(
-        "{}, Studio PCF shadows & royalty-free AV1 MP4 / APNG video",
+        "{}, Studio shadows & AV1 MP4 / APNG video",
         crate::keybindings::label_with_shortcut(
             "Path-traced stills",
             &ui.actions,
@@ -392,7 +410,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
     );
     dialog_shell("Studio Still & Video Capture", body)
         .subtitle(still_subtitle)
-        .size(560.0, 464.0)
+        .size(580.0, 488.0)
         .body_padding(Space::Md)
         .cancel_label("Close")
         .confirm_label("Render Still (.png)…")

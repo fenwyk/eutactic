@@ -9,7 +9,8 @@ use eutactic_phys::{
     LammpsPotential, ReactiveBackendKind, ReactiveDriveProtocol, export_reactive_subbox_lammps_deck,
 };
 use lumina::{AlignItems, JustifyContent, Overflow, Space, View, clone};
-use lumina_ui::layout::{hstack, label, spacer, vstack};
+use lumina_ui::layout::{columns, hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
     BadgeVariant, ButtonVariant, ControlSize, badge, button, scroll_view, select_with_state,
@@ -53,7 +54,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (subbox_opt, cal_opt, report_opt, backend, busy_label, is_coupling_lens) = {
+    let (subbox_opt, cal_opt, report_opt, backend, busy_label, is_coupling_lens, unit) = {
         let st = state.borrow();
         (
             st.active_subbox.clone(),
@@ -62,6 +63,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             st.reactive_backend,
             st.worker.busy_label(),
             st.view.lens == ViewportLens::SubboxCoupling,
+            st.length_unit,
         )
     };
     let is_busy = busy_label.is_some();
@@ -106,15 +108,32 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             }))
             .build();
 
-        let carve_btn = button("Carve Sub-Box")
-            .variant(ButtonVariant::Ghost)
+        let has_subbox = subbox_opt.is_some();
+        let carve_btn = Tooltip::new(if has_subbox {
+            "Re-carve the local reactive sub-box around the active site"
+        } else {
+            "Carve a calibrated local reactive sub-box around the active site (required before running)"
+        })
+        .trigger(
+            button(if has_subbox {
+                "Re-Carve Sub-Box"
+            } else {
+                "Carve Sub-Box"
+            })
+            .variant(if has_subbox {
+                ButtonVariant::Ghost
+            } else {
+                ButtonVariant::Primary
+            })
             .icon(icons::SLICE)
             .disabled(is_busy)
             .on_click(clone!([state, ui], move || {
                 state.borrow_mut().request_carve_subbox();
                 ui.bump_scene();
             }))
-            .build();
+            .build(),
+        )
+        .build();
 
         let run_label = if is_busy {
             busy_label.unwrap_or("Running…")
@@ -124,95 +143,126 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             "Run Reactive Coupling"
         };
 
-        let has_subbox = subbox_opt.is_some();
-        let run_btn = button(run_label)
-            .variant(ButtonVariant::Primary)
-            .icon(if backend == ReactiveBackendKind::ExportOnly {
-                icons::EXPORT
-            } else {
-                icons::REACTIVE
-            })
-            .disabled(is_busy)
-            .on_click(clone!([state, ui], move || {
-                let (sb_opt, cal_opt, cur_backend) = {
-                    let st = state.borrow();
-                    (
-                        st.active_subbox.clone(),
-                        st.subbox_calibration.clone(),
-                        st.reactive_backend,
-                    )
-                };
-                if cur_backend == ReactiveBackendKind::ExportOnly {
+        let run_btn = Tooltip::new(if !has_subbox {
+            "Carve a sub-box first before running reactive coupling or exporting a deck"
+        } else if backend == ReactiveBackendKind::ExportOnly {
+            "Export calibrated reactive sub-box LAMMPS deck"
+        } else {
+            "Run multiscale reactive coupling on the carved sub-box"
+        })
+        .trigger(
+            button(run_label)
+                .variant(if has_subbox {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .icon(if backend == ReactiveBackendKind::ExportOnly {
+                    icons::EXPORT
+                } else {
+                    icons::REACTIVE
+                })
+                .disabled(is_busy || !has_subbox)
+                .on_click(clone!([state, ui], move || {
+                    let (sb_opt, cal_opt, cur_backend) = {
+                        let st = state.borrow();
+                        (
+                            st.active_subbox.clone(),
+                            st.subbox_calibration.clone(),
+                            st.reactive_backend,
+                        )
+                    };
                     let Some(sb) = sb_opt else {
-                        state.borrow_mut().request_carve_subbox();
-                        ui.bump_scene();
                         return;
                     };
-                    let cal = cal_opt.unwrap_or_else(|| {
-                        let mech = state.borrow().reactive_arm_scale.mechanics_report();
-                        eutactic_phys::BoundarySpringCalibration::from_stiffness_6x6(
+                    if cur_backend == ReactiveBackendKind::ExportOnly {
+                        let cal = cal_opt.unwrap_or_else(|| {
+                            let mech = state.borrow().reactive_arm_scale.mechanics_report();
+                            eutactic_phys::BoundarySpringCalibration::from_stiffness_6x6(
+                                &sb,
+                                mech.stiffness_6x6,
+                            )
+                        });
+                        match export_reactive_subbox_lammps_deck(
                             &sb,
-                            mech.stiffness_6x6,
-                        )
-                    });
-                    match export_reactive_subbox_lammps_deck(
-                        &sb,
-                        &cal,
-                        &ReactiveDriveProtocol::default(),
-                        LammpsPotential::Airebo,
-                        None,
-                    ) {
-                        Ok(deck) => {
-                            let ui = ui.clone();
-                            platform_io::save_reactive_lammps_deck(deck, move |res| match res {
-                                Ok(Some(dest)) => {
-                                    let _ = ui.toasts.success(format!(
-                                        "Exported calibrated reactive sub-box deck to {dest}."
-                                    ));
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    let _ = ui.toasts.error(err);
-                                }
-                            });
+                            &cal,
+                            &ReactiveDriveProtocol::default(),
+                            LammpsPotential::Airebo,
+                            None,
+                        ) {
+                            Ok(deck) => {
+                                let ui = ui.clone();
+                                platform_io::save_reactive_lammps_deck(
+                                    deck,
+                                    move |res| match res {
+                                        Ok(Some(dest)) => {
+                                            let _ = ui.toasts.success(format!(
+                                            "Exported calibrated reactive sub-box deck to {dest}."
+                                        ));
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            let _ = ui.toasts.error(err);
+                                        }
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let _ = ui.toasts.error(err.to_string());
+                            }
                         }
-                        Err(err) => {
-                            let _ = ui.toasts.error(err.to_string());
-                        }
+                        return;
                     }
-                    return;
-                }
-                if !has_subbox {
-                    state.borrow_mut().request_carve_subbox();
-                } else {
                     state.borrow_mut().request_reactive_run();
-                }
-                ui.bump_scene();
-            }))
-            .build();
-
-        let lens_btn = button(if is_coupling_lens {
-            "Coupling Lens Active"
-        } else {
-            "Coupling Lens"
-        })
-        .variant(ButtonVariant::Ghost)
-        .active(is_coupling_lens)
-        .on_click(clone!([state, ui], move || {
-            ui.lens_select.selected_signal().set(Some(7));
-            ui.select_lens(7, &state);
-        }))
+                    ui.bump_scene();
+                }))
+                .build(),
+        )
         .build();
 
-        let mut bar: Vec<View> = vec![
-            scen_picker,
-            arm_picker,
-            backend_picker,
-            carve_btn,
-            run_btn,
-            lens_btn,
+        let lens_btn = Tooltip::new(if is_coupling_lens {
+            "Return to Element (CPK) viewport coloring"
+        } else {
+            "Highlight quantum/reactive sub-box coupling zones in the 3D viewport"
+        })
+        .trigger(
+            button(if is_coupling_lens {
+                "Coupling Lens Active"
+            } else {
+                "Coupling Lens"
+            })
+            .variant(ButtonVariant::Ghost)
+            .active(is_coupling_lens)
+            .on_click(clone!([state, ui], move || {
+                let target_idx = if is_coupling_lens {
+                    ViewportLens::ElementCpk as usize
+                } else {
+                    ViewportLens::SubboxCoupling as usize
+                };
+                ui.lens_select.selected_signal().set(Some(target_idx));
+                ui.select_lens(target_idx, &state);
+            }))
+            .build(),
+        )
+        .build();
+
+        let bar = hstack([
+            scen_picker.no_shrink(),
+            arm_picker.no_shrink(),
+            backend_picker.no_shrink(),
+            carve_btn.no_shrink(),
+            run_btn.no_shrink(),
+            lens_btn.no_shrink(),
             spacer().build(),
-        ];
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+        .build()
+        .fill_width()
+        .no_shrink();
+
+        let mut control_rows: Vec<View> = vec![bar];
         if backend == ReactiveBackendKind::MlipHttp {
             let url_box = text_input(&ui.mlip_url_state)
                 .placeholder("http://127.0.0.1:8765/evaluate")
@@ -220,15 +270,31 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     state.borrow_mut().mlip_endpoint_url = val.to_string();
                 }))
                 .build()
-                .with_style(|s| s.width(230.0).flex_shrink(0.0));
-            bar.push(url_box);
+                .with_style(|s| s.width(260.0).flex_shrink(0.0));
+            control_rows.push(
+                hstack([
+                    label("MLIP endpoint")
+                        .caption()
+                        .secondary()
+                        .build()
+                        .no_shrink(),
+                    url_box,
+                    spacer().build(),
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Px(0.0), Space::Md, Space::Xs, Space::Md)
+                .build()
+                .fill_width()
+                .no_shrink(),
+            );
         }
 
-        hstack(bar)
-            .gap(Space::Sm)
-            .align(AlignItems::Center)
-            .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+        vstack(control_rows)
+            .gap(Space::Px(0.0))
+            .align(AlignItems::Stretch)
             .build()
+            .fill_width()
             .no_shrink()
     });
 
@@ -251,11 +317,11 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .tabular_nums()
             .build(),
             label(format!(
-                "Severed covalent bonds capped: {} · Anchor ref ({:.1}, {:.1}, {:.1}) Å",
+                "Severed covalent bonds capped: {} · Anchor ref ({}, {}, {})",
                 sb.severed_bonds_capped,
-                cal.anchor_reference_angstrom.x,
-                cal.anchor_reference_angstrom.y,
-                cal.anchor_reference_angstrom.z
+                unit.format_angstrom(cal.anchor_reference_angstrom.x),
+                unit.format_angstrom(cal.anchor_reference_angstrom.y),
+                unit.format_angstrom(cal.anchor_reference_angstrom.z)
             ))
             .caption()
             .secondary()
@@ -416,13 +482,18 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             })
         };
 
-        let summary_row = hstack([comp_card, spring_card, run_card])
+        let summary_row = columns([comp_card, spring_card, run_card])
             .gap(Space::Sm)
-            .align(AlignItems::Stretch)
-            .padding_edges(Space::Xs, Space::Md, Space::Sm, Space::Md)
             .build()
             .key("reactive-summary-row")
-            .with_style(|s| s.flex_grow(1.0).min_width(0.0))
+            .with_style(|s| {
+                s.flex_grow(1.0).min_width(0.0).padding_edges(
+                    Space::Xs,
+                    Space::Md,
+                    Space::Sm,
+                    Space::Md,
+                )
+            })
             .fill_width();
 
         let scroller = scroll_view(summary_row)

@@ -306,6 +306,7 @@ pub fn compile_and_load_recipe_from_editor(
             ui.recipe_editor.set_diagnostics(Vec::new());
             ui.preset_select.selected_signal().set(None);
             ui.sync_recipe_param_inputs(&rec);
+            ui.sync_selected_part_inputs(&state.borrow());
             let summary = format!(
                 "Built {} · {} part{} · {} mate{}",
                 rec.name,

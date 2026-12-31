@@ -23,12 +23,13 @@ pub fn build_recipe_inspector_sections(
     ui: &WorkbenchUi,
 ) -> Vec<View> {
     let mut sections: Vec<View> = Vec::new();
-    let (path_opt, watch_on, recipe_err) = {
+    let (path_opt, watch_on, recipe_err, unit) = {
         let st = state.borrow();
         (
             st.active_recipe_path.clone(),
             st.recipe_live_watch,
             st.recipe_error.clone(),
+            st.length_unit,
         )
     };
     ui.recipe_watch_toggle.set(watch_on);
@@ -83,35 +84,48 @@ pub fn build_recipe_inspector_sections(
         );
     }
 
-    let reload_btn = button("Reload")
-        .variant(ButtonVariant::Ghost)
-        .icon(icons::RESET)
-        .disabled(path_opt.is_none())
-        .on_click(clone!([state, ui], move || {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let p_opt = state.borrow().active_recipe_path.clone();
-                if let Some(path) = p_opt {
-                    let res = state.borrow_mut().load_recipe_from_path(path, false);
-                    match res {
-                        Ok(rec) => {
-                            ui.sync_recipe_param_inputs(&rec);
-                            let _ = ui.toasts.success(format!("Reloaded '{}'.", rec.name));
+    let reload_btn = Tooltip::new(if path_opt.is_some() {
+        "Reload recipe source from disk"
+    } else {
+        "Save this recipe to disk first to enable Reload"
+    })
+    .trigger(
+        button("Reload")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::RESET)
+            .disabled(path_opt.is_none())
+            .on_click(clone!([state, ui], move || {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let p_opt = state.borrow().active_recipe_path.clone();
+                    if let Some(path) = p_opt {
+                        let res = state.borrow_mut().load_recipe_from_path(path, false);
+                        match res {
+                            Ok(rec) => {
+                                ui.sync_recipe_param_inputs(&rec);
+                                if let Ok(toml) = rec.to_toml_string() {
+                                    ui.sync_recipe_editor_text(&toml);
+                                }
+                                let _ = ui.toasts.success(format!("Reloaded '{}'.", rec.name));
+                            }
+                            Err(err) => {
+                                state.borrow_mut().recipe_error = Some(err.clone());
+                                let _ = ui.toasts.error(err);
+                            }
                         }
-                        Err(err) => {
-                            state.borrow_mut().recipe_error = Some(err.clone());
-                            let _ = ui.toasts.error(err);
-                        }
+                        ui.bump_scene();
                     }
-                    ui.bump_scene();
                 }
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = (&state, &ui);
-            }
-        }))
-        .build();
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (&state, &ui);
+                }
+            }))
+            .build()
+            .with_style(|s| s.flex_grow(1.0)),
+    )
+    .build()
+    .with_style(|s| s.flex_grow(1.0));
 
     let save_btn = button("Save Recipe…")
         .variant(ButtonVariant::Ghost)
@@ -165,7 +179,8 @@ pub fn build_recipe_inspector_sections(
                 }
             }
         }))
-        .build();
+        .build()
+        .with_style(|s| s.flex_grow(1.0));
 
     let edit_src_btn = button("Edit Source")
         .variant(ButtonVariant::Ghost)
@@ -173,7 +188,8 @@ pub fn build_recipe_inspector_sections(
         .on_click(clone!([state, ui], move || {
             ui.open_recipe_editor(&state);
         }))
-        .build();
+        .build()
+        .with_style(|s| s.flex_grow(1.0));
 
     let hero_cam_btn = Tooltip::new(
         "Save current 3D viewport angle as this recipe's default hero view on open & Reset (R)",
@@ -197,19 +213,20 @@ pub fn build_recipe_inspector_sections(
             }))
             .build()
             .key("recipe-set-hero-camera-btn")
-            .no_shrink(),
+            .with_style(|s| s.flex_grow(1.0)),
     )
-    .build();
+    .build()
+    .with_style(|s| s.flex_grow(1.0));
 
     sections.push(
-        hstack([edit_src_btn, reload_btn, save_btn, spacer().build()])
+        hstack([edit_src_btn, save_btn])
             .gap(Space::Xs)
             .align(AlignItems::Center)
             .build()
             .fill_width(),
     );
     sections.push(
-        hstack([hero_cam_btn, spacer().build()])
+        hstack([reload_btn, hero_cam_btn])
             .gap(Space::Xs)
             .align(AlignItems::Center)
             .build()
@@ -227,36 +244,79 @@ pub fn build_recipe_inspector_sections(
                 .build(),
         );
     } else {
-        let param_states: Vec<(String, String, f32, f32, f32, NumberInputState)> = {
+        let param_states: Vec<(String, String, bool, f32, f32, f32, NumberInputState)> = {
             let map = ui.recipe_param_inputs.borrow();
             recipe
                 .params
                 .iter()
                 .filter_map(|(key, param)| {
                     let st = map.get(key)?.clone();
-                    let lo = param.min.unwrap_or(-1_000.0) as f32;
-                    let hi = param.max.unwrap_or(1_000.0) as f32;
-                    let step = param.step.unwrap_or(0.5).max(0.01) as f32;
-                    Some((key.clone(), param.display_label(key), lo, hi, step, st))
+                    let is_length_a = param.unit.as_deref() == Some("Å");
+                    let raw_lo = param.min.unwrap_or(-1_000.0);
+                    let raw_hi = param.max.unwrap_or(1_000.0);
+                    let raw_step = param.step.unwrap_or(0.5).max(0.01);
+                    let (lo, hi, step) = if is_length_a {
+                        (
+                            unit.from_angstrom_f32(raw_lo),
+                            unit.from_angstrom_f32(raw_hi),
+                            unit.from_angstrom_f32(raw_step).max(0.01),
+                        )
+                    } else {
+                        (raw_lo as f32, raw_hi as f32, raw_step as f32)
+                    };
+                    let base_lbl = param.display_label(key);
+                    let display_lbl = if is_length_a {
+                        format!("{base_lbl} ({})", unit.suffix())
+                    } else if let Some(ref u) = param.unit
+                        && !u.trim().is_empty()
+                    {
+                        format!("{base_lbl} ({u})")
+                    } else {
+                        base_lbl
+                    };
+                    Some((key.clone(), display_lbl, is_length_a, lo, hi, step, st))
                 })
                 .collect()
         };
 
-        for (key, lbl, lo, hi, step, num_state) in param_states {
+        for (key, lbl, is_length_a, lo, hi, step, num_state) in param_states {
             let key_for_cb = key.clone();
             let input = number_input(&num_state)
                 .key(format!("recipe-num-{key}"))
                 .range(lo, hi)
                 .step(step)
                 .on_change(clone!([state, ui, key_for_cb], move |v| {
-                    let mut st = state.borrow_mut();
-                    if let Some(ref mut rec) = st.active_recipe
-                        && let Some(slot) = rec.params.get_mut(&key_for_cb)
-                    {
-                        slot.value = f64::from(v);
-                        st.request_rebuild(false);
+                    let canonical = if is_length_a {
+                        ui.length_unit.get_untracked().to_angstrom_f64(v)
+                    } else {
+                        f64::from(v)
+                    };
+                    let toml_sync = {
+                        let mut st = state.borrow_mut();
+                        let should_update = st
+                            .active_recipe
+                            .as_ref()
+                            .and_then(|r| r.params.get(&key_for_cb))
+                            .is_some_and(|slot| (slot.value - canonical).abs() > 1e-6);
+                        if should_update {
+                            st.push_undo_snapshot();
+                            let toml = if let Some(ref mut rec) = st.active_recipe
+                                && let Some(slot) = rec.params.get_mut(&key_for_cb)
+                            {
+                                slot.value = canonical;
+                                rec.to_toml_string().ok()
+                            } else {
+                                None
+                            };
+                            st.request_rebuild_preserving_undo(false);
+                            toml
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(toml) = toml_sync {
+                        ui.sync_recipe_editor_text(&toml);
                     }
-                    drop(st);
                     ui.bump_scene();
                 }))
                 .build()

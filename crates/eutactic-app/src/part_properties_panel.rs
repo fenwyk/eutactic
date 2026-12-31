@@ -11,21 +11,17 @@ use lumina::{AlignItems, JustifyContent, Radius, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
-use lumina_ui::widgets::{
-    ButtonVariant, NumberInputState, button, icon_button, number_input, select_with_state,
-};
+use lumina_ui::widgets::{ButtonVariant, NumberInputState, button, icon_button, number_input};
 
 use crate::icons;
 use crate::state::{WorkbenchState, WorkbenchUi};
 
-const MILLER_ALIGN_OPTIONS: &[&str] = &["(001) Standard", "(110) Channel", "(111) Close-Packed"];
-
-/// Builds the Selected-Part Geometry, Transform, Orientation, and CSG Feature Stack Inspector card.
+/// Builds the Selected-Part Geometry, Transform, Orientation, and Boolean Feature History Inspector card.
 pub fn build_selected_part_properties_section(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
 ) -> Vec<View> {
-    let (selected_part, snapshot_opt, is_busy, has_recipe) = {
+    let (selected_part, snapshot_opt, is_busy, has_recipe, unit) = {
         let st = state.borrow();
         let sel_pid = st.selected_part;
         let snap = sel_pid.and_then(|pid| {
@@ -38,6 +34,7 @@ pub fn build_selected_part_properties_section(
             snap,
             st.worker.is_busy(),
             st.active_recipe.is_some(),
+            st.length_unit,
         )
     };
 
@@ -151,123 +148,126 @@ pub fn build_selected_part_properties_section(
             .fill_width(),
     );
 
-    // 1. Contextual Geometry Dimension Controls
+    // 1. Contextual Geometry Dimension Controls (in active display unit: nm or Å)
+    let u_lbl = unit.suffix();
+    let sc = |v_a: f64| unit.from_angstrom_f32(v_a);
+    let st_step = |step_a: f64| unit.from_angstrom_f32(step_a).max(0.01);
     let geom_clone = snap.geometry.clone();
     match &snap.geometry {
         EditablePartGeometry::CrystalCylinder { .. } => {
             card_rows.push(compact_num_row(
-                "Radius (Å)",
+                &format!("Radius ({u_lbl})"),
                 "part-dim-a",
                 &ui.part_dim_a,
-                2.5,
-                80.0,
-                0.5,
+                sc(2.5),
+                sc(80.0),
+                st_step(0.5),
             ));
             card_rows.push(compact_num_row(
-                "Length (Å)",
+                &format!("Length ({u_lbl})"),
                 "part-dim-b",
                 &ui.part_dim_b,
-                4.0,
-                300.0,
-                1.0,
+                sc(4.0),
+                sc(300.0),
+                st_step(1.0),
             ));
         }
         EditablePartGeometry::CrystalTube { .. } => {
             card_rows.push(compact_num_row(
-                "Inner Bore R (Å)",
+                &format!("Inner Bore R ({u_lbl})"),
                 "part-dim-a",
                 &ui.part_dim_a,
-                2.5,
-                70.0,
-                0.5,
+                sc(2.5),
+                sc(70.0),
+                st_step(0.5),
             ));
             card_rows.push(compact_num_row(
-                "Outer Wall R (Å)",
+                &format!("Outer Wall R ({u_lbl})"),
                 "part-dim-b",
                 &ui.part_dim_b,
-                6.0,
-                90.0,
-                0.5,
+                sc(6.0),
+                sc(90.0),
+                st_step(0.5),
             ));
             card_rows.push(compact_num_row(
-                "Length (Å)",
+                &format!("Length ({u_lbl})"),
                 "part-dim-c",
                 &ui.part_dim_c,
-                5.0,
-                300.0,
-                1.0,
+                sc(5.0),
+                sc(300.0),
+                st_step(1.0),
             ));
         }
         EditablePartGeometry::CrystalBox { .. } => {
             card_rows.push(compact_num_row(
-                "Width X (Å)",
+                &format!("Width X ({u_lbl})"),
                 "part-dim-a",
                 &ui.part_dim_a,
-                4.0,
-                200.0,
-                1.0,
+                sc(4.0),
+                sc(200.0),
+                st_step(1.0),
             ));
             card_rows.push(compact_num_row(
-                "Depth Y (Å)",
+                &format!("Depth Y ({u_lbl})"),
                 "part-dim-b",
                 &ui.part_dim_b,
-                4.0,
-                200.0,
-                1.0,
+                sc(4.0),
+                sc(200.0),
+                st_step(1.0),
             ));
             card_rows.push(compact_num_row(
-                "Height Z (Å)",
+                &format!("Height Z ({u_lbl})"),
                 "part-dim-c",
                 &ui.part_dim_c,
-                4.0,
-                200.0,
-                1.0,
+                sc(4.0),
+                sc(200.0),
+                st_step(1.0),
             ));
         }
         EditablePartGeometry::CrystalCone { .. } => {
             card_rows.push(compact_num_row(
-                "Base R (Å)",
+                &format!("Base R ({u_lbl})"),
                 "part-dim-a",
                 &ui.part_dim_a,
-                2.5,
-                80.0,
-                0.5,
+                sc(2.5),
+                sc(80.0),
+                st_step(0.5),
             ));
             card_rows.push(compact_num_row(
-                "Top R (Å)",
+                &format!("Top R ({u_lbl})"),
                 "part-dim-b",
                 &ui.part_dim_b,
-                1.5,
-                80.0,
-                0.5,
+                sc(1.5),
+                sc(80.0),
+                st_step(0.5),
             ));
             card_rows.push(compact_num_row(
-                "Length (Å)",
+                &format!("Length ({u_lbl})"),
                 "part-dim-c",
                 &ui.part_dim_c,
-                5.0,
-                300.0,
-                1.0,
+                sc(5.0),
+                sc(300.0),
+                st_step(1.0),
             ));
         }
         EditablePartGeometry::CrystalSphere { .. } => {
             card_rows.push(compact_num_row(
-                "Radius (Å)",
+                &format!("Radius ({u_lbl})"),
                 "part-dim-a",
                 &ui.part_dim_a,
-                3.0,
-                60.0,
-                0.5,
+                sc(3.0),
+                sc(60.0),
+                st_step(0.5),
             ));
         }
         EditablePartGeometry::CrystalGear { .. } => {
             card_rows.push(compact_num_row(
-                "Hub R (Å)",
+                &format!("Hub R ({u_lbl})"),
                 "part-dim-a",
                 &ui.part_dim_a,
-                5.0,
-                40.0,
-                0.5,
+                sc(5.0),
+                sc(40.0),
+                st_step(0.5),
             ));
             card_rows.push(compact_num_row(
                 "Teeth (Z)",
@@ -278,20 +278,20 @@ pub fn build_selected_part_properties_section(
                 1.0,
             ));
             card_rows.push(compact_num_row(
-                "Tooth R (Å)",
+                &format!("Tooth R ({u_lbl})"),
                 "part-dim-c",
                 &ui.part_dim_c,
-                1.6,
-                8.0,
-                0.2,
+                sc(1.6),
+                sc(8.0),
+                st_step(0.2),
             ));
             card_rows.push(compact_num_row(
-                "Thickness (Å)",
+                &format!("Thickness ({u_lbl})"),
                 "part-dim-d",
                 &ui.part_dim_d,
-                5.0,
-                50.0,
-                0.5,
+                sc(5.0),
+                sc(50.0),
+                st_step(0.5),
             ));
         }
         EditablePartGeometry::Cnt {
@@ -299,28 +299,28 @@ pub fn build_selected_part_properties_section(
         } => {
             if around_radius_a.is_some() {
                 card_rows.push(compact_num_row(
-                    "Bore Radius (Å)",
+                    &format!("Bore Radius ({u_lbl})"),
                     "part-dim-a",
                     &ui.part_dim_a,
-                    6.0,
-                    80.0,
-                    0.5,
+                    sc(6.0),
+                    sc(80.0),
+                    st_step(0.5),
                 ));
                 card_rows.push(compact_num_row(
-                    "vdW Gap (Å)",
+                    &format!("vdW Gap ({u_lbl})"),
                     "part-dim-b",
                     &ui.part_dim_b,
-                    2.4,
-                    8.0,
-                    0.1,
+                    sc(2.4),
+                    sc(8.0),
+                    st_step(0.1),
                 ));
                 card_rows.push(compact_num_row(
-                    "Length (Å)",
+                    &format!("Length ({u_lbl})"),
                     "part-dim-c",
                     &ui.part_dim_c,
-                    6.0,
-                    200.0,
-                    1.0,
+                    sc(6.0),
+                    sc(200.0),
+                    st_step(1.0),
                 ));
             } else {
                 card_rows.push(compact_num_row(
@@ -340,12 +340,12 @@ pub fn build_selected_part_properties_section(
                     1.0,
                 ));
                 card_rows.push(compact_num_row(
-                    "Length (Å)",
+                    &format!("Length ({u_lbl})"),
                     "part-dim-c",
                     &ui.part_dim_c,
-                    6.0,
-                    200.0,
-                    1.0,
+                    sc(6.0),
+                    sc(200.0),
+                    st_step(1.0),
                 ));
             }
         }
@@ -362,9 +362,10 @@ pub fn build_selected_part_properties_section(
         }
         EditablePartGeometry::CompoundCrystal => {
             card_rows.push(
-                label("Compound crystal volume (edit CSG layers below or in Live Recipe Editor).")
+                label("Compound crystal volume (edit boolean layers below or in Recipe Editor).")
                     .caption()
                     .tertiary()
+                    .wrap()
                     .build(),
             );
         }
@@ -379,40 +380,45 @@ pub fn build_selected_part_properties_section(
             .variant(ButtonVariant::Secondary)
             .disabled(is_busy)
             .on_click(clone!([state, ui, geom_clone], move || {
-                let a = f64::from(ui.part_dim_a.get_untracked());
-                let b = f64::from(ui.part_dim_b.get_untracked());
-                let c = f64::from(ui.part_dim_c.get_untracked());
-                let d = f64::from(ui.part_dim_d.get_untracked());
+                let u = ui.length_unit.get_untracked();
+                let a_raw = ui.part_dim_a.get_untracked();
+                let b_raw = ui.part_dim_b.get_untracked();
+                let c_raw = ui.part_dim_c.get_untracked();
+                let d_raw = ui.part_dim_d.get_untracked();
+                let a_len = u.to_angstrom_f64(a_raw);
+                let b_len = u.to_angstrom_f64(b_raw);
+                let c_len = u.to_angstrom_f64(c_raw);
+                let d_len = u.to_angstrom_f64(d_raw);
                 let updated = match &geom_clone {
                     EditablePartGeometry::CrystalCylinder { .. } => {
                         EditablePartGeometry::CrystalCylinder {
-                            radius_a: a,
-                            length_a: b,
+                            radius_a: a_len,
+                            length_a: b_len,
                         }
                     }
                     EditablePartGeometry::CrystalTube { .. } => EditablePartGeometry::CrystalTube {
-                        inner_radius_a: a,
-                        outer_radius_a: b,
-                        length_a: c,
+                        inner_radius_a: a_len,
+                        outer_radius_a: b_len,
+                        length_a: c_len,
                     },
                     EditablePartGeometry::CrystalBox { .. } => EditablePartGeometry::CrystalBox {
-                        size_x_a: a,
-                        size_y_a: b,
-                        size_z_a: c,
+                        size_x_a: a_len,
+                        size_y_a: b_len,
+                        size_z_a: c_len,
                     },
                     EditablePartGeometry::CrystalCone { .. } => EditablePartGeometry::CrystalCone {
-                        base_radius_a: a,
-                        top_radius_a: b,
-                        length_a: c,
+                        base_radius_a: a_len,
+                        top_radius_a: b_len,
+                        length_a: c_len,
                     },
                     EditablePartGeometry::CrystalSphere { .. } => {
-                        EditablePartGeometry::CrystalSphere { radius_a: a }
+                        EditablePartGeometry::CrystalSphere { radius_a: a_len }
                     }
                     EditablePartGeometry::CrystalGear { .. } => EditablePartGeometry::CrystalGear {
-                        hub_radius_a: a,
-                        teeth: b.round().clamp(4.0, 24.0) as u32,
-                        tooth_radius_a: c,
-                        thickness_a: d,
+                        hub_radius_a: a_len,
+                        teeth: f64::from(b_raw).round().clamp(4.0, 24.0) as u32,
+                        tooth_radius_a: c_len,
+                        thickness_a: d_len,
                     },
                     EditablePartGeometry::Cnt {
                         around_radius_a, ..
@@ -421,15 +427,15 @@ pub fn build_selected_part_properties_section(
                             EditablePartGeometry::Cnt {
                                 n: 10,
                                 m: 10,
-                                length_a: c,
-                                around_radius_a: Some(a),
-                                target_clearance_a: b,
+                                length_a: c_len,
+                                around_radius_a: Some(a_len),
+                                target_clearance_a: b_len,
                             }
                         } else {
                             EditablePartGeometry::Cnt {
-                                n: a.round().clamp(3.0, 40.0) as u32,
-                                m: b.round().clamp(0.0, 40.0) as u32,
-                                length_a: c,
+                                n: f64::from(a_raw).round().clamp(3.0, 40.0) as u32,
+                                m: f64::from(b_raw).round().clamp(0.0, 40.0) as u32,
+                                length_a: c_len,
                                 around_radius_a: None,
                                 target_clearance_a: 3.4,
                             }
@@ -461,15 +467,23 @@ pub fn build_selected_part_properties_section(
     // 2. Crystal Orientation & Polar Array (for crystal parts)
     if is_crystal {
         card_rows.push(divider().build());
-        let align_row = hstack([
+        let align_row = vstack([
             Tooltip::new(
                 "Crystal lattice plane aligned along +Z: (001) standard cubic face, (110) grooved channel face, (111) ultra-smooth close-packed diamond plane.",
             )
-            .trigger(label("Lattice Z").caption().secondary().build())
-            .build()
-            .no_shrink(),
-            select_with_state(MILLER_ALIGN_OPTIONS, &ui.part_miller_select)
-                .on_change(clone!([state, ui], move |idx, _| {
+            .trigger(label("Lattice Z plane").caption().secondary().build())
+            .build(),
+            lumina_ui::widgets::segmented_control_controlled(
+                &["(001)", "(110)", "(111)"],
+                Some(
+                    ui.part_miller_select
+                        .selected_signal()
+                        .get()
+                        .unwrap_or(0)
+                        .min(2),
+                ),
+                clone!([state, ui], move |idx| {
+                    ui.part_miller_select.selected_signal().set(Some(idx));
                     let miller = match idx {
                         1 => Some([1, 1, 0]),
                         2 => Some([1, 1, 1]),
@@ -488,13 +502,16 @@ pub fn build_selected_part_properties_section(
                         }
                     }
                     ui.bump_scene();
-                }))
-                .build()
-                .key("part-miller-select")
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                }),
+            )
+            .full_width(true)
+            .key("part-miller-select")
+            .label("Lattice Z plane")
+            .build()
+            .fill_width(),
         ])
         .gap(Space::Xs)
-        .align(AlignItems::Center)
+        .align(AlignItems::Stretch)
         .build()
         .fill_width();
         card_rows.push(align_row);
@@ -542,24 +559,30 @@ pub fn build_selected_part_properties_section(
     .fill_width();
     card_rows.push(polar_row);
 
-    // 3. Numeric Transform (Position Å & Rotation °)
+    // 3. Numeric Transform (Position nm/Å & Rotation °)
     card_rows.push(divider().build());
     card_rows.push(
         hstack([
-            Tooltip::new(
-                "World-space position in Ångströms (10 Å = 1 nm) and XYZ rotation in degrees.",
+            Tooltip::new(format!(
+                "World-space position in {u_lbl} and XYZ rotation in degrees."
+            ))
+            .trigger(
+                label(format!("TRANSFORM ({u_lbl} / °)"))
+                    .caption()
+                    .secondary()
+                    .build(),
             )
-            .trigger(label("TRANSFORM (Å / °)").caption().secondary().build())
             .build(),
             spacer().build(),
             button("Apply")
                 .variant(ButtonVariant::Ghost)
                 .disabled(is_busy)
                 .on_click(clone!([state, ui], move || {
+                    let u = ui.length_unit.get_untracked();
                     let t = [
-                        f64::from(ui.part_tx.get_untracked()),
-                        f64::from(ui.part_ty.get_untracked()),
-                        f64::from(ui.part_tz.get_untracked()),
+                        u.to_angstrom_f64(ui.part_tx.get_untracked()),
+                        u.to_angstrom_f64(ui.part_ty.get_untracked()),
+                        u.to_angstrom_f64(ui.part_tz.get_untracked()),
                     ];
                     let r = [
                         f64::from(ui.part_rx.get_untracked()),
@@ -593,9 +616,9 @@ pub fn build_selected_part_properties_section(
         ("part-tx", &ui.part_tx),
         ("part-ty", &ui.part_ty),
         ("part-tz", &ui.part_tz),
-        -200.0,
-        200.0,
-        0.5,
+        sc(-200.0),
+        sc(200.0),
+        st_step(0.5),
     ));
     card_rows.push(triple_num_row(
         "Rot",
@@ -610,47 +633,56 @@ pub fn build_selected_part_properties_section(
     // Quick Auto-Fit CNT helper for housing/tube/cylinder parts
     if is_crystal {
         card_rows.push(
-            Tooltip::new(
-                "Insert a concentric armchair CNT automatically sized for 0.34 nm vdW clearance",
-            )
+            Tooltip::new(format!(
+                "Insert a concentric armchair CNT automatically sized for {} vdW clearance",
+                unit.format_angstrom(3.4)
+            ))
             .trigger(
-                button("Auto-Fit Concentric CNT (0.34 nm)")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::CROSSHAIR)
-                    .disabled(is_busy)
-                    .on_click(clone!([state, ui], move || {
-                        let res = state
-                            .borrow_mut()
-                            .visual_add_part(VisualPartTemplate::AutoFitCntSleeve);
-                        match res {
-                            Ok((desc, toml)) => {
-                                ui.preset_select.selected_signal().set(None);
-                                ui.sync_recipe_editor_text(&toml);
-                                ui.sync_selected_part_inputs(&state.borrow());
-                                let _ = ui.toasts.success(desc);
-                            }
-                            Err(err) => {
-                                let _ = ui.toasts.error(err);
-                            }
+                button(format!(
+                    "Auto-Fit Concentric CNT ({})",
+                    unit.format_angstrom(3.4)
+                ))
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::CROSSHAIR)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    let res = state
+                        .borrow_mut()
+                        .visual_add_part(VisualPartTemplate::AutoFitCntSleeve);
+                    match res {
+                        Ok((desc, toml)) => {
+                            ui.preset_select.selected_signal().set(None);
+                            ui.sync_recipe_editor_text(&toml);
+                            ui.sync_selected_part_inputs(&state.borrow());
+                            let _ = ui.toasts.success(desc);
                         }
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("part-autofit-cnt-btn")
-                    .fill_width(),
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    }
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("part-autofit-cnt-btn")
+                .fill_width(),
             )
             .build(),
         );
     }
 
-    // 4. CSG Feature Stack (History)
+    // 4. Boolean Feature History
     if !snap.csg_features.is_empty() {
         card_rows.push(divider().build());
         card_rows.push(
             Tooltip::new(
                 "Ordered history of solid boolean cuts, unions, and covalent welds on this part. Click × to unwrap any layer.",
             )
-            .trigger(label("CSG FEATURE STACK").caption().secondary().build())
+            .trigger(
+                label("BOOLEAN FEATURE HISTORY")
+                    .caption()
+                    .secondary()
+                    .build(),
+            )
             .build(),
         );
         for feat in &snap.csg_features {

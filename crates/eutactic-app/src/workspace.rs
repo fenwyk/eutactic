@@ -1104,6 +1104,7 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         .key("viewport-style-segmented")
         .label("Atomic render style")
         .build()
+        .with_style(|s| s.align_self(AlignItems::Center))
         .no_shrink();
         let clearance_btn = Tooltip::new(
             "Bearing Clearance Glow: highlight inter-part interface atoms < 4.0 Å (emerald 3.2–3.8 Å, amber 2.6–3.2 Å, red < 2.6 Å)",
@@ -1312,18 +1313,26 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             WorkbenchMode::Simulate => 2,
             WorkbenchMode::Factory => 3,
         };
-        let mode_switcher = segmented_control_controlled(
-            &["Design", "Place", "Simulate", "Factory"],
-            Some(active_mode_idx),
-            clone!([state, ui], move |idx| {
-                if let Some(&mode) = WorkbenchMode::ALL.get(idx) {
-                    ui.set_workbench_mode(mode, &state);
-                }
-            }),
+        let mode_switcher = Tooltip::new(
+            "Design: CAD, parts & relaxation · Place: reactive tooltip chemistry · Simulate: motor-driven kinematics · Factory: layer-by-layer additive CAM",
         )
-        .key("workbench-mode-switcher")
-        .label("Workbench mode")
+        .trigger(
+            segmented_control_controlled(
+                &["Design", "Place", "Simulate", "Factory"],
+                Some(active_mode_idx),
+                clone!([state, ui], move |idx| {
+                    if let Some(&mode) = WorkbenchMode::ALL.get(idx) {
+                        ui.set_workbench_mode(mode, &state);
+                    }
+                }),
+            )
+            .key("workbench-mode-switcher")
+            .label("Workbench mode")
+            .build()
+            .with_style(|s| s.align_self(AlignItems::Center)),
+        )
         .build()
+        .with_style(|s| s.align_self(AlignItems::Center))
         .no_shrink();
 
         let placeholder_txt = external_label
@@ -2279,16 +2288,24 @@ mod headless_tests {
             modal_body.height >= 120.0,
             "export dialog body crushed: {modal_body:?}"
         );
+        // Verify MD Topologies tab (tab 2) lays out streaming topology buttons cleanly.
+        ui.export_tab.set(2);
+        let shell_topo = crate::export_dialog::build_export_shell(&state, &ui);
+        let mut topo_tree = ViewTree::new(shell_topo).expect("dialog topo tree");
+        topo_tree
+            .compute_layout(580.0, 450.0)
+            .expect("dialog topo layout");
         for key in ["export-gromacs-btn", "export-psf-btn"] {
-            let btn = tree
+            let btn = topo_tree
                 .find_view_by_key(key)
-                .and_then(|id| tree.get_bounds(id))
+                .and_then(|id| topo_tree.get_bounds(id))
                 .expect("streaming topology export button must have layout");
             assert!(
                 btn.width >= 120.0 && btn.height >= 24.0,
                 "{key} collapsed: {btn:?}"
             );
         }
+        ui.export_tab.set(0);
         let top_sep = tree
             .find_view_by_key("dialog-shell-top-sep")
             .and_then(|id| tree.get_bounds(id))
@@ -3432,8 +3449,9 @@ mod headless_tests {
             assert_eq!(st.drc.error_count, 0);
         }
 
-        // 3. Verify Export modal lays out the Engineering Review Package button cleanly.
+        // 3. Verify Export modal lays out the Engineering Review Package button cleanly on Tab 1.
         ui.open_export_dialog(&state);
+        ui.export_tab.set(1);
         let shell = crate::export_dialog::build_export_shell(&state, &ui);
         let mut tree = ViewTree::new(shell).expect("export dialog tree");
         tree.compute_layout(620.0, 525.0)
@@ -3451,6 +3469,7 @@ mod headless_tests {
             .and_then(|id| tree.get_bounds(id))
             .expect("export dialog footer must exist");
         assert!(footer.height >= 36.0, "export footer collapsed: {footer:?}");
+        ui.export_tab.set(0);
 
         // 4. Verify Camera Bookmarks card & Gizmo hover badge lay out cleanly in the main shell.
         ui.export_open.set(false);
@@ -3580,19 +3599,14 @@ mod headless_tests {
         let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
         let ui = WorkbenchUi::new();
 
-        // 1. Verify upgraded Export modal (6 LAMMPS potentials + part groups toggle + SAMSON bundle)
-        //    lays out cleanly inside its scroll host with non-collapsed footer.
+        // 1. Verify upgraded Export modal (LAMMPS tab + SAMSON/Review tab) lays out cleanly.
         ui.open_export_dialog(&state);
+        ui.export_tab.set(0);
         let export_shell = crate::export_dialog::build_export_shell(&state, &ui);
         let mut exp_tree = ViewTree::new(export_shell).expect("wave2 export tree");
         exp_tree
             .compute_layout(640.0, 560.0)
             .expect("wave2 export layout");
-        let samson_btn = exp_tree
-            .find_view_by_key("export-samson-btn")
-            .and_then(|id| exp_tree.get_bounds(id))
-            .expect("export-samson-btn must have layout");
-        assert!(samson_btn.width >= 200.0 && samson_btn.height >= 24.0);
         let groups_toggle = exp_tree
             .find_view_by_key("export-part-groups-toggle")
             .and_then(|id| exp_tree.get_bounds(id))
@@ -3603,6 +3617,19 @@ mod headless_tests {
             .and_then(|id| exp_tree.get_bounds(id))
             .expect("export footer must exist");
         assert!(footer.height >= 36.0);
+
+        ui.export_tab.set(1);
+        let samson_shell = crate::export_dialog::build_export_shell(&state, &ui);
+        let mut samson_tree = ViewTree::new(samson_shell).expect("wave2 export samson tree");
+        samson_tree
+            .compute_layout(640.0, 560.0)
+            .expect("wave2 export samson layout");
+        let samson_btn = samson_tree
+            .find_view_by_key("export-samson-btn")
+            .and_then(|id| samson_tree.get_bounds(id))
+            .expect("export-samson-btn must have layout");
+        assert!(samson_btn.width >= 200.0 && samson_btn.height >= 24.0);
+        ui.export_tab.set(0);
 
         // 2. Round-trip SAMSON .mol2 export through compare_relaxed_structure_text and verify modal layout.
         ui.export_open.set(false);
@@ -4970,6 +4997,17 @@ mod headless_tests {
             assert!(
                 export_b.x + export_b.width <= 961.0,
                 "toolbar Export button overflowed 960px right edge ({mode:?}): {export_b:?}"
+            );
+
+            let mode_b = tree
+                .find_view_by_key("workbench-mode-switcher")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("workbench-mode-switcher must have layout");
+            let mode_cy = mode_b.y + mode_b.height * 0.5;
+            let export_cy = export_b.y + export_b.height * 0.5;
+            assert!(
+                (mode_cy - export_cy).abs() <= 1.5,
+                "workbench-mode-switcher not vertically centered in toolbar: mode={mode_b:?} vs export={export_b:?}"
             );
 
             let gizmo_b = tree

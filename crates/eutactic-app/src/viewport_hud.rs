@@ -415,17 +415,14 @@ pub fn build_viewport_lens_legend_hud(
             let swatches: Vec<(Color, String)> = match lens {
                 ViewportLens::ElementCpk => Vec::new(),
                 ViewportLens::Subassembly => vec![
-                    (Color::rgb(66, 173, 230), "Part 1".to_string()),
-                    (Color::rgb(235, 163, 61), "Part 2".to_string()),
-                    (Color::rgb(82, 204, 143), "Part 3+".to_string()),
+                    (tc.primary, "Part 1".to_string()),
+                    (tc.warning, "Part 2".to_string()),
+                    (tc.success, "Part 3+".to_string()),
                 ],
                 ViewportLens::ClearanceMap => vec![
+                    (tc.error, format!("< {} Clash", unit.format_angstrom(2.6))),
                     (
-                        Color::rgb(235, 61, 56),
-                        format!("< {} Clash", unit.format_angstrom(2.6)),
-                    ),
-                    (
-                        Color::rgb(242, 179, 46),
+                        tc.warning,
                         format!(
                             "{}–{} Tight",
                             unit.format_angstrom(2.6),
@@ -433,7 +430,7 @@ pub fn build_viewport_lens_legend_hud(
                         ),
                     ),
                     (
-                        Color::rgb(46, 204, 122),
+                        tc.success,
                         format!(
                             "{}–{} Ideal",
                             unit.format_angstrom(3.2),
@@ -441,46 +438,43 @@ pub fn build_viewport_lens_legend_hud(
                         ),
                     ),
                     (
-                        Color::rgb(107, 122, 143),
+                        tc.text_secondary,
                         format!("> {} Open", unit.format_angstrom(4.0)),
                     ),
                 ],
                 ViewportLens::AtomicDrc => vec![
-                    (Color::rgb(235, 61, 46), "Error".to_string()),
-                    (Color::rgb(235, 173, 41), "Warning".to_string()),
-                    (Color::rgb(92, 97, 107), "Healthy".to_string()),
+                    (tc.error, "Error".to_string()),
+                    (tc.warning, "Warning".to_string()),
+                    (tc.text_secondary, "Healthy".to_string()),
                 ],
                 ViewportLens::StrainEnergy => vec![
-                    (Color::rgb(46, 143, 194), "0.00 eV".to_string()),
-                    (Color::rgb(242, 184, 46), "0.22 eV".to_string()),
-                    (Color::rgb(240, 56, 51), "≥ 0.45 eV".to_string()),
+                    (tc.primary, "0.00 eV".to_string()),
+                    (tc.warning, "0.22 eV".to_string()),
+                    (tc.error, "≥ 0.45 eV".to_string()),
                 ],
                 ViewportLens::ResidualForce => vec![
-                    (Color::rgb(46, 143, 194), "0.0 eV/Å".to_string()),
-                    (Color::rgb(242, 184, 46), "1.5 eV/Å".to_string()),
-                    (Color::rgb(240, 56, 51), "≥ 3.0 eV/Å".to_string()),
+                    (tc.primary, "0.0 eV/Å".to_string()),
+                    (tc.warning, "1.5 eV/Å".to_string()),
+                    (tc.error, "≥ 3.0 eV/Å".to_string()),
                 ],
                 ViewportLens::AtomicDfm => vec![
-                    (Color::rgb(46, 199, 117), "Clear".to_string()),
-                    (Color::rgb(242, 173, 38), "Tight".to_string()),
-                    (Color::rgb(235, 56, 46), "Blocked".to_string()),
-                    (Color::rgb(87, 92, 102), "Interior".to_string()),
+                    (tc.success, "Clear".to_string()),
+                    (tc.warning, "Tight".to_string()),
+                    (tc.error, "Blocked".to_string()),
+                    (tc.text_secondary, "Interior".to_string()),
                 ],
                 ViewportLens::SubboxCoupling => vec![
-                    (Color::rgb(240, 61, 56), "Active Site".to_string()),
-                    (Color::rgb(240, 173, 41), "Spring Arm".to_string()),
-                    (Color::rgb(117, 214, 184), "Cap H".to_string()),
-                    (Color::rgb(92, 107, 138), "Fixed Base".to_string()),
+                    (tc.error, "Active Site".to_string()),
+                    (tc.warning, "Spring Arm".to_string()),
+                    (tc.primary, "Cap H".to_string()),
+                    (tc.text_secondary, "Fixed Base".to_string()),
                 ],
                 ViewportLens::RelaxedDrift => {
                     if has_drift {
                         vec![
-                            (Color::rgb(51, 153, 189), unit.format_angstrom(0.0)),
-                            (Color::rgb(242, 184, 46), unit.format_angstrom(0.25)),
-                            (
-                                Color::rgb(240, 56, 56),
-                                format!("≥ {}", unit.format_angstrom(0.55)),
-                            ),
+                            (tc.primary, unit.format_angstrom(0.0)),
+                            (tc.warning, unit.format_angstrom(0.25)),
+                            (tc.error, format!("≥ {}", unit.format_angstrom(0.55))),
                         ]
                     } else {
                         Vec::new()

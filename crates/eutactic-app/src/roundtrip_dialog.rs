@@ -54,10 +54,32 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
     };
 
     let Some(rep) = report_opt else {
-        let empty_body = label("No relaxed structure loaded yet. Use File → Compare Relaxed Structure… to load a LAMMPS or SAMSON output.")
-            .body()
-            .secondary()
-            .build();
+        let empty_body = with_control_size(ControlSize::Small, || {
+            vstack([
+                label("Load a relaxed LAMMPS or SAMSON structure (.mol2, .pdb, .xyz, .data, .lammpstrj) to verify atomic drift, bond survival, and clearance deltas against your CAD assembly.")
+                    .body()
+                    .secondary()
+                    .wrap()
+                    .build(),
+                hstack([
+                    button("Load Relaxed Structure…")
+                        .variant(ButtonVariant::Primary)
+                        .icon(icons::FOLDER_OPEN)
+                        .on_click(clone!([state, ui], move || {
+                            ui.compare_relaxed_structure_via_dialog(&state);
+                        }))
+                        .build()
+                        .key("roundtrip-load-relaxed-btn"),
+                    spacer().build(),
+                ])
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            ])
+            .gap(Space::Md)
+            .build()
+            .fill_width()
+        });
         return dialog_shell("Relaxed-Structure Verification", empty_body)
             .size(560.0, 240.0)
             .body_padding(Space::Md)
@@ -152,7 +174,11 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
             metric_tile(
                 "Min Inter-Part Gap",
                 format!("{clr_before} → {clr_after}"),
-                "Closest surface-to-surface gap between separate moving parts before vs. after relaxation (ideal sliding band: 3.2–3.8 Å).",
+                format!(
+                    "Closest surface-to-surface gap between separate moving parts before vs. after relaxation (ideal sliding band: {}–{}).",
+                    unit.format_angstrom(3.2),
+                    unit.format_angstrom(3.8),
+                ),
                 tc.surface_elevated,
                 tc.border,
             ),
@@ -269,9 +295,12 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
     )
     .build();
 
-    let drift_lens_btn = Tooltip::new(
-        "Color every atom in the 3D viewport by its displacement from ideal CAD (cool slate 0 Å → amber 0.2 Å → crimson ≥ 0.5 Å).",
-    )
+    let drift_lens_btn = Tooltip::new(format!(
+        "Color every atom in the 3D viewport by its displacement from ideal CAD (cool slate {} → amber {} → crimson ≥ {}).",
+        unit.format_angstrom(0.0),
+        unit.format_angstrom(0.2),
+        unit.format_angstrom(0.5),
+    ))
     .trigger(
         button("3D Drift Map")
             .variant(ButtonVariant::Secondary)
@@ -332,11 +361,11 @@ pub fn build_roundtrip_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
 fn metric_tile(
     title: impl Into<String>,
     val: impl Into<String>,
-    tip: &'static str,
+    tip: impl Into<String>,
     bg: lumina::Color,
     border: lumina::Color,
 ) -> View {
-    Tooltip::new(tip)
+    Tooltip::new(tip.into())
         .trigger(
             vstack([
                 label(title.into()).caption().secondary().build(),

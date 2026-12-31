@@ -6,27 +6,16 @@ use std::rc::Rc;
 
 use lumina::{AlignItems, Color, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, vstack};
-use lumina_ui::overlay::Modal;
+use lumina_ui::overlay::{Modal, Tooltip};
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, button, color_swatch, dialog_shell, scroll_view, select_with_state,
-    toggle, with_control_size,
+    ButtonVariant, ControlSize, button, color_swatch, dialog_shell, scroll_view,
+    segmented_control_controlled, select_with_state, toggle, with_control_size,
 };
 
-use crate::preferences::{
-    FrameRateLimit, MateGizmoMode, ThemeChoice, UserPreferences, WorkspaceProfile,
-};
-use crate::renderer::RenderStyle;
+use crate::preferences::{FrameRateLimit, ThemeChoice, UserPreferences};
 use crate::state::{ForceModelKind, WorkbenchState, WorkbenchUi};
 use crate::theme::format_hex_color;
-
-const UNIT_OPTIONS: &[&str] = &["Nanometers (nm)", "Ångströms (Å)"];
-
-const STYLE_OPTIONS: &[&str] = &[
-    RenderStyle::SpaceFilling.display_name(),
-    RenderStyle::BallAndStick.display_name(),
-    RenderStyle::CovalentLattice.display_name(),
-];
 
 const FORCE_MODEL_DEFAULT_OPTIONS: &[&str] = &[
     ForceModelKind::UffBaseline.display_name(),
@@ -105,12 +94,20 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                         .body()
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    label(file_label)
-                        .caption()
-                        .monospace()
-                        .secondary()
-                        .build()
-                        .with_style(|s| s.max_width(148.0)),
+                    Tooltip::new(if custom_path.trim().is_empty() {
+                        "Choose a Lumina TOML or JSON theme file".to_string()
+                    } else {
+                        custom_path.clone()
+                    })
+                    .trigger(
+                        label(file_label)
+                            .caption()
+                            .monospace()
+                            .secondary()
+                            .build()
+                            .with_style(|s| s.max_width(148.0)),
+                    )
+                    .build(),
                     button("Browse…")
                         .variant(ButtonVariant::Secondary)
                         .on_click(clone!([state, ui], move || {
@@ -235,29 +232,82 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .fill_width(),
         );
 
-        theme_items.push(select_row(
-            "Display units",
-            UNIT_OPTIONS,
-            &ui.prefs_unit_select,
-            "prefs-unit-select",
-        ));
+        let unit_sel = ui.prefs_unit_select.selected_signal().get().unwrap_or(0);
+        theme_items.push(
+            hstack([
+                label("Display units")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                segmented_control_controlled(
+                    &["nm", "Å"],
+                    Some(unit_sel),
+                    clone!([ui], move |idx| {
+                        ui.prefs_unit_select.selected_signal().set(Some(idx));
+                    }),
+                )
+                .key("prefs-unit-select")
+                .label("Display units")
+                .build()
+                .with_style(|s| s.align_self(AlignItems::Center))
+                .no_shrink(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
 
         let appearance_rows = vstack(theme_items).gap(Space::Sm).build().fill_width();
 
+        let style_sel = ui.prefs_style_select.selected_signal().get().unwrap_or(0);
+        let gizmo_sel = ui.prefs_gizmo_select.selected_signal().get().unwrap_or(1);
         let viewport_rows = vstack([
             section_heading("VIEWPORT & GIZMOS"),
-            select_row(
-                "Default render style",
-                STYLE_OPTIONS,
-                &ui.prefs_style_select,
-                "prefs-style-select",
-            ),
-            select_row(
-                "Mate axis gizmo",
-                MateGizmoMode::LABELS,
-                &ui.prefs_gizmo_select,
-                "prefs-gizmo-select",
-            ),
+            hstack([
+                label("Default render style")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                segmented_control_controlled(
+                    &["Space-Filling", "Ball & Stick", "Lattice"],
+                    Some(style_sel),
+                    clone!([ui], move |idx| {
+                        ui.prefs_style_select.selected_signal().set(Some(idx));
+                    }),
+                )
+                .key("prefs-style-select")
+                .label("Default render style")
+                .build()
+                .with_style(|s| s.align_self(AlignItems::Center))
+                .no_shrink(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+            hstack([
+                label("Mate axis gizmo")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                segmented_control_controlled(
+                    &["Off", "Auto", "Always"],
+                    Some(gizmo_sel),
+                    clone!([ui], move |idx| {
+                        ui.prefs_gizmo_select.selected_signal().set(Some(idx));
+                    }),
+                )
+                .key("prefs-gizmo-select")
+                .label("Mate axis gizmo")
+                .build()
+                .with_style(|s| s.align_self(AlignItems::Center))
+                .no_shrink(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
             select_row(
                 "Frame rate limit",
                 FrameRateLimit::LABELS,
@@ -300,14 +350,31 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         .build()
         .fill_width();
 
+        let profile_sel = ui.prefs_profile_select.selected_signal().get().unwrap_or(0);
         let workspace_rows = vstack([
             section_heading("WORKSPACE MODE"),
-            select_row(
-                "Authoring experience",
-                WorkspaceProfile::LABELS,
-                &ui.prefs_profile_select,
-                "prefs-profile-select",
-            ),
+            hstack([
+                label("Authoring experience")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                segmented_control_controlled(
+                    &["Pro Mode", "Simple Mode"],
+                    Some(profile_sel),
+                    clone!([ui], move |idx| {
+                        ui.prefs_profile_select.selected_signal().set(Some(idx));
+                    }),
+                )
+                .full_width(true)
+                .key("prefs-profile-select")
+                .label("Authoring experience")
+                .build()
+                .with_style(|s| s.width(220.0).flex_shrink(0.0)),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
             label("Simple (Beginner) Mode spotlights Freehand Draw, 3D Box Fill, Sculpt, and 1-click Relax/MD while hiding advanced engineering panels. Switching modes never loses edits.")
                 .caption()
                 .secondary()

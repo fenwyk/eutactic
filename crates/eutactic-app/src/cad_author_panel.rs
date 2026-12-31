@@ -34,13 +34,6 @@ const PART_TEMPLATE_OPTIONS: &[&str] = &[
     "Linear Guide Rail",
 ];
 
-const BOOLEAN_OPTIONS: &[&str] = &[
-    "Concentric Bore (R Å)",
-    "(111) Facet Cut (d)",
-    "Polar Bolt Holes (N×)",
-    "Collar Flange (Outer R Å)",
-];
-
 const MOTIF_OPTIONS: &[&str] = &[
     "Cubic Diamond",
     "Silicon",
@@ -61,8 +54,6 @@ const MATE_KIND_OPTIONS: &[&str] = &[
     "Helical Screw",
     "Gear Mesh",
 ];
-
-const MATE_AXIS_OPTIONS: &[&str] = &["+Z Axis", "+X Axis", "+Y Axis"];
 
 fn axis_from_index(idx: usize) -> [f64; 3] {
     match idx {
@@ -347,21 +338,47 @@ pub fn build_visual_cad_and_mate_sections(
     // are shown only when a part is actively selected so edits never silently target Part 0.
     let part_idx = usize::from(selected_part_id);
     if selected_part_opt.is_some() && selected_part_is_crystal {
+        let unit = ui.length_unit.get();
+        let u_lbl = unit.suffix();
         let bool_idx = ui.cad_boolean_select.selected_signal().get().unwrap_or(0);
         let (b_min, b_max, b_step) = match bool_idx {
-            1 => (-20.0_f32, 20.0_f32, 0.5_f32),
-            2 => (2.0, 16.0, 1.0),
-            3 => (8.0, 50.0, 0.5),
-            _ => (2.5, 40.0, 0.5),
+            1 => (
+                unit.from_angstrom_f32(-20.0),
+                unit.from_angstrom_f32(20.0),
+                unit.from_angstrom_f32(0.5).max(0.05),
+            ),
+            2 => (2.0_f32, 16.0_f32, 1.0_f32),
+            3 => (
+                unit.from_angstrom_f32(8.0),
+                unit.from_angstrom_f32(50.0),
+                unit.from_angstrom_f32(0.5).max(0.05),
+            ),
+            _ => (
+                unit.from_angstrom_f32(2.5),
+                unit.from_angstrom_f32(40.0),
+                unit.from_angstrom_f32(0.5).max(0.05),
+            ),
         };
+        let bool_opt_0 = format!("Concentric Bore (R {u_lbl})");
+        let bool_opt_1 = format!("(111) Facet Cut (d {u_lbl})");
+        let bool_opt_3 = format!("Collar Flange (Outer R {u_lbl})");
         let bool_row = hstack([
-            select_with_state(BOOLEAN_OPTIONS, &ui.cad_boolean_select)
+            select_with_state(
+                &[
+                    bool_opt_0.as_str(),
+                    bool_opt_1.as_str(),
+                    "Polar Bolt Holes (N×)",
+                    bool_opt_3.as_str(),
+                ],
+                &ui.cad_boolean_select,
+            )
                 .on_change(clone!([ui], move |idx, _| {
+                    let u = ui.length_unit.get_untracked();
                     let default_val = match idx {
-                        1 => 4.0_f32,
+                        1 => u.from_angstrom_f32(4.0),
                         2 => 6.0,
-                        3 => 23.0,
-                        _ => 4.5,
+                        3 => u.from_angstrom_f32(23.0),
+                        _ => u.from_angstrom_f32(4.5),
                     };
                     ui.cad_bool_param.sync(default_val);
                 }))
@@ -386,23 +403,25 @@ pub fn build_visual_cad_and_mate_sections(
                             .selected_signal()
                             .get_untracked()
                             .unwrap_or(0);
-                        let val = f64::from(ui.cad_bool_param.get_untracked());
+                        let raw = ui.cad_bool_param.get_untracked();
+                        let u = ui.length_unit.get_untracked();
+                        let val_a = u.to_angstrom_f64(raw);
                         let op = match idx {
                             1 => VisualBooleanOp::MillerPlaneCut {
                                 miller: [1, 1, 1],
-                                offset_d: val,
+                                offset_d: val_a,
                             },
                             2 => VisualBooleanOp::PolarHoleArray {
-                                count: val.round().clamp(2.0, 16.0) as u32,
+                                count: f64::from(raw).round().clamp(2.0, 16.0) as u32,
                                 orbit_r: 13.5,
                                 hole_r: 2.2,
                             },
                             3 => VisualBooleanOp::UnionFlange {
-                                outer_r: val.clamp(8.0, 50.0),
+                                outer_r: val_a.clamp(8.0, 50.0),
                                 half_h: 4.5,
                             },
                             _ => VisualBooleanOp::ConcentricBore {
-                                radius_a: val.clamp(2.5, 40.0),
+                                radius_a: val_a.clamp(2.5, 40.0),
                             },
                         };
                         let res = state.borrow_mut().visual_apply_boolean(part_idx, op);
@@ -626,15 +645,33 @@ pub fn build_visual_cad_and_mate_sections(
             ui.mate_ref_part_select.selected_signal().set(Some(0));
         }
 
+        let unit = ui.length_unit.get();
+        let u_lbl = unit.suffix();
         let mate_kind_idx = ui.mate_kind_select.selected_signal().get().unwrap_or(0);
         let (param_lbl, p_min, p_max, p_step) = match mate_kind_idx {
-            1 => ("Stroke ±Å", 1.0_f32, 60.0_f32, 1.0_f32),
-            2 => ("Pitch Å", 1.0, 24.0, 0.5),
-            3 => ("Ratio", -12.0, 12.0, 0.25),
-            _ => ("Gap Å", 2.0, 12.0, 0.1),
+            1 => (
+                format!("Stroke ±{u_lbl}"),
+                unit.from_angstrom_f32(1.0),
+                unit.from_angstrom_f32(60.0),
+                unit.from_angstrom_f32(1.0).max(0.05),
+            ),
+            2 => (
+                format!("Pitch {u_lbl}"),
+                unit.from_angstrom_f32(1.0),
+                unit.from_angstrom_f32(24.0),
+                unit.from_angstrom_f32(0.5).max(0.05),
+            ),
+            3 => ("Ratio".to_string(), -12.0, 12.0, 0.25),
+            _ => (
+                format!("Gap {u_lbl}"),
+                unit.from_angstrom_f32(2.0),
+                unit.from_angstrom_f32(12.0),
+                unit.from_angstrom_f32(0.1).max(0.01),
+            ),
         };
 
         let read_mate_options = clone!([ui], move || -> VisualMateOptions {
+            let u = ui.length_unit.get_untracked();
             let axis_idx = ui
                 .mate_axis_select
                 .selected_signal()
@@ -645,17 +682,17 @@ pub fn build_visual_cad_and_mate_sections(
                 .selected_signal()
                 .get_untracked()
                 .unwrap_or(0);
-            let clr = f64::from(ui.mate_clearance_input.get_untracked());
-            let pval = f64::from(ui.mate_param_input.get_untracked());
+            let clr = u.to_angstrom_f64(ui.mate_clearance_input.get_untracked());
+            let raw_p = ui.mate_param_input.get_untracked();
             let mut opts = VisualMateOptions {
                 axis_dir: axis_from_index(axis_idx),
                 clearance_a: clr,
                 ..VisualMateOptions::default()
             };
             match kind_idx {
-                1 => opts.stroke_limit_a = pval,
-                2 => opts.screw_pitch_a = pval,
-                3 => opts.gear_ratio = pval,
+                1 => opts.stroke_limit_a = u.to_angstrom_f64(raw_p),
+                2 => opts.screw_pitch_a = u.to_angstrom_f64(raw_p),
+                3 => opts.gear_ratio = f64::from(raw_p),
                 _ => opts.clearance_a = clr,
             }
             opts
@@ -689,11 +726,12 @@ pub fn build_visual_cad_and_mate_sections(
             label("Joint").caption().secondary().build().no_shrink(),
             select_with_state(MATE_KIND_OPTIONS, &ui.mate_kind_select)
                 .on_change(clone!([ui], move |idx, _| {
+                    let u = ui.length_unit.get_untracked();
                     let default_param = match idx {
-                        1 => 8.0_f32,
-                        2 => 4.0,
+                        1 => u.from_angstrom_f32(8.0),
+                        2 => u.from_angstrom_f32(4.0),
                         3 => -1.0,
-                        _ => 3.4,
+                        _ => u.from_angstrom_f32(3.4),
                     };
                     ui.mate_param_input.sync(default_param);
                 }))
@@ -706,10 +744,24 @@ pub fn build_visual_cad_and_mate_sections(
         .fill_width(),
         hstack([
             label("Axis").caption().secondary().build().no_shrink(),
-            select_with_state(MATE_AXIS_OPTIONS, &ui.mate_axis_select)
-                .build()
-                .key("mate-axis-select")
-                .with_style(|s| s.width(88.0).flex_shrink(0.0)),
+            lumina_ui::widgets::segmented_control_controlled(
+                &["+Z", "+X", "+Y"],
+                Some(
+                    ui.mate_axis_select
+                        .selected_signal()
+                        .get()
+                        .unwrap_or(0)
+                        .min(2),
+                ),
+                clone!([ui], move |idx| {
+                    ui.mate_axis_select.selected_signal().set(Some(idx));
+                }),
+            )
+            .key("mate-axis-select")
+            .label("Mate axis")
+            .build()
+            .with_style(|s| s.align_self(AlignItems::Center))
+            .no_shrink(),
             label(param_lbl)
                 .caption()
                 .secondary()
@@ -718,8 +770,11 @@ pub fn build_visual_cad_and_mate_sections(
             if mate_kind_idx == 0 {
                 number_input(&ui.mate_clearance_input)
                     .key("mate-clearance-input")
-                    .range(2.0, 12.0)
-                    .step(0.1)
+                    .range(
+                        unit.from_angstrom_f32(2.0),
+                        unit.from_angstrom_f32(12.0),
+                    )
+                    .step(unit.from_angstrom_f32(0.1).max(0.01))
                     .build()
                     .with_style(|s| s.width(72.0).flex_shrink(0.0))
             } else {

@@ -382,7 +382,7 @@ impl WorkbenchState {
                     return Some(format!("Selected connected molecule ({n} atoms)."));
                 }
                 self.select_atom_for_caliper(Some(atom_idx), additive);
-                return Some(format!("Selected atom #{atom_idx}."));
+                return Some(format!("Selected atom #{}.", atom_idx + 1));
             }
             self.batch_selected_atoms.clear();
             self.view.selected_atom = None;
@@ -848,7 +848,9 @@ impl WorkbenchState {
         self.authoring.draw_fragment_stamp = Some(motif);
         self.activate_transform_gizmo_mode(TransformGizmoMode::Draw);
 
-        if self.assembly.atoms.is_empty() {
+        let started_empty = self.assembly.atoms.is_empty();
+        let pre_undo_len = self.undo_stack.len();
+        if started_empty {
             let _ = self.drop_starter_atom_at_origin();
         }
 
@@ -871,6 +873,15 @@ impl WorkbenchState {
 
         let target_idx = self.resolve_fragment_graft_target(candidate_idx);
         let msg = self.graft_motif_and_settle(target_idx, motif, 0.0, self.authoring.auto_relax)?;
+        // Collapse the intermediate starter-seed snapshot so one ⌘Z returns directly to empty canvas.
+        if started_empty
+            && self.undo_stack.len() >= pre_undo_len + 2
+            && self.recipe_undo_stack.len() == self.undo_stack.len()
+        {
+            let remove_idx = self.undo_stack.len() - 1;
+            self.undo_stack.remove(remove_idx);
+            self.recipe_undo_stack.remove(remove_idx);
+        }
         self.authoring.has_freehand_edits = true;
         self.sync_inline_freehand_recipe_if_applicable();
         self.pending_refit = true;
@@ -1409,6 +1420,7 @@ impl WorkbenchUi {
             st.batch_selected_atoms.clear();
             st.view.selected_atom = None;
             st.authoring.has_freehand_edits = true;
+            st.sync_inline_freehand_recipe_if_applicable();
         }
         let _ = self.toasts.info(sum.description);
         self.bump_scene();

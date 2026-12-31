@@ -13,7 +13,7 @@ use eutactic_cad::{FactoryTarget, FactoryTargetKind};
 use eutactic_core::CamStepOp;
 use eutactic_phys::ExecutionProvenance;
 use lumina::{AlignItems, Overflow, Space, View, clone};
-use lumina_ui::layout::{hstack, label, spacer, vstack};
+use lumina_ui::layout::{columns, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
@@ -33,11 +33,6 @@ const STIFFNESS_OPTIONS: &[&str] = &[
     "12 nm Arm (1.0×)",
     "20 nm Arm (0.35×)",
     "Degraded Arm (0.002×)",
-];
-const SPEED_OPTIONS: &[&str] = &[
-    "Speed: 1× (Inspect)",
-    "Speed: 10× (Fast)",
-    "Speed: 50× (Lapse)",
 ];
 
 /// Builds the **Factory** bottom drawer tab body (`drawer_tab == 8`).
@@ -318,57 +313,98 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
         .build();
 
-        let focus_tip_btn = button("Focus Tip")
-            .variant(ButtonVariant::Ghost)
-            .icon(icons::CROSSHAIR)
-            .disabled(!has_plan || is_busy)
-            .on_click(clone!([state, ui], move || {
-                state.borrow_mut().focus_factory_tip();
-                ui.bump_scene();
-            }))
-            .build()
-            .key("factory-focus-tip-btn")
-            .no_shrink();
+        let focus_tip_btn = Tooltip::new(if !has_plan {
+            "Click Compile & Verify first to frame the active deposition tooltip."
+        } else {
+            "Frame the 3D camera onto the active deposition tooltip tip."
+        })
+        .trigger(
+            button("Focus Tip")
+                .variant(ButtonVariant::Ghost)
+                .icon(icons::CROSSHAIR)
+                .disabled(!has_plan || is_busy)
+                .on_click(clone!([state, ui], move || {
+                    state.borrow_mut().focus_factory_tip();
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("factory-focus-tip-btn")
+                .no_shrink(),
+        )
+        .build();
 
-        let open_design_btn = button("Open Grown Part in Design")
-            .variant(ButtonVariant::Secondary)
-            .icon(icons::EMBLEM)
-            .disabled(!has_plan || is_busy)
-            .on_click(clone!([state, ui], move || {
-                ui.open_grown_part_in_design(&state);
-            }))
-            .build()
-            .key("factory-open-in-design-btn")
-            .no_shrink();
+        let open_design_btn = Tooltip::new(if !has_plan {
+            "Click Compile & Verify first to transfer the grown workpiece into Design mode."
+        } else {
+            "Open the grown workpiece in Design mode for editing, mating, or export."
+        })
+        .trigger(
+            button("Open in Design")
+                .variant(ButtonVariant::Secondary)
+                .icon(icons::EMBLEM)
+                .disabled(!has_plan || is_busy)
+                .on_click(clone!([state, ui], move || {
+                    ui.open_grown_part_in_design(&state);
+                }))
+                .build()
+                .key("factory-open-in-design-btn")
+                .no_shrink(),
+        )
+        .build();
 
-        let speed_sel = select_with_state(SPEED_OPTIONS, &ui.factory_speed_select)
-            .in_toolbar()
-            .on_change(clone!([state, ui], move |idx, _| {
+        let speed_idx = ui.factory_speed_select.selected_signal().get().unwrap_or(1);
+        let speed_seg = lumina_ui::widgets::segmented_control_controlled(
+            &["1×", "10×", "50×"],
+            Some(speed_idx),
+            clone!([state, ui], move |idx| {
+                ui.factory_speed_select.selected_signal().set(Some(idx));
                 state.borrow_mut().factory_speed_idx = idx;
                 ui.bump_scene();
-            }))
-            .build()
-            .no_shrink();
+            }),
+        )
+        .key("factory-speed-segmented")
+        .label("Build playback speed")
+        .build()
+        .with_style(|s| s.align_self(AlignItems::Center))
+        .no_shrink();
 
-        hstack([
+        let row_setup = hstack([
             target_sel,
             stiff_sel,
             compile_btn,
+            spacer().build(),
+            open_design_btn,
+            speed_seg,
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .padding_edges(Space::Xs, Space::Md, Space::Px(2.0), Space::Md)
+        .build()
+        .fill_width()
+        .no_shrink();
+
+        let row_transport = hstack([
             play_btn,
             step_btn,
             complete_btn,
             reset_btn,
             focus_tip_btn,
-            open_design_btn,
             spacer().build(),
-            speed_sel,
         ])
         .gap(Space::Xs)
         .align(AlignItems::Center)
-        .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+        .padding_edges(Space::Px(0.0), Space::Md, Space::Xs, Space::Md)
         .build()
-        .key("factory-controls-bar")
-        .no_shrink()
+        .fill_width()
+        .no_shrink();
+
+        vstack([row_setup, row_transport])
+            .gap(Space::Px(2.0))
+            .align(AlignItems::Stretch)
+            .build()
+            .key("factory-controls-bar")
+            .fill_width()
+            .no_shrink()
     });
 
     // Optional inline Preflight Strip when targeting the user's Active Assembly.
@@ -803,13 +839,18 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 .border(1.0, tc.border)
         });
 
-    let summary_row = hstack([progress_card, reliability_card, log_card])
+    let summary_row = columns([progress_card, reliability_card, log_card])
         .gap(Space::Sm)
-        .align(AlignItems::Stretch)
-        .padding_edges(Space::Xs, Space::Md, Space::Sm, Space::Md)
         .build()
         .key("factory-summary-row")
-        .with_style(|s| s.flex_grow(1.0).min_width(0.0))
+        .with_style(|s| {
+            s.flex_grow(1.0).min_width(0.0).padding_edges(
+                Space::Xs,
+                Space::Md,
+                Space::Sm,
+                Space::Md,
+            )
+        })
         .fill_width();
 
     let body_scroll = scroll_view(summary_row)

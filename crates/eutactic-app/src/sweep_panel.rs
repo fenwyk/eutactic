@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use lumina::{AlignItems, Color, Overflow, Radius, Role, Space, View, clone};
-use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
+use lumina_ui::layout::{columns, divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
@@ -26,7 +26,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
     let tc = ThemeContext::current_theme().colors().clone();
     let (param_entries, sweep_report, is_busy, unit, has_recipe) = {
         let st = state.borrow();
-        let params: Vec<(String, String, f64, f64, f64)> = st
+        let params: Vec<(String, String, bool, f64, f64, f64)> = st
             .active_recipe
             .as_ref()
             .map(|r| {
@@ -34,9 +34,10 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                     .iter()
                     .map(|(k, p)| {
                         let lbl = p.label.clone().unwrap_or_else(|| k.clone());
+                        let is_len_a = p.unit.as_deref() == Some("Å");
                         let lo = p.min.unwrap_or((p.value * 0.75).max(1.0));
                         let hi = p.max.unwrap_or(p.value * 1.25);
-                        (k.clone(), lbl, p.value, lo, hi)
+                        (k.clone(), lbl, is_len_a, p.value, lo, hi)
                     })
                     .collect()
             })
@@ -118,21 +119,46 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         ui.sweep_param_select.selected_signal().set(Some(cur_sel));
     }
 
-    // Seed min/max inputs once when switching parameter.
+    // Seed min/max inputs once when switching parameter or display unit.
     let active_key = param_entries[cur_sel].0.clone();
+    let active_is_len_a = param_entries[cur_sel].2;
     {
         let mut last = ui.sweep_last_param.borrow_mut();
         if last.as_deref() != Some(active_key.as_str()) {
-            let (_, _, cur_v, lo, hi) = &param_entries[cur_sel];
+            let (_, _, is_len_a, cur_v, lo, hi) = &param_entries[cur_sel];
             let span_lo = (cur_v * 0.85).max(*lo);
             let span_hi = (cur_v * 1.15).min(*hi).max(span_lo + 1.0);
-            ui.sweep_min_input.sync(span_lo as f32);
-            ui.sweep_max_input.sync(span_hi as f32);
+            if *is_len_a {
+                ui.sweep_min_input.sync(unit.from_angstrom_f32(span_lo));
+                ui.sweep_max_input.sync(unit.from_angstrom_f32(span_hi));
+            } else {
+                ui.sweep_min_input.sync(span_lo as f32);
+                ui.sweep_max_input.sync(span_hi as f32);
+            }
             *last = Some(active_key.clone());
         }
     }
 
     let entries_for_run = param_entries.clone();
+    let (range_lo, range_hi, range_step) = if active_is_len_a {
+        (
+            unit.from_angstrom_f32(0.5).max(0.05),
+            unit.from_angstrom_f32(200.0),
+            unit.from_angstrom_f32(0.5).max(0.05),
+        )
+    } else {
+        (0.5_f32, 200.0_f32, 0.5_f32)
+    };
+    let min_lbl = if active_is_len_a {
+        format!("Min ({})", unit.suffix())
+    } else {
+        "Min".to_string()
+    };
+    let max_lbl = if active_is_len_a {
+        format!("Max ({})", unit.suffix())
+    } else {
+        "Max".to_string()
+    };
     let controls = with_control_size(ControlSize::Small, || {
         let mut items: Vec<View> = vec![
             label("Param").caption().secondary().build().no_shrink(),
@@ -140,18 +166,18 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 .build()
                 .key("sweep-param-select")
                 .with_style(|s| s.width(172.0).flex_shrink(0.0)),
-            label("Min").caption().secondary().build().no_shrink(),
+            label(min_lbl).caption().secondary().build().no_shrink(),
             number_input(&ui.sweep_min_input)
                 .key("sweep-min-input")
-                .range(0.5, 200.0)
-                .step(0.5)
+                .range(range_lo, range_hi)
+                .step(range_step)
                 .build()
                 .with_style(|s| s.width(72.0).flex_shrink(0.0)),
-            label("Max").caption().secondary().build().no_shrink(),
+            label(max_lbl).caption().secondary().build().no_shrink(),
             number_input(&ui.sweep_max_input)
                 .key("sweep-max-input")
-                .range(0.5, 200.0)
-                .step(0.5)
+                .range(range_lo, range_hi)
+                .step(range_step)
                 .build()
                 .with_style(|s| s.width(72.0).flex_shrink(0.0)),
             label("Steps").caption().secondary().build().no_shrink(),
@@ -177,8 +203,18 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                             .unwrap_or(0)
                             .min(entries_for_run.len().saturating_sub(1));
                         let key = entries_for_run[idx].0.clone();
-                        let lo = f64::from(ui.sweep_min_input.get_untracked());
-                        let hi = f64::from(ui.sweep_max_input.get_untracked());
+                        let is_len_a = entries_for_run[idx].2;
+                        let u = ui.length_unit.get_untracked();
+                        let lo = if is_len_a {
+                            u.to_angstrom_f64(ui.sweep_min_input.get_untracked())
+                        } else {
+                            f64::from(ui.sweep_min_input.get_untracked())
+                        };
+                        let hi = if is_len_a {
+                            u.to_angstrom_f64(ui.sweep_max_input.get_untracked())
+                        } else {
+                            f64::from(ui.sweep_max_input.get_untracked())
+                        };
                         let steps = ui
                             .sweep_steps_input
                             .get_untracked()
@@ -200,13 +236,18 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         {
             let p_key = rep.param_name.clone();
             let best_val = best_pt.value;
+            let best_disp = if rep.unit == "Å" {
+                unit.format_angstrom(best_val)
+            } else {
+                format!("{best_val:.2}")
+            };
             items.push(spacer().build());
             items.push(
                 Tooltip::new(
                     "Snap the active recipe to the highest-scoring DRC-clean design point",
                 )
                 .trigger(
-                    button(format!("Apply Optimal ({best_val:.2})"))
+                    button(format!("Apply Optimal ({best_disp})"))
                         .variant(ButtonVariant::Secondary)
                         .icon(icons::CHECK_CIRCLE)
                         .disabled(is_busy)
@@ -291,9 +332,14 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             } else {
                 Color::TRANSPARENT
             };
+            let val_disp = if rep.unit == "Å" {
+                unit.format_angstrom(val)
+            } else {
+                format!("{val:.2} {}", rep.unit)
+            };
             table_rows.push(with_control_size(ControlSize::Small, || {
                 hstack([
-                    label(format!("{val:.2} {}", rep.unit))
+                    label(val_disp)
                         .caption()
                         .monospace()
                         .tabular_nums()
@@ -323,7 +369,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     button(if is_best { "Best" } else { "Apply" })
                         .variant(if is_best {
-                            ButtonVariant::Primary
+                            ButtonVariant::Secondary
                         } else {
                             ButtonVariant::Ghost
                         })
@@ -356,7 +402,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         .fill()
         .build();
 
-        hstack([
+        columns([
             chart,
             View::new()
                 .with_style(|s| {
@@ -369,10 +415,15 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 .child(table_scroll),
         ])
         .gap(Space::Md)
-        .align(AlignItems::Stretch)
-        .padding_edges(Space::Xs, Space::Md, Space::Sm, Space::Md)
         .build()
-        .with_style(|s| s.flex_grow(1.0).min_height(0.0))
+        .with_style(|s| {
+            s.flex_grow(1.0).min_height(0.0).padding_edges(
+                Space::Xs,
+                Space::Md,
+                Space::Sm,
+                Space::Md,
+            )
+        })
         .fill_width()
     } else {
         label("Choose any recipe parameter above and click Run Sweep to map Atomic DRC, inter-part clearance, and energy/atom across the design space.")
@@ -488,6 +539,28 @@ fn build_sweep_bar_chart(
         };
         let p_key = rep.param_name.clone();
         let val = pt.value;
+        let tick_text = if rep.unit == "Å" {
+            format!("{:.2}", val * unit.factor_from_angstrom())
+        } else {
+            format!("{val:.1}")
+        };
+        let val_disp = if rep.unit == "Å" {
+            unit.format_angstrom(val)
+        } else {
+            format!("{val:.2}{}", rep.unit)
+        };
+        let bar_tip = format!(
+            "{} = {}: min gap {}, {} DRC {}",
+            rep.param_label,
+            val_disp,
+            unit.format_angstrom(gap),
+            pt.drc_errors,
+            if pt.drc_errors == 1 {
+                "error"
+            } else {
+                "errors"
+            }
+        );
         let col_view = vstack([
             spacer().build(),
             View::new().with_style(move |s| {
@@ -497,7 +570,7 @@ fn build_sweep_bar_chart(
                     .border(if is_best { 1.5 } else { 0.0 }, bar_border)
                     .corner_radius(Radius::Sm)
             }),
-            label(format!("{val:.1}"))
+            label(tick_text)
                 .caption()
                 .monospace()
                 .tabular_nums()
@@ -505,26 +578,24 @@ fn build_sweep_bar_chart(
                 .build()
                 .with_style(|s| s.height(15.0)),
         ])
-        .gap(Space::Px(3.0))
+        .gap(Space::Xs)
         .align(AlignItems::Center)
         .build()
         .with_style(|s| s.height(114.0).width_percent(100.0));
 
         cols.push(
-            interactive_surface(col_view)
-                .key(format!("sweep-bar-{idx}"))
-                .role(Role::Button)
-                .label(format!(
-                    "{} = {:.2}{}: min gap {}, {} DRC errors",
-                    rep.param_label,
-                    val,
-                    rep.unit,
-                    unit.format_angstrom(gap),
-                    pt.drc_errors
-                ))
-                .on_click(clone!([state, ui, p_key], move || {
-                    apply_sweep_param(&p_key, val, &state, &ui);
-                }))
+            Tooltip::new(bar_tip.clone())
+                .trigger(
+                    interactive_surface(col_view)
+                        .key(format!("sweep-bar-{idx}"))
+                        .role(Role::Button)
+                        .label(bar_tip)
+                        .on_click(clone!([state, ui, p_key], move || {
+                            apply_sweep_param(&p_key, val, &state, &ui);
+                        }))
+                        .build()
+                        .fill_width(),
+                )
                 .build()
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
         );
