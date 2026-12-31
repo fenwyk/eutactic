@@ -249,7 +249,6 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .key("prefs-unit-select")
                 .label("Display units")
                 .build()
-                .with_style(|s| s.align_self(AlignItems::Center))
                 .no_shrink(),
             ])
             .gap(Space::Sm)
@@ -279,7 +278,6 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .key("prefs-style-select")
                 .label("Default render style")
                 .build()
-                .with_style(|s| s.align_self(AlignItems::Center))
                 .no_shrink(),
             ])
             .gap(Space::Sm)
@@ -301,7 +299,6 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .key("prefs-gizmo-select")
                 .label("Mate axis gizmo")
                 .build()
-                .with_style(|s| s.align_self(AlignItems::Center))
                 .no_shrink(),
             ])
             .gap(Space::Sm)

@@ -365,7 +365,6 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .key("factory-speed-segmented")
         .label("Build playback speed")
         .build()
-        .with_style(|s| s.align_self(AlignItems::Center))
         .no_shrink();
 
         let row_setup = hstack([

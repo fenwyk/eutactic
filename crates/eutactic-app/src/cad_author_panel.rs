@@ -760,7 +760,6 @@ pub fn build_visual_cad_and_mate_sections(
             .key("mate-axis-select")
             .label("Mate axis")
             .build()
-            .with_style(|s| s.align_self(AlignItems::Center))
             .no_shrink(),
             label(param_lbl)
                 .caption()

@@ -1104,7 +1104,6 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         .key("viewport-style-segmented")
         .label("Atomic render style")
         .build()
-        .with_style(|s| s.align_self(AlignItems::Center))
         .no_shrink();
         let clearance_btn = Tooltip::new(
             "Bearing Clearance Glow: highlight inter-part interface atoms < 4.0 Å (emerald 3.2–3.8 Å, amber 2.6–3.2 Å, red < 2.6 Å)",
@@ -1328,11 +1327,9 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             )
             .key("workbench-mode-switcher")
             .label("Workbench mode")
-            .build()
-            .with_style(|s| s.align_self(AlignItems::Center)),
+            .build(),
         )
         .build()
-        .with_style(|s| s.align_self(AlignItems::Center))
         .no_shrink();
 
         let placeholder_txt = external_label

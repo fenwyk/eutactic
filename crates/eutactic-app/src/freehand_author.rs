@@ -659,11 +659,9 @@ pub fn build_viewport_authoring_subbar(
                             .key("draw-bond-segmented")
                             .label("Bond order")
                             .build()
-                            .with_style(|s| s.align_self(AlignItems::Center))
                             .no_shrink(),
                         )
-                        .build()
-                        .with_style(|s| s.align_self(AlignItems::Center));
+                        .build();
                     row1.push(bond_seg);
 
                     let mut row2: Vec<View> = Vec::new();
@@ -816,7 +814,6 @@ pub fn build_viewport_authoring_subbar(
                     .key("shape-kind-segmented")
                     .label("3D shape geometry")
                     .build()
-                    .with_style(|s| s.align_self(AlignItems::Center))
                     .no_shrink();
 
                     let mode_seg = segmented_control_controlled(
@@ -843,7 +840,6 @@ pub fn build_viewport_authoring_subbar(
                     .key("shape-mode-segmented")
                     .label("3D shape fill mode")
                     .build()
-                    .with_style(|s| s.align_self(AlignItems::Center))
                     .no_shrink();
 
                     let mut row2: Vec<View> = vec![

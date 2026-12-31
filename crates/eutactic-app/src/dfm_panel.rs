@@ -80,11 +80,9 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             )
             .key("dfm-build-mode-segmented")
             .label("DFM build mode")
-            .build()
-            .with_style(|s| s.align_self(AlignItems::Center)),
+            .build(),
         )
         .build()
-        .with_style(|s| s.align_self(AlignItems::Center))
         .no_shrink();
 
         let run_btn = Tooltip::new(
@@ -152,7 +150,6 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .key("dfm-filter-segmented")
             .label("Filter DFM findings")
             .build()
-            .with_style(|s| s.align_self(AlignItems::Center))
             .no_shrink();
             items.push(filter_seg);
             items.push(spacer().build());
