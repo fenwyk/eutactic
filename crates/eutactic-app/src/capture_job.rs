@@ -8,6 +8,7 @@ use web_time::Instant;
 
 use crate::camera::OrbitCamera;
 use crate::pathtracer::StudioCaptureMode;
+use crate::pathtracer_denoiser::DenoiserMode;
 use crate::renderer::ViewportSettings;
 use crate::state::{WorkbenchMode, WorkbenchState};
 use crate::video_encoder::VideoExportFormat;
@@ -93,6 +94,8 @@ pub struct CaptureJobConfig {
     pub height: u32,
     /// Monte Carlo samples per pixel (used when `mode == StudioCaptureMode::PathTraced`).
     pub spp: u32,
+    /// Neural WGSL denoiser toggle for path-traced frames (`Off` = raw unbiased Monte Carlo).
+    pub denoiser: DenoiserMode,
     /// Total video frames to capture (`12..=600`).
     pub frames: u32,
     /// Playback frame rate (`10..=60` fps).
@@ -301,6 +304,7 @@ pub struct ActiveCaptureJob {
     started_at: Instant,
     label: String,
     cached_turntable_scene: Option<PathTraceScene>,
+    cached_pathtracer: Option<StudioPathTracer>,
     sink: Option<DesktopCaptureSink>,
 }
 
@@ -316,6 +320,7 @@ impl ActiveCaptureJob {
         prepare_state_for_capture(st, cfg.kind)?;
 
         let mut view_settings = st.view;
+        view_settings.pathtrace_denoiser = cfg.denoiser;
         match cfg.mode {
             StudioCaptureMode::StudioShadows => view_settings.studio_shadows = true,
             StudioCaptureMode::Interactive => view_settings.studio_shadows = false,
@@ -328,7 +333,7 @@ impl ActiveCaptureJob {
             cfg.height = eh;
         }
 
-        let (base_cam, cached_turntable_scene) = {
+        let (base_cam, cached_turntable_scene, cached_pathtracer) = {
             let Some(renderer) = st.renderer.as_ref() else {
                 return Err("3D GPU viewport is not initialized yet.".to_string());
             };
@@ -339,7 +344,13 @@ impl ActiveCaptureJob {
             } else {
                 None
             };
-            (renderer.camera, scene)
+            let pt = if cfg.mode == StudioCaptureMode::PathTraced {
+                let (dev, q) = renderer.device_queue();
+                Some(StudioPathTracer::new(dev, q))
+            } else {
+                None
+            };
+            (renderer.camera, scene, pt)
         };
 
         let sink = match cfg.format {
@@ -385,6 +396,7 @@ impl ActiveCaptureJob {
             started_at: Instant::now(),
             label,
             cached_turntable_scene,
+            cached_pathtracer,
             sink: Some(sink),
         })
     }
@@ -441,7 +453,9 @@ impl ActiveCaptureJob {
                         self.cfg.spp,
                     );
                     let (dev, q) = renderer.device_queue();
-                    let pt = StudioPathTracer::new(dev, q);
+                    let pt = self
+                        .cached_pathtracer
+                        .get_or_insert_with(|| StudioPathTracer::new(dev, q));
                     if let Some(ref scene) = self.cached_turntable_scene {
                         pt.render_still_rgba(scene, cam, pt_cfg)
                     } else {

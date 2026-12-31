@@ -325,6 +325,15 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 "Slice housing parts only by default",
                 &ui.prefs_cut_housing_toggle,
             ),
+            toggle_row(
+                "Neural WGSL path-trace denoiser (opt-out for raw Monte Carlo)",
+                &ui.prefs_denoise_toggle,
+            ),
+            label(crate::pathtracer_denoiser::DENOISER_UI_EXPLANATION)
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
         ])
         .gap(Space::Sm)
         .build()

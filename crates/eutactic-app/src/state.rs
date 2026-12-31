@@ -774,6 +774,11 @@ impl WorkbenchState {
             hide_hydrogens: prefs.hide_hydrogens,
             show_mate_gizmo: prefs.mate_gizmo_mode == MateGizmoMode::Always,
             show_cutaway_frame: prefs.show_cutaway_frame,
+            pathtrace_denoiser: if prefs.pathtrace_denoiser && cfg!(feature = "bundled-denoiser") {
+                crate::pathtracer_denoiser::DenoiserMode::Neural
+            } else {
+                crate::pathtracer_denoiser::DenoiserMode::Off
+            },
             ..ViewportSettings::default()
         };
 
@@ -1213,6 +1218,12 @@ impl WorkbenchState {
         self.view.cut_housing_only = prefs.cut_housing_only;
         self.view.hide_hydrogens = prefs.hide_hydrogens;
         self.view.show_cutaway_frame = prefs.show_cutaway_frame;
+        self.view.pathtrace_denoiser =
+            if prefs.pathtrace_denoiser && cfg!(feature = "bundled-denoiser") {
+                crate::pathtracer_denoiser::DenoiserMode::Neural
+            } else {
+                crate::pathtracer_denoiser::DenoiserMode::Off
+            };
         self.mate_gizmo_until = None;
         self.view.show_mate_gizmo = prefs.mate_gizmo_mode == MateGizmoMode::Always;
         self.preferences = prefs;
@@ -5951,6 +5962,10 @@ impl WorkbenchState {
             || self.mate_gizmo_until.is_some()
             || self.pending_toast.is_some()
             || self.async_pending_toast.borrow().is_some()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.needs_live_pathtrace_step(self.view))
     }
 
     /// Returns `true` when the viewport has been stationary long enough to display `"Idle"`.
@@ -6965,7 +6980,8 @@ impl WorkbenchState {
                 r.patch_fluid_sites(&self.machine_fluid_sites, self.view);
                 self.machine_transforms_dirty = false;
             }
-            r.render_if_dirty(self.view)
+            let animating = self.machine_playing || self.traj_playing || self.factory_playing;
+            r.render_if_dirty_with_activity(self.view, animating)
         } else {
             None
         };
@@ -8706,6 +8722,8 @@ pub struct WorkbenchUiInner {
     pub studio_orbit_input: NumberInputState,
     /// Burn anti-aliased `fs`/`ps` simulation clock into exported simulation frames & video clips.
     pub studio_burn_clock: Signal<bool>,
+    /// Enable compact WebGPU neural denoiser on path-traced stills, videos, and live GI.
+    pub studio_denoise_toggle: Signal<bool>,
     /// Live progress snapshot while a non-blocking turntable or simulation capture is running.
     pub capture_progress: Signal<Option<crate::capture_job::CaptureProgress>>,
     /// Preferences modal open state.
@@ -8746,6 +8764,8 @@ pub struct WorkbenchUiInner {
     pub prefs_hide_h_toggle: Signal<bool>,
     /// Preferences dialog slice housing only draft toggle.
     pub prefs_cut_housing_toggle: Signal<bool>,
+    /// Preferences dialog neural path-trace denoiser draft toggle.
+    pub prefs_denoise_toggle: Signal<bool>,
     /// Preferences dialog workspace complexity profile (`Full` engineering vs. `Simple` beginner).
     pub prefs_profile_select: SelectState,
     /// Active workspace complexity profile (`Full` vs. `Simple` beginner sandbox).
@@ -9094,11 +9114,16 @@ impl WorkbenchUi {
             studio_mode_select: SelectState::new(Some(0)),
             studio_format_select: SelectState::new(Some(0)),
             studio_res_select: SelectState::new(Some(1)),
-            studio_spp_input: NumberInputState::new(32.0),
+            studio_spp_input: NumberInputState::new(if prefs.pathtrace_denoiser {
+                16.0
+            } else {
+                32.0
+            }),
             studio_frames_input: NumberInputState::new(48.0),
             studio_fps_input: NumberInputState::new(24.0),
             studio_orbit_input: NumberInputState::new(0.0),
             studio_burn_clock: Signal::new(true),
+            studio_denoise_toggle: Signal::new(prefs.pathtrace_denoiser),
             capture_progress: Signal::new(None),
             prefs_open: Signal::new(false),
             shortcuts_open: Signal::new(false),
@@ -9124,6 +9149,7 @@ impl WorkbenchUi {
             prefs_cut_frame_toggle: Signal::new(prefs.show_cutaway_frame),
             prefs_hide_h_toggle: Signal::new(prefs.hide_hydrogens),
             prefs_cut_housing_toggle: Signal::new(prefs.cut_housing_only),
+            prefs_denoise_toggle: Signal::new(prefs.pathtrace_denoiser),
             prefs_profile_select: SelectState::new(Some(prefs.workspace_profile.index())),
             workspace_profile: Signal::new(prefs.workspace_profile),
             length_unit: Signal::new(prefs.length_unit),
@@ -9613,6 +9639,8 @@ impl WorkbenchUi {
         self.prefs_cut_frame_toggle.set(prefs.show_cutaway_frame);
         self.prefs_hide_h_toggle.set(prefs.hide_hydrogens);
         self.prefs_cut_housing_toggle.set(prefs.cut_housing_only);
+        self.prefs_denoise_toggle.set(prefs.pathtrace_denoiser);
+        self.studio_denoise_toggle.set(prefs.pathtrace_denoiser);
         self.prefs_profile_select
             .selected_signal()
             .set(Some(prefs.workspace_profile.index()));
@@ -9685,6 +9713,7 @@ impl WorkbenchUi {
             cut_housing_only: self.prefs_cut_housing_toggle.get_untracked(),
             workspace_profile,
             frame_rate_limit,
+            pathtrace_denoiser: self.prefs_denoise_toggle.get_untracked(),
         }
         .sanitized()
     }

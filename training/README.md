@@ -10,6 +10,8 @@ For the full mathematical architecture, teacher license hygiene, `v1 → v2` phy
 | :--- | :--- |
 | `models/twoscale_airebo_ch_v1.json` | Bundled `C/H` `AIREBO − UFF` two-scale Δ-potential (`40.4 KB f32`, `0.01 meV` sliding PMF RMSE) |
 | `models/twoscale_orb3_d3_hetero9_v2.edelta` | Bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) `ORB-v3 + PBE-D3(BJ) − UFF` `v2` pack (`278.2 KB` mixed `f16`/`f32`, `r_cut = 6.5 Å` single-well `inter_pair`, `4.54e-6 eV/Å` WGSL parity) |
+| `models/pathtrace_denoiser_v1.edenoise` | Bundled WebGPU Core 3-scale U-Net path-tracer denoiser (`79.7 KB` `f16` `EDNS0001`, `39,123` params, `35.90 dB` / SSIM `0.9906` at `4 spp` on strictly held-out scenes, `1/255` PyTorch↔WGSL parity; see [`docs/DENOISER.md`](../docs/DENOISER.md)) |
+| `train_pathtrace_denoiser_cuda.py` | CUDA QAT trainer & `EDNS0001` packer for the compact WebGPU studio path-tracer denoiser (paired with `crates/eutactic-app/examples/denoise_dataset_lab.rs`) |
 | `label_orb3_d3.py` | CUDA teacher labeler (`orb-v3-conservative-inf-omat` Apache-2.0 + `AlchemiDFTD3` PBE-D3(BJ)) generating 300/600 K MD, elastic curvature probes, sliding PMFs, `wall_push` sweeps, and dimer sweeps |
 | `train_two_scale_cuda.py` | CUDA trainer for multi-element `TwoScaleDeltaPotential` packs: physically-constrained single-well Stage-A `inter_pair` (`L-BFGS-B`), exact two-stage adjoint Stage-B `intra` ACE-MLP, Stage-C gating, and `EDELTA01` binary packer |
 | `train_two_scale_delta.py` | Apple Silicon MLX trainer for the `C/H` `AIREBO` two-scale pack (paired with `crates/eutactic-cad/examples/neural_delta_lab.rs`) |
@@ -49,4 +51,22 @@ cargo run --release -p eutactic-cad --example dft_delta_lab -- \
   training/models/twoscale_orb3_d3_hetero9_v2.edelta
 ```
 
-Generated datasets under `training/data/` and `training/data_dft/` are gitignored and never committed.
+Generated datasets under `training/data/`, `training/data_dft/`, and `training/data_denoise/` are gitignored and never committed.
+
+## Quick Start: Retrain the WGSL Path-Tracer Denoiser (CUDA)
+
+```bash
+# 1. Render 154 train (512x320) + 24 strictly held-out (800x500) multi-spp scenes on GPU
+cargo run --release -p eutactic-app --example denoise_dataset_lab -- \
+  --out training/data_denoise --ref-spp 512
+
+# 2. Train 3-scale f16 QAT U-Net denoiser & export .edenoise + parity fixture
+training/.venv/bin/python training/train_pathtrace_denoiser_cuda.py \
+  --data training/data_denoise \
+  --out training/models/pathtrace_denoiser_v1.edenoise \
+  --parity-fixture training/data_denoise/parity_fixture_v1.bin
+
+# 3. Verify live WGSL PyTorch parity, sky bypass & opt-out builds
+cargo test -p eutactic-app --lib pathtracer -- --nocapture
+cargo test -p eutactic-app --no-default-features --lib pathtracer
+```

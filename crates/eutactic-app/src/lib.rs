@@ -23,6 +23,7 @@ pub mod mp4_muxer;
 pub mod new_machine_dialog;
 pub mod part_properties_panel;
 pub mod pathtracer;
+pub mod pathtracer_denoiser;
 pub mod platform_io;
 pub mod playbook_hud;
 pub mod pmf_panel;

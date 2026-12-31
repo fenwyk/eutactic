@@ -139,8 +139,8 @@ cargo run --release -p eutactic-cad --bin eutactic -- inspect-trajectory --input
 cargo run --release -p eutactic-app -- --delta-potential bundled-dft --recipe examples/recipes/sleeve_bearing.eutactic.toml
 
 # Headless GPU publication stills (WGSL path-traced / Studio PCF) & royalty-free AV1 MP4 turntable / simulation videos
-cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --width 1600 --height 1000 --spp 48 --render-still ./bearing_studio.png
-cargo run --release -p eutactic-app -- --preset orthogonal-gears --pathtrace --width 1280 --height 720 --spp 32 --frames 36 --fps 24 --render-turntable ./gears_turntable.mp4
+cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --width 1600 --height 1000 --spp 8 --denoise --render-still ./bearing_studio.png
+cargo run --release -p eutactic-app -- --preset orthogonal-gears --pathtrace --width 1280 --height 720 --spp 8 --denoise --frames 36 --fps 24 --render-turntable ./gears_turntable.mp4
 cargo run --release -p eutactic-app -- --recipe examples/recipes/co2_cam_filter.eutactic.toml --cutaway-x 0.50 --studio --width 960 --height 540 --frames 96 --fps 24 --orbit-deg 25 --render-simulation ./co2_cam_sim.mp4
 ```
 
@@ -182,6 +182,7 @@ Historically, atomic CAD has been trapped in a three-way tradeoff:
 
 - [Real-Time Atomistic Physics & Trust Contract](docs/PHYSICS.md) — Phases 1–4 (`AIREBO` / `ORB3-D3` Δ-NN pair LUTs, Wolf/DSF, r-RESPA, `Free 6-DOF` DLM bearings, FIRE compliance auto-calibration, Craig–Bampton modal elasticity, explicit 6-DOF working fluids) and primary ground-truth benchmarks.
 - [Two-Scale Neural Δ-Solvers & Training Guide](docs/NEURAL_SOLVERS.md) — Architecture, teacher provenance & license hygiene, `v1 → v2` single-well Pauli-wall fitting, `EDELTA01` binary format, and reproducible CUDA / MLX training & verification pipelines ([`training/README.md`](training/README.md)).
+- [Real-Time WGSL Path-Tracer Denoiser Guide](docs/DENOISER.md) — Compact `79.7 KB` `f16` WebGPU U-Net denoiser in demodulated log-irradiance space, analytical G-buffer extraction, live interactive path-traced viewport (`Path Trace`), PyTorch↔WGSL parity (`1/255` max diff), and explicit opt-out controls (UI, `--no-denoise`, `DenoiserMode::Off`, `--no-default-features`).
 - [M1 Specification](docs/M1_SPEC.md) — Core `Atom` layout, analytic crystal clipping, virtual-carbon passivation, Atomic DRC, and impostor architecture.
 - [Declarative Assembly Recipes](docs/RECIPES.md) — Schema v1 reference for `.eutactic.toml` / `.eutactic.json` recipes (including `spoked_ring_gear`, `weld_to`, `[camera]`, `free_rigid_body`, `modal_elastic_parts`, and `[[machine.fluid_zones]]`), live reload, and CLI `--set` sweeps.
 - [CLI Reference & Production Interop](docs/CLI_AND_INTEROP.md) — Complete `eutactic` CLI flags, machine-aware LAMMPS decks, SAMSON `.mol2` bundles, `compare-relaxed` CI round-trip, and `steric` PDK calibration.
