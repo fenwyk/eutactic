@@ -916,8 +916,23 @@ impl MachineSpec {
     pub fn promote_to_free_6dof(&self) -> Self {
         let mut new_joints = Vec::with_capacity(self.joints.len());
         let mut old_to_new: Vec<Option<usize>> = vec![None; self.joints.len()];
+        let is_stewart_ik_part = |pid: u16| -> bool {
+            self.stewart_binding.as_ref().is_some_and(|b| {
+                b.platform_part_id == pid
+                    || b.outer_strut_part_ids.contains(&pid)
+                    || b.inner_strut_part_ids.contains(&pid)
+            })
+        };
 
         for (old_idx, joint) in self.joints.iter().enumerate() {
+            if joint.part_id().is_some_and(is_stewart_ik_part) && joint.is_primary_dof() {
+                // Parts explicitly posed by closed-loop 6-DOF Stewart IK are restrained by the
+                // 6 telescoping struts (and excluded from `AtomicContactEngine`), so keep their
+                // phase-driver joint intact instead of releasing an unrestrained floating body.
+                old_to_new[old_idx] = Some(new_joints.len());
+                new_joints.push(joint.clone());
+                continue;
+            }
             match joint {
                 MachineJointSpec::RevoluteBearing {
                     name,

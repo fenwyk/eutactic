@@ -127,6 +127,12 @@ impl MultibodySimulation {
         if !factor.is_finite() || factor <= 0.0 {
             return false;
         }
+        let is_rot = self
+            .spec
+            .joints
+            .get(joint_index)
+            .map(MachineJointSpec::is_rotational)
+            .unwrap_or(true);
         let mut changed = false;
         for drive in &mut self.spec.drives {
             if drive.target_joint() != joint_index {
@@ -139,10 +145,14 @@ impl MultibodySimulation {
                     ..
                 } => {
                     let sign = if *target_vel_si < 0.0 { -1.0 } else { 1.0 };
-                    let mag = (target_vel_si.abs().max(1.0e5) * factor).clamp(1.0e5, 5.0e11);
+                    let (v_min, v_max, f_min, f_max) = if is_rot {
+                        (1.0e5, 5.0e11, 1.0e-20, 5.0e-16)
+                    } else {
+                        (1.0e-2, 1.0e4, 1.0e-13, 1.0e-7)
+                    };
+                    let mag = (target_vel_si.abs().max(v_min) * factor).clamp(v_min, v_max);
                     *target_vel_si = sign * mag;
-                    *max_effort_si =
-                        (max_effort_si.abs().max(1.0e-20) * factor).clamp(1.0e-20, 5.0e-16);
+                    *max_effort_si = (max_effort_si.abs().max(f_min) * factor).clamp(f_min, f_max);
                     changed = true;
                 }
                 MachineDriveSpec::ConstantTorque { effort_si, .. } => {

@@ -1291,6 +1291,9 @@ impl MultibodySimulation {
                     Some(if is_rot { q } else { q * 1.0e9 })
                 })
                 .unwrap_or(self.time_s * 1.0e11);
+            // Wrap modulo 4π (= 2·TAU) so `0.5 * phase`, `phase`, and `2.0 * phase` remain
+            // continuous with full f64 trig precision across arbitrarily long trajectories.
+            let phase = phase.rem_euclid(2.0 * TAU);
             self.stewart_pose = StewartPose {
                 tx_angstrom: b.slew_radius_a * phase.cos(),
                 ty_angstrom: b.slew_radius_a * phase.sin(),

@@ -12,7 +12,10 @@ use eutactic_core::{
     InlineBond, KinematicMate, MaterializeError, Motif, PartMeta, Passivant, PassivationOptions,
     VolumeExpr, infer_part_bonds, materialize_crystal, passivate_part, run_drc,
 };
-use eutactic_phys::{MachineDriveSpec, MachineJointSpec, MachineSpec, StewartWorkstationBinding};
+use eutactic_phys::{
+    MachineDriveSpec, MachineJointSpec, MachineSpec, StewartPose, StewartWorkstationBinding,
+    solve_stewart_mechanics,
+};
 use glam::{DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
@@ -682,34 +685,42 @@ pub fn build_stewart_workstation(
 ///
 /// Drives the end-effector platform (`part 1`) and all 12 individual CNT strut sleeves & pistons
 /// (`parts 2..=7` and `8..=13`) synchronously via closed-loop Stewart 6-DOF inverse kinematics
-/// across `AtomicContact`, `Free 6-DOF`, and `IdealizedKinematic` modes.
+/// across `AtomicContact`, `Free 6-DOF`, and `IdealizedKinematic` modes using an unbounded cyclic
+/// orbital slew-phase coordinate so continuous trajectories never pin against a finite linear stop.
 #[must_use]
 pub fn stewart_arm_machine_spec(p: StewartPlatformParams) -> MachineSpec {
     let geom = p.geometry();
     let is_full = p.base_radius_angstrom >= 80.0;
-    let scale_i = if is_full { 6.0 } else { 1.0 };
+    let r_ratio = (p.platform_radius_angstrom / 36.0).max(0.5);
+    // Rotational inertia of the annular end-effector ring scales roughly as `m * r^2 ~ r^4`.
+    let scale_i = r_ratio.powi(4);
     let slew_r = if is_full { 14.0 } else { 7.5 };
     let z_slew = if is_full { 8.0 } else { 4.2 };
+    let mech = solve_stewart_mechanics(&geom, StewartPose::default(), 300.0);
+    let lateral_k_npm = mech.tip_stiffness_xyz_npm[0]
+        .min(mech.tip_stiffness_xyz_npm[1])
+        .max(1.0);
 
-    let joints = vec![MachineJointSpec::StewartStrut {
-        name: "Hexapod 6-DOF Slew Drive".to_string(),
+    let joints = vec![MachineJointSpec::RevoluteBearing {
+        name: "Hexapod 6-DOF Slew Cycle".to_string(),
         part_id: 1,
-        base_anchor_a: [0.0, 0.0, 0.0],
-        platform_anchor_a: [0.0, 0.0, geom.nominal_height_angstrom],
-        axial_stiffness_npm: 0.0,
-        drag_coeff_ns_m: 1.2e-13 * scale_i,
-        stroke_target_m: 0.0,
-        stroke_init_m: 0.0,
-        min_stroke_m: -50.0e-9,
-        max_stroke_m: 50.0e-9,
+        parent_joint: None,
+        axis_origin_a: [0.0, 0.0, geom.nominal_height_angstrom],
+        axis_dir: [0.0, 0.0, 1.0],
+        pmf_amplitude_mev: 0.0,
+        pmf_harmonics: 6,
+        radial_stiffness_npm: lateral_k_npm,
+        drag_coeff_nms_rad: 2.5e-30 * scale_i,
+        q_init_rad: 0.0,
+        v_init_rad_s: 0.0,
     }];
 
     let drives = vec![MachineDriveSpec::VelocityServo {
         name: "Hexapod Slew Servo".to_string(),
         target_joint: 0,
-        target_vel_si: 35.0, // 0.35 Å/ps -> smooth 6-DOF pick-and-place slew cycle
-        kp_si: 2.0e-11 * scale_i,
-        max_effort_si: 2.0e-9 * scale_i,
+        target_vel_si: 3.5e10, // ~5.6 GHz smooth cyclic 6-DOF pick-and-place slew orbit
+        kp_si: 5.0e-29 * scale_i,
+        max_effort_si: 3.0e-18 * scale_i,
     }];
 
     MachineSpec {
@@ -907,5 +918,74 @@ mod tests {
             "unexpected full-scale planetary DRC errors: {:?}",
             out.drc.findings.iter().take(5).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn stewart_arm_runs_continuously_past_2ns_on_both_interactive_and_20nm_scales() {
+        let budget = BuildBudget {
+            max_atoms: 300_000,
+            ..BuildBudget::default()
+        };
+        for (label, params) in [
+            ("interactive", StewartPlatformParams::default()),
+            ("full-20nm", StewartPlatformParams::full_scale_20nm()),
+        ] {
+            let out = build_stewart_platform(params, &budget).expect("build stewart arm");
+            assert_eq!(out.drc.error_count, 0, "{label}: unexpected DRC errors");
+            let spec = stewart_arm_machine_spec(params);
+
+            for (mode_label, run_spec) in [
+                ("1-DOF", spec.clone()),
+                ("Free 6-DOF", spec.promote_to_free_6dof()),
+            ] {
+                let mut sim =
+                    MultibodySimulation::new(&out.assembly, run_spec).expect("init stewart sim");
+                // Advance past the former 1.44 ns (50 nm) linear stroke stop to 1.5 ns, then to 2.5 ns.
+                let steps_to_1_5ns = (1_500_000.0 / sim.spec.dt_fs).round() as usize;
+                let steps_extra = (1_000_000.0 / sim.spec.dt_fs).round() as usize;
+                sim.step_n(steps_to_1_5ns).expect("step to 1.5 ns");
+                let q_mid = sim.joint_position(0).expect("q_mid");
+                let tfs_mid = sim.compute_part_transforms_f32();
+                sim.step_n(steps_extra).expect("step to 2.5 ns");
+                let q_end = sim.joint_position(0).expect("q_end");
+                let tfs_end = sim.compute_part_transforms_f32();
+                let tel = sim.telemetry();
+
+                let dq_late = q_end - q_mid;
+                assert!(
+                    dq_late > 20.0,
+                    "{label} [{mode_label}] stalled after 1.5 ns: dq_late={dq_late:.3} rad (q_mid={q_mid:.2}, q_end={q_end:.2})"
+                );
+                assert!(
+                    tel.joints[0].speed_ghz > 3.5 && !tel.joints[0].is_stalled,
+                    "{label} [{mode_label}] unexpected slow/stalled joint: {:.2} GHz, stalled={}",
+                    tel.joints[0].speed_ghz,
+                    tel.joints[0].is_stalled
+                );
+                assert!(
+                    tel.first_law_residual < 1.0e-3,
+                    "{label} [{mode_label}] First-Law residual too large: {:.3e}",
+                    tel.first_law_residual
+                );
+                assert!(
+                    tel.rms_thermal_jitter_pm < 30.0,
+                    "{label} [{mode_label}] bogus jitter fallback: {:.2} pm",
+                    tel.rms_thermal_jitter_pm
+                );
+                // Confirm all 13 moving hexapod parts (platform + 12 struts) actually moved between 1.5 ns and 2.5 ns.
+                let changed_parts = tfs_mid
+                    .iter()
+                    .zip(&tfs_end)
+                    .filter(|(a, b)| {
+                        (0..4).any(|c| (0..4).any(|r| (a[c][r] - b[c][r]).abs() > 1.0e-3))
+                    })
+                    .count();
+                assert!(
+                    changed_parts >= 13,
+                    "{label} [{mode_label}] expected all 13 moving hexapod parts to keep slewing after 1.5 ns, got {changed_parts}/{}",
+                    tfs_end.len()
+                );
+            }
+        }
     }
 }

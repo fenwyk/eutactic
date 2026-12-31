@@ -1494,3 +1494,107 @@ fn idealized_mesh_damping_is_unconditionally_stable_and_second_law_exact() {
         "non-finite energies under extreme mesh damping"
     );
 }
+
+#[test]
+fn linear_velocity_servo_scaling_respects_linear_units() {
+    let asm = synthetic_planetary_assembly();
+    let spec = MachineSpec {
+        name: "Linear Servo Test".to_string(),
+        physics_mode: MachinePhysicsMode::IdealizedKinematic,
+        temperature_k: 0.0,
+        dt_fs: 20.0,
+        seed: 7,
+        joints: vec![MachineJointSpec::PrismaticSlide {
+            name: "Slide".to_string(),
+            part_id: 0,
+            parent_joint: None,
+            axis_dir: [0.0, 0.0, 1.0],
+            pmf_amplitude_mev: 0.0,
+            pmf_period_a: 2.46,
+            lateral_stiffness_npm: 250.0,
+            drag_coeff_ns_m: 1.0e-13,
+            q_init_m: 0.0,
+            v_init_m_s: 0.0,
+            min_m: None,
+            max_m: None,
+        }],
+        drives: vec![MachineDriveSpec::VelocityServo {
+            name: "Slide Servo".to_string(),
+            target_joint: 0,
+            target_vel_si: 35.0,
+            kp_si: 2.0e-11,
+            max_effort_si: 2.0e-9,
+        }],
+        stewart_binding: None,
+        modal_parts: Vec::new(),
+        fluid_zones: Vec::new(),
+    };
+    let mut sim = MultibodySimulation::new(&asm, spec).expect("sim");
+    assert!(sim.scale_joint_drive_target(0, 0.5));
+    match &sim.spec.drives[0] {
+        MachineDriveSpec::VelocityServo {
+            target_vel_si,
+            max_effort_si,
+            ..
+        } => {
+            assert!(
+                (*target_vel_si - 17.5).abs() < 1e-9,
+                "expected 17.5 m/s, got {target_vel_si}"
+            );
+            assert!(
+                (*max_effort_si - 1.0e-9).abs() < 1e-18,
+                "expected 1.0 nN, got {max_effort_si}"
+            );
+        }
+        other => panic!("unexpected drive: {other:?}"),
+    }
+}
+
+#[test]
+fn promote_to_free_6dof_keeps_stewart_binding_phase_driver_intact() {
+    let geom =
+        crate::stewart_ik::StewartGeometry::symmetric_hexapod(52.0, 36.0, 66.0, 18.0, 10, 5, 25.0);
+    let spec = MachineSpec {
+        name: "Stewart Arm".to_string(),
+        physics_mode: MachinePhysicsMode::AtomicContact,
+        temperature_k: 300.0,
+        dt_fs: 20.0,
+        seed: 11,
+        joints: vec![MachineJointSpec::RevoluteBearing {
+            name: "Hexapod 6-DOF Slew Cycle".to_string(),
+            part_id: 1,
+            parent_joint: None,
+            axis_origin_a: [0.0, 0.0, 66.0],
+            axis_dir: [0.0, 0.0, 1.0],
+            pmf_amplitude_mev: 0.0,
+            pmf_harmonics: 6,
+            radial_stiffness_npm: 40.0,
+            drag_coeff_nms_rad: 2.5e-30,
+            q_init_rad: 0.0,
+            v_init_rad_s: 0.0,
+        }],
+        drives: vec![MachineDriveSpec::VelocityServo {
+            name: "Hexapod Slew Servo".to_string(),
+            target_joint: 0,
+            target_vel_si: 3.5e10,
+            kp_si: 5.0e-29,
+            max_effort_si: 3.0e-18,
+        }],
+        stewart_binding: Some(StewartWorkstationBinding {
+            geometry: geom,
+            platform_part_id: 1,
+            outer_strut_part_ids: [2, 3, 4, 5, 6, 7],
+            inner_strut_part_ids: [8, 9, 10, 11, 12, 13],
+            phase_driver_joint: Some(0),
+            slew_radius_a: 7.5,
+            z_stroke_a: 4.2,
+        }),
+        modal_parts: Vec::new(),
+        fluid_zones: Vec::new(),
+    };
+    let promoted = spec.promote_to_free_6dof();
+    assert!(
+        !promoted.joints[0].is_free_6dof(),
+        "Stewart IK-bound platform phase driver must not be released as an unrestrained FreeRigidBody"
+    );
+}
