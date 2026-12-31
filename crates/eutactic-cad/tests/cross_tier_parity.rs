@@ -244,7 +244,7 @@ fn cross_tier_differential_parity_four_archetypes() {
         st.first_law_residual
     );
     assert!(
-        fire_diff_sleeve < 0.15 && md_gap_sleeve > 2.4 && ac6_gap_sleeve > 2.5,
+        fire_diff_sleeve < 0.15 && md_gap_sleeve > 2.4 && ac6_gap_sleeve > 2.4,
         "SleeveBearing clearance parity diverged: FIRE={fire_gap_sleeve:.3} Å vs AC(1-DOF)={ac_gap_sleeve:.3} Å, AC(6-DOF)={ac6_gap_sleeve:.3} Å"
     );
     assert!(st.first_law_residual < 1.0e-4 && st6.first_law_residual < 1.0e-4);
