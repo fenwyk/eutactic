@@ -34,11 +34,13 @@ pub enum ViewportLens {
     SubboxCoupling = 7,
     /// Per-atom displacement heatmap from `Compare Relaxed Structure…` (LAMMPS / SAMSON round-trip).
     RelaxedDrift = 8,
+    /// Per-atom partial electrostatic charge diverging map (`δ−` crimson ↔ neutral ↔ `δ+` cobalt).
+    SurfaceCharge = 9,
 }
 
 impl ViewportLens {
     /// Ordered list of all lenses for toolbar selectors.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ElementCpk,
         Self::Subassembly,
         Self::ClearanceMap,
@@ -48,6 +50,7 @@ impl ViewportLens {
         Self::AtomicDfm,
         Self::SubboxCoupling,
         Self::RelaxedDrift,
+        Self::SurfaceCharge,
     ];
 
     /// Plain-language display label for UI selectors.
@@ -63,6 +66,7 @@ impl ViewportLens {
             Self::AtomicDfm => "Atomic DFM (Reach)",
             Self::SubboxCoupling => "Sub-Box Coupling",
             Self::RelaxedDrift => "Relaxed Drift",
+            Self::SurfaceCharge => "Surface Charge",
         }
     }
 
@@ -78,6 +82,7 @@ impl ViewportLens {
             6 => Self::AtomicDfm,
             7 => Self::SubboxCoupling,
             8 => Self::RelaxedDrift,
+            9 => Self::SurfaceCharge,
             _ => Self::ElementCpk,
         }
     }
@@ -438,6 +443,8 @@ pub struct SceneDiagnostics<'a> {
     pub per_atom_force: &'a [f32],
     /// Per-atom displacement (`Å`) from the active LAMMPS/SAMSON relaxed round-trip report.
     pub per_atom_drift_a: &'a [f32],
+    /// Per-atom partial electrostatic charge (`e`) from the active polar surface charge model.
+    pub per_atom_charge_e: &'a [f32],
     /// Monotonic revision bumped only when rest atom coordinates or topology change, so
     /// selection/lens/gizmo/overlay re-uploads reuse baked cavity AO without rebuilding the spatial hash.
     pub geometry_rev: u64,
@@ -1478,6 +1485,10 @@ impl AtomicRenderer {
                     } else {
                         [0.34, 0.36, 0.40]
                     }
+                }
+                ViewportLens::SurfaceCharge => {
+                    let q_e = diag.per_atom_charge_e.get(idx).copied().unwrap_or(0.0);
+                    surface_charge_color(q_e)
                 }
             };
 
@@ -4914,6 +4925,26 @@ fn clearance_color(dist_angstrom: f32) -> [f32; 3] {
     } else {
         [0.34, 0.54, 0.78]
     }
+}
+
+/// Diverging electrostatic surface-charge ramp: `δ−` (`-0.50 e`, crimson-coral) ↔ neutral
+/// (`0.00 e`, light slate) ↔ `δ+` (`+0.50 e`, cobalt blue).
+fn surface_charge_color(q_e: f32) -> [f32; 3] {
+    if !q_e.is_finite() {
+        return [0.76, 0.79, 0.84];
+    }
+    let neutral = [0.76_f32, 0.79, 0.84];
+    let t = (q_e.abs() / 0.50).clamp(0.0, 1.0).powf(0.75);
+    let end = if q_e < 0.0 {
+        [0.92_f32, 0.24, 0.22]
+    } else {
+        [0.20_f32, 0.48, 0.96]
+    };
+    [
+        neutral[0] + (end[0] - neutral[0]) * t,
+        neutral[1] + (end[1] - neutral[1]) * t,
+        neutral[2] + (end[2] - neutral[2]) * t,
+    ]
 }
 
 /// Unified Lattice 4-stop Cryo-to-Thermal perceptual ramp (`#2C3B4E → #2B9EB3 → #EAB348 → #F25C54`).

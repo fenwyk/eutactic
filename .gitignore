@@ -2,7 +2,7 @@
 /web/dist
 /site/dist
 /training/data*
-/training/.venv
+/training/.venv*
 /training/models/*_hetero*.json
 **/__pycache__/
 *.pyc

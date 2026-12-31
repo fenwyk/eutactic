@@ -2,7 +2,7 @@
 
 This directory holds the reproducible Python training scripts, bundled weight packs, and local GPU MLIP HTTP server for `eutactic` (`MIT OR Apache-2.0`).
 
-For the full mathematical architecture, teacher license hygiene, `v1 → v2` physics design decisions, and verification gates, see **[`docs/NEURAL_SOLVERS.md`](../docs/NEURAL_SOLVERS.md)**, **[`docs/FIRE_WARMSTART.md`](../docs/FIRE_WARMSTART.md)**, **[`docs/DENOISER.md`](../docs/DENOISER.md)**, **[`docs/CAVITY_AO.md`](../docs/CAVITY_AO.md)**, and **[`docs/MLIP_ADAPTER.md`](../docs/MLIP_ADAPTER.md)**.
+For the full mathematical architecture, teacher license hygiene, `v1 → v2` physics design decisions, and verification gates, see **[`docs/NEURAL_SOLVERS.md`](../docs/NEURAL_SOLVERS.md)**, **[`docs/FIRE_WARMSTART.md`](../docs/FIRE_WARMSTART.md)**, **[`docs/POLAR_CHARGES.md`](../docs/POLAR_CHARGES.md)**, **[`docs/DENOISER.md`](../docs/DENOISER.md)**, **[`docs/CAVITY_AO.md`](../docs/CAVITY_AO.md)**, and **[`docs/MLIP_ADAPTER.md`](../docs/MLIP_ADAPTER.md)**.
 
 ## Contents
 
@@ -16,6 +16,9 @@ For the full mathematical architecture, teacher license hygiene, `v1 → v2` phy
 | `train_cavity_ao.py` | Apple Silicon MLX `f16` QAT trainer & `ECAO0001` packer for Live GPU Multi-Bounce Cavity AO (paired with `crates/eutactic-app/examples/cavity_ao_lab.rs`) |
 | `models/fire_warmstart_v1.efire` | Bundled $O(3)$-equivariant SPD Hessian-Laplacian neural FIRE warm-starter & preconditioner (`13.55 KB` mixed `f16`/`f32`, `6,342` params, `MIT OR Apache-2.0`, toggleable off across UI/CLI/API) |
 | `train_fire_warmstart.py` | Apple Silicon MLX super-graph trainer for `FireWarmStartModel` (paired with `crates/eutactic-cad/examples/fire_warmstart_lab.rs`) |
+| `models/polar_charges_v1.epolr` | Bundled $O(3)$-invariant PBE/def2-SVP DFT neural partial-charge predictor (`15.02 KB` mixed `f16`/`f32`, `7,241` params, `MIT OR Apache-2.0`, `2.86×` lower unseen vdW-ESP RMSE & `3.48×` lower dipole MAE vs. Gasteiger; see [`docs/POLAR_CHARGES.md`](../docs/POLAR_CHARGES.md)) |
+| `generate_polar_dft_dataset.py` | Parallel ab-initio PySCF `RKS-DF PBE/def2-SVP` ground-truth dataset generator (`233` 12-element clusters: exact vdW-ESP, dipoles, Hirshfeld, & HRESP charges) |
+| `train_polar_charges.py` | Apple Silicon MLX `f16` QAT trainer & `EPOLR001` packer for `PolarChargeModel` (paired with `crates/eutactic-phys/examples/polar_charges_lab.rs`) |
 | `label_orb3_d3.py` | CUDA teacher labeler (`orb-v3-conservative-inf-omat` Apache-2.0 + `AlchemiDFTD3` PBE-D3(BJ)) generating 300/600 K MD, elastic curvature probes, sliding PMFs, `wall_push` sweeps, and dimer sweeps |
 | `train_two_scale_cuda.py` | CUDA trainer for multi-element `TwoScaleDeltaPotential` packs: physically-constrained single-well Stage-A `inter_pair` (`L-BFGS-B`), exact two-stage adjoint Stage-B `intra` ACE-MLP, Stage-C gating, and `EDELTA01` binary packer |
 | `train_two_scale_delta.py` | Apple Silicon MLX trainer for the `C/H` `AIREBO` two-scale pack (paired with `crates/eutactic-cad/examples/neural_delta_lab.rs`) |

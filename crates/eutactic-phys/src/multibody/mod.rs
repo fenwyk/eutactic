@@ -444,6 +444,26 @@ impl MultibodySimulation {
         requested_potential: AtomicContactPotentialKind,
         custom_delta: Option<&TwoScaleDeltaPotential>,
     ) -> Result<Self, MultibodyError> {
+        Self::new_with_options(
+            assembly,
+            spec,
+            requested_potential,
+            custom_delta,
+            crate::PartialChargeMode::default(),
+            None,
+        )
+    }
+
+    /// Builds and initializes a coupled multibody simulator with explicit inter-part potential
+    /// and polar surface charge controls (`Neural`, `Gasteiger`, or `Off`).
+    pub fn new_with_options(
+        assembly: &Assembly,
+        spec: MachineSpec,
+        requested_potential: AtomicContactPotentialKind,
+        custom_delta: Option<&TwoScaleDeltaPotential>,
+        charge_mode: crate::PartialChargeMode,
+        custom_polar_model: Option<&crate::PolarChargeModel>,
+    ) -> Result<Self, MultibodyError> {
         if !spec.dt_fs.is_finite() || spec.dt_fs <= 0.0 {
             return Err(MultibodyError::Numerical(format!(
                 "Timestep dt_fs must be finite and positive, got {}",
@@ -761,7 +781,7 @@ impl MultibodySimulation {
             || free_bodies
                 .iter()
                 .any(|fb| fb.drag_lin_ns_m > 0.0 || fb.drag_rot_nms_rad > 0.0);
-        let mut atomic_contact = AtomicContactEngine::from_assembly_with_potential(
+        let mut atomic_contact = AtomicContactEngine::from_assembly_with_options(
             assembly,
             num_parts,
             &part_coms_a,
@@ -769,6 +789,8 @@ impl MultibodySimulation {
             enable_contact_damping,
             requested_potential,
             custom_delta.map(|d| &d.inter_pair),
+            charge_mode,
+            custom_polar_model,
         );
         let mut modal_parts = Vec::with_capacity(spec.modal_parts.len());
         let mut part_to_modal = vec![None; num_parts];
@@ -780,8 +802,14 @@ impl MultibodySimulation {
                 atomic_contact.attach_modal_basis(basis);
             }
         }
-        let fluid =
-            FluidEngine::from_assembly(assembly, num_parts, &movable_parts, &spec.fluid_zones);
+        let fluid = FluidEngine::from_assembly_with_charges(
+            assembly,
+            num_parts,
+            &movable_parts,
+            &spec.fluid_zones,
+            charge_mode,
+            custom_polar_model,
+        );
         let n_joints = spec.joints.len();
         let n_free = free_bodies.len();
         let n_modal = modal_parts.len();

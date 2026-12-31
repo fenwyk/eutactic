@@ -64,6 +64,7 @@ pub fn build_app_menu_bar(
         live_pathtrace,
         pathtrace_denoiser,
         cavity_ao_mode,
+        polar_charge_mode,
         has_selection,
         is_busy,
         has_mate,
@@ -90,6 +91,7 @@ pub fn build_app_menu_bar(
             st.view.live_pathtrace,
             st.view.pathtrace_denoiser == crate::pathtracer_denoiser::DenoiserMode::Neural,
             st.view.cavity_ao,
+            st.polar_charge_mode,
             has_sel,
             st.worker.is_busy(),
             st.clamped_mate_index().is_some(),
@@ -456,6 +458,34 @@ pub fn build_app_menu_bar(
                                         st.gpu_dirty = true;
                                     }
                                     ui.prefs_cavity_ao_select
+                                        .selected_signal()
+                                        .set(Some(eff.index()));
+                                    ui.bump_scene();
+                                }))
+                                .into()
+                        })
+                        .collect(),
+                )
+                .into(),
+            menu_item("Polar Surface Charges")
+                .submenu(
+                    eutactic_phys::PartialChargeMode::ALL
+                        .into_iter()
+                        .map(|mode| {
+                            menu_item(mode.display_name())
+                                .checked(polar_charge_mode == mode)
+                                .action(clone!([state, ui], move || {
+                                    let eff = mode.effective(
+                                        eutactic_phys::PolarChargeModel::bundled_v1().is_some(),
+                                    );
+                                    {
+                                        let mut st = state.borrow_mut();
+                                        st.set_polar_charge_mode(eff);
+                                    }
+                                    ui.prefs_polar_charge_select
+                                        .selected_signal()
+                                        .set(Some(eff.index()));
+                                    ui.inspector_polar_charge_select
                                         .selected_signal()
                                         .set(Some(eff.index()));
                                     ui.bump_scene();

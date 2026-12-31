@@ -405,6 +405,17 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .secondary()
                 .wrap()
                 .build(),
+            select_row(
+                "Polar surface charges",
+                eutactic_phys::PartialChargeMode::LABELS,
+                &ui.prefs_polar_charge_select,
+                "prefs-polar-charge-select",
+            ),
+            label(eutactic_phys::POLAR_CHARGES_UI_EXPLANATION)
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
             label(format!("Saved to {storage_hint}"))
                 .caption()
                 .secondary()

@@ -539,6 +539,12 @@ pub struct WorkbenchState {
     /// Whether the compact equivariant neural FIRE warm-starter & preconditioner is enabled
     /// for relaxation, stiffness probing, and live sculpting (`false` = plain standard FIRE).
     pub use_neural_fire_warmstart: bool,
+    /// Active partial atomic charge model (`Neural` DFT-trained `EPOLR001`, `Gasteiger`, or `Off`).
+    pub polar_charge_mode: eutactic_phys::PartialChargeMode,
+    /// Cached per-atom partial charges (`e`) for the active assembly & `polar_charge_mode`.
+    pub cached_partial_charges: Vec<f32>,
+    /// Cache key `(geometry_rev, polar_charge_mode)` guarding `cached_partial_charges`.
+    pub cached_charges_key: Option<(u64, eutactic_phys::PartialChargeMode)>,
     /// Latest empirically measured `6×6` part stiffness & 300 K thermal jitter report.
     pub stiffness_report: Option<PartStiffnessReport>,
     /// Mean kinetic temperature from the latest 300 K Langevin MD run (Kelvin).
@@ -879,6 +885,11 @@ impl WorkbenchState {
             custom_delta_label: None,
             force_model_notice: None,
             use_neural_fire_warmstart: prefs.use_neural_fire_warmstart,
+            polar_charge_mode: prefs
+                .polar_charge_mode
+                .effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some()),
+            cached_partial_charges: Vec::new(),
+            cached_charges_key: None,
             stiffness_report: None,
             last_md_temp_k: None,
             pending_open_traj_tab: false,
@@ -1235,6 +1246,10 @@ impl WorkbenchState {
             .cavity_ao_mode
             .effective(cfg!(feature = "bundled-cavity-ao"));
         self.use_neural_fire_warmstart = prefs.use_neural_fire_warmstart;
+        self.polar_charge_mode = prefs
+            .polar_charge_mode
+            .effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some());
+        self.cached_charges_key = None;
         self.mate_gizmo_until = None;
         self.view.show_mate_gizmo = prefs.mate_gizmo_mode == MateGizmoMode::Always;
         self.preferences = prefs;
@@ -1249,6 +1264,35 @@ impl WorkbenchState {
         if save {
             self.save_preferences_if_enabled();
         }
+    }
+
+    /// Recomputes cached per-atom partial charges (`e`) whenever `(geometry_rev, polar_charge_mode)`
+    /// changed (`O(N)`, zero recomputation on camera orbits or selection clicks).
+    pub fn ensure_partial_charges(&mut self) {
+        let key = (self.geometry_rev, self.polar_charge_mode);
+        if self.cached_charges_key == Some(key)
+            && self.cached_partial_charges.len() == self.assembly.atoms.len()
+        {
+            return;
+        }
+        let raw =
+            eutactic_phys::compute_partial_charges(&self.assembly, self.polar_charge_mode, None);
+        self.cached_partial_charges = raw.into_iter().map(|q| q as f32).collect();
+        self.cached_charges_key = Some(key);
+    }
+
+    /// Switches the active partial atomic charge model (`Neural` DFT-trained / `Gasteiger` / `Off`),
+    /// persists it to [`UserPreferences`], refreshes cached charges, and marks the 3D viewport dirty.
+    pub fn set_polar_charge_mode(&mut self, mode: eutactic_phys::PartialChargeMode) {
+        let eff = mode.effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some());
+        self.polar_charge_mode = eff;
+        self.preferences.polar_charge_mode = eff;
+        self.cached_charges_key = None;
+        if self.view.lens == ViewportLens::SurfaceCharge || self.view.selected_atom.is_some() {
+            self.ensure_partial_charges();
+        }
+        self.save_preferences_if_enabled();
+        self.gpu_dirty = true;
     }
 
     /// Briefly illuminates the 3D mate axis gizmo when in [`MateGizmoMode::WhileScrubbing`].
@@ -6580,10 +6624,13 @@ impl WorkbenchState {
                         let custom_delta = (self.force_model == ForceModelKind::CustomDelta)
                             .then_some(self.custom_delta.as_deref())
                             .flatten();
-                        if let Ok(sim) = eutactic_phys::MultibodySimulation::new_with_delta(
+                        if let Ok(sim) = eutactic_phys::MultibodySimulation::new_with_options(
                             &self.assembly,
                             *spec,
+                            eutactic_phys::AtomicContactPotentialKind::AutoDelta,
                             custom_delta,
+                            self.polar_charge_mode,
+                            None,
                         ) {
                             self.clear_machine_sim();
                             self.machine_mesh_audits = sim.audit_gear_meshes(&self.assembly);
@@ -6895,6 +6942,12 @@ impl WorkbenchState {
         } else {
             None
         };
+        if self.gpu_dirty
+            && !self.factory_scene_mounted
+            && self.view.lens == ViewportLens::SurfaceCharge
+        {
+            self.ensure_partial_charges();
+        }
         let cmd = if let Some(r) = self.renderer.as_mut() {
             if self.gpu_dirty {
                 if self.factory_scene_mounted
@@ -6930,6 +6983,12 @@ impl WorkbenchState {
                         .roundtrip_report
                         .as_ref()
                         .map_or(&[][..], |rep| rep.per_atom_disp_a.as_slice());
+                    let charge_slice =
+                        if self.cached_partial_charges.len() == self.assembly.atoms.len() {
+                            self.cached_partial_charges.as_slice()
+                        } else {
+                            &[]
+                        };
                     r.upload_assembly(
                         &self.assembly,
                         SceneDiagnostics {
@@ -6949,6 +7008,7 @@ impl WorkbenchState {
                             per_atom_strain: &self.per_atom_strain_ev,
                             per_atom_force: &self.per_atom_force_mag,
                             per_atom_drift_a: drift_slice,
+                            per_atom_charge_e: charge_slice,
                             geometry_rev: self.geometry_rev,
                             reuse_cached_ao: self.trajectory.is_some() || self.factory_playing,
                         },
@@ -7160,8 +7220,14 @@ impl WorkbenchState {
         let custom_delta = (self.force_model == ForceModelKind::CustomDelta)
             .then_some(self.custom_delta.as_deref())
             .flatten();
-        match eutactic_phys::MultibodySimulation::new_with_delta(&self.assembly, spec, custom_delta)
-        {
+        match eutactic_phys::MultibodySimulation::new_with_options(
+            &self.assembly,
+            spec,
+            eutactic_phys::AtomicContactPotentialKind::AutoDelta,
+            custom_delta,
+            self.polar_charge_mode,
+            None,
+        ) {
             Ok(mut sim) => {
                 let any_non_zero_mate = self
                     .assembly
@@ -8806,6 +8872,10 @@ pub struct WorkbenchUiInner {
     pub prefs_denoise_toggle: Signal<bool>,
     /// Preferences dialog viewport cavity-shading (AO) mode selector.
     pub prefs_cavity_ao_select: SelectState,
+    /// Preferences dialog polar surface-charge model selector.
+    pub prefs_polar_charge_select: SelectState,
+    /// Inspector Energetics polar surface-charge model selector.
+    pub inspector_polar_charge_select: SelectState,
     /// Preferences dialog workspace complexity profile (`Full` engineering vs. `Simple` beginner).
     pub prefs_profile_select: SelectState,
     /// Active workspace complexity profile (`Full` vs. `Simple` beginner sandbox).
@@ -9196,6 +9266,8 @@ impl WorkbenchUi {
             prefs_cut_housing_toggle: Signal::new(prefs.cut_housing_only),
             prefs_denoise_toggle: Signal::new(prefs.pathtrace_denoiser),
             prefs_cavity_ao_select: SelectState::new(Some(prefs.cavity_ao_mode.index())),
+            prefs_polar_charge_select: SelectState::new(Some(prefs.polar_charge_mode.index())),
+            inspector_polar_charge_select: SelectState::new(Some(prefs.polar_charge_mode.index())),
             prefs_profile_select: SelectState::new(Some(prefs.workspace_profile.index())),
             workspace_profile: Signal::new(prefs.workspace_profile),
             length_unit: Signal::new(prefs.length_unit),
@@ -9705,6 +9777,12 @@ impl WorkbenchUi {
         self.prefs_cavity_ao_select
             .selected_signal()
             .set(Some(prefs.cavity_ao_mode.index()));
+        self.prefs_polar_charge_select
+            .selected_signal()
+            .set(Some(prefs.polar_charge_mode.index()));
+        self.inspector_polar_charge_select
+            .selected_signal()
+            .set(Some(prefs.polar_charge_mode.index()));
         self.prefs_profile_select
             .selected_signal()
             .set(Some(prefs.workspace_profile.index()));
@@ -9776,6 +9854,12 @@ impl WorkbenchUi {
                 .get_untracked()
                 .unwrap_or(0),
         );
+        let polar_charge_mode = eutactic_phys::PartialChargeMode::from_index(
+            self.prefs_polar_charge_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+        );
         UserPreferences {
             theme,
             accent_color,
@@ -9793,6 +9877,7 @@ impl WorkbenchUi {
             frame_rate_limit,
             pathtrace_denoiser: self.prefs_denoise_toggle.get_untracked(),
             cavity_ao_mode,
+            polar_charge_mode,
         }
         .sanitized()
     }

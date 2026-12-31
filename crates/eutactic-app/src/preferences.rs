@@ -553,6 +553,9 @@ pub struct UserPreferences {
     /// Viewport ambient-occlusion shading mode (`Neural` = live GPU 64³ multi-scale cavity AO,
     /// `ClassicCpu` = legacy static CPU bake, `Off` = flat unoccluded).
     pub cavity_ao_mode: crate::cavity_ao::CavityAoMode,
+    /// Partial atomic charge model (`Neural` = DFT-trained `EPOLR001`, `Gasteiger` = 1980
+    /// topological fallback, `Off` = nonpolar zero charges).
+    pub polar_charge_mode: eutactic_phys::PartialChargeMode,
 }
 
 impl Default for UserPreferences {
@@ -578,6 +581,7 @@ impl Default for UserPreferences {
             } else {
                 crate::cavity_ao::CavityAoMode::ClassicCpu
             },
+            polar_charge_mode: eutactic_phys::PartialChargeMode::default(),
         }
     }
 }
@@ -749,6 +753,7 @@ mod tests {
             frame_rate_limit: FrameRateLimit::Fps120,
             pathtrace_denoiser: false,
             cavity_ao_mode: crate::cavity_ao::CavityAoMode::ClassicCpu,
+            polar_charge_mode: eutactic_phys::PartialChargeMode::Gasteiger,
         };
         let json = prefs.to_json_pretty().expect("serialize");
         let parsed = UserPreferences::from_json_str(&json);
@@ -769,6 +774,10 @@ mod tests {
         assert_eq!(
             parsed.cavity_ao_mode,
             crate::cavity_ao::CavityAoMode::ClassicCpu
+        );
+        assert_eq!(
+            parsed.polar_charge_mode,
+            eutactic_phys::PartialChargeMode::Gasteiger
         );
     }
 

@@ -134,6 +134,9 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             factory_ctx,
             is_busy,
         ) = {
+            if state.borrow().view.selected_atom.is_some() {
+                state.borrow_mut().ensure_partial_charges();
+            }
             let st = state.borrow();
             let active_m_idx = st.clamped_mate_index().unwrap_or(0);
             let mate_names: Vec<String> = st
@@ -166,6 +169,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     .filter(|c| c.is_finite());
                 let strain = st.per_atom_strain_ev.get(idx).copied().unwrap_or(0.0);
                 let fmag = st.per_atom_force_mag.get(idx).copied().unwrap_or(0.0);
+                let charge_e = st.cached_partial_charges.get(idx).copied().unwrap_or(0.0);
+                let charge_lbl = st.polar_charge_mode.short_label();
                 Some((
                     idx,
                     a.part_id,
@@ -179,6 +184,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     clearance,
                     strain,
                     fmag,
+                    charge_e,
+                    charge_lbl,
                 ))
             });
             let caliper_meas = measure_caliper(&st.assembly, &st.caliper_atoms);
@@ -256,6 +263,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 ),
             };
             let warmstart_on = st.use_neural_fire_warmstart;
+            let polar_charge_mode = st.polar_charge_mode;
             (
                 st.params,
                 st.active_recipe.clone(),
@@ -277,6 +285,7 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                     fm_desc,
                     st.force_model_notice.clone(),
                     warmstart_on,
+                    polar_charge_mode,
                 ),
                 st.stiffness_report.clone(),
                 if st.factory_scene_mounted {
@@ -379,6 +388,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 clearance,
                 strain_ev,
                 fmag,
+                charge_e,
+                charge_lbl,
             )) = selected_atom_info
             {
                 selected_part_for_passivate = Some(part_id);
@@ -390,6 +401,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 selection_views.push(kv_row("Subassembly", part_name));
                 selection_views.push(kv_row("Hybridization", hyb.display_name().to_string()));
                 selection_views.push(kv_row("Valence", format!("{bonds} / {target} bonds")));
+                selection_views.push(kv_row(
+                    "Partial charge",
+                    format!("{charge_e:+.3} e ({charge_lbl})"),
+                ));
                 selection_views.push(kv_row(
                     "Strain energy",
                     format!("{:.1} meV", strain_ev * 1_000.0),
@@ -2686,7 +2701,8 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
             "ENERGETICS (AS BUILT)"
         }));
         {
-            let (has_custom, fm_meta, fm_desc, fm_notice, warmstart_on) = force_model_info;
+            let (has_custom, fm_meta, fm_desc, fm_notice, warmstart_on, polar_charge_mode) =
+                force_model_info;
             let opts = if has_custom {
                 FORCE_MODEL_CUSTOM_OPTIONS
             } else {
@@ -2777,6 +2793,52 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 .fill_width(),
             );
             fm_rows.push(label(warmstart_help).caption().secondary().wrap().build());
+            let polar_help = match polar_charge_mode {
+                eutactic_phys::PartialChargeMode::Neural => {
+                    "15 KB PBE/def2-SVP DFT bond-transfer network predicts 3D polar surface dipoles across all 12 elements with exact per-part neutrality. Switch to Classic Gasteiger or Off anytime."
+                }
+                eutactic_phys::PartialChargeMode::Gasteiger => {
+                    "Legacy 1980 Gasteiger–Marsili topological partial charges (ignores 3D strain and surface dipole curvature)."
+                }
+                eutactic_phys::PartialChargeMode::Off => {
+                    "Disabled — zero partial charges (purely nonpolar van der Waals contact and fluid interactions)."
+                }
+            };
+            fm_rows.push(
+                hstack([
+                    Tooltip::new(eutactic_phys::POLAR_CHARGES_UI_EXPLANATION.to_string())
+                        .trigger(label("Polar surface charges").caption().secondary().build())
+                        .build(),
+                    spacer().build(),
+                    select_with_state(
+                        eutactic_phys::PartialChargeMode::LABELS,
+                        &ui.inspector_polar_charge_select,
+                    )
+                    .on_change(clone!([state, ui], move |idx, _| {
+                        let req = eutactic_phys::PartialChargeMode::from_index(idx);
+                        let eff =
+                            req.effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some());
+                        {
+                            let mut st = state.borrow_mut();
+                            st.set_polar_charge_mode(eff);
+                        }
+                        ui.prefs_polar_charge_select
+                            .selected_signal()
+                            .set(Some(eff.index()));
+                        ui.inspector_polar_charge_select
+                            .selected_signal()
+                            .set(Some(eff.index()));
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("inspector-polar-charge-select"),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+            fm_rows.push(label(polar_help).caption().secondary().wrap().build());
             sections.push(
                 vstack(fm_rows)
                     .gap(Space::Xs)

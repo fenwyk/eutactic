@@ -16,6 +16,7 @@ pub mod mechanosynthesis;
 pub mod mlip_client;
 pub mod motif_cache;
 pub mod multibody;
+pub mod polar_charges;
 pub mod reactive;
 pub mod roundtrip;
 pub mod samson_export;
@@ -51,7 +52,8 @@ pub use dynamics::{
 pub use atomic_contact::{
     ATOMIC_CONTACT_CUTOFF_A, AtomicContactEngine, AtomicContactPotentialKind,
     AtomicContactTelemetry, PairForceTable, PartSpatialState, PartWrench, Spline1D,
-    compute_contact_wolf_charges, compute_gasteiger_charges, evaluate_inter_part_wolf_dsf,
+    compute_contact_wolf_charges, compute_contact_wolf_charges_with_mode,
+    compute_gasteiger_charges, evaluate_inter_part_wolf_dsf,
 };
 pub use extxyz::export_extxyz;
 pub use fire::{
@@ -105,6 +107,15 @@ pub use multibody::{
     MultibodyError, MultibodySimulation, MultibodyTelemetry, NN_NM_TO_NM, PartInertia,
     StewartWorkstationBinding, audit_gear_mesh_contacts, calibrate_machine_compliance,
     compute_part_inertias, enable_modal_elasticity, rigid_to_mat4_f32,
+};
+#[cfg(feature = "bundled-polar-charges")]
+pub use polar_charges::BUNDLED_POLAR_CHARGES_V1_EPOLR;
+pub use polar_charges::{
+    EPOLR_MAGIC, POLAR_CHARGE_SCHEMA_VERSION, POLAR_CHARGES_UI_EXPLANATION, POLAR_EDGE_DIM,
+    POLAR_HEAD_HIDDEN_DIM, POLAR_HIDDEN_DIM, POLAR_MP_ROUNDS, POLAR_NB_CUTOFF_A, POLAR_NODE_DIM,
+    POLAR_TRANSFER_CAP_E, PartialChargeMode, PolarChargeError, PolarChargeMetadata,
+    PolarChargeModel, PolarGraphFeatures, PolarMpLayer, compute_partial_charges,
+    element_polar_constants, extract_polar_graph_features,
 };
 pub use reactive::{
     BoundarySpringCalibration, EV_PER_A_TO_NN, NM_PER_RAD_TO_EV_PER_RAD2, NPM_TO_EV_PER_A2,

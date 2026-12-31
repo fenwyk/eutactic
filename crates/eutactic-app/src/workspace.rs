@@ -81,6 +81,7 @@ const LENS_LABELS: &[&str] = &[
     ViewportLens::AtomicDfm.display_name(),
     ViewportLens::SubboxCoupling.display_name(),
     ViewportLens::RelaxedDrift.display_name(),
+    ViewportLens::SurfaceCharge.display_name(),
 ];
 
 /// Builds the full workbench shell. Kept pure so headless layout tests verify the exact

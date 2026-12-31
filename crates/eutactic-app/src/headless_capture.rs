@@ -57,6 +57,8 @@ struct HeadlessCaptureCli {
     denoiser_weights: Option<PathBuf>,
     cavity_ao: CavityAoMode,
     cavity_ao_weights: Option<PathBuf>,
+    charge_mode: eutactic_phys::PartialChargeMode,
+    lens: crate::renderer::ViewportLens,
 }
 
 /// Checks `std::env::args()` for `--render-still`, `--render-turntable`, or `--render-simulation`.
@@ -102,6 +104,8 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
         CavityAoMode::ClassicCpu
     };
     let mut cavity_ao_weights = None;
+    let mut charge_mode = eutactic_phys::PartialChargeMode::default();
+    let mut lens = crate::renderer::ViewportLens::ElementCpk;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -234,6 +238,32 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
                     i += 1;
                 }
             }
+            "--charges" => {
+                if let Some(val) = args.get(i + 1) {
+                    if let Some(m) = eutactic_phys::PartialChargeMode::from_cli_str(val) {
+                        charge_mode = m;
+                    }
+                    i += 1;
+                }
+            }
+            "--no-polar-charges" => charge_mode = eutactic_phys::PartialChargeMode::Gasteiger,
+            "--lens" => {
+                if let Some(val) = args.get(i + 1) {
+                    lens = match val.to_ascii_lowercase().as_str() {
+                        "parts" | "subassembly" => crate::renderer::ViewportLens::Subassembly,
+                        "clearance" => crate::renderer::ViewportLens::ClearanceMap,
+                        "drc" => crate::renderer::ViewportLens::AtomicDrc,
+                        "strain" => crate::renderer::ViewportLens::StrainEnergy,
+                        "force" => crate::renderer::ViewportLens::ResidualForce,
+                        "dfm" => crate::renderer::ViewportLens::AtomicDfm,
+                        "charge" | "surface-charge" | "polar" => {
+                            crate::renderer::ViewportLens::SurfaceCharge
+                        }
+                        _ => crate::renderer::ViewportLens::ElementCpk,
+                    };
+                    i += 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -268,6 +298,8 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
         denoiser_weights,
         cavity_ao,
         cavity_ao_weights,
+        charge_mode,
+        lens,
     })
 }
 
@@ -359,6 +391,7 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
         None => PathTraceDenoiserWeights::bundled(),
     };
     let settings = ViewportSettings {
+        lens: cli.lens,
         is_dark: !cli.light_mode,
         render_style: if cli.ball_and_stick {
             RenderStyle::BallAndStick
@@ -374,6 +407,14 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
     };
 
     let zeros = vec![0.0_f32; built.assembly.atoms.len()];
+    let charges_f32: Vec<f32> = if cli.lens == crate::renderer::ViewportLens::SurfaceCharge {
+        eutactic_phys::compute_partial_charges(&built.assembly, cli.charge_mode, None)
+            .into_iter()
+            .map(|q| q as f32)
+            .collect()
+    } else {
+        Vec::new()
+    };
     renderer.upload_assembly(
         &built.assembly,
         SceneDiagnostics {
@@ -393,6 +434,7 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
             per_atom_strain: &zeros,
             per_atom_force: &zeros,
             per_atom_drift_a: &zeros,
+            per_atom_charge_e: &charges_f32,
             geometry_rev: 1,
             reuse_cached_ao: false,
         },
@@ -489,8 +531,15 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
         } else {
             eutactic_cad::default_machine_spec_for_preset(&preset_params, &built.assembly)
         };
-        let mut sim = MultibodySimulation::new(&built.assembly, spec)
-            .map_err(|e| format!("Failed initializing multibody simulation: {e}"))?;
+        let mut sim = MultibodySimulation::new_with_options(
+            &built.assembly,
+            spec,
+            eutactic_phys::AtomicContactPotentialKind::AutoDelta,
+            None,
+            cli.charge_mode,
+            None,
+        )
+        .map_err(|e| format!("Failed initializing multibody simulation: {e}"))?;
         let base_cam = renderer.camera;
         let t0 = web_time::Instant::now();
         let pt_cfg = AtomicRenderer::pathtrace_config_for(settings, cap_w, cap_h, cli.spp);

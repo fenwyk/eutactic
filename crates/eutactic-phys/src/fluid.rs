@@ -1086,12 +1086,36 @@ impl FluidEngine {
 
     /// Packs explicit 6-DOF working-fluid molecules inside `zones`, avoiding overlap with every
     /// solid atom in `assembly`, and builds static/dynamic surface wall grids for exact 2-way contact.
+    /// Builds a working-fluid engine from `assembly` and `zones` using the default
+    /// [`crate::PartialChargeMode`] for polar wall-fluid Wolf/DSF electrostatics.
     #[must_use]
     pub fn from_assembly(
         assembly: &Assembly,
         num_parts: usize,
         movable_parts: &[bool],
         zones: &[FluidZoneSpec],
+    ) -> Self {
+        Self::from_assembly_with_charges(
+            assembly,
+            num_parts,
+            movable_parts,
+            zones,
+            crate::PartialChargeMode::default(),
+            None,
+        )
+    }
+
+    /// Builds a working-fluid engine with an explicit [`crate::PartialChargeMode`] (`Neural`,
+    /// `Gasteiger`, or `Off`) and optional custom [`crate::PolarChargeModel`] for polar wall
+    /// interactions (e.g. `CO₂` quadrupoles & `H₂O` dipoles inside fluorinated/hydroxylated pores).
+    #[must_use]
+    pub fn from_assembly_with_charges(
+        assembly: &Assembly,
+        num_parts: usize,
+        movable_parts: &[bool],
+        zones: &[FluidZoneSpec],
+        charge_mode: crate::PartialChargeMode,
+        custom_polar_model: Option<&crate::PolarChargeModel>,
     ) -> Self {
         if zones.is_empty() {
             return Self::empty(num_parts);
@@ -1111,7 +1135,24 @@ impl FluidEngine {
                 }
             }
         }
-        let charges = crate::atomic_contact::compute_gasteiger_charges(assembly);
+        let charges = crate::compute_partial_charges(assembly, charge_mode, custom_polar_model);
+        // Mark truly polar surface dipoles (`|q| >= 0.12 e`) together with their 1-hop covalent
+        // partners so every polar bond dipole (C–F, C–O, C–N, Si–O, B–N, ...) keeps BOTH poles
+        // intact while nonpolar C–H barrel walls skip unnecessary Wolf `erfc` calls.
+        let mut polar_dipole = vec![false; n_atoms];
+        if charge_mode != crate::PartialChargeMode::Off {
+            for (i, atom) in assembly.atoms.iter().enumerate() {
+                if charges[i].abs() >= 0.12 {
+                    polar_dipole[i] = true;
+                    for b in &atom.bonds {
+                        let j = b.target();
+                        if j < n_atoms {
+                            polar_dipole[j] = true;
+                        }
+                    }
+                }
+            }
+        }
         let mut static_walls = Vec::new();
         let mut movable_walls = Vec::new();
         for (i, atom) in assembly.atoms.iter().enumerate() {
@@ -1124,22 +1165,34 @@ impl FluidEngine {
             }
             let (sigma_a, eps_ev) = lj_params_for_element(atom.element);
             let p = DVec3::from_array(atom.pos);
+            let q_i = if polar_dipole[i] { charges[i] } else { 0.0 };
             let wa = WallAtom {
                 part_id: pid,
                 rest_pos_a: p,
                 world_pos_a: p,
                 sigma_a,
                 eps_ev,
-                charge_e: if charges[i].abs() >= 0.08 {
-                    charges[i]
-                } else {
-                    0.0
-                },
+                charge_e: q_i,
             };
             if movable_parts.get(pid).copied().unwrap_or(false) {
                 movable_walls.push(wa);
             } else {
                 static_walls.push(wa);
+            }
+        }
+        // Enforce exact per-part surface charge neutrality across all charged wall atoms so
+        // dipole-carrying surfaces never accumulate a spurious net monopole charge.
+        let mut sum_q = vec![0.0_f64; num_parts];
+        let mut count_q = vec![0usize; num_parts];
+        for wa in static_walls.iter().chain(movable_walls.iter()) {
+            if wa.charge_e != 0.0 {
+                sum_q[wa.part_id] += wa.charge_e;
+                count_q[wa.part_id] += 1;
+            }
+        }
+        for wa in static_walls.iter_mut().chain(movable_walls.iter_mut()) {
+            if wa.charge_e != 0.0 && count_q[wa.part_id] > 0 && sum_q[wa.part_id].abs() > 1.0e-12 {
+                wa.charge_e -= sum_q[wa.part_id] / (count_q[wa.part_id] as f64);
             }
         }
 

@@ -885,13 +885,30 @@ fn wolf_dsf_unit_eval(r: f64, r_cut: f64, alpha: f64) -> (f64, f64) {
     (u_unit, f_unit)
 }
 
-/// Computes the exact thresholded (`|q| >= 0.08 e`), per-part charge-neutralized Gasteiger partial
-/// charges used by [`AtomicContactEngine`]'s Wolf/DSF polar electrostatics.
+/// Computes the exact thresholded (`|q| >= 0.08 e`), per-part charge-neutralized partial
+/// charges used by [`AtomicContactEngine`]'s Wolf/DSF polar electrostatics using the default
+/// [`crate::PartialChargeMode`] (DFT-trained `EPOLR001` neural charges when bundled, otherwise
+/// Gasteiger–Marsili).
 #[must_use]
 pub fn compute_contact_wolf_charges(assembly: &Assembly) -> Vec<f64> {
-    let raw = compute_gasteiger_charges(assembly);
+    compute_contact_wolf_charges_with_mode(assembly, crate::PartialChargeMode::default(), None)
+}
+
+/// Computes thresholded (`|q| >= 0.08 e`), per-part charge-neutralized Wolf/DSF partial charges
+/// using an explicit [`crate::PartialChargeMode`] (`Neural`, `Gasteiger`, or `Off`) and optional
+/// custom [`crate::PolarChargeModel`].
+#[must_use]
+pub fn compute_contact_wolf_charges_with_mode(
+    assembly: &Assembly,
+    charge_mode: crate::PartialChargeMode,
+    custom_polar_model: Option<&crate::PolarChargeModel>,
+) -> Vec<f64> {
+    let raw = crate::compute_partial_charges(assembly, charge_mode, custom_polar_model);
     let n = assembly.atoms.len();
     let mut out = vec![0.0_f64; n];
+    if charge_mode == crate::PartialChargeMode::Off {
+        return out;
+    }
     let num_parts = assembly.parts.len().max(1);
     let mut sum_q = vec![0.0_f64; num_parts];
     let mut count_q = vec![0usize; num_parts];
@@ -1237,7 +1254,7 @@ impl AtomicContactEngine {
     }
 
     /// Builds a real-time surface-atom contact engine with an explicit potential selection and
-    /// optional custom [`InterPartPairPotential`].
+    /// optional custom [`InterPartPairPotential`], using [`crate::PartialChargeMode::default()`].
     #[must_use]
     pub fn from_assembly_with_potential(
         assembly: &Assembly,
@@ -1248,7 +1265,34 @@ impl AtomicContactEngine {
         requested_potential: AtomicContactPotentialKind,
         custom_inter_pair: Option<&InterPartPairPotential>,
     ) -> Self {
-        let charges = compute_gasteiger_charges(assembly);
+        Self::from_assembly_with_options(
+            assembly,
+            num_parts,
+            part_coms_a,
+            movable_parts,
+            enable_contact_damping,
+            requested_potential,
+            custom_inter_pair,
+            crate::PartialChargeMode::default(),
+            None,
+        )
+    }
+
+    /// Builds a real-time surface-atom contact engine with explicit potential and polar surface
+    /// charge model controls (`Neural`, `Gasteiger`, or `Off`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_assembly_with_options(
+        assembly: &Assembly,
+        num_parts: usize,
+        part_coms_a: &[DVec3],
+        movable_parts: &[bool],
+        enable_contact_damping: bool,
+        requested_potential: AtomicContactPotentialKind,
+        custom_inter_pair: Option<&InterPartPairPotential>,
+        charge_mode: crate::PartialChargeMode,
+        custom_polar_model: Option<&crate::PolarChargeModel>,
+    ) -> Self {
         let all_elements: Vec<Element> = assembly.atoms.iter().map(|a| a.element).collect();
         let pair_table = PairForceTable::build(
             &all_elements,
@@ -1258,11 +1302,23 @@ impl AtomicContactEngine {
         );
 
         let cutoff_a = pair_table.r_cut;
+        // Apply Wolf/DSF polar electrostatics when running `UffWolf` (DFT-trained `ORB3-D3`
+        // `inter_pair` already embeds quantum polar electrostatics for C–F/C–O/C–S/Si–O, so
+        // gating Wolf avoids double-counting electrostatics on DFT Δ-NN models).
+        let use_wolf = matches!(
+            pair_table.resolved_kind,
+            AtomicContactPotentialKind::UffWolf
+        );
+        let charges = if use_wolf {
+            crate::compute_partial_charges(assembly, charge_mode, custom_polar_model)
+        } else {
+            Vec::new()
+        };
 
         // Retain surface atoms matched to the potential's physical range:
         // - For `r_cut <= 6.6 Å` (`AIREBO C/H`, `UFF+Wolf`): keep outer-shell atoms (`bonds < 4`)
         //   PLUS their 1-hop covalently bonded subsurface host layer (first-layer sp³ C/Si atoms)
-        //   PLUS strongly polarized sites (`|q| >= 0.08 e`).
+        //   PLUS strongly polarized sites (`|q| >= 0.08 e`) when Wolf/DSF is active.
         // - For long-range DFT potentials (`ORB3-D3`, `r_cut > 6.6 Å`): keep all atoms up to
         //   `25,000` (or 2-hop skin above that) so wide-gap heteroatomic bearings match full
         //   atomistic `compute_mate_pmf_with_delta` within `< 5%`.
@@ -1271,8 +1327,21 @@ impl AtomicContactEngine {
         if cutoff_a > 6.6 && n_atoms <= 25_000 {
             kept.fill(true);
         } else {
+            let mut hetero_hop1 = vec![false; n_atoms];
             for (i, atom) in assembly.atoms.iter().enumerate() {
-                if atom.bonds.len() < 4 || charges[i].abs() >= 0.08 {
+                if atom.element != Element::C && atom.element != Element::H {
+                    hetero_hop1[i] = true;
+                    for b in &atom.bonds {
+                        let j = b.target();
+                        if j < n_atoms {
+                            hetero_hop1[j] = true;
+                        }
+                    }
+                }
+            }
+            for (i, atom) in assembly.atoms.iter().enumerate() {
+                let polar_keep = use_wolf && charges.get(i).copied().unwrap_or(0.0).abs() >= 0.10;
+                if atom.bonds.len() < 4 || hetero_hop1[i] || polar_keep {
                     kept[i] = true;
                     for b in &atom.bonds {
                         let j = b.target();
@@ -1296,13 +1365,6 @@ impl AtomicContactEngine {
                 }
             }
         }
-        // Apply Wolf/DSF polar electrostatics when running `UffWolf` (DFT-trained `ORB3-D3`
-        // `inter_pair` already embeds quantum polar electrostatics for C–F/C–O/C–S/Si–O, so
-        // gating Wolf avoids double-counting electrostatics on DFT Δ-NN models).
-        let use_wolf = matches!(
-            pair_table.resolved_kind,
-            AtomicContactPotentialKind::UffWolf
-        );
         let mut part_atoms: Vec<Vec<SurfaceAtom>> = vec![Vec::new(); num_parts];
         let mut part_local_atom_indices: Vec<Vec<usize>> = vec![Vec::new(); num_parts];
         let mut part_local_counters: Vec<usize> = vec![0; num_parts];
@@ -1319,8 +1381,9 @@ impl AtomicContactEngine {
             if !kept[i] {
                 continue;
             }
-            let q_i = if use_wolf && charges[i].abs() >= 0.08 {
-                charges[i]
+            let q_i = if use_wolf {
+                let q = charges.get(i).copied().unwrap_or(0.0);
+                if q.abs() >= 0.08 { q } else { 0.0 }
             } else {
                 0.0
             };

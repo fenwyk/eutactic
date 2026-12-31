@@ -133,7 +133,7 @@ fn print_usage() {
         "  mechanosynth       [--preset diamond-100-seed | --recipe <file> | --input <file>] [--set key=val ...] (--op abstract-h|deposit-c2|donate-h [--site <idx>] [--site-b <idx>] | --sequence grow-dimer) [--backend lammps|mlip] [--ge-tips] [--stiffness-scale <f>] [--mlip-url <url>] [--potential-dir <dir>] [--work-dir <dir>] [--out <grown.xyz>] [--json]"
     );
     println!(
-        "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file> | --project <path> | --input <file> [--revolute-part <id>]] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--check-envelope] [--envelope-samples <n>] [--json]"
+        "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file> | --project <path> | --input <file> [--revolute-part <id>]] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--charges <neural|gasteiger|off|weights.epolr>] [--no-polar-charges] [--check-envelope] [--envelope-samples <n>] [--json]"
     );
     println!(
         "  cam                [--target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--compliance 12nm|20nm|degraded] [--check-dfm] [--out <plan.eutactic-build.json>] [--json]"
@@ -2762,7 +2762,32 @@ fn run_machine_cli(args: &[String]) -> ExitCode {
         }
     }
 
-    let mut sim = match MultibodySimulation::new(&built.assembly, spec) {
+    let (charge_mode, custom_polar_model) = if has_flag(args, "--no-polar-charges") {
+        (eutactic_phys::PartialChargeMode::Gasteiger, None)
+    } else if let Some(val) = flag_value(args, "--charges") {
+        if let Some(m) = eutactic_phys::PartialChargeMode::from_cli_str(val) {
+            (m, None)
+        } else {
+            match eutactic_phys::PolarChargeModel::from_file(std::path::Path::new(val)) {
+                Ok(model) => (eutactic_phys::PartialChargeMode::Neural, Some(model)),
+                Err(e) => {
+                    eprintln!("Failed to load polar charge weights '{val}': {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    } else {
+        (eutactic_phys::PartialChargeMode::default(), None)
+    };
+
+    let mut sim = match MultibodySimulation::new_with_options(
+        &built.assembly,
+        spec,
+        eutactic_phys::AtomicContactPotentialKind::AutoDelta,
+        None,
+        charge_mode,
+        custom_polar_model.as_ref(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");

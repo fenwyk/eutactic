@@ -11,10 +11,16 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-default = ["bundled-airebo", "bundled-dft-hetero", "bundled-fire-warmstart"]
+default = [
+    "bundled-airebo",
+    "bundled-dft-hetero",
+    "bundled-fire-warmstart",
+    "bundled-polar-charges",
+]
 bundled-airebo = []
 bundled-dft-hetero = []
 bundled-fire-warmstart = []
+bundled-polar-charges = []
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:futures-channel"]
 
 [dependencies]

@@ -55,6 +55,12 @@ NAV_GROUPS = [
                 "13.55 KB O(3)-equivariant SPD Hessian-Laplacian preconditioner, EFIRE001 codec, opt-out controls & self-supervised MLX training.",
             ),
             (
+                "POLAR_CHARGES.md",
+                "polar-charges",
+                "Polar Surface Physics (DFT)",
+                "15.02 KB PBE/def2-SVP DFT-trained O(3)-invariant bond-transfer partial charges, Surface Charge lens & opt-out controls.",
+            ),
+            (
                 "RECIPES.md",
                 "recipes",
                 "Declarative Recipes",

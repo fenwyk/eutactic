@@ -480,6 +480,11 @@ pub fn build_viewport_lens_legend_hud(
                         Vec::new()
                     }
                 }
+                ViewportLens::SurfaceCharge => vec![
+                    (tc.error, "δ− -0.50 e".to_string()),
+                    (tc.text_secondary, "0.00 e".to_string()),
+                    (tc.primary, "δ+ +0.50 e".to_string()),
+                ],
             };
 
             let mut swatch_views: Vec<View> = swatches

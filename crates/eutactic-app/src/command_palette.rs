@@ -112,6 +112,8 @@ pub enum CommandId {
     TogglePathTraceDenoiser,
     /// Cycle viewport cavity ambient-occlusion shading (`Live GPU Neural` -> `Classic CPU` -> `Off`).
     CycleCavityAoMode,
+    /// Cycle partial atomic charge model (`Neural DFT` / `Gasteiger` / `Off`).
+    CyclePolarChargeMode,
     /// Open Studio Still (`F9`) & Deterministic Turntable / Simulation Capture modal.
     OpenStudioCapture,
     /// Render a progressive WGSL path-traced studio still immediately (`.png`).
@@ -532,6 +534,14 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "View",
         shortcut: "",
         keywords: "ao ambient occlusion cavity shadow gpu neural shading opt-out",
+    },
+    PaletteCommand {
+        id: CommandId::CyclePolarChargeMode,
+        title: "Cycle Polar Surface Charge Model (Neural DFT / Gasteiger / Off)",
+        subtitle: "Switch between 15 KB PBE/def2-SVP DFT neural partial charges, Classic Gasteiger, or nonpolar Off",
+        category: "Physics",
+        shortcut: "",
+        keywords: "polar charge electrostatic dipole gasteiger dft wolf surface opt-out",
     },
     PaletteCommand {
         id: CommandId::OpenStudioCapture,
@@ -1161,6 +1171,35 @@ pub fn execute_palette_command(
             let _ = ui
                 .toasts
                 .info(format!("Cavity shading: {}", next.display_name()));
+            ui.bump_scene();
+        }
+        CommandId::CyclePolarChargeMode => {
+            let next = {
+                let mut st = state.borrow_mut();
+                let cand = match st.polar_charge_mode {
+                    eutactic_phys::PartialChargeMode::Neural => {
+                        eutactic_phys::PartialChargeMode::Gasteiger
+                    }
+                    eutactic_phys::PartialChargeMode::Gasteiger => {
+                        eutactic_phys::PartialChargeMode::Off
+                    }
+                    eutactic_phys::PartialChargeMode::Off => {
+                        eutactic_phys::PartialChargeMode::Neural
+                            .effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some())
+                    }
+                };
+                st.set_polar_charge_mode(cand);
+                cand
+            };
+            ui.prefs_polar_charge_select
+                .selected_signal()
+                .set(Some(next.index()));
+            ui.inspector_polar_charge_select
+                .selected_signal()
+                .set(Some(next.index()));
+            let _ = ui
+                .toasts
+                .info(format!("Polar surface charges: {}", next.display_name()));
             ui.bump_scene();
         }
         CommandId::OpenStudioCapture => ui.open_studio_capture_dialog(state),
