@@ -264,10 +264,12 @@ impl PathTraceDenoiserWeights {
 
 const DENOISE_COMMON_WGSL: &str = r"
 struct DenoiseUniforms {
-    dims: vec4<u32>,     // x = dst_w, y = dst_h, z = src_w (or lo_w), w = src_h (or lo_h)
-    channels: vec4<u32>, // x = in_c (or lo_c), y = out_c, z = skip_c (or dilation), w = out_row_stride
-    offsets: vec4<u32>,  // x = w_offset_f16, y = b_offset_f32, z = reserved, w = reserved
-    params: vec4<f32>,   // x = leaky_relu_slope, y/z/w = reserved
+    dims: vec4<u32>,      // x = tile dst_w, y = tile dst_h, z = tile src_w (or lo_w), w = tile src_h (or lo_h)
+    channels: vec4<u32>,  // x = in_c (or lo_c), y = out_c, z = skip_c (or dilation), w = out_row_stride
+    offsets: vec4<u32>,   // x = w_offset_f16, y = b_offset_f32, z = tile_origin_x, w = tile_origin_y
+    tile_crop: vec4<u32>, // head: (write_x0, write_y0, write_x1, write_y1); up_fuse: (full_dst_w, full_dst_h, full_lo_w, full_lo_h)
+    tile_full: vec4<u32>, // extract/head: (full_w, full_h, 0, 0); up_fuse: (lo_origin_x, lo_origin_y, 0, 0)
+    params: vec4<f32>,    // x = leaky_relu_slope, y/z/w = reserved
 }
 
 fn pack_vec4_f16(v: vec4<f32>) -> vec2<u32> {
@@ -310,14 +312,17 @@ fn cs_extract_features(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= w || gid.y >= h) {
         return;
     }
-    let pix = gid.y * w + gid.x;
-    let acc = ext_accum[pix];
+    let gx = u.offsets.z + gid.x;
+    let gy = u.offsets.w + gid.y;
+    let src_pix = gy * u.tile_full.x + gx;
+    let dst_pix = gid.y * w + gid.x;
+    let acc = ext_accum[src_pix];
     let spp = max(acc.w, 1.0);
     let inv_n = 1.0 / spp;
 
     let hdr = max(acc.rgb * inv_n, vec3<f32>(0.0));
-    let g0 = ext_albedo[pix] * inv_n;
-    let g1 = ext_normal[pix] * inv_n;
+    let g0 = ext_albedo[src_pix] * inv_n;
+    let g1 = ext_normal[src_pix] * inv_n;
 
     let albedo = g0.rgb;
     let surf = clamp(g0.w, 0.0, 1.0);
@@ -335,7 +340,7 @@ fn cs_extract_features(@builtin(global_invocation_id) gid: vec3<u32>) {
     let log_depth = log(1.0 + depth);
     let inv_sqrt_spp = inverseSqrt(spp);
 
-    let base = pix * 4u;
+    let base = dst_pix * 4u;
     ext_out[base + 0u] = pack_vec4_f16(vec4<f32>(log_hdr.x, log_hdr.y, log_hdr.z, log_irrad.x));
     ext_out[base + 1u] = pack_vec4_f16(vec4<f32>(log_irrad.y, log_irrad.z, albedo_srgb.x, albedo_srgb.y));
     ext_out[base + 2u] = pack_vec4_f16(vec4<f32>(albedo_srgb.z, norm.x, norm.y, norm.z));
@@ -499,14 +504,35 @@ fn cs_up_fuse1x1(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b_base = u.offsets.y;
     let slope = u.params.x;
 
-    let fx = clamp((f32(gid.x) + 0.5) * (f32(lo_w) / f32(dst_w)) - 0.5, 0.0, f32(lo_w - 1u));
-    let fy = clamp((f32(gid.y) + 0.5) * (f32(lo_h) / f32(dst_h)) - 0.5, 0.0, f32(lo_h - 1u));
-    let x0 = u32(floor(fx));
-    let y0 = u32(floor(fy));
+    let full_dst_w = u.tile_crop.x;
+    let full_dst_h = u.tile_crop.y;
+    let full_lo_w = u.tile_crop.z;
+    let full_lo_h = u.tile_crop.w;
+    let dst_ox = u.offsets.z;
+    let dst_oy = u.offsets.w;
+    let lo_ox = u.tile_full.x;
+    let lo_oy = u.tile_full.y;
+
+    let gx = f32(dst_ox + gid.x);
+    let gy = f32(dst_oy + gid.y);
+    let fx_g = clamp(
+        (gx + 0.5) * (f32(full_lo_w) / f32(full_dst_w)) - 0.5,
+        0.0,
+        f32(full_lo_w - 1u),
+    );
+    let fy_g = clamp(
+        (gy + 0.5) * (f32(full_lo_h) / f32(full_dst_h)) - 0.5,
+        0.0,
+        f32(full_lo_h - 1u),
+    );
+    let x0_g = u32(floor(fx_g));
+    let y0_g = u32(floor(fy_g));
+    let tx = fx_g - f32(x0_g);
+    let ty = fy_g - f32(y0_g);
+    let x0 = clamp(x0_g, lo_ox, lo_ox + lo_w - 1u) - lo_ox;
+    let y0 = clamp(y0_g, lo_oy, lo_oy + lo_h - 1u) - lo_oy;
     let x1 = min(x0 + 1u, lo_w - 1u);
     let y1 = min(y0 + 1u, lo_h - 1u);
-    let tx = fx - f32(x0);
-    let ty = fy - f32(y0);
     let w00 = (1.0 - tx) * (1.0 - ty);
     let w10 = tx * (1.0 - ty);
     let w01 = (1.0 - tx) * ty;
@@ -580,13 +606,19 @@ const PASS_HEAD_TONEMAP_WGSL: &str = r"
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_head_tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u.dims.x;
-    let h = u.dims.y;
-    if (gid.x >= w || gid.y >= h) {
+    let write_w = u.tile_crop.z - u.tile_crop.x;
+    let write_h = u.tile_crop.w - u.tile_crop.y;
+    if (gid.x >= write_w || gid.y >= write_h) {
         return;
     }
-    let pix = gid.y * w + gid.x;
-    let out_idx = gid.y * u.channels.w + gid.x;
+    let lx = u.tile_crop.x + gid.x;
+    let ly = u.tile_crop.y + gid.y;
+    let tile_pix = ly * u.dims.x + lx;
+
+    let gx = u.offsets.z + lx;
+    let gy = u.offsets.w + ly;
+    let pix = gy * u.tile_full.x + gx;
+    let out_idx = gy * u.channels.w + gx;
 
     let acc = head_accum[pix];
     let inv_n = 1.0 / max(acc.w, 1.0);
@@ -606,7 +638,7 @@ fn cs_head_tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
         let in_u32 = in_c >> 1u;
         let w_u32_base = u.offsets.x >> 1u;
         let b_base = u.offsets.y;
-        let in_base = pix * in_groups;
+        let in_base = tile_pix * in_groups;
 
         var delta = vec3<f32>(
             head_biases[b_base + 0u],
@@ -645,6 +677,11 @@ fn cs_head_tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const UNIFORM_SLOTS: usize = 14;
 const UNIFORM_STRIDE: usize = 256;
+// Exact 3-scale U-Net receptive-field radius is 29 full-res pixels (enc0 2 + down1/enc1 4 +
+// down2/bot2(dil=2) 12 + up1/dec1 4 + up0/dec0 3 + odd-size bilinear slack 4). Using a 32 px
+// multiple-of-4 halo keeps tiled execution bit-for-bit identical to full-frame execution even
+// on odd image dimensions while respecting WebGPU's 128 MiB `max_storage_buffer_binding_size`.
+const TILE_HALO_PX: u32 = 32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -652,12 +689,126 @@ struct DenoiseUniforms {
     dims: [u32; 4],
     channels: [u32; 4],
     offsets: [u32; 4],
+    tile_crop: [u32; 4],
+    tile_full: [u32; 4],
     params: [f32; 4],
 }
 
-struct ScratchPyramid {
+const _: () = assert!(std::mem::size_of::<DenoiseUniforms>() <= UNIFORM_STRIDE);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DenoiseTile {
+    pad_x0: u32,
+    pad_y0: u32,
+    tw0: u32,
+    th0: u32,
+    write_x0: u32,
+    write_y0: u32,
+    write_x1: u32,
+    write_y1: u32,
+}
+
+fn tile_scratch_bytes(tw0: u32, th0: u32, full_c: u64, half_c: u64, qtr_c: u64) -> (u64, u64, u64) {
+    let tw1 = tw0.div_ceil(2);
+    let th1 = th0.div_ceil(2);
+    let tw2 = tw1.div_ceil(2);
+    let th2 = th1.div_ceil(2);
+    let full_b = (u64::from(tw0) * u64::from(th0) * full_c * 2).max(32);
+    let half_b = (u64::from(tw1) * u64::from(th1) * half_c * 2).max(32);
+    let qtr_b = (u64::from(tw2) * u64::from(th2) * qtr_c * 2).max(32);
+    (full_b, half_b, qtr_b)
+}
+
+fn build_tile_grid(width: u32, height: u32, nx: u32, ny: u32) -> Vec<DenoiseTile> {
+    let mut tiles = Vec::with_capacity((nx as usize) * (ny as usize));
+    for iy in 0..ny {
+        let out_y0 = (u64::from(iy) * u64::from(height) / u64::from(ny)) as u32;
+        let out_y1 = (u64::from(iy + 1) * u64::from(height) / u64::from(ny)) as u32;
+        if out_y1 <= out_y0 {
+            continue;
+        }
+        let pad_y0 = out_y0.saturating_sub(TILE_HALO_PX) & !3;
+        let pad_y1 = if out_y1 >= height {
+            height
+        } else {
+            out_y1
+                .saturating_add(TILE_HALO_PX)
+                .next_multiple_of(4)
+                .min(height)
+        };
+        let th0 = pad_y1 - pad_y0;
+        for ix in 0..nx {
+            let out_x0 = (u64::from(ix) * u64::from(width) / u64::from(nx)) as u32;
+            let out_x1 = (u64::from(ix + 1) * u64::from(width) / u64::from(nx)) as u32;
+            if out_x1 <= out_x0 {
+                continue;
+            }
+            let pad_x0 = out_x0.saturating_sub(TILE_HALO_PX) & !3;
+            let pad_x1 = if out_x1 >= width {
+                width
+            } else {
+                out_x1
+                    .saturating_add(TILE_HALO_PX)
+                    .next_multiple_of(4)
+                    .min(width)
+            };
+            let tw0 = pad_x1 - pad_x0;
+            tiles.push(DenoiseTile {
+                pad_x0,
+                pad_y0,
+                tw0,
+                th0,
+                write_x0: out_x0 - pad_x0,
+                write_y0: out_y0 - pad_y0,
+                write_x1: out_x1 - pad_x0,
+                write_y1: out_y1 - pad_y0,
+            });
+        }
+    }
+    tiles
+}
+
+fn plan_denoise_tiles(
     width: u32,
     height: u32,
+    full_c: u64,
+    half_c: u64,
+    qtr_c: u64,
+    max_binding_bytes: u64,
+) -> Vec<DenoiseTile> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut nx = 1u32;
+    let mut ny = 1u32;
+    loop {
+        let tiles = build_tile_grid(width, height, nx, ny);
+        let fits = tiles.iter().all(|t| {
+            let (fb, hb, qb) = tile_scratch_bytes(t.tw0, t.th0, full_c, half_c, qtr_c);
+            fb.max(hb).max(qb) <= max_binding_bytes
+        });
+        if fits || (nx >= width && ny >= height) {
+            return tiles;
+        }
+        let split_x = if nx >= width {
+            false
+        } else if ny >= height {
+            true
+        } else {
+            width.div_ceil(nx) >= height.div_ceil(ny)
+        };
+        if split_x {
+            nx = nx.saturating_add(1).min(width);
+        } else {
+            ny = ny.saturating_add(1).min(height);
+        }
+    }
+}
+
+struct ScratchPyramid {
+    full_bytes: u64,
+    half_bytes: u64,
+    qtr_bytes: u64,
     full_a: wgpu::Buffer,
     full_b: wgpu::Buffer,
     half_a: wgpu::Buffer,
@@ -674,6 +825,7 @@ pub struct GpuPathTraceDenoiser {
     weights_buf: wgpu::Buffer,
     biases_buf: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
+    uniform_slot_cap: usize,
     extract_bgl: wgpu::BindGroupLayout,
     conv_bgl: wgpu::BindGroupLayout,
     down_bgl: wgpu::BindGroupLayout,
@@ -685,6 +837,8 @@ pub struct GpuPathTraceDenoiser {
     up_pipeline: wgpu::ComputePipeline,
     head_pipeline: wgpu::ComputePipeline,
     scratch: Option<ScratchPyramid>,
+    #[cfg(test)]
+    max_binding_bytes_override: Option<u64>,
 }
 
 impl GpuPathTraceDenoiser {
@@ -809,6 +963,7 @@ impl GpuPathTraceDenoiser {
             weights_buf,
             biases_buf,
             uniform_buf,
+            uniform_slot_cap: UNIFORM_SLOTS,
             extract_bgl,
             conv_bgl,
             down_bgl,
@@ -820,6 +975,8 @@ impl GpuPathTraceDenoiser {
             up_pipeline,
             head_pipeline,
             scratch: None,
+            #[cfg(test)]
+            max_binding_bytes_override: None,
         }
     }
 
@@ -829,53 +986,63 @@ impl GpuPathTraceDenoiser {
         &self.header
     }
 
-    fn ensure_scratch(&mut self, width: u32, height: u32) -> &ScratchPyramid {
-        let needs_alloc = self
-            .scratch
-            .as_ref()
-            .is_none_or(|s| s.width != width || s.height != height);
+    fn effective_max_binding_bytes(&self) -> u64 {
+        let limits = self.device.limits();
+        let hw = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        #[cfg(test)]
+        if let Some(ov) = self.max_binding_bytes_override {
+            return hw.min(ov);
+        }
+        hw
+    }
+
+    fn ensure_uniform_capacity(&mut self, needed_slots: usize) {
+        if needed_slots <= self.uniform_slot_cap {
+            return;
+        }
+        self.uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("eutactic-denoise-uniforms"),
+            size: (needed_slots * UNIFORM_STRIDE) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.uniform_slot_cap = needed_slots;
+    }
+
+    fn ensure_scratch(&mut self, full_bytes: u64, half_bytes: u64, qtr_bytes: u64) {
+        let needs_alloc = self.scratch.as_ref().is_none_or(|s| {
+            s.full_bytes != full_bytes || s.half_bytes != half_bytes || s.qtr_bytes != qtr_bytes
+        });
         if needs_alloc {
-            let w0 = width as u64;
-            let h0 = height as u64;
-            let w1 = width.div_ceil(2) as u64;
-            let h1 = height.div_ceil(2) as u64;
-            let w2 = width.div_ceil(2).div_ceil(2) as u64;
-            let h2 = height.div_ceil(2).div_ceil(2) as u64;
-
-            let full_c = u64::from(self.header.c0.max(self.header.c_in));
-            let half_c = u64::from(self.header.c1.max(self.header.c0));
-            let qtr_c = u64::from(self.header.c2.max(self.header.c1));
-
-            // 4 f16 channels per vec2<u32> = 2 bytes per channel.
-            let make_buf = |label: &str, pixels: u64, chans: u64| {
-                let bytes = (pixels * chans * 2).max(32);
+            let make_buf = |label: &str, bytes: u64| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
-                    size: bytes,
+                    size: bytes.max(32),
                     usage: wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,
                 })
             };
 
             self.scratch = Some(ScratchPyramid {
-                width,
-                height,
-                full_a: make_buf("denoise-full-a", w0 * h0, full_c),
-                full_b: make_buf("denoise-full-b", w0 * h0, full_c),
-                half_a: make_buf("denoise-half-a", w1 * h1, half_c),
-                half_b: make_buf("denoise-half-b", w1 * h1, half_c),
-                qtr_a: make_buf("denoise-qtr-a", w2 * h2, qtr_c),
-                qtr_b: make_buf("denoise-qtr-b", w2 * h2, qtr_c),
+                full_bytes,
+                half_bytes,
+                qtr_bytes,
+                full_a: make_buf("denoise-full-a", full_bytes),
+                full_b: make_buf("denoise-full-b", full_bytes),
+                half_a: make_buf("denoise-half-a", half_bytes),
+                half_b: make_buf("denoise-half-b", half_bytes),
+                qtr_a: make_buf("denoise-qtr-a", qtr_bytes),
+                qtr_b: make_buf("denoise-qtr-b", qtr_bytes),
             });
-        }
-        // Safe: `self.scratch` was just populated above when `None`.
-        match self.scratch.as_ref() {
-            Some(s) => s,
-            None => unreachable!(),
         }
     }
 
-    /// Encodes all 14 U-Net denoising & ACES tonemapping compute passes into `encoder`.
+    /// Encodes all 14 U-Net denoising & ACES tonemapping compute passes into `encoder`,
+    /// automatically tiling with an exact 32-pixel receptive-field halo whenever the full-res
+    /// feature buffers would exceed the device's `max_storage_buffer_binding_size` (128 MiB in
+    /// WebGPU Core, hit above ~2048×2048 / 4.19M pixels).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_denoise_to_pixels(
         &mut self,
@@ -888,12 +1055,34 @@ impl GpuPathTraceDenoiser {
         height: u32,
         out_row_stride_pixels: u32,
     ) {
-        let w0 = width;
-        let h0 = height;
-        let w1 = w0.div_ceil(2);
-        let h1 = h0.div_ceil(2);
-        let w2 = w1.div_ceil(2);
-        let h2 = h1.div_ceil(2);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let full_c = u64::from(self.header.c0.max(self.header.c_in));
+        let half_c = u64::from(self.header.c1.max(self.header.c0));
+        let qtr_c = u64::from(self.header.c2.max(self.header.c1));
+        let max_binding_bytes = self.effective_max_binding_bytes();
+        let tiles = plan_denoise_tiles(width, height, full_c, half_c, qtr_c, max_binding_bytes);
+        if tiles.is_empty() {
+            return;
+        }
+
+        let mut max_full_bytes = 32u64;
+        let mut max_half_bytes = 32u64;
+        let mut max_qtr_bytes = 32u64;
+        for tile in &tiles {
+            let (fb, hb, qb) = tile_scratch_bytes(tile.tw0, tile.th0, full_c, half_c, qtr_c);
+            max_full_bytes = max_full_bytes.max(fb);
+            max_half_bytes = max_half_bytes.max(hb);
+            max_qtr_bytes = max_qtr_bytes.max(qb);
+        }
+
+        let full_w0 = width;
+        let full_h0 = height;
+        let full_w1 = full_w0.div_ceil(2);
+        let full_h1 = full_h0.div_ceil(2);
+        let full_w2 = full_w1.div_ceil(2);
+        let full_h2 = full_h1.div_ceil(2);
         let slope = self.header.leaky_relu_slope;
         let c0 = self.header.c0;
         let c1 = self.header.c1;
@@ -912,92 +1101,121 @@ impl GpuPathTraceDenoiser {
         let l_dec0 = &layers[9];
         let l_head = &layers[10];
 
-        let mut u_bytes = [0u8; UNIFORM_SLOTS * UNIFORM_STRIDE];
+        let total_slots = tiles.len() * UNIFORM_SLOTS;
+        let mut u_bytes = vec![0u8; total_slots * UNIFORM_STRIDE];
         let mut put_u = |slot: usize, u: DenoiseUniforms| {
             let off = slot * UNIFORM_STRIDE;
             let src = bytemuck::bytes_of(&u);
             u_bytes[off..off + src.len()].copy_from_slice(src);
         };
 
-        // Slot 0: extract features -> full_a
-        put_u(
-            0,
-            DenoiseUniforms {
-                dims: [w0, h0, w0, h0],
-                channels: [16, 16, 0, 0],
-                offsets: [0; 4],
-                params: [slope, 0.0, 0.0, 0.0],
-            },
-        );
-        // Slot 1: enc0a (full_a -> full_b)
-        put_u(1, conv_uniform(w0, h0, l_enc0a, slope));
-        // Slot 2: enc0b (full_b -> full_a = s0 skip)
-        put_u(2, conv_uniform(w0, h0, l_enc0b, slope));
-        // Slot 3: down1 (full_a -> half_a)
-        put_u(
-            3,
-            DenoiseUniforms {
-                dims: [w1, h1, w0, h0],
-                channels: [c0, c0, 0, 0],
-                offsets: [0; 4],
-                params: [slope, 0.0, 0.0, 0.0],
-            },
-        );
-        // Slot 4: enc1a (half_a -> half_b)
-        put_u(4, conv_uniform(w1, h1, l_enc1a, slope));
-        // Slot 5: enc1b (half_b -> half_a = s1 skip)
-        put_u(5, conv_uniform(w1, h1, l_enc1b, slope));
-        // Slot 6: down2 (half_a -> qtr_a)
-        put_u(
-            6,
-            DenoiseUniforms {
-                dims: [w2, h2, w1, h1],
-                channels: [c1, c1, 0, 0],
-                offsets: [0; 4],
-                params: [slope, 0.0, 0.0, 0.0],
-            },
-        );
-        // Slot 7: bot2a (qtr_a -> qtr_b)
-        put_u(7, conv_uniform(w2, h2, l_bot2a, slope));
-        // Slot 8: bot2b (qtr_b -> qtr_a, dilation=2)
-        put_u(8, conv_uniform(w2, h2, l_bot2b, slope));
-        // Slot 9: up1_fuse (qtr_a + half_a(s1) -> half_b)
-        put_u(
-            9,
-            DenoiseUniforms {
-                dims: [w1, h1, w2, h2],
-                channels: [c2, l_up1.out_c, c1, 0],
-                offsets: [l_up1.w_offset, l_up1.b_offset, 0, 0],
-                params: [slope, 0.0, 0.0, 0.0],
-            },
-        );
-        // Slot 10: dec1 (half_b -> half_a)
-        put_u(10, conv_uniform(w1, h1, l_dec1, slope));
-        // Slot 11: up0_fuse (half_a + full_a(s0) -> full_b)
-        put_u(
-            11,
-            DenoiseUniforms {
-                dims: [w0, h0, w1, h1],
-                channels: [c1, l_up0.out_c, c0, 0],
-                offsets: [l_up0.w_offset, l_up0.b_offset, 0, 0],
-                params: [slope, 0.0, 0.0, 0.0],
-            },
-        );
-        // Slot 12: dec0 (full_b -> full_a)
-        put_u(12, conv_uniform(w0, h0, l_dec0, slope));
-        // Slot 13: head_tonemap (full_a -> out_pixels)
-        put_u(
-            13,
-            DenoiseUniforms {
-                dims: [w0, h0, w0, h0],
-                channels: [l_head.in_c, l_head.out_c, 0, out_row_stride_pixels],
-                offsets: [l_head.w_offset, l_head.b_offset, 0, 0],
-                params: [slope, 0.0, 0.0, 0.0],
-            },
-        );
+        for (tile_idx, tile) in tiles.iter().enumerate() {
+            let base = tile_idx * UNIFORM_SLOTS;
+            let w0 = tile.tw0;
+            let h0 = tile.th0;
+            let w1 = w0.div_ceil(2);
+            let h1 = h0.div_ceil(2);
+            let w2 = w1.div_ceil(2);
+            let h2 = h1.div_ceil(2);
 
+            // Slot 0: extract features -> full_a
+            put_u(
+                base,
+                DenoiseUniforms {
+                    dims: [w0, h0, w0, h0],
+                    channels: [16, 16, 0, 0],
+                    offsets: [0, 0, tile.pad_x0, tile.pad_y0],
+                    tile_crop: [0; 4],
+                    tile_full: [full_w0, full_h0, 0, 0],
+                    params: [slope, 0.0, 0.0, 0.0],
+                },
+            );
+            // Slot 1: enc0a (full_a -> full_b)
+            put_u(base + 1, conv_uniform(w0, h0, l_enc0a, slope));
+            // Slot 2: enc0b (full_b -> full_a = s0 skip)
+            put_u(base + 2, conv_uniform(w0, h0, l_enc0b, slope));
+            // Slot 3: down1 (full_a -> half_a)
+            put_u(
+                base + 3,
+                DenoiseUniforms {
+                    dims: [w1, h1, w0, h0],
+                    channels: [c0, c0, 0, 0],
+                    offsets: [0; 4],
+                    tile_crop: [0; 4],
+                    tile_full: [0; 4],
+                    params: [slope, 0.0, 0.0, 0.0],
+                },
+            );
+            // Slot 4: enc1a (half_a -> half_b)
+            put_u(base + 4, conv_uniform(w1, h1, l_enc1a, slope));
+            // Slot 5: enc1b (half_b -> half_a = s1 skip)
+            put_u(base + 5, conv_uniform(w1, h1, l_enc1b, slope));
+            // Slot 6: down2 (half_a -> qtr_a)
+            put_u(
+                base + 6,
+                DenoiseUniforms {
+                    dims: [w2, h2, w1, h1],
+                    channels: [c1, c1, 0, 0],
+                    offsets: [0; 4],
+                    tile_crop: [0; 4],
+                    tile_full: [0; 4],
+                    params: [slope, 0.0, 0.0, 0.0],
+                },
+            );
+            // Slot 7: bot2a (qtr_a -> qtr_b)
+            put_u(base + 7, conv_uniform(w2, h2, l_bot2a, slope));
+            // Slot 8: bot2b (qtr_b -> qtr_a, dilation=2)
+            put_u(base + 8, conv_uniform(w2, h2, l_bot2b, slope));
+            // Slot 9: up1_fuse (qtr_a + half_a(s1) -> half_b)
+            put_u(
+                base + 9,
+                DenoiseUniforms {
+                    dims: [w1, h1, w2, h2],
+                    channels: [c2, l_up1.out_c, c1, 0],
+                    offsets: [
+                        l_up1.w_offset,
+                        l_up1.b_offset,
+                        tile.pad_x0 / 2,
+                        tile.pad_y0 / 2,
+                    ],
+                    tile_crop: [full_w1, full_h1, full_w2, full_h2],
+                    tile_full: [tile.pad_x0 / 4, tile.pad_y0 / 4, 0, 0],
+                    params: [slope, 0.0, 0.0, 0.0],
+                },
+            );
+            // Slot 10: dec1 (half_b -> half_a)
+            put_u(base + 10, conv_uniform(w1, h1, l_dec1, slope));
+            // Slot 11: up0_fuse (half_a + full_a(s0) -> full_b)
+            put_u(
+                base + 11,
+                DenoiseUniforms {
+                    dims: [w0, h0, w1, h1],
+                    channels: [c1, l_up0.out_c, c0, 0],
+                    offsets: [l_up0.w_offset, l_up0.b_offset, tile.pad_x0, tile.pad_y0],
+                    tile_crop: [full_w0, full_h0, full_w1, full_h1],
+                    tile_full: [tile.pad_x0 / 2, tile.pad_y0 / 2, 0, 0],
+                    params: [slope, 0.0, 0.0, 0.0],
+                },
+            );
+            // Slot 12: dec0 (full_b -> full_a)
+            put_u(base + 12, conv_uniform(w0, h0, l_dec0, slope));
+            // Slot 13: head_tonemap (full_a -> out_pixels, interior crop only)
+            put_u(
+                base + 13,
+                DenoiseUniforms {
+                    dims: [w0, h0, w0, h0],
+                    channels: [l_head.in_c, l_head.out_c, 0, out_row_stride_pixels],
+                    offsets: [l_head.w_offset, l_head.b_offset, tile.pad_x0, tile.pad_y0],
+                    tile_crop: [tile.write_x0, tile.write_y0, tile.write_x1, tile.write_y1],
+                    tile_full: [full_w0, full_h0, 0, 0],
+                    params: [slope, 0.0, 0.0, 0.0],
+                },
+            );
+        }
+
+        self.ensure_uniform_capacity(total_slots);
         self.queue.write_buffer(&self.uniform_buf, 0, &u_bytes);
-        self.ensure_scratch(width, height);
+        self.ensure_scratch(max_full_bytes, max_half_bytes, max_qtr_bytes);
         let Some(sc) = self.scratch.as_ref() else {
             return;
         };
@@ -1168,10 +1386,6 @@ impl GpuPathTraceDenoiser {
         let bg_up0 = mk_up_bg(&sc.half_a, &sc.full_a, &sc.full_b);
 
         let wg = |w: u32, h: u32| (w.div_ceil(8), h.div_ceil(8));
-        let (gx0, gy0) = wg(w0, h0);
-        let (gx1, gy1) = wg(w1, h1);
-        let (gx2, gy2) = wg(w2, h2);
-
         let mut dispatch =
             |pipe: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, slot: usize, dx: u32, dy: u32| {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1183,20 +1397,34 @@ impl GpuPathTraceDenoiser {
                 cpass.dispatch_workgroups(dx, dy, 1);
             };
 
-        dispatch(&self.extract_pipeline, &bg_ext, 0, gx0, gy0);
-        dispatch(&self.conv_pipeline, &bg_full_ab, 1, gx0, gy0);
-        dispatch(&self.conv_pipeline, &bg_full_ba, 2, gx0, gy0);
-        dispatch(&self.down_pipeline, &bg_down1, 3, gx1, gy1);
-        dispatch(&self.conv_pipeline, &bg_half_ab, 4, gx1, gy1);
-        dispatch(&self.conv_pipeline, &bg_half_ba, 5, gx1, gy1);
-        dispatch(&self.down_pipeline, &bg_down2, 6, gx2, gy2);
-        dispatch(&self.conv_pipeline, &bg_qtr_ab, 7, gx2, gy2);
-        dispatch(&self.conv_pipeline, &bg_qtr_ba, 8, gx2, gy2);
-        dispatch(&self.up_pipeline, &bg_up1, 9, gx1, gy1);
-        dispatch(&self.conv_pipeline, &bg_half_ba, 10, gx1, gy1);
-        dispatch(&self.up_pipeline, &bg_up0, 11, gx0, gy0);
-        dispatch(&self.conv_pipeline, &bg_full_ba, 12, gx0, gy0);
-        dispatch(&self.head_pipeline, &head_bg, 13, gx0, gy0);
+        for (tile_idx, tile) in tiles.iter().enumerate() {
+            let base = tile_idx * UNIFORM_SLOTS;
+            let w0 = tile.tw0;
+            let h0 = tile.th0;
+            let w1 = w0.div_ceil(2);
+            let h1 = h0.div_ceil(2);
+            let w2 = w1.div_ceil(2);
+            let h2 = h1.div_ceil(2);
+            let (gx0, gy0) = wg(w0, h0);
+            let (gx1, gy1) = wg(w1, h1);
+            let (gx2, gy2) = wg(w2, h2);
+            let (ghx, ghy) = wg(tile.write_x1 - tile.write_x0, tile.write_y1 - tile.write_y0);
+
+            dispatch(&self.extract_pipeline, &bg_ext, base, gx0, gy0);
+            dispatch(&self.conv_pipeline, &bg_full_ab, base + 1, gx0, gy0);
+            dispatch(&self.conv_pipeline, &bg_full_ba, base + 2, gx0, gy0);
+            dispatch(&self.down_pipeline, &bg_down1, base + 3, gx1, gy1);
+            dispatch(&self.conv_pipeline, &bg_half_ab, base + 4, gx1, gy1);
+            dispatch(&self.conv_pipeline, &bg_half_ba, base + 5, gx1, gy1);
+            dispatch(&self.down_pipeline, &bg_down2, base + 6, gx2, gy2);
+            dispatch(&self.conv_pipeline, &bg_qtr_ab, base + 7, gx2, gy2);
+            dispatch(&self.conv_pipeline, &bg_qtr_ba, base + 8, gx2, gy2);
+            dispatch(&self.up_pipeline, &bg_up1, base + 9, gx1, gy1);
+            dispatch(&self.conv_pipeline, &bg_half_ba, base + 10, gx1, gy1);
+            dispatch(&self.up_pipeline, &bg_up0, base + 11, gx0, gy0);
+            dispatch(&self.conv_pipeline, &bg_full_ba, base + 12, gx0, gy0);
+            dispatch(&self.head_pipeline, &head_bg, base + 13, ghx, ghy);
+        }
     }
 
     /// Runs the GPU denoiser directly on uploaded raw `accum`, `gbuf_albedo`, and `gbuf_normal`
@@ -1284,6 +1512,8 @@ fn conv_uniform(w: u32, h: u32, layer: &DenoiserLayerMeta, slope: f32) -> Denois
         dims: [w, h, w, h],
         channels: [layer.in_c, layer.out_c, layer.dilation, 0],
         offsets: [layer.w_offset, layer.b_offset, 0, 0],
+        tile_crop: [0; 4],
+        tile_full: [0; 4],
         params: [slope, 0.0, 0.0, 0.0],
     }
 }
@@ -1640,5 +1870,198 @@ mod tests {
             .expect("live step command buffer");
         queue.submit([cmd]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    #[test]
+    fn tile_planner_partitions_disjointly_and_obeys_binding_limit() {
+        const WEBGPU_LIMIT: u64 = 134_217_728; // 128 MiB default max_storage_buffer_binding_size
+
+        // Small/HD viewports stay single-tile with zero halo overhead.
+        let hd = plan_denoise_tiles(1600, 1000, 16, 24, 32, WEBGPU_LIMIT);
+        assert_eq!(hd.len(), 1);
+        assert_eq!(hd[0].tw0, 1600);
+        assert_eq!(hd[0].th0, 1000);
+
+        // HiDPI crash size (~4.45M px -> 142.4 MB untiled) and 4K UHD (3840x2160 -> 265.4 MB)
+        // plus awkward odd sizes must split into disjoint tiles that fit strictly under the limit.
+        for &(w, h, limit) in &[
+            (2560u32, 1739u32, WEBGPU_LIMIT),
+            (3840, 2160, WEBGPU_LIMIT),
+            (323, 205, 960_000),
+            (1201, 3840, WEBGPU_LIMIT),
+            (3840, 1201, WEBGPU_LIMIT),
+        ] {
+            let tiles = plan_denoise_tiles(w, h, 16, 24, 32, limit);
+            assert!(
+                tiles.len() >= 2,
+                "expected multi-tile split for {w}x{h} at limit {limit}"
+            );
+
+            let mut covered_area = 0u64;
+            for t in &tiles {
+                assert_eq!(t.pad_x0 % 4, 0, "pad_x0 must be 4-aligned");
+                assert_eq!(t.pad_y0 % 4, 0, "pad_y0 must be 4-aligned");
+                if t.pad_x0 + t.tw0 < w {
+                    assert_eq!(t.tw0 % 4, 0, "interior tile width must be 4-aligned");
+                }
+                if t.pad_y0 + t.th0 < h {
+                    assert_eq!(t.th0 % 4, 0, "interior tile height must be 4-aligned");
+                }
+                let (fb, hb, qb) = tile_scratch_bytes(t.tw0, t.th0, 16, 24, 32);
+                assert!(
+                    fb <= limit && hb <= limit && qb <= limit,
+                    "tile {}x{} exceeded limit {limit}: full={fb}, half={hb}, qtr={qb}",
+                    t.tw0,
+                    t.th0
+                );
+                let ox0 = t.pad_x0 + t.write_x0;
+                let oy0 = t.pad_y0 + t.write_y0;
+                let ox1 = t.pad_x0 + t.write_x1;
+                let oy1 = t.pad_y0 + t.write_y1;
+                if ox0 > 0 {
+                    assert!(t.write_x0 >= TILE_HALO_PX || t.pad_x0 == 0);
+                }
+                if oy0 > 0 {
+                    assert!(t.write_y0 >= TILE_HALO_PX || t.pad_y0 == 0);
+                }
+                if ox1 < w {
+                    assert!(t.tw0 - t.write_x1 >= TILE_HALO_PX || t.pad_x0 + t.tw0 == w);
+                }
+                if oy1 < h {
+                    assert!(t.th0 - t.write_y1 >= TILE_HALO_PX || t.pad_y0 + t.th0 == h);
+                }
+                covered_area += u64::from(ox1 - ox0) * u64::from(oy1 - oy0);
+            }
+            assert_eq!(
+                covered_area,
+                u64::from(w) * u64::from(h),
+                "tiles must partition {w}x{h} exactly without gaps or overlap"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "bundled-denoiser", not(target_arch = "wasm32")))]
+    #[test]
+    fn gpu_tiled_denoiser_matches_untiled_bit_for_bit_on_odd_dimensions() {
+        let Some((device, queue)) = try_request_test_device() else {
+            return;
+        };
+        let weights = PathTraceDenoiserWeights::bundled().expect("bundled weights");
+        let w = 323u32;
+        let h = 205u32;
+        let pix = (w as usize) * (h as usize);
+
+        // Deterministic synthetic scene with sharp edges, gradients, floor, and pure sky pixels.
+        let mut acc = Vec::with_capacity(pix);
+        let mut alb = Vec::with_capacity(pix);
+        let mut nrm = Vec::with_capacity(pix);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = (x as f32) / (w as f32);
+                let fy = (y as f32) / (h as f32);
+                let dx = fx - 0.5;
+                let dy = fy - 0.5;
+                let r2 = dx * dx + dy * dy;
+                let spp = 4.0_f32;
+                let noise = (((x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) & 255) as f32)
+                    / 255.0
+                    - 0.5;
+                if r2 < 0.14 {
+                    let a = [0.25 + 0.5 * fx, 0.35 + 0.4 * fy, 0.65 - 0.3 * fx];
+                    let rad = [
+                        (a[0] * (0.9 + 0.35 * noise)).max(0.0) * spp,
+                        (a[1] * (0.85 - 0.3 * noise)).max(0.0) * spp,
+                        (a[2] * (1.0 + 0.25 * noise)).max(0.0) * spp,
+                    ];
+                    acc.push([rad[0], rad[1], rad[2], spp]);
+                    alb.push([a[0] * spp, a[1] * spp, a[2] * spp, spp]);
+                    let nz = (1.0 - (dx * dx + dy * dy) * 4.0).max(0.01).sqrt();
+                    nrm.push([dx * 2.0 * spp, dy * 2.0 * spp, nz * spp, (0.8 + r2) * spp]);
+                } else {
+                    acc.push([0.02 * spp, 0.03 * spp, 0.05 * spp, spp]);
+                    alb.push([0.0, 0.0, 0.0, 0.0]);
+                    nrm.push([0.0, 0.0, 0.0, 0.0]);
+                }
+            }
+        }
+
+        let mut den_full =
+            GpuPathTraceDenoiser::new(Arc::clone(&device), Arc::clone(&queue), &weights);
+        let rgba_full = den_full
+            .denoise_raw_slices_sync(&acc, &alb, &nrm, w, h)
+            .expect("untiled GPU denoise");
+
+        // Force a 2x2 multi-tile split on odd 323x205 dimensions (full_a untiled is ~2.1 MB).
+        let mut den_tiled = GpuPathTraceDenoiser::new(device, queue, &weights);
+        den_tiled.max_binding_bytes_override = Some(960_000);
+        let rgba_tiled = den_tiled
+            .denoise_raw_slices_sync(&acc, &alb, &nrm, w, h)
+            .expect("tiled GPU denoise");
+
+        assert_eq!(rgba_full.len(), rgba_tiled.len());
+        let mut max_diff = 0i32;
+        for (&a, &b) in rgba_full.iter().zip(rgba_tiled.iter()) {
+            max_diff = max_diff.max((i32::from(a) - i32::from(b)).abs());
+        }
+        assert_eq!(
+            max_diff, 0,
+            "Tiled denoiser must match untiled output bit-for-bit (got max_diff={max_diff}/255)"
+        );
+    }
+
+    #[cfg(all(feature = "bundled-denoiser", not(target_arch = "wasm32")))]
+    #[test]
+    fn gpu_pathtracer_denoiser_handles_hidpi_and_4k_under_default_128mib_limit() {
+        use crate::pathtracer::{PathTraceScene, RtSphere, StudioPathTracer};
+        use crate::renderer::{AtomicRenderer, ViewportSettings};
+
+        let Some((device, queue)) = try_request_test_device() else {
+            return;
+        };
+        // Default wgpu device uses WebGPU Core's 128 MiB max_storage_buffer_binding_size.
+        assert_eq!(
+            device.limits().max_storage_buffer_binding_size,
+            134_217_728,
+            "regression test must exercise WebGPU Core's default 128 MiB binding limit"
+        );
+        let scene = PathTraceScene::build(
+            vec![RtSphere {
+                pos_r: [0.0, 0.0, 0.0, 2.0],
+                color_rough: [0.4, 0.6, 0.8, 0.25],
+            }],
+            Vec::new(),
+        );
+        let cam = crate::camera::OrbitCamera::default();
+        let settings = ViewportSettings::default();
+        let mut pt = StudioPathTracer::new(Arc::clone(&device), Arc::clone(&queue));
+        pt.upload_live_scene(&scene, 7);
+
+        // Regression dimensions:
+        // - 2560x1739 (4.45M px -> 142.4 MB full_a, matching the exact reported HiDPI crash)
+        // - 3840x2160 (4K UHD, 8.29M px -> 265.4 MB full_a)
+        for &(w, h) in &[(2560u32, 1739u32), (3840u32, 2160u32)] {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("denoise-large-live-tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let mut cfg = AtomicRenderer::pathtrace_config_for(settings, w, h, 1);
+            cfg.denoiser = DenoiserMode::Neural;
+            let cmd = pt
+                .step_live_to_texture(cam, cfg, &tex, true, 0, 1)
+                .unwrap_or_else(|| panic!("expected live pathtrace command buffer for {w}x{h}"));
+            queue.submit([cmd]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
     }
 }

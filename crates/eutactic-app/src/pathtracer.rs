@@ -625,18 +625,29 @@ impl StudioPathTracer {
         sample_offset: u32,
         chunk_spp: u32,
     ) -> Option<wgpu::CommandBuffer> {
-        let w = config.width.clamp(64, 3840);
-        let h = config.height.clamp(64, 2160);
+        let tex_size = target_texture.size();
+        if tex_size.width == 0 || tex_size.height == 0 {
+            return None;
+        }
+        let w = config.width.clamp(1, 3840).min(tex_size.width);
+        let h = config.height.clamp(1, 2160).min(tex_size.height);
         let out_stride_pixels = w.div_ceil(64) * 64; // 256-byte row alignment for copy_buffer_to_texture
+
+        let limits = self.device.limits();
+        let max_binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let buf_bytes = u64::from(w) * u64::from(h) * 16;
+        let out_bytes = u64::from(out_stride_pixels) * u64::from(h) * 4;
+        if buf_bytes > max_binding || out_bytes > max_binding {
+            return None;
+        }
 
         let needs_targets = self
             .live_targets
             .as_ref()
             .is_none_or(|t| t.width != w || t.height != h);
         if needs_targets {
-            let pixel_count = (w as usize) * (h as usize);
-            let buf_bytes = (pixel_count * 16) as u64;
-            let out_bytes = (out_stride_pixels as u64) * (h as u64) * 4;
             self.live_targets = Some(LiveAccumTargets {
                 width: w,
                 height: h,
@@ -873,12 +884,22 @@ impl StudioPathTracer {
         config: PathTraceConfig,
         initial_sample_offset: u32,
         accum_usage: wgpu::BufferUsages,
-    ) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, u32, u32, u32) {
+    ) -> Result<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, u32, u32, u32), String> {
         let w = config.width.clamp(64, 3840);
         let h = config.height.clamp(64, 2160);
         let total_spp = config.samples_per_pixel.clamp(1, 2048);
         let pass_spp = config.samples_per_pass.clamp(1, 32);
-        let pixel_count = (w as usize) * (h as usize);
+        let buf_bytes = u64::from(w) * u64::from(h) * 16;
+        let limits = self.device.limits();
+        let max_binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if buf_bytes > max_binding {
+            return Err(format!(
+                "Path-tracer target {w}x{h} requires {buf_bytes} B per accumulation buffer, \
+                 exceeding GPU storage buffer binding limit ({max_binding} B)."
+            ));
+        }
 
         let dummy_sphere = [RtSphere::zeroed()];
         let sphere_slice: &[RtSphere] = if scene.spheres.is_empty() {
@@ -923,7 +944,6 @@ impl StudioPathTracer {
             "eutactic-pt-prims",
             bytemuck::cast_slice(&scene.cell_prims),
         );
-        let buf_bytes = (pixel_count * 16) as u64;
         let accum_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("eutactic-pt-accum"),
             size: buf_bytes,
@@ -1052,7 +1072,7 @@ impl StudioPathTracer {
             self.queue.submit([enc.finish()]);
         }
 
-        (accum_buf, gbuf_albedo, gbuf_normal, w, h, total_spp)
+        Ok((accum_buf, gbuf_albedo, gbuf_normal, w, h, total_spp))
     }
 
     fn dispatch_and_stage(
@@ -1060,9 +1080,9 @@ impl StudioPathTracer {
         scene: &PathTraceScene,
         camera: OrbitCamera,
         config: PathTraceConfig,
-    ) -> (wgpu::Buffer, u32, u32) {
+    ) -> Result<(wgpu::Buffer, u32, u32), String> {
         let (accum_buf, gbuf_albedo, gbuf_normal, w, h, _total_spp) =
-            self.dispatch_trace_buffers(scene, camera, config, 0, wgpu::BufferUsages::empty());
+            self.dispatch_trace_buffers(scene, camera, config, 0, wgpu::BufferUsages::empty())?;
         let pixel_count = (w as usize) * (h as usize);
         let out_bytes = (pixel_count * 4) as u64;
         let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1141,7 +1161,7 @@ impl StudioPathTracer {
         enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_bytes);
         self.queue.submit([enc.finish()]);
 
-        (staging, w, h)
+        Ok((staging, w, h))
     }
 
     /// Synchronously renders averaged linear HDR radiance and primary analytical G-buffers
@@ -1160,7 +1180,7 @@ impl StudioPathTracer {
             config,
             sample_offset,
             wgpu::BufferUsages::COPY_SRC,
-        );
+        )?;
         let pixel_count = (w as usize) * (h as usize);
         let buf_bytes = (pixel_count * 16) as u64;
         let st_acc = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1258,7 +1278,7 @@ impl StudioPathTracer {
         camera: OrbitCamera,
         config: PathTraceConfig,
     ) -> Result<(u32, u32, Vec<u8>), String> {
-        let (staging, w, h) = self.dispatch_and_stage(scene, camera, config);
+        let (staging, w, h) = self.dispatch_and_stage(scene, camera, config)?;
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -1307,7 +1327,7 @@ impl StudioPathTracer {
             }
         }
 
-        let (staging, w, h) = self.dispatch_and_stage(scene, camera, config);
+        let (staging, w, h) = self.dispatch_and_stage(scene, camera, config)?;
         let slice = staging.slice(..);
         let state: Slot = Rc::new(RefCell::new((None, None)));
         let cb_state = Rc::clone(&state);
