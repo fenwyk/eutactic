@@ -752,6 +752,7 @@ pub struct CavityAoRenderUniforms {
 pub struct CavityAoGpu {
     grid_uniform_buf: wgpu::Buffer,
     occ_atomic_buf: wgpu::Buffer,
+    volume_staging_buf: wgpu::Buffer,
     volume_texture: wgpu::Texture,
     volume_view: wgpu::TextureView,
     volume_sampler: wgpu::Sampler,
@@ -819,10 +820,19 @@ impl CavityAoGpu {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let volume_staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("eutactic-ao-volume-staging"),
+            size: (AO_GRID_VOXELS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
 
         let atom_ao_capacity = atom_capacity.max(16_384);
         let atom_ao_buf = Self::create_atom_ao_buffer(device, queue, atom_ao_capacity);
 
+        // Use COPY_DST (fed from `volume_staging_buf` after `cs_blur_z`) instead of
+        // `STORAGE_BINDING` on a 3D texture: works identically across Metal, Vulkan, WebGPU, and
+        // avoids `wgpu-hal` 31.x GLES's non-layered `glBindImageTexture` bug on `D3` textures.
         let volume_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("eutactic-ao-volume-3d"),
             size: wgpu::Extent3d {
@@ -835,7 +845,7 @@ impl CavityAoGpu {
             dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -1056,41 +1066,10 @@ impl CavityAoGpu {
             ],
         });
 
-        // Pass 5: blur Z -> 3D Rgba8Unorm storage texture
-        let blur_z_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("eutactic-ao-blur-z-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        // Pass 5: blur Z -> packed Rgba8Unorm staging buffer (copied to 3D texture right after)
         let blur_z_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("eutactic-ao-blur-z-pipe"),
-            layout: Some(
-                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("eutactic-ao-blur-z-pl"),
-                    bind_group_layouts: &[Some(&blur_z_bgl)],
-                    immediate_size: 0,
-                }),
-            ),
+            layout: Some(&blur_buf_pl),
             module: &shader,
             entry_point: Some("cs_blur_z"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1098,7 +1077,7 @@ impl CavityAoGpu {
         });
         let blur_z_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("eutactic-ao-blur-z-bg"),
-            layout: &blur_z_bgl,
+            layout: &blur_buf_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1106,7 +1085,7 @@ impl CavityAoGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&volume_view),
+                    resource: volume_staging_buf.as_entire_binding(),
                 },
             ],
         });
@@ -1221,6 +1200,7 @@ impl CavityAoGpu {
         Self {
             grid_uniform_buf,
             occ_atomic_buf,
+            volume_staging_buf,
             volume_texture,
             volume_view,
             volume_sampler,
@@ -1515,43 +1495,115 @@ impl CavityAoGpu {
         let total_splat = atom_count.saturating_add(fluid_site_count);
         let blur_wg = (AO_GRID_N as u32) / 4; // 16
 
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("eutactic-cavity-ao-volume-pass"),
-            timestamp_writes: None,
-        });
+        fn dispatch(
+            encoder: &mut wgpu::CommandEncoder,
+            label: &str,
+            pipe: &wgpu::ComputePipeline,
+            bg: &wgpu::BindGroup,
+            gx: u32,
+            gy: u32,
+            gz: u32,
+        ) {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(pipe);
+            cpass.set_bind_group(0, bg, &[]);
+            cpass.dispatch_workgroups(gx, gy, gz);
+        }
 
         // Pass 1: Clear
-        cpass.set_pipeline(&self.clear_pipeline);
-        cpass.set_bind_group(0, &self.clear_bg, &[]);
-        cpass.dispatch_workgroups((AO_GRID_VOXELS as u32).div_ceil(64), 1, 1);
+        dispatch(
+            encoder,
+            "eutactic-cavity-ao-clear",
+            &self.clear_pipeline,
+            &self.clear_bg,
+            (AO_GRID_VOXELS as u32).div_ceil(64),
+            1,
+            1,
+        );
 
         // Pass 2: Splat live-posed atoms
         if total_splat > 0 {
-            cpass.set_pipeline(&self.splat_pipeline);
-            cpass.set_bind_group(0, &self.splat_bg, &[]);
-            cpass.dispatch_workgroups(total_splat.div_ceil(64), 1, 1);
+            dispatch(
+                encoder,
+                "eutactic-cavity-ao-splat",
+                &self.splat_pipeline,
+                &self.splat_bg,
+                total_splat.div_ceil(64),
+                1,
+                1,
+            );
         }
 
         // Pass 3: Blur X
-        cpass.set_pipeline(&self.blur_x_pipeline);
-        cpass.set_bind_group(0, &self.blur_x_bg, &[]);
-        cpass.dispatch_workgroups(blur_wg, blur_wg, blur_wg);
+        dispatch(
+            encoder,
+            "eutactic-cavity-ao-blur-x",
+            &self.blur_x_pipeline,
+            &self.blur_x_bg,
+            blur_wg,
+            blur_wg,
+            blur_wg,
+        );
 
         // Pass 4: Blur Y
-        cpass.set_pipeline(&self.blur_y_pipeline);
-        cpass.set_bind_group(0, &self.blur_y_bg, &[]);
-        cpass.dispatch_workgroups(blur_wg, blur_wg, blur_wg);
+        dispatch(
+            encoder,
+            "eutactic-cavity-ao-blur-y",
+            &self.blur_y_pipeline,
+            &self.blur_y_bg,
+            blur_wg,
+            blur_wg,
+            blur_wg,
+        );
 
-        // Pass 5: Blur Z -> 3D Rgba8Unorm texture
-        cpass.set_pipeline(&self.blur_z_pipeline);
-        cpass.set_bind_group(0, &self.blur_z_bg, &[]);
-        cpass.dispatch_workgroups(blur_wg, blur_wg, blur_wg);
+        // Pass 5: Blur Z -> packed Rgba8Unorm staging buffer
+        dispatch(
+            encoder,
+            "eutactic-cavity-ao-blur-z",
+            &self.blur_z_pipeline,
+            &self.blur_z_bg,
+            blur_wg,
+            blur_wg,
+            blur_wg,
+        );
+
+        // Copy packed 64³ Rgba8Unorm staging buffer into the 3D sampled volume texture.
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.volume_staging_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((AO_GRID_N * 4) as u32), // 256 (WebGPU-aligned)
+                    rows_per_image: Some(AO_GRID_N as u32),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.volume_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: AO_GRID_N as u32,
+                height: AO_GRID_N as u32,
+                depth_or_array_layers: AO_GRID_N as u32,
+            },
+        );
 
         // Pass 6: Per-atom 6-pole Ambient Cube neural evaluation (only runs when scene/poses change!)
         if total_splat > 0 {
-            cpass.set_pipeline(&self.eval_pipeline);
-            cpass.set_bind_group(0, &self.eval_bg, &[]);
-            cpass.dispatch_workgroups(total_splat.div_ceil(64), 1, 1);
+            dispatch(
+                encoder,
+                "eutactic-cavity-ao-eval",
+                &self.eval_pipeline,
+                &self.eval_bg,
+                total_splat.div_ceil(64),
+                1,
+                1,
+            );
         }
     }
 }
@@ -1796,7 +1848,11 @@ mod tests {
             }
         }
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        if let Some(backends) = wgpu::Backends::from_env() {
+            desc.backends = backends;
+        }
+        let instance = wgpu::Instance::new(desc);
         let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
@@ -1805,6 +1861,11 @@ mod tests {
         })) else {
             return;
         };
+        let adapter_info = adapter.get_info();
+        eprintln!(
+            "Testing cavity AO GPU parity on {:?} ({:?}): {}",
+            adapter_info.backend, adapter_info.device_type, adapter_info.name
+        );
         let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("eutactic-cavity-ao-parity-test"),
             ..Default::default()

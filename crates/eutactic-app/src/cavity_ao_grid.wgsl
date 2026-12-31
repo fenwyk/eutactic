@@ -9,7 +9,9 @@
 //                              and computes 4-scale 1D Gaussian blurs along X into `buf_x`.
 // Pass 4 (`cs_blur_y`):        separable 1D Gaussian blurs along Y into `buf_y`.
 // Pass 5 (`cs_blur_z`):        separable 1D Gaussian blurs along Z, zeroes outer boundary shell,
-//                              and writes the 64^3 `Rgba8Unorm` 3D texture.
+//                              and packs `Rgba8Unorm` voxels into a 1 MiB staging buffer copied
+//                              into the 64^3 3D texture (avoids 3D storage textures, working
+//                              uniformly across Metal, Vulkan, WebGPU, and GLES/llvmpipe).
 // Pass 6 (`cs_eval_atom_ao`):  evaluates the 2.58 KB directional neural MLP at 6 surface poles
 //                              `c +/- r*(X,Y,Z)` per visible atom and packs Valve's 6-sided
 //                              Ambient Cube (`6 x f16` in `vec4<u32>`), reducing `fs_atom` to
@@ -267,27 +269,28 @@ fn cs_blur_y(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 5: Separable 1D blur along Z + write 64^3 Rgba8Unorm 3D texture
+// Pass 5: Separable 1D blur along Z -> packed Rgba8Unorm staging buffer
 // ---------------------------------------------------------------------------
 
 @group(0) @binding(0) var<storage, read> blur_z_in: array<vec4<f32>>;
-@group(0) @binding(1) var ao_volume_out: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(1) var<storage, read_write> blur_z_out: array<u32>;
 
 @compute @workgroup_size(4, 4, 4)
 fn cs_blur_z(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= GRID_N || gid.y >= GRID_N || gid.z >= GRID_N) {
         return;
     }
+    let idx = voxel_index(gid.x, gid.y, gid.z);
     if (gid.x == 0u || gid.x == GRID_N - 1u
         || gid.y == 0u || gid.y == GRID_N - 1u
         || gid.z == 0u || gid.z == GRID_N - 1u)
     {
-        textureStore(ao_volume_out, vec3<i32>(gid), vec4<f32>(0.0));
+        blur_z_out[idx] = 0u;
         return;
     }
 
     let iz = i32(gid.z);
-    let r = blur_z_in[voxel_index(gid.x, gid.y, gid.z)].x;
+    let r = blur_z_in[idx].x;
 
     var g = 0.0;
     for (var d: i32 = -3; d <= 3; d = d + 1) {
@@ -304,11 +307,7 @@ fn cs_blur_z(@builtin(global_invocation_id) gid: vec3<u32>) {
         a += blur_z_in[voxel_index(gid.x, gid.y, clamp_coord(iz + s * 2))].w * weight_a(s);
     }
 
-    textureStore(
-        ao_volume_out,
-        vec3<i32>(gid),
-        clamp(vec4<f32>(r, g, b, a), vec4<f32>(0.0), vec4<f32>(1.0)),
-    );
+    blur_z_out[idx] = pack4x8unorm(clamp(vec4<f32>(r, g, b, a), vec4<f32>(0.0), vec4<f32>(1.0)));
 }
 
 // ---------------------------------------------------------------------------

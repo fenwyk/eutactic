@@ -4622,13 +4622,17 @@ max = [-14.0, 4.0, 2.0]
         let return_drop_a = max_lift_a - min_lift_after_peak_a;
 
         let mol_pos = sim.fluid_molecule_positions();
+        // A molecule has exited the sealed chamber if it lies above the top polar throat
+        // (`z > 49.5 Å`) or has drifted radially outside the barrel exterior (`r_xy > 16.0 Å`)
+        // after venting through the throat.
+        let is_outside_chamber = |p: [f64; 3]| p[2] > 49.5 || p[0].hypot(p[1]) > 16.0;
         let co2_ejected = mol_pos
             .iter()
-            .filter(|(sp, p)| *sp == eutactic_phys::FluidSpecies::Co2 && p[2] > 49.5)
+            .filter(|(sp, p)| *sp == eutactic_phys::FluidSpecies::Co2 && is_outside_chamber(*p))
             .count();
         let h2_ejected = mol_pos
             .iter()
-            .filter(|(sp, p)| *sp == eutactic_phys::FluidSpecies::H2 && p[2] > 49.5)
+            .filter(|(sp, p)| *sp == eutactic_phys::FluidSpecies::H2 && is_outside_chamber(*p))
             .count();
         let co2_total = mol_pos
             .iter()
