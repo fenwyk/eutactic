@@ -11,8 +11,9 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-default = ["bundled-denoiser"]
+default = ["bundled-denoiser", "bundled-cavity-ao"]
 bundled-denoiser = []
+bundled-cavity-ao = []
 devtools = ["lumina-ui/devtools"]
 headless = ["lumina-ui/headless"]
 

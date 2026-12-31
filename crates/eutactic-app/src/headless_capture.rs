@@ -16,6 +16,8 @@ use eutactic_core::BuildBudget;
 use eutactic_phys::{MachineSpec, MultibodySimulation};
 
 #[cfg(not(target_arch = "wasm32"))]
+use crate::cavity_ao::{CavityAoMode, CavityAoWeights};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::clock_overlay::stamp_simulation_clock_rgba;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pathtracer::{StudioCaptureMode, StudioPathTracer};
@@ -53,6 +55,8 @@ struct HeadlessCaptureCli {
     burn_clock: bool,
     denoiser: DenoiserMode,
     denoiser_weights: Option<PathBuf>,
+    cavity_ao: CavityAoMode,
+    cavity_ao_weights: Option<PathBuf>,
 }
 
 /// Checks `std::env::args()` for `--render-still`, `--render-turntable`, or `--render-simulation`.
@@ -92,6 +96,12 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
         DenoiserMode::Off
     };
     let mut denoiser_weights = None;
+    let mut cavity_ao = if cfg!(feature = "bundled-cavity-ao") {
+        CavityAoMode::Neural
+    } else {
+        CavityAoMode::ClassicCpu
+    };
+    let mut cavity_ao_weights = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -205,6 +215,25 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
                     i += 1;
                 }
             }
+            "--cavity-ao" => {
+                if let Some(val) = args.get(i + 1) {
+                    cavity_ao = match val.to_ascii_lowercase().as_str() {
+                        "neural" | "gpu" | "on" => CavityAoMode::Neural,
+                        "classic" | "cpu" => CavityAoMode::ClassicCpu,
+                        "off" | "none" => CavityAoMode::Off,
+                        _ => cavity_ao,
+                    };
+                    i += 1;
+                }
+            }
+            "--no-cavity-ao" => cavity_ao = CavityAoMode::ClassicCpu,
+            "--cavity-ao-weights" => {
+                if let Some(p) = args.get(i + 1) {
+                    cavity_ao_weights = Some(PathBuf::from(p));
+                    cavity_ao = CavityAoMode::Neural;
+                    i += 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -237,6 +266,8 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
         burn_clock,
         denoiser,
         denoiser_weights,
+        cavity_ao,
+        cavity_ao_weights,
     })
 }
 
@@ -319,6 +350,10 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
 
     let (cap_w, cap_h) = even_video_dimensions(cli.width, cli.height);
     let mut renderer = AtomicRenderer::new(Arc::new(device), Arc::new(queue), cap_w, cap_h);
+    if let Some(ref p) = cli.cavity_ao_weights {
+        let w = CavityAoWeights::from_file(p)?;
+        renderer.set_cavity_ao_weights(Some(w));
+    }
     let custom_weights = match cli.denoiser_weights {
         Some(ref p) => Some(PathTraceDenoiserWeights::from_file(p)?),
         None => PathTraceDenoiserWeights::bundled(),
@@ -334,6 +369,7 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
         cut_housing_only: cli.cut_housing_only,
         studio_shadows: cli.mode == StudioCaptureMode::StudioShadows,
         pathtrace_denoiser: cli.denoiser,
+        cavity_ao: cli.cavity_ao,
         ..ViewportSettings::default()
     };
 

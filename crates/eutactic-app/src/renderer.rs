@@ -500,6 +500,9 @@ pub struct ViewportSettings {
     pub live_pathtrace: bool,
     /// Neural WGSL path-tracer denoiser mode (`Off` yields raw unbiased Monte Carlo output).
     pub pathtrace_denoiser: crate::pathtracer_denoiser::DenoiserMode,
+    /// Ambient-occlusion shading mode (`Neural` = live GPU 64³ multi-scale cavity AO,
+    /// `ClassicCpu` = legacy static CPU bake, `Off` = flat unoccluded).
+    pub cavity_ao: crate::cavity_ao::CavityAoMode,
 }
 
 impl Default for ViewportSettings {
@@ -531,6 +534,11 @@ impl Default for ViewportSettings {
                 crate::pathtracer_denoiser::DenoiserMode::Neural
             } else {
                 crate::pathtracer_denoiser::DenoiserMode::Off
+            },
+            cavity_ao: if cfg!(feature = "bundled-cavity-ao") {
+                crate::cavity_ao::CavityAoMode::Neural
+            } else {
+                crate::cavity_ao::CavityAoMode::ClassicCpu
             },
         }
     }
@@ -644,7 +652,8 @@ impl RenderStateKey {
             | (u32::from(settings.live_pathtrace) << 4)
             | (u32::from(
                 settings.pathtrace_denoiser == crate::pathtracer_denoiser::DenoiserMode::Neural,
-            ) << 5);
+            ) << 5)
+            | ((settings.cavity_ao.index() as u32) << 6);
         Self {
             width,
             height,
@@ -702,6 +711,7 @@ pub struct AtomicRenderer {
     bind_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     shadow_bind_group: wgpu::BindGroup,
+    cavity_ao: crate::cavity_ao::CavityAoGpu,
     atom_pipeline: wgpu::RenderPipeline,
     bond_pipeline: wgpu::RenderPipeline,
     gizmo_arc_pipeline: wgpu::RenderPipeline,
@@ -724,7 +734,7 @@ pub struct AtomicRenderer {
     sculpt_patch_epoch: u32,
     cached_ao: Vec<f32>,
     cached_bulk_interior: Vec<bool>,
-    cached_ao_key: Option<(u64, usize, bool, Vec<bool>)>,
+    cached_ao_key: Option<(u64, usize, bool, bool, Vec<bool>)>,
     /// Start index of the live growing workpiece tail inside `atom_buf` during M12 Factory mode.
     factory_static_surface_len: Option<usize>,
     /// Pre-allocated tail slot capacity for the growing workpiece inside `atom_buf`.
@@ -846,6 +856,32 @@ impl AtomicRenderer {
                         binding: 1,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
                         count: None,
                     },
                 ],
@@ -1043,6 +1079,7 @@ impl AtomicRenderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let cavity_ao = crate::cavity_ao::CavityAoGpu::new(&device, &queue);
         let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("eutactic-shadow-bg"),
             layout: &shadow_bind_group_layout,
@@ -1054,6 +1091,18 @@ impl AtomicRenderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(cavity_ao.volume_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(cavity_ao.volume_sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: cavity_ao.mlp_uniform_buf().as_entire_binding(),
                 },
             ],
         });
@@ -1133,6 +1182,7 @@ impl AtomicRenderer {
             bind_group,
             shadow_view,
             shadow_bind_group,
+            cavity_ao,
             atom_pipeline,
             bond_pipeline,
             gizmo_arc_pipeline,
@@ -1173,6 +1223,18 @@ impl AtomicRenderer {
     #[must_use]
     pub fn color_view(&self) -> wgpu::TextureView {
         self.color_view.clone()
+    }
+
+    /// Replaces the active neural cavity-AO weight pack (e.g. from `--cavity-ao-weights`).
+    pub fn set_cavity_ao_weights(&mut self, weights: Option<crate::cavity_ao::CavityAoWeights>) {
+        self.cavity_ao.set_weights(weights);
+        self.last_render_key = None;
+    }
+
+    /// Returns whether validated neural cavity-AO weights are loaded on the GPU.
+    #[must_use]
+    pub const fn has_cavity_ao_weights(&self) -> bool {
+        self.cavity_ao.has_weights()
     }
 
     /// Resizes offscreen targets when the viewport pane changes size, returning the new view if resized.
@@ -1258,12 +1320,16 @@ impl AtomicRenderer {
             }
         }
 
-        // Fast spatial-hash baked per-atom cavity Ambient Occlusion + bulk-interior occlusion tags
-        // (automatically reused whenever rest geometry is unchanged, and across live playback frames).
+        // Fast spatial-hash baked per-atom cavity Ambient Occlusion + bulk-interior occlusion tags.
+        // When Live GPU Neural Cavity AO (or Off) is active, skip the 5.6 Å CPU AO bake completely
+        // and only run the ~15× faster 2.25 Å bulk-interior seal check in Space-Filling mode.
+        let needs_classic_ao = settings.cavity_ao.effective(self.cavity_ao.has_weights())
+            == crate::cavity_ao::CavityAoMode::ClassicCpu;
         let ao_key = (
             diag.geometry_rev,
             n,
             settings.hide_hydrogens,
+            needs_classic_ao,
             visible_parts.clone(),
         );
         let can_reuse_ao = self.cached_ao.len() == n
@@ -1271,15 +1337,32 @@ impl AtomicRenderer {
             && (self.cached_ao_key.as_ref() == Some(&ao_key)
                 || (diag.reuse_cached_ao
                     && self.cached_ao_key.as_ref().is_some_and(|k| {
-                        k.1 == n && k.2 == settings.hide_hydrogens && k.3 == visible_parts
+                        k.1 == n
+                            && k.2 == settings.hide_hydrogens
+                            && k.3 == needs_classic_ao
+                            && k.4 == visible_parts
                     })));
         if !can_reuse_ao {
-            let (ao_vals, interior_flags) = compute_baked_cavity_ao_and_interior(
-                assembly,
-                &rest_positions,
-                &visible_parts,
-                settings.hide_hydrogens,
-            );
+            let (ao_vals, interior_flags) = if needs_classic_ao {
+                compute_baked_cavity_ao_and_interior(
+                    assembly,
+                    &rest_positions,
+                    &visible_parts,
+                    settings.hide_hydrogens,
+                )
+            } else {
+                let interior = if settings.render_style == RenderStyle::SpaceFilling {
+                    compute_bulk_interior_only(
+                        assembly,
+                        &rest_positions,
+                        &visible_parts,
+                        settings.hide_hydrogens,
+                    )
+                } else {
+                    vec![false; n]
+                };
+                (vec![1.0_f32; n], interior)
+            };
             self.cached_ao = ao_vals;
             self.cached_bulk_interior = interior_flags;
             self.cached_ao_key = Some(ao_key);
@@ -2244,22 +2327,39 @@ impl AtomicRenderer {
             }
         }
 
+        let needs_classic_ao = settings.cavity_ao.effective(self.cavity_ao.has_weights())
+            == crate::cavity_ao::CavityAoMode::ClassicCpu;
         let ao_key = (
             u64::MAX,
             ws_n,
             settings.hide_hydrogens,
+            needs_classic_ao,
             visible_parts.clone(),
         );
         let can_reuse_ao = self.cached_ao.len() == ws_n
             && self.cached_bulk_interior.len() == ws_n
             && self.cached_ao_key.as_ref() == Some(&ao_key);
         if !can_reuse_ao {
-            let (ao_vals, interior_flags) = compute_baked_cavity_ao_and_interior(
-                workstation,
-                &positions,
-                &visible_parts,
-                settings.hide_hydrogens,
-            );
+            let (ao_vals, interior_flags) = if needs_classic_ao {
+                compute_baked_cavity_ao_and_interior(
+                    workstation,
+                    &positions,
+                    &visible_parts,
+                    settings.hide_hydrogens,
+                )
+            } else {
+                let interior = if settings.render_style == RenderStyle::SpaceFilling {
+                    compute_bulk_interior_only(
+                        workstation,
+                        &positions,
+                        &visible_parts,
+                        settings.hide_hydrogens,
+                    )
+                } else {
+                    vec![false; ws_n]
+                };
+                (vec![1.0_f32; ws_n], interior)
+            };
             self.cached_ao = ao_vals;
             self.cached_bulk_interior = interior_flags;
             self.cached_ao_key = Some(ao_key);
@@ -2905,6 +3005,38 @@ impl AtomicRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("eutactic-render-encoder"),
             });
+
+        // Live GPU 64³ multi-scale occupancy volume update for Neural Multi-Bounce Cavity AO
+        // (automatically skips compute passes on pure camera orbits; updates live in <0.5 ms on
+        // dynamic part transforms, MD, Sculpt, Factory growth, and cutaway plane drags).
+        let ao_bounds = self
+            .scene_bounds
+            .map(|b| (b.min.as_vec3(), b.max.as_vec3()));
+        let volume_key = crate::cavity_ao::hash_volume_state(
+            self.upload_rev,
+            &self.cached_part_transforms,
+            self.cached_part_transforms.len().min(32),
+            clip_min,
+            clip_max,
+            settings.cut_housing_only,
+            self.fluid_site_count,
+        );
+        self.cavity_ao.prepare_for_frame(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            settings.cavity_ao,
+            &self.atom_buf,
+            &self.part_transform_buf,
+            self.atom_count,
+            self.fluid_tail_offset,
+            self.fluid_site_count,
+            ao_bounds,
+            clip_min,
+            clip_max,
+            settings.cut_housing_only,
+            volume_key,
+        );
 
         let draw_atom_count = if settings.render_style == RenderStyle::SpaceFilling
             && !cutaway_active
@@ -4557,6 +4689,76 @@ fn build_factory_workpiece_gpu_atoms(
         });
     }
     out
+}
+
+/// Fast `3.2 Å`-radius bulk-interior seal check used when Live GPU Neural Cavity AO is active
+/// (avoids the `5.6 Å` CPU AO neighbor loop on edits while preserving exact `Space-Filling`
+/// interior atom culling).
+fn compute_bulk_interior_only(
+    assembly: &Assembly,
+    positions: &[DVec3],
+    visible_parts: &[bool],
+    hide_h: bool,
+) -> Vec<bool> {
+    let n = assembly.atoms.len().min(positions.len());
+    if n == 0 || n > 150_000 {
+        return vec![false; n];
+    }
+    let search_r = 3.2_f64;
+    let mut grid = SpatialHash::with_capacity(search_r, n / 4 + 1);
+    for (idx, (&p, atom)) in positions.iter().zip(assembly.atoms.iter()).enumerate() {
+        let vis = visible_parts
+            .get(usize::from(atom.part_id))
+            .copied()
+            .unwrap_or(true)
+            && !(hide_h && atom.element == Element::H);
+        if vis && atom.element != Element::H {
+            grid.insert(idx, p);
+        }
+    }
+    let mut bulk_interior = vec![false; n];
+    for (i, (&pi, ai)) in positions.iter().zip(assembly.atoms.iter()).enumerate() {
+        if ai.element == Element::H {
+            continue;
+        }
+        let vis = visible_parts
+            .get(usize::from(ai.part_id))
+            .copied()
+            .unwrap_or(true);
+        if !vis {
+            continue;
+        }
+        let ri = ai.element.vdw_radius_angstrom();
+        let mut close_heavy: u8 = 0;
+        let mut octants: u8 = 0;
+        grid.for_each_in_radius(pi, search_r, |j| {
+            if j == i {
+                return;
+            }
+            let (Some(&pj), Some(aj)) = (positions.get(j), assembly.atoms.get(j)) else {
+                return;
+            };
+            let d = pj - pi;
+            let d2 = d.length_squared();
+            if d2 < 0.25 {
+                return;
+            }
+            if d2 <= 2.25 * 2.25 {
+                close_heavy = close_heavy.saturating_add(1);
+            }
+            let seal_r = 0.92 * (ri + aj.element.vdw_radius_angstrom());
+            if d2 <= seal_r * seal_r {
+                let bit = u8::from(d.x >= 0.0)
+                    | (u8::from(d.y >= 0.0) << 1)
+                    | (u8::from(d.z >= 0.0) << 2);
+                octants |= 1u8 << bit;
+            }
+        });
+        if close_heavy >= 4 && octants == 0xFF {
+            bulk_interior[i] = true;
+        }
+    }
+    bulk_interior
 }
 
 /// Computes fast spatial-hash baked per-atom cavity Ambient Occlusion (`[0.24, 1.0]`)

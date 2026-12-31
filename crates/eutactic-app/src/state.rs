@@ -782,6 +782,9 @@ impl WorkbenchState {
             } else {
                 crate::pathtracer_denoiser::DenoiserMode::Off
             },
+            cavity_ao: prefs
+                .cavity_ao_mode
+                .effective(cfg!(feature = "bundled-cavity-ao")),
             ..ViewportSettings::default()
         };
 
@@ -1228,6 +1231,9 @@ impl WorkbenchState {
             } else {
                 crate::pathtracer_denoiser::DenoiserMode::Off
             };
+        self.view.cavity_ao = prefs
+            .cavity_ao_mode
+            .effective(cfg!(feature = "bundled-cavity-ao"));
         self.use_neural_fire_warmstart = prefs.use_neural_fire_warmstart;
         self.mate_gizmo_until = None;
         self.view.show_mate_gizmo = prefs.mate_gizmo_mode == MateGizmoMode::Always;
@@ -8798,6 +8804,8 @@ pub struct WorkbenchUiInner {
     pub prefs_cut_housing_toggle: Signal<bool>,
     /// Preferences dialog neural path-trace denoiser draft toggle.
     pub prefs_denoise_toggle: Signal<bool>,
+    /// Preferences dialog viewport cavity-shading (AO) mode selector.
+    pub prefs_cavity_ao_select: SelectState,
     /// Preferences dialog workspace complexity profile (`Full` engineering vs. `Simple` beginner).
     pub prefs_profile_select: SelectState,
     /// Active workspace complexity profile (`Full` vs. `Simple` beginner sandbox).
@@ -9187,6 +9195,7 @@ impl WorkbenchUi {
             prefs_hide_h_toggle: Signal::new(prefs.hide_hydrogens),
             prefs_cut_housing_toggle: Signal::new(prefs.cut_housing_only),
             prefs_denoise_toggle: Signal::new(prefs.pathtrace_denoiser),
+            prefs_cavity_ao_select: SelectState::new(Some(prefs.cavity_ao_mode.index())),
             prefs_profile_select: SelectState::new(Some(prefs.workspace_profile.index())),
             workspace_profile: Signal::new(prefs.workspace_profile),
             length_unit: Signal::new(prefs.length_unit),
@@ -9693,6 +9702,9 @@ impl WorkbenchUi {
         self.prefs_cut_housing_toggle.set(prefs.cut_housing_only);
         self.prefs_denoise_toggle.set(prefs.pathtrace_denoiser);
         self.studio_denoise_toggle.set(prefs.pathtrace_denoiser);
+        self.prefs_cavity_ao_select
+            .selected_signal()
+            .set(Some(prefs.cavity_ao_mode.index()));
         self.prefs_profile_select
             .selected_signal()
             .set(Some(prefs.workspace_profile.index()));
@@ -9758,6 +9770,12 @@ impl WorkbenchUi {
                 .get_untracked()
                 .unwrap_or(0),
         );
+        let cavity_ao_mode = crate::cavity_ao::CavityAoMode::from_index(
+            self.prefs_cavity_ao_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+        );
         UserPreferences {
             theme,
             accent_color,
@@ -9774,6 +9792,7 @@ impl WorkbenchUi {
             workspace_profile,
             frame_rate_limit,
             pathtrace_denoiser: self.prefs_denoise_toggle.get_untracked(),
+            cavity_ao_mode,
         }
         .sanitized()
     }

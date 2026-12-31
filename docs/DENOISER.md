@@ -2,7 +2,7 @@
 
 `eutactic` embeds a compact (`79.7 KB` `.edenoise`), WebGPU-native neural path-tracer denoiser directly inside `eutactic-app` (`unsafe_code = "forbid"`, `wasm32`-clean, zero Python/PyTorch/CUDA runtime dependencies, zero WebGPU `shader-f16` extension required).
 
-This guide documents the demodulated log-irradiance formulation, analytical G-buffer extraction, compact 3-scale U-Net architecture, `EDNS0001` binary weight format, self-supervised multi-preset dataset generation and `f16` quantization-aware training, PyTorch↔WGSL GPU parity verification, live interactive path-traced viewport architecture, and explicit opt-out controls.
+This guide documents the demodulated log-irradiance formulation, analytical G-buffer extraction, compact 3-scale U-Net architecture, `EDNS0001` binary weight format, self-supervised multi-preset dataset generation and `f16` quantization-aware training, PyTorch↔WGSL GPU parity verification, live interactive path-traced viewport architecture, and explicit opt-out controls. *(For fast real-time `60–120 fps` impostor crevice and moving contact shadows, see **[`CAVITY_AO.md`](CAVITY_AO.md)**.)*
 
 ---
 

@@ -43,6 +43,12 @@ NAV_GROUPS = [
                 "Compact 79.7 KB f16 WebGPU U-Net denoiser, G-buffer demodulation, live path-traced viewport & opt-out controls.",
             ),
             (
+                "CAVITY_AO.md",
+                "cavity-ao",
+                "Learned Multi-Bounce Cavity AO",
+                "2.58 KB WebGPU directional cavity-AO shader + live 64³ multi-scale GPU density grid for dynamic moving contact shadows.",
+            ),
+            (
                 "FIRE_WARMSTART.md",
                 "fire-warmstart",
                 "Neural FIRE Warm-Starter",

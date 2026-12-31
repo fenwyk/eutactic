@@ -110,6 +110,8 @@ pub enum CommandId {
     ToggleLivePathTrace,
     /// Toggle the compact WebGPU neural denoiser on/off (turn off for raw unbiased Monte Carlo).
     TogglePathTraceDenoiser,
+    /// Cycle viewport cavity ambient-occlusion shading (`Live GPU Neural` -> `Classic CPU` -> `Off`).
+    CycleCavityAoMode,
     /// Open Studio Still (`F9`) & Deterministic Turntable / Simulation Capture modal.
     OpenStudioCapture,
     /// Render a progressive WGSL path-traced studio still immediately (`.png`).
@@ -522,6 +524,14 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "View",
         shortcut: "",
         keywords: "denoise denoiser neural unet monte carlo raw pathtrace opt-out",
+    },
+    PaletteCommand {
+        id: CommandId::CycleCavityAoMode,
+        title: "Cycle Cavity Shading Mode (Live GPU Neural / Classic CPU / Off)",
+        subtitle: "Switch between live 2.6 KB GPU multi-bounce cavity AO, static CPU AO, or flat unoccluded shading",
+        category: "View",
+        shortcut: "",
+        keywords: "ao ambient occlusion cavity shadow gpu neural shading opt-out",
     },
     PaletteCommand {
         id: CommandId::OpenStudioCapture,
@@ -1123,6 +1133,34 @@ pub fn execute_palette_command(
             };
             ui.studio_denoise_toggle.set(next);
             ui.prefs_denoise_toggle.set(next);
+            ui.bump_scene();
+        }
+        CommandId::CycleCavityAoMode => {
+            let next = {
+                let mut st = state.borrow_mut();
+                let cur = st.view.cavity_ao;
+                let cand = match cur {
+                    crate::cavity_ao::CavityAoMode::Neural => {
+                        crate::cavity_ao::CavityAoMode::ClassicCpu
+                    }
+                    crate::cavity_ao::CavityAoMode::ClassicCpu => {
+                        crate::cavity_ao::CavityAoMode::Off
+                    }
+                    crate::cavity_ao::CavityAoMode::Off => crate::cavity_ao::CavityAoMode::Neural
+                        .effective(cfg!(feature = "bundled-cavity-ao")),
+                };
+                st.view.cavity_ao = cand;
+                st.preferences.cavity_ao_mode = cand;
+                st.save_preferences_if_enabled();
+                st.gpu_dirty = true;
+                cand
+            };
+            ui.prefs_cavity_ao_select
+                .selected_signal()
+                .set(Some(next.index()));
+            let _ = ui
+                .toasts
+                .info(format!("Cavity shading: {}", next.display_name()));
             ui.bump_scene();
         }
         CommandId::OpenStudioCapture => ui.open_studio_capture_dialog(state),

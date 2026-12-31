@@ -367,6 +367,17 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .secondary()
                 .wrap()
                 .build(),
+            select_row(
+                "Cavity shading (AO)",
+                crate::cavity_ao::CavityAoMode::LABELS,
+                &ui.prefs_cavity_ao_select,
+                "prefs-cavity-ao-select",
+            ),
+            label(crate::cavity_ao::CAVITY_AO_UI_EXPLANATION)
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
         ])
         .gap(Space::Sm)
         .build()

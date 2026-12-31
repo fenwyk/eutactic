@@ -63,6 +63,7 @@ pub fn build_app_menu_bar(
         studio_shadows,
         live_pathtrace,
         pathtrace_denoiser,
+        cavity_ao_mode,
         has_selection,
         is_busy,
         has_mate,
@@ -88,6 +89,7 @@ pub fn build_app_menu_bar(
             st.view.studio_shadows,
             st.view.live_pathtrace,
             st.view.pathtrace_denoiser == crate::pathtracer_denoiser::DenoiserMode::Neural,
+            st.view.cavity_ao,
             has_sel,
             st.worker.is_busy(),
             st.clamped_mate_index().is_some(),
@@ -436,6 +438,32 @@ pub fn build_app_menu_bar(
                     ui.prefs_denoise_toggle.set(next);
                     ui.bump_scene();
                 }))
+                .into(),
+            menu_item("Cavity Shading (AO)")
+                .submenu(
+                    crate::cavity_ao::CavityAoMode::ALL
+                        .into_iter()
+                        .map(|mode| {
+                            menu_item(mode.display_name())
+                                .checked(cavity_ao_mode == mode)
+                                .action(clone!([state, ui], move || {
+                                    let eff = mode.effective(cfg!(feature = "bundled-cavity-ao"));
+                                    {
+                                        let mut st = state.borrow_mut();
+                                        st.view.cavity_ao = eff;
+                                        st.preferences.cavity_ao_mode = eff;
+                                        st.save_preferences_if_enabled();
+                                        st.gpu_dirty = true;
+                                    }
+                                    ui.prefs_cavity_ao_select
+                                        .selected_signal()
+                                        .set(Some(eff.index()));
+                                    ui.bump_scene();
+                                }))
+                                .into()
+                        })
+                        .collect(),
+                )
                 .into(),
             menu_item("Physics Overlays")
                 .submenu(vec![

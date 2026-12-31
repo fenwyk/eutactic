@@ -2,7 +2,7 @@
 
 This directory holds the reproducible Python training scripts, bundled weight packs, and local GPU MLIP HTTP server for `eutactic` (`MIT OR Apache-2.0`).
 
-For the full mathematical architecture, teacher license hygiene, `v1 → v2` physics design decisions, and verification gates, see **[`docs/NEURAL_SOLVERS.md`](../docs/NEURAL_SOLVERS.md)**, **[`docs/FIRE_WARMSTART.md`](../docs/FIRE_WARMSTART.md)**, **[`docs/DENOISER.md`](../docs/DENOISER.md)**, and **[`docs/MLIP_ADAPTER.md`](../docs/MLIP_ADAPTER.md)**.
+For the full mathematical architecture, teacher license hygiene, `v1 → v2` physics design decisions, and verification gates, see **[`docs/NEURAL_SOLVERS.md`](../docs/NEURAL_SOLVERS.md)**, **[`docs/FIRE_WARMSTART.md`](../docs/FIRE_WARMSTART.md)**, **[`docs/DENOISER.md`](../docs/DENOISER.md)**, **[`docs/CAVITY_AO.md`](../docs/CAVITY_AO.md)**, and **[`docs/MLIP_ADAPTER.md`](../docs/MLIP_ADAPTER.md)**.
 
 ## Contents
 
@@ -12,6 +12,8 @@ For the full mathematical architecture, teacher license hygiene, `v1 → v2` phy
 | `models/twoscale_orb3_d3_hetero9_v2.edelta` | Bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) `ORB-v3 + PBE-D3(BJ) − UFF` `v2` pack (`278.2 KB` mixed `f16`/`f32`, `r_cut = 6.5 Å` single-well `inter_pair`, `4.54e-6 eV/Å` WGSL parity) |
 | `models/pathtrace_denoiser_v1.edenoise` | Bundled WebGPU Core 3-scale U-Net path-tracer denoiser (`79.7 KB` `f16` `EDNS0001`, `39,123` params, `35.90 dB` / SSIM `0.9906` at `4 spp` on strictly held-out scenes, `1/255` PyTorch↔WGSL parity; see [`docs/DENOISER.md`](../docs/DENOISER.md)) |
 | `train_pathtrace_denoiser_cuda.py` | CUDA QAT trainer & `EDNS0001` packer for the compact WebGPU studio path-tracer denoiser (paired with `crates/eutactic-app/examples/denoise_dataset_lab.rs`) |
+| `models/cavity_ao_v1.ecao` | Bundled WebGPU Core multi-bounce cavity AO MLP (`2.58 KB` `f16` `ECAO0001`, `1,089` params, `3.75×` lower MAE / `r = 0.924` on unseen presets vs. classic CPU AO, `0/255` Metal GPU parity; see [`docs/CAVITY_AO.md`](../docs/CAVITY_AO.md)) |
+| `train_cavity_ao.py` | Apple Silicon MLX `f16` QAT trainer & `ECAO0001` packer for Live GPU Multi-Bounce Cavity AO (paired with `crates/eutactic-app/examples/cavity_ao_lab.rs`) |
 | `models/fire_warmstart_v1.efire` | Bundled $O(3)$-equivariant SPD Hessian-Laplacian neural FIRE warm-starter & preconditioner (`13.55 KB` mixed `f16`/`f32`, `6,342` params, `MIT OR Apache-2.0`, toggleable off across UI/CLI/API) |
 | `train_fire_warmstart.py` | Apple Silicon MLX super-graph trainer for `FireWarmStartModel` (paired with `crates/eutactic-cad/examples/fire_warmstart_lab.rs`) |
 | `label_orb3_d3.py` | CUDA teacher labeler (`orb-v3-conservative-inf-omat` Apache-2.0 + `AlchemiDFTD3` PBE-D3(BJ)) generating 300/600 K MD, elastic curvature probes, sliding PMFs, `wall_push` sweeps, and dimer sweeps |

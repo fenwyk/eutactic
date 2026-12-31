@@ -4,6 +4,7 @@ pub mod authoring_ops;
 pub mod cad_author_panel;
 pub mod camera;
 pub mod capture_job;
+pub mod cavity_ao;
 pub mod chemistry_panel;
 pub mod clock_overlay;
 pub mod command_palette;

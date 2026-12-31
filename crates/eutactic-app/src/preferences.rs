@@ -550,6 +550,9 @@ pub struct UserPreferences {
     /// Whether the compact WebGPU neural denoiser cleans path-traced stills, videos, and live GI
     /// (turn `false` for raw unbiased Monte Carlo output).
     pub pathtrace_denoiser: bool,
+    /// Viewport ambient-occlusion shading mode (`Neural` = live GPU 64³ multi-scale cavity AO,
+    /// `ClassicCpu` = legacy static CPU bake, `Off` = flat unoccluded).
+    pub cavity_ao_mode: crate::cavity_ao::CavityAoMode,
 }
 
 impl Default for UserPreferences {
@@ -570,6 +573,11 @@ impl Default for UserPreferences {
             workspace_profile: WorkspaceProfile::Full,
             frame_rate_limit: FrameRateLimit::Fps240,
             pathtrace_denoiser: cfg!(feature = "bundled-denoiser"),
+            cavity_ao_mode: if cfg!(feature = "bundled-cavity-ao") {
+                crate::cavity_ao::CavityAoMode::Neural
+            } else {
+                crate::cavity_ao::CavityAoMode::ClassicCpu
+            },
         }
     }
 }
@@ -740,6 +748,7 @@ mod tests {
             workspace_profile: WorkspaceProfile::Simple,
             frame_rate_limit: FrameRateLimit::Fps120,
             pathtrace_denoiser: false,
+            cavity_ao_mode: crate::cavity_ao::CavityAoMode::ClassicCpu,
         };
         let json = prefs.to_json_pretty().expect("serialize");
         let parsed = UserPreferences::from_json_str(&json);
@@ -757,6 +766,10 @@ mod tests {
         assert!(parsed.cut_housing_only);
         assert_eq!(parsed.workspace_profile, WorkspaceProfile::Simple);
         assert_eq!(parsed.frame_rate_limit, FrameRateLimit::Fps120);
+        assert_eq!(
+            parsed.cavity_ao_mode,
+            crate::cavity_ao::CavityAoMode::ClassicCpu
+        );
     }
 
     #[test]
