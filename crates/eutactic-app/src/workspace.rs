@@ -2854,7 +2854,64 @@ mod headless_tests {
             .and_then(|id| tree.get_bounds(id))
             .expect("prefs dialog footer must exist");
         assert!(footer.height >= 36.0, "prefs footer collapsed: {footer:?}");
+        let tabs_b = tree
+            .find_view_by_key("prefs-tab-switcher")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("prefs-tab-switcher must exist");
+        assert!(
+            tabs_b.width >= 200.0 && tabs_b.height >= 24.0,
+            "prefs-tab-switcher collapsed: {tabs_b:?}"
+        );
+        assert!(
+            tree.find_view_by_key("prefs-force-select").is_none(),
+            "General tab must stay uncluttered and not render Neural Models controls"
+        );
+
+        // Switch to Neural Models tab and verify all 6 local neural controls + bulk opt-out render cleanly.
+        ui.prefs_tab.set(1);
+        let neural_shell = crate::prefs_dialog::build_preferences_shell(&state, &ui);
+        let mut ntree = ViewTree::new(neural_shell).expect("prefs neural tab tree");
+        ntree
+            .compute_layout(560.0, 568.0)
+            .expect("prefs neural tab layout");
+        for (key, min_w) in [
+            ("prefs-tab-switcher", 200.0_f32),
+            ("prefs-neural-disable-all-btn", 16.0_f32),
+            ("prefs-force-select", 180.0_f32),
+            ("prefs-fire-warmstart-toggle", 24.0_f32),
+            ("prefs-polar-charge-select", 180.0_f32),
+            ("prefs-reactive-select", 180.0_f32),
+            ("prefs-cavity-ao-select", 180.0_f32),
+            ("prefs-denoise-toggle", 24.0_f32),
+        ] {
+            let b = ntree
+                .find_view_by_key(key)
+                .and_then(|id| ntree.get_bounds(id))
+                .unwrap_or_else(|| panic!("Neural Models tab missing widget '{key}'"));
+            assert!(
+                b.width >= min_w && b.height >= 16.0,
+                "Neural Models widget '{key}' collapsed: {b:?}"
+            );
+        }
+
+        // Turning all neural models off switches the quick action to Enable Recommended, and Cancel reverts cleanly.
+        ui.disable_all_neural_preferences_draft();
+        let off_shell = crate::prefs_dialog::build_preferences_shell(&state, &ui);
+        let mut offtree = ViewTree::new(off_shell).expect("prefs neural off tree");
+        offtree
+            .compute_layout(560.0, 568.0)
+            .expect("prefs neural off layout");
+        assert!(
+            offtree
+                .find_view_by_key("prefs-neural-enable-all-btn")
+                .is_some(),
+            "Enable Recommended button must appear when all 6 neural models are disabled"
+        );
         ui.cancel_preferences_dialog(&state);
+        assert!(
+            ui.prefs_fire_warmstart_toggle.get_untracked(),
+            "Cancel must revert draft neural toggles to pre-open snapshot"
+        );
     }
 
     #[test]

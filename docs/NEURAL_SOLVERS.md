@@ -11,7 +11,7 @@ This guide documents the mathematical architecture, teacher provenance and licen
 > - **WGSL Studio Path-Tracer Denoiser** (`pathtrace_denoiser_v1.edenoise`, `79.7 KB`, cleaning 4–16 spp GI stills & live path-traced viewport): **[`DENOISER.md`](DENOISER.md)**.
 > - **Learned Multi-Bounce Cavity AO** (`cavity_ao_v1.ecao`, `2.58 KB`, live GPU `64³` crevice & contact shadows across `Simulate`/`Sculpt`/`MD`/`177k+` scenes): **[`CAVITY_AO.md`](CAVITY_AO.md)**.
 >
-> **Turning off neural force-field weights:** Select **UFF Baseline** in the Workbench Inspector or Preferences **Force model** picker, omit `--delta-potential` on the CLI, or build `eutactic-phys` with `--no-default-features`.
+> **Turning off neural force-field weights:** Select **UFF Baseline** in the Workbench Inspector or under **Preferences (`⌘,`) → Neural Models**, omit `--delta-potential` on the CLI, or build `eutactic-phys` with `--no-default-features`.
 
 ---
 

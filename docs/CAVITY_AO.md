@@ -12,7 +12,7 @@ Every neural model in `eutactic` can be turned completely off by the user across
 
 | Surface | How to Disable or Switch | Behavior When Off / Classic |
 | :--- | :--- | :--- |
-| **Preferences (`⌘,`)** | Under `VIEWPORT & GIZMOS`, set **Cavity shading (AO)** to **Classic CPU** or **Off** | Persisted across sessions in `preferences.json` / browser `localStorage` |
+| **Preferences (`⌘,`)** | Under the **Neural Models** tab (`VIEWPORT & RENDERING`), set **Cavity shading (AO)** to **Classic CPU** or **Off** (or click **Turn All Off**) | Persisted across sessions in `preferences.json` / browser `localStorage` |
 | **Menu Bar (`View`)** | `View → Cavity Shading (AO) → Classic Static CPU AO` or `Off (Unoccluded)` | Immediate live switch in the 3D viewport |
 | **Command Palette (`⌘K`)** | Run **Cycle Cavity Shading Mode (Live GPU Neural / Classic CPU / Off)** | Instant 1-keypress A/B comparison |
 | **Headless CLI (`eutactic-app`)** | Pass `--no-cavity-ao` (Classic CPU) or `--cavity-ao off` (`--cavity-ao-weights <path.ecao>` for custom packs) | Applies cleanly to `--interactive` and `--studio` headless stills & videos |

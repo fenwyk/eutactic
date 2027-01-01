@@ -8830,6 +8830,8 @@ pub struct WorkbenchUiInner {
     pub capture_progress: Signal<Option<crate::capture_job::CaptureProgress>>,
     /// Preferences modal open state.
     pub prefs_open: Signal<bool>,
+    /// Active category tab inside the Preferences modal (`0` = General, `1` = Neural Models).
+    pub prefs_tab: Signal<usize>,
     /// Keyboard Shortcuts directory modal open state.
     pub shortcuts_open: Signal<bool>,
     /// Shared, runtime-remappable keyboard shortcut registry.
@@ -8912,8 +8914,10 @@ pub struct WorkbenchUiInner {
     pub shape_passivant_select: SelectState,
     /// Scroll controller for the Keyboard Shortcuts directory modal.
     pub shortcuts_scroll: ScrollController,
-    /// Scroll controller for the Preferences modal body.
+    /// Scroll controller for the Preferences modal General tab.
     pub prefs_scroll: ScrollController,
+    /// Scroll controller for the Preferences modal Neural Models tab.
+    pub prefs_neural_scroll: ScrollController,
     /// Revision bumped whenever the assembly, DRC, or selection changes.
     pub scene_rev: Signal<u64>,
     /// Revision bumped at low rate for live simulation / factory / gizmo-drag telemetry.
@@ -9244,6 +9248,7 @@ impl WorkbenchUi {
             studio_denoise_toggle: Signal::new(prefs.pathtrace_denoiser),
             capture_progress: Signal::new(None),
             prefs_open: Signal::new(false),
+            prefs_tab: Signal::new(0),
             shortcuts_open: Signal::new(false),
             shortcuts: crate::shortcuts_dialog::ShortcutsDialogState::new(
                 actions.clone(),
@@ -9293,6 +9298,7 @@ impl WorkbenchUi {
             shape_passivant_select: SelectState::new(Some(0)),
             shortcuts_scroll: ScrollController::new(0.0, 0.0),
             prefs_scroll: ScrollController::new(0.0, 0.0),
+            prefs_neural_scroll: ScrollController::new(0.0, 0.0),
             scene_rev: Signal::new(0),
             hud_rev: Signal::new(0),
             fps_rev: Signal::new(0),
@@ -9982,6 +9988,7 @@ impl WorkbenchUi {
             snap
         };
         self.sync_prefs_draft_controls(&current);
+        self.prefs_tab.set(0);
         self.prefs_open.set(true);
     }
 
@@ -10017,6 +10024,46 @@ impl WorkbenchUi {
         self.prefs_theme_error.set(None);
         self.sync_prefs_draft_controls(&UserPreferences::default());
         self.preview_preferences_draft(state);
+    }
+
+    /// Switches all six local neural-model draft controls in Preferences to their classical/off
+    /// fallbacks without modifying theme or viewport settings (reversible with Cancel).
+    pub fn disable_all_neural_preferences_draft(&self) {
+        self.prefs_force_select
+            .selected_signal()
+            .set(Some(ForceModelKind::UffBaseline.index()));
+        self.prefs_fire_warmstart_toggle.set(false);
+        self.prefs_polar_charge_select
+            .selected_signal()
+            .set(Some(eutactic_phys::PartialChargeMode::Gasteiger.index()));
+        self.prefs_reactive_select.selected_signal().set(Some(
+            eutactic_phys::ReactiveBackendKind::LammpsAirebo.live_index(),
+        ));
+        self.prefs_cavity_ao_select
+            .selected_signal()
+            .set(Some(crate::cavity_ao::CavityAoMode::ClassicCpu.index()));
+        self.prefs_denoise_toggle.set(false);
+    }
+
+    /// Restores all six local neural-model draft controls in Preferences to their recommended
+    /// factory defaults without modifying theme or viewport settings (reversible with Cancel).
+    pub fn restore_neural_preferences_draft(&self) {
+        let def = UserPreferences::default();
+        self.prefs_force_select
+            .selected_signal()
+            .set(Some(def.default_force_model.index()));
+        self.prefs_fire_warmstart_toggle
+            .set(def.use_neural_fire_warmstart);
+        self.prefs_polar_charge_select
+            .selected_signal()
+            .set(Some(def.polar_charge_mode.index()));
+        self.prefs_reactive_select
+            .selected_signal()
+            .set(Some(def.default_reactive_backend.live_index()));
+        self.prefs_cavity_ao_select
+            .selected_signal()
+            .set(Some(def.cavity_ao_mode.index()));
+        self.prefs_denoise_toggle.set(def.pathtrace_denoiser);
     }
 
     /// Opens or toggles the interactive Keyboard Shortcuts modal.

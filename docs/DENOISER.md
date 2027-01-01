@@ -132,7 +132,7 @@ When **Path Trace** is toggled on in the top-right viewport overlay chip (or `Vi
 
 ### Turning the Neural Denoiser Completely Off (Opt-Out Everywhere)
 Every surface allows switching to raw unbiased Monte Carlo output with zero neural post-processing:
-- **Workbench UI:** Toggle **Neural WGSL denoiser (opt-out for raw Monte Carlo)** in **Studio Still & Video Capture (`F9`)**, **Preferences (`⌘,`) → Viewport & Gizmos**, **`View → Neural Path-Trace Denoiser`**, or **`⌘K` → `Toggle Neural Path-Trace Denoiser`**.
+- **Workbench UI:** Toggle **Neural WGSL denoiser (opt-out for raw Monte Carlo)** in **Studio Still & Video Capture (`F9`)**, **Preferences (`⌘,`) → Neural Models → Viewport & Rendering**, **`View → Neural Path-Trace Denoiser`**, or **`⌘K` → `Toggle Neural Path-Trace Denoiser`**.
 - **Headless CLI (`eutactic-app`):** Pass `--no-denoise` for raw Monte Carlo (or `--denoise` / `--denoiser-weights <path.edenoise>` for custom packs).
 - **Rust API:** Set `PathTraceConfig { denoiser: DenoiserMode::Off, .. }` or `ViewportSettings { pathtrace_denoiser: DenoiserMode::Off, .. }`.
 - **Cargo Feature:** Build with `cargo build -p eutactic-app --no-default-features` to omit the embedded `79.7 KB` `.edenoise` weight pack from the binary entirely.

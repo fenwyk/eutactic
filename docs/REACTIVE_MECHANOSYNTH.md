@@ -14,7 +14,7 @@ Every neural model in `eutactic` can be disabled cleanly by the user:
 | :--- | :--- | :--- |
 | **Build / Place (`M10`) & Factory (`M12`)** | Select **LAMMPS REBO-2 (Local)** or **Localhost MLIP Server** in the backend dropdown | Runs external `lmp_serial` (`CH.airebo`) or your localhost HTTP MLIP server (`training/serve_mlip.py`) |
 | **Reactive Sub-Box (`M5b`)** | Select **LAMMPS AIREBO (Local)**, **MLIP Server (Localhost HTTP)**, or **Export Calibrated Deck** | Dispatches directly to local LAMMPS, localhost MLIP, or calibrated deck export |
-| **Preferences (`⌘,`)** | Change **Default reactive backend** under `SOLVER DEFAULTS` | Persisted across sessions in `preferences.json` |
+| **Preferences (`⌘,`)** | Under the **Neural Models** tab (`PHYSICS & CHEMISTRY SOLVERS`), change **Default reactive backend** (or click **Turn All Off**) | Persisted across sessions in `preferences.json` |
 | **CLI (`mechanosynth`, `factory`, `reactive-subbox`)** | Pass `--no-reactive-nn`, `--backend lammps`, or `--backend mlip` | Switches completely off the bundled reactive weights; `--reactive-weights <path.ereact>` loads a custom pack |
 | **Rust API** | Set `ReactiveBackendKind::LammpsAirebo` or `ReactiveBackendKind::MlipHttp` on `MechanosynthConfig` / `FactoryExecutionConfig` | Calls LAMMPS or `MlipHttpClient` directly |
 | **Cargo Build** | `--no-default-features` (omit `bundled-reactive-mechanosynth`) | Compiles out embedded `.ereact` bytes and defaults `ReactiveBackendKind::default_for_build()` to `LammpsAirebo` |

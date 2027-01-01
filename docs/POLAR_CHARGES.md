@@ -12,7 +12,7 @@ Every neural model in `eutactic` can be disabled or swapped across every user su
 
 | Surface | How to Disable or Switch | Behavior When Classic / Off |
 | :--- | :--- | :--- |
-| **Preferences (`⌘,`)** | Under `SOLVER DEFAULTS`, set **Polar surface charges** to **Classic Gasteiger** or **Off (Nonpolar)** | Persisted across sessions in `preferences.json` / browser `localStorage` |
+| **Preferences (`⌘,`)** | Under the **Neural Models** tab (`PHYSICS & CHEMISTRY SOLVERS`), set **Polar surface charges** to **Classic Gasteiger** or **Off (Nonpolar)** (or click **Turn All Off**) | Persisted across sessions in `preferences.json` / browser `localStorage` |
 | **Inspector (`ENERGETICS`)** | Use the **Polar surface charges** picker right below **Neural FIRE warm-start** | Updates the 3D **Surface Charge** lens and selected-atom partial charge readout live |
 | **Menu Bar (`View`)** | `View → Polar Surface Charges → Classic Gasteiger` or `Off (Nonpolar)` | Immediate live switch |
 | **Command Palette (`⌘K`)** | Run **Cycle Polar Surface Charge Model (Neural DFT / Gasteiger / Off)** | Instant 1-keypress A/B comparison |

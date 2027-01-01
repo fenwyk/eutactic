@@ -56,6 +56,7 @@ pub fn build_preferences_modal(
 /// Builds the inner `dialog_shell` view for the Preferences modal (exposed for headless tests).
 pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let storage_hint = UserPreferences::storage_location_hint();
+    let active_tab = ui.prefs_tab.get().min(1);
     let theme_idx = ui.prefs_theme_select.selected_signal().get().unwrap_or(0);
     let custom_path = ui.prefs_custom_theme_path.get();
     let active_choice = ThemeChoice::from_index(theme_idx, &custom_path);
@@ -358,39 +359,94 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             toggle_row(
                 "Show cutaway plane frame while slicing",
                 &ui.prefs_cut_frame_toggle,
+                None,
             ),
-            toggle_row("Hide surface hydrogens by default", &ui.prefs_hide_h_toggle),
+            toggle_row(
+                "Hide surface hydrogens by default",
+                &ui.prefs_hide_h_toggle,
+                None,
+            ),
             toggle_row(
                 "Slice housing parts only by default",
                 &ui.prefs_cut_housing_toggle,
+                None,
             ),
-            toggle_row(
-                "Neural WGSL path-trace denoiser (opt-out for raw Monte Carlo)",
-                &ui.prefs_denoise_toggle,
-            ),
-            label(crate::pathtracer_denoiser::DENOISER_UI_EXPLANATION)
-                .caption()
-                .secondary()
-                .wrap()
-                .build(),
-            select_row(
-                "Cavity shading (AO)",
-                crate::cavity_ao::CavityAoMode::LABELS,
-                &ui.prefs_cavity_ao_select,
-                "prefs-cavity-ao-select",
-            ),
-            label(crate::cavity_ao::CAVITY_AO_UI_EXPLANATION)
-                .caption()
-                .secondary()
-                .wrap()
-                .build(),
         ])
         .gap(Space::Sm)
         .build()
         .fill_width();
 
-        let solver_rows = vstack([
-            section_heading("SOLVER DEFAULTS"),
+        let force_is_neural = ui.prefs_force_select.selected_signal().get().unwrap_or(0)
+            != ForceModelKind::UffBaseline.index();
+        let fire_is_neural = ui.prefs_fire_warmstart_toggle.get();
+        let polar_is_neural = ui
+            .prefs_polar_charge_select
+            .selected_signal()
+            .get()
+            .unwrap_or(0)
+            == eutactic_phys::PartialChargeMode::Neural.index();
+        let reactive_is_neural = ui
+            .prefs_reactive_select
+            .selected_signal()
+            .get()
+            .unwrap_or(0)
+            == eutactic_phys::ReactiveBackendKind::NeuralMechanosynth.live_index();
+        let cavity_ao_is_neural = ui
+            .prefs_cavity_ao_select
+            .selected_signal()
+            .get()
+            .unwrap_or(0)
+            == crate::cavity_ao::CavityAoMode::Neural.index();
+        let denoise_is_neural = ui.prefs_denoise_toggle.get();
+        let active_neural_count = usize::from(force_is_neural)
+            + usize::from(fire_is_neural)
+            + usize::from(polar_is_neural)
+            + usize::from(reactive_is_neural)
+            + usize::from(cavity_ao_is_neural)
+            + usize::from(denoise_is_neural);
+
+        let neural_summary_btn = if active_neural_count > 0 {
+            button("Turn All Off")
+                .variant(ButtonVariant::Secondary)
+                .on_click(clone!([ui], move || {
+                    ui.disable_all_neural_preferences_draft();
+                }))
+                .build()
+                .key("prefs-neural-disable-all-btn")
+        } else {
+            button("Enable Recommended")
+                .variant(ButtonVariant::Secondary)
+                .on_click(clone!([ui], move || {
+                    ui.restore_neural_preferences_draft();
+                }))
+                .build()
+                .key("prefs-neural-enable-all-btn")
+        };
+
+        let neural_summary_rows = vstack([
+            hstack([
+                label(format!("{active_neural_count} of 6 local neural models enabled"))
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                neural_summary_btn.no_shrink(),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+            label("All neural models are compact, run 100% locally offline (MIT / Apache-2.0), and can be disabled individually or turned off completely.")
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
+        ])
+        .gap(Space::Xs)
+        .build()
+        .fill_width();
+
+        let neural_physics_rows = vstack([
+            section_heading("PHYSICS & CHEMISTRY SOLVERS"),
             select_row(
                 "Default force model",
                 FORCE_MODEL_DEFAULT_OPTIONS,
@@ -405,6 +461,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             toggle_row(
                 "Neural FIRE warm-start & preconditioner",
                 &ui.prefs_fire_warmstart_toggle,
+                Some("prefs-fire-warmstart-toggle"),
             ),
             label("Preconditions FIRE relaxation and live sculpting with a 13.5 KB equivariant stiffness network (~2–10× fewer steps). Exact conservative forces still gate every step and convergence; turn off to run plain standard FIRE.")
                 .caption()
@@ -433,9 +490,33 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .secondary()
                 .wrap()
                 .build(),
-            label(format!("Saved to {storage_hint}"))
+        ])
+        .gap(Space::Sm)
+        .build()
+        .fill_width();
+
+        let neural_rendering_rows = vstack([
+            section_heading("VIEWPORT & RENDERING"),
+            select_row(
+                "Cavity shading (AO)",
+                crate::cavity_ao::CavityAoMode::LABELS,
+                &ui.prefs_cavity_ao_select,
+                "prefs-cavity-ao-select",
+            ),
+            label(crate::cavity_ao::CAVITY_AO_UI_EXPLANATION)
                 .caption()
                 .secondary()
+                .wrap()
+                .build(),
+            toggle_row(
+                "Neural WGSL path-trace denoiser (opt-out for raw Monte Carlo)",
+                &ui.prefs_denoise_toggle,
+                Some("prefs-denoise-toggle"),
+            ),
+            label(crate::pathtracer_denoiser::DENOISER_UI_EXPLANATION)
+                .caption()
+                .secondary()
+                .wrap()
                 .build(),
         ])
         .gap(Space::Sm)
@@ -501,27 +582,76 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         .build()
         .fill_width();
 
-        let content = vstack([
-            workspace_rows,
-            divider().build(),
-            appearance_rows,
-            divider().build(),
-            viewport_rows,
-            divider().build(),
-            solver_rows,
-            divider().build(),
-            shortcuts_rows,
-        ])
-        .gap(Space::Md)
+        let tab_switcher = segmented_control_controlled(
+            &["General", "Neural Models"],
+            Some(active_tab),
+            clone!([ui], move |idx| {
+                ui.prefs_tab.set(idx);
+            }),
+        )
+        .full_width(true)
+        .key("prefs-tab-switcher")
+        .label("Preferences category")
         .build()
         .fill_width()
-        .with_style(|s| s.padding_right(Space::Md));
+        .no_shrink();
 
-        scroll_view(content)
-            .controller(&ui.prefs_scroll)
-            .key_prefix("prefs-scroll")
-            .fill()
+        let storage_caption = label(format!("Saved to {storage_hint}"))
+            .caption()
+            .secondary()
+            .build();
+
+        let tab_scroll = if active_tab == 0 {
+            let content = vstack([
+                workspace_rows,
+                divider().build(),
+                appearance_rows,
+                divider().build(),
+                viewport_rows,
+                divider().build(),
+                shortcuts_rows,
+                storage_caption,
+            ])
+            .gap(Space::Md)
             .build()
+            .fill_width()
+            .with_style(|s| s.padding_right(Space::Md));
+
+            scroll_view(content)
+                .controller(&ui.prefs_scroll)
+                .key_prefix("prefs-scroll")
+                .fill()
+                .build()
+        } else {
+            let content = vstack([
+                neural_summary_rows,
+                divider().build(),
+                neural_physics_rows,
+                divider().build(),
+                neural_rendering_rows,
+                storage_caption,
+            ])
+            .gap(Space::Md)
+            .build()
+            .fill_width()
+            .with_style(|s| s.padding_right(Space::Md));
+
+            scroll_view(content)
+                .controller(&ui.prefs_neural_scroll)
+                .key_prefix("prefs-neural-scroll")
+                .fill()
+                .build()
+        };
+
+        vstack([tab_switcher, tab_scroll])
+            .gap(Space::Md)
+            .build()
+            .fill_width()
+            .with_style(|s| {
+                s.flex_grow(1.0)
+                    .min_height(0.0)
+                    .overflow(lumina::Overflow::Hidden)
+            })
     });
 
     let reset_btn = button("Reset Defaults")
@@ -534,7 +664,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
 
     let (dlg_w, dlg_h) = clamped_dialog_size(560.0, 568.0, 760.0, 680.0);
     dialog_shell("Preferences", body)
-        .subtitle("Configure theme, UI magnification, accent color, 3D gizmos, units, and physics behavior.")
+        .subtitle("Configure workspace, theme, viewport defaults, and local neural models.")
         .body_padding(Space::Md)
         .size(dlg_w, dlg_h)
         .footer_leading(reset_btn)
@@ -560,13 +690,17 @@ fn section_heading(text: &str) -> View {
     label(text).caption().secondary().build()
 }
 
-fn toggle_row(caption: &str, sig: &lumina::Signal<bool>) -> View {
+fn toggle_row(caption: &str, sig: &lumina::Signal<bool>, key: Option<&'static str>) -> View {
+    let mut t = toggle(sig, "").build();
+    if let Some(k) = key {
+        t = t.key(k);
+    }
     hstack([
         label(caption)
             .body()
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-        toggle(sig, "").build(),
+        t,
     ])
     .gap(Space::Sm)
     .align(AlignItems::Center)

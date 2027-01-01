@@ -13,7 +13,7 @@ Every neural solver in `eutactic` can be disabled cleanly by the user:
 | Surface | How to Disable | Behavior When Off |
 | :--- | :--- | :--- |
 | **Workbench Inspector** | Toggle **Neural FIRE warm-start** off under `ENERGETICS` | Runs plain unpreconditioned FIRE directly on the active force model (`Relax`, `Sculpt`, `Settle Local`, and `Draw` auto-relax) |
-| **Preferences (`⌘,`)** | Uncheck **Neural FIRE warm-start & preconditioner** under `SOLVER DEFAULTS` | Persisted across sessions in `preferences.json` |
+| **Preferences (`⌘,`)** | Under the **Neural Models** tab (`PHYSICS & CHEMISTRY SOLVERS`), uncheck **Neural FIRE warm-start & preconditioner** (or click **Turn All Off**) | Persisted across sessions in `preferences.json` |
 | **CLI (`eutactic relax`)** | Pass `--no-warmstart` or `--warmstart off` | Runs plain unpreconditioned FIRE; `--warmstart <path.efire>` loads a custom pack |
 | **Rust API** | Set `FireConfig { use_neural_warmstart: false, .. }` or `LocalPatchConfig { use_neural_warmstart: false, .. }` | Dispatches directly to the classic FIRE loop |
 | **Cargo Build** | `--no-default-features` (omit `bundled-fire-warmstart`) | Compiles out embedded `.efire` bytes and defaults `use_neural_warmstart` to `false` |
