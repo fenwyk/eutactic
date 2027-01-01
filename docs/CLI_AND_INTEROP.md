@@ -152,11 +152,11 @@ eutactic export-pdb --preset heteroatomic-bearing --out ./bearing.pdb
 - **`Interactive` (default):** Analytical ray-impostors with live GPU `64³` multi-scale **Learned Multi-Bounce Cavity AO** (`2.58 KB` `ECAO0001`, [`docs/CAVITY_AO.md`](CAVITY_AO.md), `60–120 fps`, live moving contact shadows during `Simulate`/`Sculpt`/`MD`/cutaways/`177k+` atoms; switch to `--no-cavity-ao` for classic static CPU AO, `--cavity-ao off` for flat unoccluded shading, or `--cavity-ao-weights <path.ecao>` for custom weights).
 - **`Studio` (real-time opt-in):** Toggle **`Studio`** in the viewport overlay chip (`View → Studio Shadows (PCF)`) for a `2048×2048` exact analytical-sphere depth shadow map with 9-tap soft PCF shadows, camera-relative 3/4 key lighting, and studio hemisphere fill at `60 fps`.
 - **`Path-Traced Studio` (`F9` & Live `Path Trace` Viewport):** Progressive multi-bounce WGSL compute path tracer (`<= 7` storage buffers, native & browser WebGPU `wasm32`) using a 3D uniform spatial grid + Amanatides–Woo DDA traversal across posed atoms, bonds, live working-fluid gas molecules, and growing Factory crystals for soft area-light shadows, dielectric satin global illumination, optical-bench contact shadows, and ACES Filmic tone mapping. Includes an opt-out **`79.7 KB` WebGPU neural path-tracer denoiser** (`docs/DENOISER.md`, `35.90 dB` / SSIM `0.9906` at `4 spp`, `~29–34 ms` at `1600×1000` on RTX 5090), unlocking a **live interactive path-traced viewport** (fast impostors while orbiting → automatic denoised `4–16 spp` GI on pause, zero CPU readback) and `4–8×` faster studio stills & turntables. Disable denoising at any time via UI toggles, `--no-denoise`, `DenoiserMode::Off`, or `--no-default-features` for raw unbiased Monte Carlo output.
-- **Non-Blocking Simulation & Turntable Videos (`F9`):** Switch to **`Simulate`**, **`Factory`**, or load/record a **`Trajectory`** to enable **`Capture Simulation…`** (or use **`Capture 360° Turntable…`** in any mode). Choose **MP4 Video (AV1, `.mp4`)** (default), **Animated PNG (Lossless, `.apng`)**, or **PNG Frame Sequence**, target resolution (`Viewport`, `1280×720`, `1920×1080`, `2560×1600`), up to `600` frames at `10–60 fps`, optional smooth camera orbit (`0–360°`), and the **`Simulation clock overlay (fs / ps)`** burn-in. Progress and **Cancel** appear live in the status bar while the viewport animates.
+- **Non-Blocking Simulation, Turntable & Keyframed Camera-Rail Videos (`F9`):** Switch to **`Simulate`**, **`Factory`**, or load/record a **`Trajectory`** to enable **`Capture Simulation…`**, or use **`360° Turntable`** vs. **`Keyframed Rail`** camera motion in any mode. In **`Keyframed Rail`** mode, capture multiple 3D poses (`+ Add Keyframe` or 1-click **`From Views`** from saved Inspector Camera Views), pick **`Smooth Spline`** (centripetal Catmull–Rom in shortest-arc yaw & log-distance space), **`Ease Each`**, or **`Linear`**, toggle **`Loop`**, scrub or **`Preview`** the flythrough live at `60 fps`, and export to **MP4 Video (AV1, `.mp4`)**, **Animated PNG (`.apng`)**, or **PNG Frame Sequence** (persisted inside `.eutactic` projects and supported across desktop, browser WebGPU, and headless CLI). Choose target resolution (`Viewport`, `1280×720`, `1920×1080`, `2560×1600`), up to `600` frames at `10–60 fps`, optional smooth camera orbit (`0–360°`), and the **`Simulation clock overlay (fs / ps)`** burn-in. Progress and **Cancel** appear live in the status bar while the viewport animates.
 
 ### Headless Offscreen GPU CLI (`eutactic-app`)
 
-Render deterministic stills (`.png`), 360° camera turntables, or live multibody simulation videos (`.mp4` AV1, `.apng`, or numbered PNG folders) without opening a GUI window:
+Render deterministic stills (`.png`), 360° camera turntables, multi-keyframe camera rails (`--camera-rail <rail.json>`), or live multibody simulation videos (`.mp4` AV1, `.apng`, or numbered PNG folders) without opening a GUI window:
 
 ```bash
 # 1600x1000 8-spp denoised WGSL path-traced studio still of a cutaway bearing (pass --no-denoise for raw Monte Carlo, or --denoiser-weights <path.edenoise>)
@@ -170,6 +170,12 @@ cargo run --release -p eutactic-app -- \
   --cutaway-x 0.50 --studio --width 960 --height 540 \
   --frames 96 --fps 24 --substeps 30 --orbit-deg 25 \
   --render-simulation ./co2_cam_sim.mp4
+
+# 48-frame multi-keyframe camera-rail flythrough as AV1 MP4 (or pass --camera-rail with --render-simulation)
+cargo run --release -p eutactic-app -- \
+  --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace \
+  --width 1280 --height 720 --spp 8 --denoise --frames 48 --fps 24 \
+  --camera-rail ./flythrough_rail.json --render-rail ./bearing_flythrough.mp4
 
 # 36-frame 360° path-traced turntable directly as AV1 MP4 (reuses spatial grid across all frames)
 cargo run --release -p eutactic-app -- \

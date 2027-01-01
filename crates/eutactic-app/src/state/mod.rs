@@ -24,9 +24,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, CameraBookmark, FactoryTarget, FactoryTargetKind, PresetKind,
-    PresetParams, ProjectBundle, ProjectEdits, ProjectViewState, ReactiveArmScale,
-    ReactiveScenario, RecipeFormat, build_preset,
+    AssemblyRecipe, BuildOutput, CameraBookmark, CameraKeyframe, CameraRail, FactoryTarget,
+    FactoryTargetKind, PresetKind, PresetParams, ProjectBundle, ProjectEdits, ProjectViewState,
+    ReactiveArmScale, ReactiveScenario, RecipeFormat, build_preset,
 };
 use eutactic_core::{
     Assembly, AtomicCamPlan, BondDiff, BuildBudget, CamPreflightReport, CarvedSubbox, DfmConfig,
@@ -359,6 +359,10 @@ pub struct WorkbenchState {
     pub pending_pose_eval_at: Option<Instant>,
     /// Whether the camera should refit bounds on the next GPU upload.
     pub pending_refit: bool,
+    /// Last pointer local coordinates `(x, y)` inside the 3D viewport (anchors keyboard Radial Wheel).
+    pub last_pointer_local: Option<[f32; 2]>,
+    /// Most recent 3D viewport logical dimensions `[width, height]` in logical pixels.
+    pub viewport_logical_size: [f32; 2],
     /// Pointer drag tracking inside the 3D viewport.
     pub pointer_down: bool,
     /// Whether the current drag is panning (`Shift` or secondary mouse button).
@@ -406,6 +410,14 @@ pub struct WorkbenchState {
     pub mate_gizmo_until: Option<Instant>,
     /// Named 3D camera bookmarks persisted inside `.eutactic` project bundles.
     pub camera_bookmarks: Vec<CameraBookmark>,
+    /// Multi-keyframe 3D camera rail for `F9` Studio video capture & `.eutactic` persistence.
+    pub camera_rail: CameraRail,
+    /// `true` while live-previewing [`Self::camera_rail`] in the 3D viewport.
+    pub camera_rail_preview_playing: bool,
+    /// Normalized preview progress `u ∈ [0.0, 1.0]` along [`Self::camera_rail`].
+    pub camera_rail_preview_u: f32,
+    /// Camera pose saved before starting a live rail preview (restored on stop when requested).
+    pub camera_rail_preview_saved_cam: Option<crate::camera::OrbitCamera>,
     /// Filesystem path of the most recently saved or opened `.eutactic` project bundle.
     pub active_project_path: Option<PathBuf>,
     /// Deferred 3D camera pose loaded from a startup `--project` bundle before GPU setup finishes.
@@ -635,6 +647,8 @@ impl WorkbenchState {
             geometry_rev: 1,
             pending_pose_eval_at: None,
             pending_refit: true,
+            last_pointer_local: None,
+            viewport_logical_size: [840.0, 620.0],
             pointer_down: false,
             pan_mode: false,
             right_button_down: false,
@@ -657,6 +671,10 @@ impl WorkbenchState {
             persist_preferences,
             mate_gizmo_until: None,
             camera_bookmarks: Vec::new(),
+            camera_rail: CameraRail::default(),
+            camera_rail_preview_playing: false,
+            camera_rail_preview_u: 0.0,
+            camera_rail_preview_saved_cam: None,
             active_project_path: None,
             pending_camera_pose: None,
         };
@@ -751,6 +769,7 @@ impl WorkbenchState {
                 camera_pitch: cam_pitch,
                 camera_distance: cam_dist,
                 bookmarks: self.camera_bookmarks.clone(),
+                camera_rail: self.camera_rail.clone(),
                 slices: [self.view.slice_x, self.view.slice_y, self.view.slice_z],
                 cut_housing_only: self.view.cut_housing_only,
                 hide_hydrogens: self.view.hide_hydrogens,
@@ -768,6 +787,10 @@ impl WorkbenchState {
         let budget = BuildBudget::default();
         self.factory_cache = bundle.motif_cache;
         self.camera_bookmarks = bundle.view.bookmarks;
+        self.camera_rail = bundle.view.camera_rail;
+        self.camera_rail_preview_playing = false;
+        self.camera_rail_preview_u = 0.0;
+        self.camera_rail_preview_saved_cam = None;
         self.active_recipe = None;
         self.active_recipe_path = None;
         self.recipe_live_watch = false;
@@ -915,6 +938,169 @@ impl WorkbenchState {
             Some(self.camera_bookmarks.remove(idx))
         } else {
             None
+        }
+    }
+
+    /// Captures the current live 3D camera pose as a keyframe on [`Self::camera_rail`].
+    pub fn add_camera_rail_keyframe(&mut self, label: Option<String>) -> String {
+        let idx = self.camera_rail.keyframes.len() + 1;
+        let name = label.unwrap_or_else(|| format!("Key {idx}"));
+        let (target, yaw, pitch, distance) =
+            self.renderer
+                .as_ref()
+                .map_or(([0.0, 0.0, 0.0], 0.65, 0.42, 78.0), |r| {
+                    (
+                        r.camera.target.to_array(),
+                        r.camera.yaw,
+                        r.camera.pitch,
+                        r.camera.distance,
+                    )
+                });
+        self.camera_rail.keyframes.push(CameraKeyframe {
+            name: name.clone(),
+            target,
+            yaw,
+            pitch,
+            distance,
+            duration_weight: 1.0,
+        });
+        name
+    }
+
+    /// Imports all saved Inspector [`CameraBookmark`]s into [`Self::camera_rail`].
+    pub fn import_bookmarks_into_camera_rail(&mut self) -> usize {
+        let count = self.camera_bookmarks.len();
+        for bm in &self.camera_bookmarks {
+            self.camera_rail.keyframes.push(CameraKeyframe::from(bm));
+        }
+        count
+    }
+
+    /// Moves the live 3D camera to keyframe `idx` on [`Self::camera_rail`].
+    pub fn jump_to_camera_rail_keyframe(&mut self, idx: usize) -> bool {
+        let Some(kf) = self.camera_rail.keyframes.get(idx).cloned() else {
+            return false;
+        };
+        self.camera_rail_preview_playing = false;
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.camera.target = Vec3::from_array(kf.target);
+            renderer.camera.yaw = kf.yaw;
+            renderer.camera.pitch = kf.pitch.clamp(-1.52, 1.52);
+            renderer.camera.distance = renderer.camera.clamp_distance(kf.distance);
+            renderer.force_dirty();
+            self.zoom_gesture_anchor = None;
+            return true;
+        }
+        false
+    }
+
+    /// Overwrites keyframe `idx` on [`Self::camera_rail`] with the current live 3D camera pose.
+    pub fn update_camera_rail_keyframe(&mut self, idx: usize) -> bool {
+        let (target, yaw, pitch, distance) =
+            self.renderer
+                .as_ref()
+                .map_or(([0.0, 0.0, 0.0], 0.65, 0.42, 78.0), |r| {
+                    (
+                        r.camera.target.to_array(),
+                        r.camera.yaw,
+                        r.camera.pitch,
+                        r.camera.distance,
+                    )
+                });
+        let Some(kf) = self.camera_rail.keyframes.get_mut(idx) else {
+            return false;
+        };
+        kf.target = target;
+        kf.yaw = yaw;
+        kf.pitch = pitch;
+        kf.distance = distance;
+        true
+    }
+
+    /// Reorders keyframe `idx` by `delta` (`-1` earlier, `+1` later).
+    pub fn move_camera_rail_keyframe(&mut self, idx: usize, delta: isize) -> bool {
+        let len = self.camera_rail.keyframes.len();
+        if idx >= len {
+            return false;
+        }
+        let target_i = idx as isize + delta;
+        if target_i < 0 || (target_i as usize) >= len {
+            return false;
+        }
+        self.camera_rail.keyframes.swap(idx, target_i as usize);
+        true
+    }
+
+    /// Removes keyframe `idx` from [`Self::camera_rail`].
+    pub fn remove_camera_rail_keyframe(&mut self, idx: usize) -> bool {
+        if idx < self.camera_rail.keyframes.len() {
+            self.camera_rail.keyframes.remove(idx);
+            if !self.camera_rail.is_ready() {
+                self.camera_rail_preview_playing = false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears all keyframes on [`Self::camera_rail`] and stops any active preview.
+    pub fn clear_camera_rail(&mut self) {
+        self.camera_rail.keyframes.clear();
+        self.camera_rail_preview_playing = false;
+        self.camera_rail_preview_u = 0.0;
+        self.camera_rail_preview_saved_cam = None;
+    }
+
+    /// Scrubs the live 3D viewport camera to normalized progress `u ∈ [0.0, 1.0]` along the rail.
+    pub fn scrub_camera_rail(&mut self, u: f32) {
+        if !self.camera_rail.is_ready() {
+            return;
+        }
+        self.camera_rail_preview_playing = false;
+        self.camera_rail_preview_u = u.clamp(0.0, 1.0);
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.camera = crate::camera_rail::evaluate_camera_rail(
+                &self.camera_rail,
+                renderer.camera,
+                self.camera_rail_preview_u,
+            );
+            renderer.force_dirty();
+            self.zoom_gesture_anchor = None;
+        }
+    }
+
+    /// Starts or stops live 60 fps camera-rail flythrough preview in the 3D viewport.
+    pub fn toggle_camera_rail_preview(&mut self) -> bool {
+        if self.camera_rail_preview_playing {
+            self.stop_camera_rail_preview(false);
+            return false;
+        }
+        if !self.camera_rail.is_ready() {
+            return false;
+        }
+        self.camera_rail_preview_saved_cam = self.renderer.as_ref().map(|r| r.camera);
+        self.camera_rail_preview_u = 0.0;
+        self.camera_rail_preview_playing = true;
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.camera =
+                crate::camera_rail::evaluate_camera_rail(&self.camera_rail, renderer.camera, 0.0);
+            renderer.force_dirty();
+        }
+        true
+    }
+
+    /// Stops live camera-rail preview, optionally restoring the pre-preview camera pose.
+    pub fn stop_camera_rail_preview(&mut self, restore_camera: bool) {
+        self.camera_rail_preview_playing = false;
+        if restore_camera
+            && let Some(saved) = self.camera_rail_preview_saved_cam.take()
+            && let Some(ref mut renderer) = self.renderer
+        {
+            renderer.camera = saved;
+            renderer.force_dirty();
+        } else {
+            self.camera_rail_preview_saved_cam = None;
         }
     }
 

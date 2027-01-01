@@ -60,6 +60,12 @@ pub enum CommandId {
     StartEmptyFreehandCanvas,
     /// Toggle Simple (Beginner) Mode vs. Full Engineering Mode.
     ToggleSimpleMode,
+    /// Open or close the 8-spoke Radial Tool Wheel overlay in the 3D viewport.
+    ToggleRadialToolWheel,
+    /// Capture the current 3D camera angle as a keyframe on the F9 Studio Camera Rail.
+    AddCameraRailKeyframe,
+    /// Play or stop live 3D camera flythrough preview along the F9 Studio Camera Rail.
+    ToggleCameraRailPreview,
     /// Run 1-click bounded-radius local FIRE relaxation around the selected atom(s).
     SettleLocalPatch,
     /// Covalently graft an Adamantane Cage (`C₁₀H₁₅`) onto the selected atom and settle locally.
@@ -309,6 +315,27 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: "Switch between the streamlined beginner builder and the full engineering workbench",
         category: "View",
         keywords: "simple beginner mode easy basic engineering workspace preference",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleRadialToolWheel,
+        title: "Radial Tool Wheel (Quick Ring Menu)",
+        subtitle: "Open the 8-spoke viewport tool ring for Draw, Box Fill, Sculpt, Relax, MD, Move, Select, and Rotate",
+        category: "View",
+        keywords: "radial wheel ring pie menu quick tools simple mode spacebar msep",
+    },
+    PaletteCommand {
+        id: CommandId::AddCameraRailKeyframe,
+        title: "Add Camera Rail Keyframe (F9 Video)",
+        subtitle: "Capture the current 3D camera angle into the smooth keyframed video path",
+        category: "View",
+        keywords: "camera rail keyframe video flythrough spline path f9 studio movie",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleCameraRailPreview,
+        title: "Preview Camera Rail Flythrough",
+        subtitle: "Play or stop a live 3D camera flythrough along your authored F9 keyframes",
+        category: "View",
+        keywords: "camera rail preview flythrough play spline animation f9 video",
     },
     PaletteCommand {
         id: CommandId::SettleLocalPatch,
@@ -878,6 +905,34 @@ pub fn execute_palette_command(
                 WorkspaceProfile::Simple
             };
             ui.set_workspace_profile(next, state);
+        }
+        CommandId::ToggleRadialToolWheel => {
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
+            ui.toggle_radial_wheel(None);
+        }
+        CommandId::AddCameraRailKeyframe => {
+            let name = state.borrow_mut().add_camera_rail_keyframe(None);
+            ui.studio_motion_select.selected_signal().set(Some(1));
+            let _ = ui.toasts.success(format!(
+                "Added camera rail keyframe '{name}' (open F9 to edit or render)."
+            ));
+            ui.bump_scene();
+        }
+        CommandId::ToggleCameraRailPreview => {
+            let ready = state.borrow().camera_rail.is_ready();
+            if !ready {
+                let _ = ui.toasts.info(
+                    "Add at least 2 camera rail keyframes first (via F9 or Command Palette).",
+                );
+            } else {
+                let started = state.borrow_mut().toggle_camera_rail_preview();
+                if started {
+                    ui.studio_rail_preview_u.set(0.0);
+                    let _ = ui.toasts.info("Playing live camera rail preview…");
+                }
+                ui.bump_scene();
+                ui.bump_hud();
+            }
         }
         CommandId::SettleLocalPatch => {
             let atoms = {

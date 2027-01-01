@@ -4,9 +4,11 @@
 //! and Cancel works immediately) and runs an event-loop-yielding async coroutine on `wasm32`
 //! WebGPU backed by WebCodecs (`av01` / `vp09` → pure-Rust `.mp4`, with compressed `.apng` fallback).
 
+use eutactic_cad::CameraRail;
 use web_time::Instant;
 
 use crate::camera::OrbitCamera;
+use crate::camera_rail::evaluate_camera_rail_frame;
 use crate::pathtracer::StudioCaptureMode;
 use crate::pathtracer_denoiser::DenoiserMode;
 use crate::renderer::ViewportSettings;
@@ -75,14 +77,30 @@ pub enum SimCaptureSource {
 pub enum CaptureJobKind {
     /// Deterministic 360° camera orbit around the current scene.
     Turntable,
+    /// Multi-keyframe smooth camera flythrough over the current static scene.
+    CameraRail,
     /// Deterministic time-stepped animation of an active simulation, trajectory, or factory build.
     Simulation(SimCaptureSource),
+}
+
+/// Camera motion program executed across the frames of a video capture.
+#[derive(Debug, Clone)]
+pub enum CaptureCameraPath {
+    /// Fixed camera (`total_deg == 0`) or constant-rate yaw orbit around the focal target.
+    Orbit {
+        /// Total yaw sweep in degrees (`360.0` for turntables, `0..=360` for simulations).
+        total_deg: f32,
+        /// `true` for seamless looping 360° turntables (`f / N`), `false` for inclusive spans (`f / (N - 1)`).
+        looping: bool,
+    },
+    /// Smooth multi-keyframe spline/cubic/linear camera rail (`>= 2` keyframes).
+    KeyframedRail(CameraRail),
 }
 
 /// Configuration for a single multi-frame capture job.
 #[derive(Debug, Clone)]
 pub struct CaptureJobConfig {
-    /// Turntable or Simulation source.
+    /// Turntable, Camera Rail, or Simulation source.
     pub kind: CaptureJobKind,
     /// Render engine (`PathTraced`, `StudioShadows`, `Interactive`).
     pub mode: StudioCaptureMode,
@@ -100,8 +118,8 @@ pub struct CaptureJobConfig {
     pub frames: u32,
     /// Playback frame rate (`10..=60` fps).
     pub fps: u16,
-    /// Total camera yaw orbit swept across the clip in degrees (`360.0` for turntable, `0..=360` for sim).
-    pub orbit_deg_total: f32,
+    /// Camera trajectory executed across the captured clip (orbit or multi-keyframe rail).
+    pub camera_path: CaptureCameraPath,
     /// Burn anti-aliased `fs`/`ps`/`ns` timestamp overlay onto simulation frames.
     pub burn_clock: bool,
     /// Filename-safe slug for exported files.
@@ -153,9 +171,10 @@ pub fn prepare_state_for_capture(
     st.reclaim_machine_sim();
     st.traj_playing = false;
     st.factory_playing = false;
+    st.camera_rail_preview_playing = false;
 
     match kind {
-        CaptureJobKind::Turntable => Ok(()),
+        CaptureJobKind::Turntable | CaptureJobKind::CameraRail => Ok(()),
         CaptureJobKind::Simulation(SimCaptureSource::Trajectory { traj_len }) => {
             if traj_len <= 1 || st.trajectory.as_ref().is_none_or(|t| t.frames.len() <= 1) {
                 return Err("Load or record a multi-frame Trajectory first.".to_string());
@@ -196,7 +215,7 @@ pub fn advance_state_for_frame(
     view_settings: ViewportSettings,
 ) -> Option<f64> {
     match kind {
-        CaptureJobKind::Turntable => None,
+        CaptureJobKind::Turntable | CaptureJobKind::CameraRail => None,
         CaptureJobKind::Simulation(SimCaptureSource::Trajectory { traj_len }) => {
             let idx = ((frame_idx as usize) * traj_len.saturating_sub(1))
                 / ((total_frames as usize).saturating_sub(1).max(1));
@@ -239,6 +258,24 @@ pub fn advance_state_for_frame(
             let _ = st.tick_and_render();
             // Represent factory CAM step progress cleanly (each mechanosynthetic stroke ~100 ps).
             Some((st.factory_step_idx as f64) * 100_000.0)
+        }
+    }
+}
+
+/// Computes the camera pose for `frame_idx` along any [`CaptureCameraPath`].
+#[must_use]
+pub fn frame_camera_for_path(
+    base_cam: OrbitCamera,
+    frame_idx: u32,
+    total_frames: u32,
+    path: &CaptureCameraPath,
+) -> OrbitCamera {
+    match path {
+        CaptureCameraPath::Orbit { total_deg, looping } => {
+            frame_camera(base_cam, frame_idx, total_frames, *total_deg, *looping)
+        }
+        CaptureCameraPath::KeyframedRail(rail) => {
+            evaluate_camera_rail_frame(rail, base_cam, frame_idx, total_frames)
         }
     }
 }
@@ -337,8 +374,10 @@ impl ActiveCaptureJob {
             let Some(renderer) = st.renderer.as_ref() else {
                 return Err("3D GPU viewport is not initialized yet.".to_string());
             };
-            let scene = if matches!(cfg.kind, CaptureJobKind::Turntable)
-                && cfg.mode == StudioCaptureMode::PathTraced
+            let scene = if matches!(
+                cfg.kind,
+                CaptureJobKind::Turntable | CaptureJobKind::CameraRail
+            ) && cfg.mode == StudioCaptureMode::PathTraced
             {
                 Some(renderer.build_pathtrace_scene(view_settings))
             } else {
@@ -368,6 +407,7 @@ impl ActiveCaptureJob {
                     .map_err(|e| format!("Failed creating output folder: {e}"))?;
                 let prefix = match cfg.kind {
                     CaptureJobKind::Turntable => "frame",
+                    CaptureJobKind::CameraRail => "rail",
                     CaptureJobKind::Simulation(_) => "sim",
                 };
                 DesktopCaptureSink::PngSequence {
@@ -379,6 +419,7 @@ impl ActiveCaptureJob {
 
         let kind_word = match cfg.kind {
             CaptureJobKind::Turntable => "Turntable",
+            CaptureJobKind::CameraRail => "Camera Rail",
             CaptureJobKind::Simulation(_) => "Simulation",
         };
         let fmt_word = match cfg.format {
@@ -429,14 +470,7 @@ impl ActiveCaptureJob {
 
         let sim_clock_fs =
             advance_state_for_frame(st, self.cfg.kind, f, self.cfg.frames, self.view_settings);
-        let is_turntable = matches!(self.cfg.kind, CaptureJobKind::Turntable);
-        let cam = frame_camera(
-            self.base_cam,
-            f,
-            self.cfg.frames,
-            self.cfg.orbit_deg_total,
-            is_turntable,
-        );
+        let cam = frame_camera_for_path(self.base_cam, f, self.cfg.frames, &self.cfg.camera_path);
 
         let rgba_res = {
             let Some(renderer) = st.renderer.as_mut() else {

@@ -47,6 +47,129 @@ pub struct CameraBookmark {
     pub distance: f32,
 }
 
+/// Interpolation curve used along a keyframed 3D camera rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraRailInterpolation {
+    /// Centripetal Catmull–Rom spline (`α = 0.5`) — smooth continuous velocity through keyframes.
+    #[default]
+    CatmullRom,
+    /// Per-segment cubic smoothstep (`3t² − 2t³`) — eases in and out at every keyframe.
+    EaseInOut,
+    /// Constant-rate linear interpolation between keyframes (in unwrapped yaw & log-distance).
+    Linear,
+}
+
+impl CameraRailInterpolation {
+    /// Segmented-control index (`0` = Smooth Spline, `1` = Ease Each, `2` = Linear).
+    #[must_use]
+    pub const fn to_index(self) -> usize {
+        match self {
+            Self::CatmullRom => 0,
+            Self::EaseInOut => 1,
+            Self::Linear => 2,
+        }
+    }
+
+    /// Reconstructs the interpolation curve from a segmented-control index.
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::EaseInOut,
+            2 => Self::Linear,
+            _ => Self::CatmullRom,
+        }
+    }
+
+    /// Plain-language UI display name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::CatmullRom => "Smooth Spline",
+            Self::EaseInOut => "Ease Each",
+            Self::Linear => "Linear",
+        }
+    }
+}
+
+/// Single 3D camera pose keyframe along a [`CameraRail`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraKeyframe {
+    /// Plain-language keyframe label (e.g. `"Establishing"`, `"Bore Close-Up"`).
+    pub name: String,
+    /// Camera focal target in Ångströms.
+    pub target: [f32; 3],
+    /// Horizontal yaw angle in radians.
+    pub yaw: f32,
+    /// Vertical pitch angle in radians (`-1.52..=1.52`).
+    pub pitch: f32,
+    /// Distance from target in Ångströms.
+    pub distance: f32,
+    /// Relative duration weight for the segment leaving this keyframe (default `1.0`).
+    #[serde(default = "default_one")]
+    pub duration_weight: f32,
+}
+
+impl From<&CameraBookmark> for CameraKeyframe {
+    fn from(bm: &CameraBookmark) -> Self {
+        Self {
+            name: bm.name.clone(),
+            target: bm.target,
+            yaw: bm.yaw,
+            pitch: bm.pitch,
+            distance: bm.distance,
+            duration_weight: 1.0,
+        }
+    }
+}
+
+/// Multi-keyframe 3D camera path persisted inside `.eutactic` bundles and JSON camera-rail files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraRail {
+    /// Ordered camera poses along the rail (`>= 2` keyframes required for playback/capture).
+    #[serde(default)]
+    pub keyframes: Vec<CameraKeyframe>,
+    /// Curve interpolation mode between keyframes.
+    #[serde(default)]
+    pub interpolation: CameraRailInterpolation,
+    /// Connect the last keyframe smoothly back to the first keyframe for seamless loops.
+    #[serde(default)]
+    pub closed_loop: bool,
+    /// Apply gentle ease-in/ease-out at the start and end of open (non-looping) rails.
+    #[serde(default = "default_true")]
+    pub ease_ends: bool,
+}
+
+impl Default for CameraRail {
+    fn default() -> Self {
+        Self {
+            keyframes: Vec::new(),
+            interpolation: CameraRailInterpolation::CatmullRom,
+            closed_loop: false,
+            ease_ends: true,
+        }
+    }
+}
+
+impl CameraRail {
+    /// Returns `true` when the rail contains at least 2 keyframes and can interpolate a path.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.keyframes.len() >= 2
+    }
+
+    /// Serializes this camera rail to pretty-printed JSON (for `--camera-rail` CLI reuse).
+    pub fn to_json_string(&self) -> Result<String, ProjectError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// Parses a [`CameraRail`] from JSON text.
+    pub fn from_json_str(json: &str) -> Result<Self, ProjectError> {
+        let rail: Self = serde_json::from_str(json)?;
+        Ok(rail)
+    }
+}
+
 /// Persisted 3D viewport state, cutaways, active workflow mode, and camera bookmarks (`view.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectViewState {
@@ -68,6 +191,9 @@ pub struct ProjectViewState {
     /// Saved camera bookmarks.
     #[serde(default)]
     pub bookmarks: Vec<CameraBookmark>,
+    /// Optional multi-keyframe camera rail for `F9` studio video capture.
+    #[serde(default)]
+    pub camera_rail: CameraRail,
     /// X/Y/Z cutaway plane fractions `[0.05, 1.0]`.
     #[serde(default = "default_slices")]
     pub slices: [f32; 3],
@@ -118,6 +244,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_one() -> f32 {
+    1.0
+}
+
 impl Default for ProjectViewState {
     fn default() -> Self {
         Self {
@@ -127,6 +257,7 @@ impl Default for ProjectViewState {
             camera_pitch: default_pitch(),
             camera_distance: default_distance(),
             bookmarks: Vec::new(),
+            camera_rail: CameraRail::default(),
             slices: default_slices(),
             cut_housing_only: false,
             hide_hydrogens: false,
@@ -399,6 +530,29 @@ mod tests {
                     pitch: 0.2,
                     distance: 42.0,
                 }],
+                camera_rail: CameraRail {
+                    keyframes: vec![
+                        CameraKeyframe {
+                            name: "Wide".to_string(),
+                            target: [0.0, 0.0, 0.0],
+                            yaw: 0.4,
+                            pitch: 0.3,
+                            distance: 82.0,
+                            duration_weight: 1.0,
+                        },
+                        CameraKeyframe {
+                            name: "Close-Up".to_string(),
+                            target: [0.0, 0.0, 4.0],
+                            yaw: 1.2,
+                            pitch: 0.15,
+                            distance: 28.0,
+                            duration_weight: 1.0,
+                        },
+                    ],
+                    interpolation: CameraRailInterpolation::CatmullRom,
+                    closed_loop: true,
+                    ease_ends: false,
+                },
                 slices: [0.55, 1.0, 1.0],
                 cut_housing_only: true,
                 hide_hydrogens: false,
@@ -417,6 +571,8 @@ mod tests {
         assert_eq!(parsed.edits.caliper_atoms, vec![12, 48]);
         assert_eq!(parsed.view.workbench_mode, "simulate");
         assert_eq!(parsed.view.bookmarks.len(), 1);
+        assert_eq!(parsed.view.camera_rail.keyframes.len(), 2);
+        assert!(parsed.view.camera_rail.closed_loop);
         assert!(parsed.view.overlay_bearing_clearance);
 
         // 2. Directory bundle round-trip.

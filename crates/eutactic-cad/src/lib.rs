@@ -33,8 +33,8 @@ pub use presets::{
     SleeveBearingParams, TelescopingStrutParams, build_preset, default_machine_spec_for_preset,
 };
 pub use project::{
-    CameraBookmark, PROJECT_SCHEMA_VERSION, ProjectBundle, ProjectEdits, ProjectError,
-    ProjectViewState,
+    CameraBookmark, CameraKeyframe, CameraRail, CameraRailInterpolation, PROJECT_SCHEMA_VERSION,
+    ProjectBundle, ProjectEdits, ProjectError, ProjectViewState,
 };
 pub use reactive_subbox::{
     ReactiveArmScale, ReactiveScenario, ReactiveSubboxBuild, ReactiveSubboxParams,

@@ -122,6 +122,7 @@ pub fn build_workbench_shell(
     let lens_legend = build_viewport_lens_legend_hud(state, ui);
     let sim_clock_hud = build_viewport_sim_clock_hud(state, ui);
     let guided_playbook = build_guided_playbook_hud(state, ui);
+    let radial_wheel = crate::radial_wheel::build_viewport_radial_wheel(state, ui);
     let center_host = View::new()
         .key("eutactic-viewport-host")
         .role(Role::Main)
@@ -145,6 +146,7 @@ pub fn build_workbench_shell(
             lens_legend,
             sim_clock_hud,
             guided_playbook,
+            radial_wheel,
         ]);
 
     let center_and_right = split_view(center_host, right_insp)
@@ -348,12 +350,17 @@ pub fn build_3d_viewport(
                         if ui.is_part_context_menu_open() {
                             ui.close_part_context_menu();
                         }
+                        if ui.is_radial_wheel_open() {
+                            ui.close_radial_wheel();
+                        }
                         let mut st = state.borrow_mut();
                         st.pointer_down = true;
                         st.right_button_down = (e.buttons_down & 2) != 0;
                         st.pan_mode = e.modifiers.shift || st.right_button_down;
                         st.last_pos = [e.local_x, e.local_y];
+                        st.last_pointer_local = Some([e.local_x, e.local_y]);
                         if e.view_width > 0.0 && e.view_height > 0.0 {
+                            st.viewport_logical_size = [e.view_width, e.view_height];
                             st.last_hover_uv =
                                 Some([e.local_x / e.view_width, e.local_y / e.view_height]);
                         }
@@ -390,7 +397,9 @@ pub fn build_3d_viewport(
                     }
                     ViewportEvent::PointerMove(e) => {
                         let mut st = state.borrow_mut();
+                        st.last_pointer_local = Some([e.local_x, e.local_y]);
                         if e.view_width > 0.0 && e.view_height > 0.0 {
+                            st.viewport_logical_size = [e.view_width, e.view_height];
                             st.last_hover_uv =
                                 Some([e.local_x / e.view_width, e.local_y / e.view_height]);
                         }
@@ -572,6 +581,14 @@ pub fn build_3d_viewport(
                                     ui.sync_chemistry_preview(&state);
                                     ui.open_part_context_menu(pid, e.x, e.y);
                                     ui.bump_scene();
+                                } else if ui.workspace_profile.get_untracked().is_simple()
+                                    && st.active_mode == WorkbenchMode::Design
+                                    && !st.factory_scene_mounted
+                                {
+                                    st.viewport_logical_size = [e.view_width, e.view_height];
+                                    let pos = (e.local_x, e.local_y);
+                                    drop(st);
+                                    ui.open_radial_wheel(Some(pos));
                                 }
                                 return EventResult::Consume;
                             }
@@ -832,6 +849,31 @@ fn build_viewport_transform_gizmo_chip(
                 .no_shrink();
 
                 let mut items = vec![tool_seg];
+
+                if ui.workspace_profile.get().is_simple() {
+                    let wheel_open = ui.radial_wheel_open.get();
+                    let wheel_btn = Tooltip::new(
+                        "Open the 8-spoke Radial Tool Wheel (or right-click empty viewport space / press Space)",
+                    )
+                    .trigger(
+                        button("Wheel")
+                            .variant(if wheel_open {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .icon(icons::RADIAL_WHEEL)
+                            .active(wheel_open)
+                            .on_click(clone!([ui], move || {
+                                ui.toggle_radial_wheel(None);
+                            }))
+                            .build()
+                            .key("viewport-radial-wheel-btn")
+                            .no_shrink(),
+                    )
+                    .build();
+                    items.push(wheel_btn);
+                }
 
                 if let (true, Some(sel_pid)) = (can_snap && (move_on || rot_on), sel_pid_opt) {
                     let snap_unit = state.borrow().length_unit;

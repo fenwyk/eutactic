@@ -35,7 +35,9 @@ use crate::video_encoder::{Av1Mp4Encoder, VideoExportFormat, even_video_dimensio
 struct HeadlessCaptureCli {
     still_out: Option<PathBuf>,
     turntable_out: Option<PathBuf>,
+    rail_out: Option<PathBuf>,
     simulation_out: Option<PathBuf>,
+    camera_rail_path: Option<PathBuf>,
     format: Option<VideoExportFormat>,
     preset: PresetKind,
     recipe_path: Option<PathBuf>,
@@ -74,7 +76,9 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut still_out = None;
     let mut turntable_out = None;
+    let mut rail_out = None;
     let mut simulation_out = None;
+    let mut camera_rail_path = None;
     let mut format = None;
     let mut preset = PresetKind::HeteroatomicBearing;
     let mut recipe_path = None;
@@ -119,6 +123,18 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
             "--render-turntable" => {
                 if let Some(p) = args.get(i + 1) {
                     turntable_out = Some(PathBuf::from(p));
+                    i += 1;
+                }
+            }
+            "--render-rail" => {
+                if let Some(p) = args.get(i + 1) {
+                    rail_out = Some(PathBuf::from(p));
+                    i += 1;
+                }
+            }
+            "--camera-rail" => {
+                if let Some(p) = args.get(i + 1) {
+                    camera_rail_path = Some(PathBuf::from(p));
                     i += 1;
                 }
             }
@@ -269,14 +285,20 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
         i += 1;
     }
 
-    if still_out.is_none() && turntable_out.is_none() && simulation_out.is_none() {
+    if still_out.is_none()
+        && turntable_out.is_none()
+        && rail_out.is_none()
+        && simulation_out.is_none()
+    {
         return None;
     }
 
     Some(HeadlessCaptureCli {
         still_out,
         turntable_out,
+        rail_out,
         simulation_out,
+        camera_rail_path,
         format,
         preset,
         recipe_path,
@@ -520,6 +542,59 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
         );
     }
 
+    let loaded_camera_rail = match cli.camera_rail_path {
+        Some(ref p) => Some(crate::camera_rail::load_camera_rail_file(p)?),
+        None => None,
+    };
+
+    if let Some(ref out_path) = cli.rail_out {
+        let Some(ref rail) = loaded_camera_rail else {
+            return Err("--render-rail requires --camera-rail <rail.json>.".to_string());
+        };
+        let fmt = resolve_cli_format(out_path, cli.format);
+        let base_cam = renderer.camera;
+        let t0 = web_time::Instant::now();
+        let pt_scene = if cli.mode == StudioCaptureMode::PathTraced {
+            Some(renderer.build_pathtrace_scene(settings))
+        } else {
+            None
+        };
+        let pt_cfg = AtomicRenderer::pathtrace_config_for(settings, cap_w, cap_h, cli.spp);
+        let (dev, q) = renderer.device_queue();
+        let mut pt = StudioPathTracer::with_denoiser_weights(dev, q, custom_weights.clone());
+
+        run_headless_sequence(
+            out_path,
+            fmt,
+            "camera_rail",
+            "rail",
+            cap_w,
+            cap_h,
+            cli.frames,
+            cli.fps,
+            |f| {
+                let cam =
+                    crate::camera_rail::evaluate_camera_rail_frame(rail, base_cam, f, cli.frames);
+                if let Some(ref scene) = pt_scene {
+                    pt.render_still_rgba(scene, cam, pt_cfg)
+                } else {
+                    renderer.capture_view_rgba_sized(settings, Some(cam), Some((cap_w, cap_h)))
+                }
+            },
+        )?;
+        eprintln!(
+            "Rendered {}-frame {}x{} {} camera rail ({} keyframes, {:?}) in {:.2}s -> {}",
+            cli.frames,
+            cap_w,
+            cap_h,
+            cli.mode.display_name(),
+            rail.keyframes.len(),
+            fmt,
+            t0.elapsed().as_secs_f64(),
+            out_path.display()
+        );
+    }
+
     if let Some(ref out_path) = cli.simulation_out {
         let fmt = resolve_cli_format(out_path, cli.format);
         let spec = if let Some(ref rec) = loaded_recipe {
@@ -565,8 +640,11 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
                 renderer.update_part_transforms(&transforms);
                 renderer.patch_fluid_sites(&fluid_sites, settings);
 
-                let cam =
-                    crate::capture_job::frame_camera(base_cam, f, cli.frames, cli.orbit_deg, false);
+                let cam = if let Some(ref rail) = loaded_camera_rail {
+                    crate::camera_rail::evaluate_camera_rail_frame(rail, base_cam, f, cli.frames)
+                } else {
+                    crate::capture_job::frame_camera(base_cam, f, cli.frames, cli.orbit_deg, false)
+                };
                 let (fw, fh, mut rgba) = if cli.mode == StudioCaptureMode::PathTraced {
                     let scene = renderer.build_pathtrace_scene(settings);
                     pt.render_still_rgba(&scene, cam, pt_cfg)?

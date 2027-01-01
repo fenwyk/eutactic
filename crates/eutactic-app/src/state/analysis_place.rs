@@ -581,6 +581,7 @@ impl WorkbenchState {
         self.machine_playing
             || self.traj_playing
             || self.factory_playing
+            || self.camera_rail_preview_playing
             || self.worker.is_busy()
             || capturing
     }

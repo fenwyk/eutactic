@@ -1958,3 +1958,126 @@ fn e2e_design_sweep_fork_preserves_current_assembly_across_sources() -> Result<(
 
     Ok(())
 }
+
+#[test]
+fn simple_mode_radial_tool_wheel_and_f9_camera_rails_e2e() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1360, 840)?;
+
+    // 1. Switch into Simple (Beginner) Mode -> Wheel button appears in top-left gizmo strip.
+    ui.set_workspace_profile(crate::preferences::WorkspaceProfile::Simple, &state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    let wheel_btn = harness.find(&by_key("viewport-radial-wheel-btn"))?;
+    assert!(wheel_btn.bounds.width >= 48.0 && wheel_btn.bounds.height >= 18.0);
+
+    // 2. Click Wheel -> 8 spokes + center hub lay out with zero overlap inside the viewport.
+    harness.click(&by_key("viewport-radial-wheel-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.is_radial_wheel_open());
+
+    let hub = harness.find(&by_key("radial-wheel-center"))?;
+    assert!(hub.bounds.width >= 60.0 && hub.bounds.height >= 60.0);
+    let mut spoke_rects = Vec::new();
+    for i in 0..8 {
+        let node = harness.find(&by_key(format!("radial-wheel-spoke-{i}")))?;
+        assert!(
+            node.bounds.width >= 60.0 && node.bounds.height >= 40.0,
+            "radial spoke {i} collapsed: {:?}",
+            node.bounds
+        );
+        spoke_rects.push(node.bounds);
+    }
+    for i in 0..spoke_rects.len() {
+        for j in (i + 1)..spoke_rects.len() {
+            let a = spoke_rects[i];
+            let b = spoke_rects[j];
+            let overlaps = a.x < b.x + b.width
+                && a.x + a.width > b.x
+                && a.y < b.y + b.height
+                && a.y + a.height > b.y;
+            assert!(!overlaps, "spokes {i} and {j} overlap: {a:?} vs {b:?}");
+        }
+    }
+
+    // 3. Click Draw spoke -> activates Draw mode and auto-closes the radial wheel.
+    harness.click(&by_key("radial-wheel-spoke-0"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!ui.is_radial_wheel_open());
+    assert_eq!(
+        state.borrow().transform_gizmo_mode,
+        crate::renderer::TransformGizmoMode::Draw
+    );
+
+    // 4. Reopen radial wheel and click center Orbit hub -> returns to Orbit/Pick & closes.
+    ui.open_radial_wheel(Some((420.0, 320.0)));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.is_radial_wheel_open());
+    harness.click(&by_key("radial-wheel-center"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!ui.is_radial_wheel_open());
+    assert_eq!(
+        state.borrow().transform_gizmo_mode,
+        crate::renderer::TransformGizmoMode::Off
+    );
+
+    // 5. Switch to Full mode, save a camera bookmark, open F9 Studio Capture, and click Configure Rail.
+    ui.set_workspace_profile(crate::preferences::WorkspaceProfile::Full, &state);
+    state.borrow_mut().add_camera_bookmark("Hero Cutaway");
+    ui.open_studio_capture_dialog(&state);
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    harness.click(&by_key("studio-open-rail-tab-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    ui.studio_motion_select.selected_signal().set(Some(1));
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    // Empty hint visible before adding keyframes; Capture Camera Rail button exists.
+    let _empty = harness.find(&by_key("studio-rail-empty-hint"))?;
+    let _cap_btn = harness.find(&by_key("studio-rail-capture-btn"))?;
+
+    // Add 2 keyframes via live button clicks + import saved Camera View bookmark.
+    harness.click(&by_key("studio-rail-add-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("studio-rail-add-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("studio-rail-import-views-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(state.borrow().camera_rail.keyframes.len(), 3);
+    assert_eq!(state.borrow().camera_rail.keyframes[2].name, "Hero Cutaway");
+
+    // Reorder keyframe 3 up to position 2 and verify live preview scrubber & Loop toggle stay inside card.
+    harness.click(&by_key("studio-rail-kf-up-2"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(state.borrow().camera_rail.keyframes[1].name, "Hero Cutaway");
+    let _scrub = harness.find(&by_key("studio-rail-scrub-slider"))?;
+    let motion_bar = harness.find(&by_key("studio-motion-select"))?;
+    let loop_sw = harness.find(&by_key("studio-rail-loop-toggle"))?;
+    assert!(
+        loop_sw.bounds.x + loop_sw.bounds.width
+            <= motion_bar.bounds.x + motion_bar.bounds.width + 1.0,
+        "Loop toggle must stay strictly inside camera-rail width: loop={:?} bar={:?}",
+        loop_sw.bounds,
+        motion_bar.bounds
+    );
+    harness.click(&by_key("studio-rail-loop-toggle"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(state.borrow().camera_rail.closed_loop);
+
+    // Toggle live rail preview play/stop.
+    harness.click(&by_key("studio-rail-preview-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(state.borrow().camera_rail_preview_playing);
+    harness.click(&by_key("studio-rail-preview-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!state.borrow().camera_rail_preview_playing);
+
+    // Project bundle round-trip preserves camera rail cleanly.
+    let bundle = state
+        .borrow()
+        .export_project_bundle(ui.workbench_mode.get_untracked());
+    assert_eq!(bundle.view.camera_rail.keyframes.len(), 3);
+
+    Ok(())
+}

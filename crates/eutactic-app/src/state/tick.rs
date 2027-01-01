@@ -820,6 +820,39 @@ impl WorkbenchState {
             let dt_s = f64::from(dt.clamp(0.001, 0.05));
             self.tick_factory_animation(dt_s);
         }
+        if self.camera_rail_preview_playing {
+            if !self.camera_rail.is_ready() {
+                self.camera_rail_preview_playing = false;
+            } else {
+                let segs = if self.camera_rail.closed_loop {
+                    self.camera_rail.keyframes.len()
+                } else {
+                    self.camera_rail.keyframes.len().saturating_sub(1)
+                }
+                .max(1) as f32;
+                let dur_s = (segs * 1.4).clamp(2.5, 16.0);
+                let next_u = self.camera_rail_preview_u + dt.clamp(0.001, 0.05) / dur_s;
+                if next_u >= 1.0 {
+                    if self.camera_rail.closed_loop {
+                        self.camera_rail_preview_u = next_u.rem_euclid(1.0);
+                    } else {
+                        self.camera_rail_preview_u = 1.0;
+                        self.camera_rail_preview_playing = false;
+                        state_changed = true;
+                    }
+                } else {
+                    self.camera_rail_preview_u = next_u;
+                }
+                if let Some(ref mut r) = self.renderer {
+                    r.camera = crate::camera_rail::evaluate_camera_rail(
+                        &self.camera_rail,
+                        r.camera,
+                        self.camera_rail_preview_u,
+                    );
+                    r.force_dirty();
+                }
+            }
+        }
 
         let drive_overlays = if self.gpu_dirty && !self.factory_scene_mounted {
             self.active_joint_drive_overlays()

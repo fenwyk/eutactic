@@ -62,6 +62,8 @@ pub struct WorkbenchUiInner {
     pub dfm_filter: Signal<usize>,
     /// Studio Still (`F9`) & Video Capture modal open state.
     pub studio_open: Signal<bool>,
+    /// Active tab inside the Studio Still & Video Capture modal (`0` = Render & Video, `1` = Camera Rail).
+    pub studio_tab: Signal<usize>,
     /// Studio Capture render engine selector (`0` = Path-Traced, `1` = Studio PCF Shadows, `2` = Interactive).
     pub studio_mode_select: SelectState,
     /// Studio Capture output video format selector (`0` = MP4 AV1, `1` = APNG, `2` = PNG Sequence).
@@ -80,6 +82,16 @@ pub struct WorkbenchUiInner {
     pub studio_burn_clock: Signal<bool>,
     /// Enable compact WebGPU neural denoiser on path-traced stills, videos, and live GI.
     pub studio_denoise_toggle: Signal<bool>,
+    /// Studio Capture camera motion selector (`0` = 360° Turntable, `1` = Keyframed Rail).
+    pub studio_motion_select: SelectState,
+    /// Studio Capture camera-rail closed-loop toggle mirror.
+    pub studio_rail_loop_toggle: Signal<bool>,
+    /// Studio Capture live camera-rail preview scrubber (`0.0..=1.0`).
+    pub studio_rail_preview_u: Signal<f32>,
+    /// Scroll controller for the Studio Capture keyframe list.
+    pub studio_rail_scroll: ScrollController,
+    /// Scroll controller for the Studio Capture modal body.
+    pub studio_body_scroll: ScrollController,
     /// Live progress snapshot while a non-blocking turntable or simulation capture is running.
     pub capture_progress: Signal<Option<crate::capture_job::CaptureProgress>>,
     /// Preferences modal open state.
@@ -422,6 +434,10 @@ pub struct WorkbenchUiInner {
     pub part_context_menu_part: Signal<Option<u16>>,
     /// Window logical `(x, y)` anchor coordinates for the unified part context menu overlay.
     pub part_context_menu_pos: Signal<(f32, f32)>,
+    /// Whether the Simple-Mode Radial Tool Wheel overlay is currently open.
+    pub radial_wheel_open: Signal<bool>,
+    /// Optional viewport-local `(x, y)` center for the Radial Tool Wheel (`None` = viewport center).
+    pub radial_wheel_pos: Signal<Option<(f32, f32)>>,
     /// Floating Guided Nanomachine Build Playbook visibility.
     pub playbook_open: Signal<bool>,
     /// Design Sweep primary parameter (Axis X) selector dropdown.
@@ -511,6 +527,7 @@ impl WorkbenchUi {
             export_tab: Signal::new(0),
             dfm_filter: Signal::new(0),
             studio_open: Signal::new(false),
+            studio_tab: Signal::new(0),
             studio_mode_select: SelectState::new(Some(0)),
             studio_format_select: SelectState::new(Some(0)),
             studio_res_select: SelectState::new(Some(1)),
@@ -524,6 +541,11 @@ impl WorkbenchUi {
             studio_orbit_input: NumberInputState::new(0.0),
             studio_burn_clock: Signal::new(true),
             studio_denoise_toggle: Signal::new(prefs.pathtrace_denoiser),
+            studio_motion_select: SelectState::new(Some(0)),
+            studio_rail_loop_toggle: Signal::new(false),
+            studio_rail_preview_u: Signal::new(0.0),
+            studio_rail_scroll: ScrollController::new(0.0, 0.0),
+            studio_body_scroll: ScrollController::new(0.0, 0.0),
             capture_progress: Signal::new(None),
             prefs_open: Signal::new(false),
             prefs_tab: Signal::new(0),
@@ -715,6 +737,8 @@ impl WorkbenchUi {
             part_context_menu_open: Signal::new(false),
             part_context_menu_part: Signal::new(None),
             part_context_menu_pos: Signal::new((0.0, 0.0)),
+            radial_wheel_open: Signal::new(false),
+            radial_wheel_pos: Signal::new(None),
             playbook_open: Signal::new(false),
             sweep_param_select: SelectState::new(Some(0)),
             sweep_last_param: Rc::new(RefCell::new(None)),
@@ -754,6 +778,7 @@ impl WorkbenchUi {
 
     /// Opens the unified part context menu for `part_id` at window logical coordinates `(x, y)`.
     pub fn open_part_context_menu(&self, part_id: u16, x: f32, y: f32) {
+        self.close_radial_wheel();
         self.part_context_menu_part.set(Some(part_id));
         self.part_context_menu_pos.set((x, y));
         self.part_context_menu_open.set(true);
@@ -771,9 +796,37 @@ impl WorkbenchUi {
         self.part_context_menu_open.get_untracked()
     }
 
+    /// Opens the Radial Tool Wheel at viewport-local coordinates `pos` (or centered when `None`).
+    pub fn open_radial_wheel(&self, pos: Option<(f32, f32)>) {
+        self.close_part_context_menu();
+        self.radial_wheel_pos.set(pos);
+        self.radial_wheel_open.set(true);
+    }
+
+    /// Closes the Radial Tool Wheel if currently open.
+    pub fn close_radial_wheel(&self) {
+        self.radial_wheel_open.set(false);
+    }
+
+    /// Toggles the Radial Tool Wheel open/closed at viewport-local coordinates `pos`.
+    pub fn toggle_radial_wheel(&self, pos: Option<(f32, f32)>) {
+        if self.radial_wheel_open.get_untracked() {
+            self.close_radial_wheel();
+        } else {
+            self.open_radial_wheel(pos);
+        }
+    }
+
+    /// Returns whether the Radial Tool Wheel overlay is currently open.
+    #[must_use]
+    pub fn is_radial_wheel_open(&self) -> bool {
+        self.radial_wheel_open.get_untracked()
+    }
+
     /// Opens the universal `⌘K` Command Palette with a fresh query.
     pub fn open_command_palette(&self) {
         self.close_part_context_menu();
+        self.close_radial_wheel();
         self.cmd_palette_query.set("");
         self.cmd_palette_idx.set(0);
         self.cmd_palette_open.set(true);
@@ -782,6 +835,7 @@ impl WorkbenchUi {
     /// Opens the Studio Still (`F9`) & Turntable Capture modal.
     pub fn open_studio_capture_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
         self.close_part_context_menu();
+        self.close_radial_wheel();
         if self.export_open.get_untracked() {
             self.cancel_export_dialog(state);
         }

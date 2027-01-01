@@ -3,6 +3,7 @@
 pub(crate) mod authoring_ops;
 pub(crate) mod cad_author_panel;
 pub(crate) mod camera;
+pub(crate) mod camera_rail;
 pub(crate) mod capture_job;
 pub mod cavity_ao;
 pub(crate) mod chemistry_panel;
@@ -30,6 +31,7 @@ pub(crate) mod playbook_hud;
 pub(crate) mod pmf_panel;
 pub(crate) mod preferences;
 pub(crate) mod prefs_dialog;
+pub(crate) mod radial_wheel;
 pub(crate) mod reactive_panel;
 pub(crate) mod recipe_editor;
 pub(crate) mod recipe_inspector;
@@ -488,7 +490,13 @@ pub fn run() {
                 if ui.any_modal_open() {
                     return;
                 }
-                let _ = ui.toggle_playback_space(&state);
+                if !ui.toggle_playback_space(&state)
+                    && ui.workspace_profile.get_untracked().is_simple()
+                    && ui.workbench_mode.get_untracked() == crate::state::WorkbenchMode::Design
+                {
+                    let pos = state.borrow().last_pointer_local.map(|[x, y]| (x, y));
+                    ui.toggle_radial_wheel(pos);
+                }
             }),
         )
         .action(
@@ -619,6 +627,10 @@ pub fn run() {
                     ui.shortcuts.cancel_capture();
                     return;
                 }
+                if ui.is_radial_wheel_open() {
+                    ui.close_radial_wheel();
+                    return;
+                }
                 if ui.is_part_context_menu_open() {
                     ui.close_part_context_menu();
                     return;
@@ -640,6 +652,7 @@ pub fn run() {
                     return;
                 }
                 if ui.studio_open.get_untracked() {
+                    state.borrow_mut().stop_camera_rail_preview(false);
                     ui.studio_open.set(false);
                     return;
                 }
@@ -901,6 +914,14 @@ pub fn run() {
                             ui_render.bump_scene();
                         } else {
                             if sync_hud {
+                                let rail_u = {
+                                    let st = st_render.borrow();
+                                    st.camera_rail_preview_playing
+                                        .then_some(st.camera_rail_preview_u)
+                                };
+                                if let Some(u) = rail_u {
+                                    ui_render.studio_rail_preview_u.set(u);
+                                }
                                 ui_render.bump_hud();
                             }
                             if sync_fps {

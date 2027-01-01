@@ -3,16 +3,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lumina::{AlignItems, Space, View, clone};
+use lumina::{AlignItems, Overflow, Space, View, clone};
 use lumina_ui::component;
 use lumina_ui::layout::{columns, hstack, label, vstack};
 use lumina_ui::overlay::{Modal, Tooltip};
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, button, dialog_shell, number_input, select_with_state, toggle,
-    with_control_size,
+    ButtonVariant, ControlSize, button, dialog_shell, number_input, scroll_view, select_with_state,
+    toggle, with_control_size,
 };
 
-use crate::capture_job::{CaptureJobConfig, CaptureJobKind, detect_sim_capture_source};
+use crate::camera_rail::build_camera_rail_section;
+use crate::capture_job::{
+    CaptureCameraPath, CaptureJobConfig, CaptureJobKind, detect_sim_capture_source,
+};
 use crate::clock_overlay::stamp_simulation_clock_rgba;
 use crate::icons;
 use crate::pathtracer::StudioCaptureMode;
@@ -52,7 +55,8 @@ pub fn build_studio_capture_modal(
         .key("studio-capture-modal")
         .dismiss_on_escape(true)
         .dismiss_on_outside(false)
-        .on_cancel(clone!([ui], move || {
+        .on_cancel(clone!([state, ui], move || {
+            state.borrow_mut().stop_camera_rail_preview(false);
             ui.studio_open.set(false);
         }))
         .content(clone!([state, ui], move || {
@@ -81,299 +85,427 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
 
     let mode_idx = ui.studio_mode_select.selected_signal().get().unwrap_or(0);
     let format_idx = ui.studio_format_select.selected_signal().get().unwrap_or(0);
+    let motion_idx = ui.studio_motion_select.selected_signal().get().unwrap_or(0);
+    let active_tab = ui.studio_tab.get();
     let is_path_traced = mode_idx == 0;
+    let is_rail_mode = motion_idx == 1;
+    let (rail_ready, rail_count) = {
+        let _scene = ui.scene_rev.get();
+        let st = state.borrow();
+        (st.camera_rail.is_ready(), st.camera_rail.keyframes.len())
+    };
+    let rail_tab_label = if rail_count > 0 {
+        format!("Camera Rail ({rail_count})")
+    } else {
+        "Camera Rail".to_string()
+    };
 
     let body = with_control_size(ControlSize::Small, || {
+        let tab_bar = lumina_ui::widgets::segmented_control_controlled(
+            &["Render & Video", rail_tab_label.as_str()],
+            Some(active_tab),
+            clone!([ui], move |idx| {
+                ui.studio_tab.set(idx);
+            }),
+        )
+        .full_width(true)
+        .key("studio-tab-select")
+        .label("Studio capture section")
+        .build()
+        .fill_width()
+        .no_shrink();
+
         let mut rows: Vec<View> = Vec::new();
-        rows.push(
-            label(format!(
-                "Capture publication stills, 360° turntables, or live simulation videos of {} ({} atoms) directly on GPU.",
-                asm_name,
-                format_count(atom_count),
-            ))
-            .body()
-            .secondary()
-            .wrap()
-            .build(),
-        );
-
-        rows.push(
-            vstack([
-                Tooltip::new(
-                    "Path-Traced uses multi-bounce GPU ray tracing with soft area shadows; Studio uses real-time soft shadows; Interactive uses fast analytical spheres.",
-                )
-                .trigger(label("Render engine").caption().secondary().build())
+        if active_tab == 0 {
+            rows.push(
+                label(format!(
+                    "Capture publication stills, 360° turntables, keyframed camera rails, or simulation videos of {} ({} atoms) directly on GPU.",
+                    asm_name,
+                    format_count(atom_count),
+                ))
+                .body()
+                .secondary()
+                .wrap()
                 .build(),
-                lumina_ui::widgets::segmented_control_controlled(
-                    &["Path-Traced", "Studio Shadows", "Interactive"],
-                    Some(mode_idx),
-                    clone!([ui], move |idx| {
-                        ui.studio_mode_select.selected_signal().set(Some(idx));
-                    }),
-                )
-                .full_width(true)
-                .key("studio-mode-select")
-                .label("Render engine")
-                .build()
-                .fill_width(),
-            ])
-            .gap(Space::Xs)
-            .build()
-            .fill_width(),
-        );
+            );
 
-        rows.push(
-            columns([
+            rows.push(
                 vstack([
                     Tooltip::new(
-                        "Royalty-free AV1 inside a fast-start MP4 container, lossless animated PNG (APNG), or an individual PNG frame folder.",
+                        "Path-Traced uses multi-bounce GPU ray tracing with soft area shadows; Studio uses real-time soft shadows; Interactive uses fast analytical spheres.",
                     )
-                    .trigger(label("Video format").caption().secondary().build())
+                    .trigger(label("Render engine").caption().secondary().build())
                     .build(),
                     lumina_ui::widgets::segmented_control_controlled(
-                        &["MP4 (AV1)", "APNG", "PNG Frames"],
-                        Some(format_idx),
+                        &["Path-Traced", "Studio Shadows", "Interactive"],
+                        Some(mode_idx),
                         clone!([ui], move |idx| {
-                            ui.studio_format_select.selected_signal().set(Some(idx));
+                            ui.studio_mode_select.selected_signal().set(Some(idx));
                         }),
                     )
                     .full_width(true)
-                    .key("studio-format-select")
-                    .label("Video format")
+                    .key("studio-mode-select")
+                    .label("Render engine")
                     .build()
                     .fill_width(),
                 ])
                 .gap(Space::Xs)
                 .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                vstack([
-                    Tooltip::new(
-                        "Output pixel resolution for stills, 360° turntables, and simulation videos across all three render engines.",
-                    )
-                    .trigger(label("Output resolution").caption().secondary().build())
-                    .build(),
-                    select_with_state(RESOLUTION_OPTIONS, &ui.studio_res_select)
-                        .label("Output resolution")
+                .fill_width(),
+            );
+
+            rows.push(
+                columns([
+                    vstack([
+                        Tooltip::new(
+                            "Royalty-free AV1 inside a fast-start MP4 container, lossless animated PNG (APNG), or an individual PNG frame folder.",
+                        )
+                        .trigger(label("Video format").caption().secondary().build())
+                        .build(),
+                        lumina_ui::widgets::segmented_control_controlled(
+                            &["MP4 (AV1)", "APNG", "PNG Frames"],
+                            Some(format_idx),
+                            clone!([ui], move |idx| {
+                                ui.studio_format_select.selected_signal().set(Some(idx));
+                            }),
+                        )
+                        .full_width(true)
+                        .key("studio-format-select")
+                        .label("Video format")
                         .build()
-                        .key("studio-res-select")
                         .fill_width(),
-                ])
-                .gap(Space::Xs)
-                .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            ])
-            .gap(Space::Sm)
-            .build()
-            .fill_width(),
-        );
-
-        rows.push(
-            columns([
-                hstack([
-                    Tooltip::new(if is_path_traced {
-                        "Samples per pixel for Path-Traced renders (4–16 is clean with the neural denoiser; 32–128 for raw Monte Carlo)."
-                    } else {
-                        "Only applies when Render engine is set to Path-Traced."
-                    })
-                    .trigger(label("Path-trace samples").caption().secondary().build())
+                    ])
+                    .gap(Space::Xs)
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    number_input(&ui.studio_spp_input)
-                        .key("studio-spp-input")
-                        .label("Path-trace samples")
-                        .disabled(!is_path_traced)
-                        .range(4.0, 128.0)
-                        .step(4.0)
-                        .precision(0)
-                        .build()
-                        .with_style(|s| s.width(84.0)),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                hstack([
-                    Tooltip::new(
-                        "Total deterministic frames rendered for a 360° turntable or simulation clip (up to 600 frames).",
-                    )
-                    .trigger(label("Clip frames").caption().secondary().build())
+                    vstack([
+                        Tooltip::new(
+                            "Output pixel resolution for stills, turntables, camera rails, and simulation videos across all three render engines.",
+                        )
+                        .trigger(label("Output resolution").caption().secondary().build())
+                        .build(),
+                        select_with_state(RESOLUTION_OPTIONS, &ui.studio_res_select)
+                            .label("Output resolution")
+                            .build()
+                            .key("studio-res-select")
+                            .fill_width(),
+                    ])
+                    .gap(Space::Xs)
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    number_input(&ui.studio_frames_input)
-                        .key("studio-frames-input")
-                        .label("Clip frames")
-                        .range(12.0, 600.0)
-                        .step(12.0)
-                        .precision(0)
-                        .build()
-                        .with_style(|s| s.width(84.0)),
                 ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
+                .gap(Space::Sm)
                 .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            ])
-            .gap(Space::Sm)
-            .build()
-            .fill_width(),
-        );
+                .fill_width(),
+            );
 
-        rows.push(
-            columns([
-                hstack([
-                    Tooltip::new("Playback frame rate encoded into the exported MP4 or APNG video.")
-                        .trigger(label("Playback rate (fps)").caption().secondary().build())
+            rows.push(
+                columns([
+                    hstack([
+                        Tooltip::new(if is_path_traced {
+                            "Samples per pixel for Path-Traced renders (4–16 is clean with the neural denoiser; 32–128 for raw Monte Carlo)."
+                        } else {
+                            "Only applies when Render engine is set to Path-Traced."
+                        })
+                        .trigger(label("Path-trace samples").caption().secondary().build())
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    number_input(&ui.studio_fps_input)
-                        .key("studio-fps-input")
-                        .label("Playback rate (fps)")
-                        .range(10.0, 60.0)
-                        .step(2.0)
-                        .precision(0)
+                        number_input(&ui.studio_spp_input)
+                            .key("studio-spp-input")
+                            .label("Path-trace samples")
+                            .disabled(!is_path_traced)
+                            .range(4.0, 128.0)
+                            .step(4.0)
+                            .precision(0)
+                            .build()
+                            .with_style(|s| s.width(84.0)),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    hstack([
+                        Tooltip::new(
+                            "Total deterministic frames rendered for a turntable, camera rail, or simulation clip (up to 600 frames).",
+                        )
+                        .trigger(label("Clip frames").caption().secondary().build())
                         .build()
-                        .with_style(|s| s.width(84.0)),
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        number_input(&ui.studio_frames_input)
+                            .key("studio-frames-input")
+                            .label("Clip frames")
+                            .range(12.0, 600.0)
+                            .step(12.0)
+                            .precision(0)
+                            .build()
+                            .with_style(|s| s.width(84.0)),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
+                .gap(Space::Sm)
                 .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                .fill_width(),
+            );
+
+            rows.push(
+                columns([
+                    hstack([
+                        Tooltip::new("Playback frame rate encoded into the exported MP4 or APNG video.")
+                            .trigger(label("Playback rate (fps)").caption().secondary().build())
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        number_input(&ui.studio_fps_input)
+                            .key("studio-fps-input")
+                            .label("Playback rate (fps)")
+                            .range(10.0, 60.0)
+                            .step(2.0)
+                            .precision(0)
+                            .build()
+                            .with_style(|s| s.width(84.0)),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    hstack([
+                        Tooltip::new(if is_rail_mode && rail_ready {
+                            "Simulation capture will sweep smoothly along your authored Keyframed Camera Rail."
+                        } else if can_capture_sim {
+                            "Optional smooth camera yaw orbit swept across a simulation capture (0° keeps the camera stationary)."
+                        } else {
+                            "Switch to Simulate, Factory, or load a Trajectory to configure simulation camera orbit."
+                        })
+                        .trigger(label("Sim orbit (°)").caption().secondary().build())
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        number_input(&ui.studio_orbit_input)
+                            .key("studio-orbit-input")
+                            .label("Simulation orbit degrees")
+                            .disabled(!can_capture_sim || (is_rail_mode && rail_ready))
+                            .range(0.0, 360.0)
+                            .step(15.0)
+                            .precision(0)
+                            .build()
+                            .with_style(|s| s.width(84.0)),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                ])
+                .gap(Space::Sm)
+                .build()
+                .fill_width(),
+            );
+
+            rows.push(
                 hstack([
                     Tooltip::new(if can_capture_sim {
-                        "Optional smooth camera yaw orbit swept across a simulation capture (0° keeps the camera stationary)."
+                        "Stamp a crisp bottom-left simulation timestamp (fs / ps / ns) onto every captured simulation frame and video."
                     } else {
-                        "Switch to Simulate, Factory, or load a Trajectory to configure simulation camera orbit."
+                        "Switch to Simulate, Factory, or load a Trajectory to burn a simulation clock onto captured video frames."
                     })
-                    .trigger(label("Sim orbit (°)").caption().secondary().build())
+                    .trigger(
+                        label("Simulation clock overlay (fs / ps)")
+                            .caption()
+                            .secondary()
+                            .build(),
+                    )
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    number_input(&ui.studio_orbit_input)
-                        .key("studio-orbit-input")
-                        .label("Simulation orbit degrees")
+                    toggle(&ui.studio_burn_clock, "")
+                        .a11y_label("Simulation clock overlay")
                         .disabled(!can_capture_sim)
-                        .range(0.0, 360.0)
-                        .step(15.0)
-                        .precision(0)
                         .build()
-                        .with_style(|s| s.width(84.0)),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-            ])
-            .gap(Space::Sm)
-            .build()
-            .fill_width(),
-        );
-
-        rows.push(
-            hstack([
-                Tooltip::new(if can_capture_sim {
-                    "Stamp a crisp bottom-left simulation timestamp (fs / ps / ns) onto every captured simulation frame and video."
-                } else {
-                    "Switch to Simulate, Factory, or load a Trajectory to burn a simulation clock onto captured video frames."
-                })
-                .trigger(
-                    label("Simulation clock overlay (fs / ps)")
-                        .caption()
-                        .secondary()
-                        .build(),
-                )
-                .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                toggle(&ui.studio_burn_clock, "")
-                    .a11y_label("Simulation clock overlay")
-                    .disabled(!can_capture_sim)
-                    .build()
-                    .key("studio-burn-clock-switch"),
-            ])
-            .gap(Space::Sm)
-            .align(AlignItems::Center)
-            .build()
-            .fill_width(),
-        );
-
-        rows.push(
-            vstack([
-                hstack([
-                    Tooltip::new(DENOISER_UI_EXPLANATION)
-                        .trigger(
-                            label("Neural WGSL denoiser (opt-out for raw Monte Carlo)")
-                                .caption()
-                                .secondary()
-                                .build(),
-                        )
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    toggle(&ui.studio_denoise_toggle, "")
-                        .a11y_label("Neural WGSL denoiser")
-                        .on_change(clone!([state, ui], move |enabled| {
-                            let mut st = state.borrow_mut();
-                            st.view.pathtrace_denoiser =
-                                if enabled && cfg!(feature = "bundled-denoiser") {
-                                    DenoiserMode::Neural
-                                } else {
-                                    DenoiserMode::Off
-                                };
-                            st.preferences.pathtrace_denoiser = enabled;
-                            st.gpu_dirty = true;
-                            drop(st);
-                            ui.prefs_denoise_toggle.set(enabled);
-                            ui.bump_scene();
-                        }))
-                        .build()
-                        .key("studio-denoise-switch"),
+                        .key("studio-burn-clock-switch"),
                 ])
                 .gap(Space::Sm)
                 .align(AlignItems::Center)
                 .build()
                 .fill_width(),
-                label(DENOISER_UI_EXPLANATION)
-                    .caption()
-                    .tertiary()
-                    .wrap()
+            );
+
+            rows.push(
+                vstack([
+                    hstack([
+                        Tooltip::new(DENOISER_UI_EXPLANATION)
+                            .trigger(
+                                label("Neural WGSL denoiser (opt-out for raw Monte Carlo)")
+                                    .caption()
+                                    .secondary()
+                                    .build(),
+                            )
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        toggle(&ui.studio_denoise_toggle, "")
+                            .a11y_label("Neural WGSL denoiser")
+                            .on_change(clone!([state, ui], move |enabled| {
+                                let mut st = state.borrow_mut();
+                                st.view.pathtrace_denoiser =
+                                    if enabled && cfg!(feature = "bundled-denoiser") {
+                                        DenoiserMode::Neural
+                                    } else {
+                                        DenoiserMode::Off
+                                    };
+                                st.preferences.pathtrace_denoiser = enabled;
+                                st.gpu_dirty = true;
+                                drop(st);
+                                ui.prefs_denoise_toggle.set(enabled);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                            .key("studio-denoise-switch"),
+                    ])
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
                     .build()
-                    .key("studio-denoise-explanation")
-                    .fill_width()
-                    .no_shrink()
-                    .with_style(|s| s.min_height(28.0)),
-            ])
-            .gap(Space::Xs)
-            .build()
-            .fill_width(),
-        );
+                    .fill_width(),
+                    label(DENOISER_UI_EXPLANATION)
+                        .caption()
+                        .tertiary()
+                        .wrap()
+                        .build()
+                        .key("studio-denoise-explanation")
+                        .fill_width()
+                        .no_shrink()
+                        .with_style(|s| s.min_height(28.0)),
+                ])
+                .gap(Space::Xs)
+                .build()
+                .fill_width(),
+            );
+
+            rows.push(
+                hstack([
+                    label(if is_rail_mode && rail_ready {
+                        format!("Camera motion: Keyframed Rail ({rail_count} keyframes)")
+                    } else if is_rail_mode {
+                        "Camera motion: Keyframed Rail (add at least 2 keyframes)".to_string()
+                    } else {
+                        "Camera motion: 360° Turntable".to_string()
+                    })
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    button("Configure Rail")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::SPLINE_RAIL)
+                        .on_click(clone!([ui], move || {
+                            ui.studio_tab.set(1);
+                        }))
+                        .build()
+                        .key("studio-open-rail-tab-btn")
+                        .no_shrink(),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+        } else {
+            rows.push(
+                vstack([
+                    Tooltip::new(
+                        "Choose a classic 360° orbit turntable or choreograph a multi-keyframe smooth camera flythrough (also applied to Simulation videos when ready).",
+                    )
+                    .trigger(label("Camera motion").caption().secondary().build())
+                    .build(),
+                    lumina_ui::widgets::segmented_control_controlled(
+                        &["360° Turntable", "Keyframed Rail"],
+                        Some(motion_idx),
+                        clone!([state, ui], move |idx| {
+                            if idx == 0 {
+                                state.borrow_mut().stop_camera_rail_preview(false);
+                            }
+                            ui.studio_motion_select.selected_signal().set(Some(idx));
+                        }),
+                    )
+                    .full_width(true)
+                    .key("studio-motion-select")
+                    .label("Camera motion")
+                    .build()
+                    .fill_width(),
+                ])
+                .gap(Space::Xs)
+                .build()
+                .fill_width(),
+            );
+
+            let is_busy_now = ui.capture_progress.get().is_some();
+            rows.push(build_camera_rail_section(state, ui, is_busy_now));
+        }
 
         let action_area = component(
             "studio-capture-actions",
             clone!([state, ui], move || {
                 let active_prog = ui.capture_progress.get();
+                let _scene = ui.scene_rev.get();
                 let is_busy = active_prog.is_some();
+                let rail_active = ui.studio_motion_select.selected_signal().get().unwrap_or(0) == 1;
+                let rail_ok = state.borrow().camera_rail.is_ready();
 
                 let mut block: Vec<View> = Vec::new();
+                let primary_clip_btn = if rail_active {
+                    Tooltip::new(if rail_ok {
+                        "Capture a smooth multi-keyframe camera flythrough video in the selected format (non-blocking)."
+                    } else {
+                        "Add at least 2 camera keyframes above to capture a Keyframed Camera Rail video."
+                    })
+                    .trigger(
+                        button("Capture Camera Rail…")
+                            .variant(if rail_ok {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .icon(icons::SPLINE_RAIL)
+                            .disabled(is_busy || !rail_ok)
+                            .on_click(clone!([state, ui], move || {
+                                trigger_camera_rail_capture(&state, &ui);
+                            }))
+                            .build()
+                            .key("studio-rail-capture-btn")
+                            .with_style(|s| s.flex_grow(1.0)),
+                    )
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0))
+                } else {
+                    Tooltip::new(
+                        "Capture a deterministic 360° camera orbit in the selected video format (non-blocking).",
+                    )
+                    .trigger(
+                        button("Capture 360° Turntable…")
+                            .variant(ButtonVariant::Secondary)
+                            .icon(icons::ROTATE_CW)
+                            .disabled(is_busy)
+                            .on_click(clone!([state, ui], move || {
+                                trigger_turntable_capture(&state, &ui);
+                            }))
+                            .build()
+                            .key("studio-turntable-btn")
+                            .with_style(|s| s.flex_grow(1.0)),
+                    )
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0))
+                };
+
                 block.push(
                     hstack([
-                        Tooltip::new(
-                            "Capture a deterministic 360° camera orbit in the selected video format (non-blocking).",
-                        )
-                        .trigger(
-                            button("Capture 360° Turntable…")
-                                .variant(ButtonVariant::Secondary)
-                                .icon(icons::ROTATE_CW)
-                                .disabled(is_busy)
-                                .on_click(clone!([state, ui], move || {
-                                    trigger_turntable_capture(&state, &ui);
-                                }))
-                                .build()
-                                .key("studio-turntable-btn")
-                                .with_style(|s| s.flex_grow(1.0)),
-                        )
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0)),
+                        primary_clip_btn,
                         Tooltip::new(if can_capture_sim {
-                            format!(
-                                "Capture deterministic frames from {sim_kind_label} in the selected video format."
-                            )
+                            if rail_active && rail_ok {
+                                format!(
+                                    "Capture deterministic frames from {sim_kind_label} while flying along your Keyframed Camera Rail."
+                                )
+                            } else {
+                                format!(
+                                    "Capture deterministic frames from {sim_kind_label} in the selected video format."
+                                )
+                            }
                         } else {
                             "Switch to Simulate, Factory, or load/record a Trajectory first to capture a simulation video.".to_string()
                         })
@@ -451,28 +583,45 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                 vstack(block).gap(Space::Xs).build().fill_width()
             }),
         );
-        rows.push(action_area);
+        let tab_scroll = View::new()
+            .with_style(|s| {
+                s.flex_grow(1.0)
+                    .min_width(0.0)
+                    .min_height(0.0)
+                    .overflow(Overflow::Hidden)
+            })
+            .child(
+                scroll_view(vstack(rows).gap(Space::Sm).build().fill_width())
+                    .controller(&ui.studio_body_scroll)
+                    .key_prefix("studio-capture-body-scroll")
+                    .fill()
+                    .build(),
+            );
 
-        vstack(rows).gap(Space::Sm).build().fill_width()
+        vstack([tab_bar, tab_scroll, action_area.no_shrink()])
+            .gap(Space::Sm)
+            .build()
+            .with_style(|s| s.fill())
     });
 
     let _actions_rev = ui.actions.revision().get();
     let still_subtitle = format!(
-        "{}, Studio shadows & AV1 MP4 / APNG video",
+        "{}, keyframed camera rails & AV1 MP4 / APNG video",
         crate::keybindings::label_with_shortcut(
             "Path-traced stills",
             &ui.actions,
             crate::keybindings::FILE_STUDIO_CAPTURE,
         )
     );
-    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(580.0, 560.0, 780.0, 720.0);
+    let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(600.0, 610.0, 800.0, 740.0);
     dialog_shell("Studio Still & Video Capture", body)
         .subtitle(still_subtitle)
         .size(dlg_w, dlg_h)
         .body_padding(Space::Md)
         .cancel_label("Close")
         .confirm_label("Render Still (.png)…")
-        .on_cancel(clone!([ui], move || {
+        .on_cancel(clone!([state, ui], move || {
+            state.borrow_mut().stop_camera_rail_preview(false);
             ui.studio_open.set(false);
         }))
         .on_confirm(clone!([state, ui], move || {
@@ -521,14 +670,17 @@ fn read_capture_job_config(
     let spp = (ui.studio_spp_input.signal().get_untracked().round() as u32).clamp(4, 128);
     let frames = (ui.studio_frames_input.signal().get_untracked().round() as u32).clamp(12, 600);
     let fps = (ui.studio_fps_input.signal().get_untracked().round() as u16).clamp(10, 60);
-    let orbit_deg_total = match kind {
-        CaptureJobKind::Turntable => 360.0,
-        CaptureJobKind::Simulation(_) => ui
-            .studio_orbit_input
-            .signal()
-            .get_untracked()
-            .clamp(0.0, 360.0),
-    };
+    let use_rail = ui
+        .studio_motion_select
+        .selected_signal()
+        .get_untracked()
+        .unwrap_or(0)
+        == 1;
+    let orbit_deg_sim = ui
+        .studio_orbit_input
+        .signal()
+        .get_untracked()
+        .clamp(0.0, 360.0);
     let burn_clock = ui.studio_burn_clock.get_untracked();
     let denoiser = if ui.studio_denoise_toggle.get_untracked() {
         DenoiserMode::Neural
@@ -536,13 +688,38 @@ fn read_capture_job_config(
         DenoiserMode::Off
     };
 
-    let (slug, vp_w, vp_h) = {
+    let (slug, vp_w, vp_h, camera_rail) = {
         let st = state.borrow();
         let Some(renderer) = st.renderer.as_ref() else {
             return Err("3D GPU viewport is not initialized yet.".to_string());
         };
         let (w, h) = renderer.dimensions();
-        (st.active_export_slug(), w, h)
+        (st.active_export_slug(), w, h, st.camera_rail.clone())
+    };
+    let camera_path = match kind {
+        CaptureJobKind::Turntable => CaptureCameraPath::Orbit {
+            total_deg: 360.0,
+            looping: true,
+        },
+        CaptureJobKind::CameraRail => {
+            if !camera_rail.is_ready() {
+                return Err(
+                    "Add at least 2 camera keyframes to capture a Keyframed Camera Rail."
+                        .to_string(),
+                );
+            }
+            CaptureCameraPath::KeyframedRail(camera_rail)
+        }
+        CaptureJobKind::Simulation(_) => {
+            if use_rail && camera_rail.is_ready() {
+                CaptureCameraPath::KeyframedRail(camera_rail)
+            } else {
+                CaptureCameraPath::Orbit {
+                    total_deg: orbit_deg_sim,
+                    looping: false,
+                }
+            }
+        }
     };
     let (width, height) = resolve_capture_dimensions(res_idx, vp_w, vp_h);
 
@@ -556,7 +733,7 @@ fn read_capture_job_config(
         denoiser,
         frames,
         fps,
-        orbit_deg_total,
+        camera_path,
         burn_clock,
         slug,
     })
@@ -758,6 +935,18 @@ pub fn trigger_turntable_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
     launch_capture_job(state, ui, cfg);
 }
 
+/// Starts a non-blocking deterministic multi-keyframe camera rail video capture.
+pub fn trigger_camera_rail_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let cfg = match read_capture_job_config(state, ui, CaptureJobKind::CameraRail) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = ui.toasts.error(err);
+            return;
+        }
+    };
+    launch_capture_job(state, ui, cfg);
+}
+
 /// Starts a non-blocking deterministic simulation video capture (`Trajectory`, `Simulate`, or `Factory`).
 pub fn trigger_simulation_capture(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
     let source = {
@@ -796,6 +985,7 @@ fn launch_capture_job(
     {
         let kind_slug = match cfg.kind {
             CaptureJobKind::Turntable => "turntable",
+            CaptureJobKind::CameraRail => "camera_rail",
             CaptureJobKind::Simulation(_) => "simulation",
         };
         let format = cfg.format;
@@ -871,7 +1061,7 @@ fn launch_wasm_capture_job(
     use std::cell::Cell;
 
     use crate::capture_job::{
-        CaptureProgress, advance_state_for_frame, frame_camera, prepare_state_for_capture,
+        CaptureProgress, advance_state_for_frame, frame_camera_for_path, prepare_state_for_capture,
         yield_browser_frame,
     };
     use crate::video_encoder::{WebCodecsMp4Encoder, even_video_dimensions};
@@ -912,10 +1102,12 @@ fn launch_wasm_capture_job(
 
     let kind_slug = match cfg.kind {
         CaptureJobKind::Turntable => "turntable",
+        CaptureJobKind::CameraRail => "camera_rail",
         CaptureJobKind::Simulation(_) => "simulation",
     };
     let kind_label = match cfg.kind {
         CaptureJobKind::Turntable => "Turntable",
+        CaptureJobKind::CameraRail => "Camera Rail",
         CaptureJobKind::Simulation(_) => "Simulation",
     };
     let started_at = web_time::Instant::now();
@@ -949,8 +1141,10 @@ fn launch_wasm_capture_job(
             Vec::with_capacity(cfg.frames as usize)
         };
 
-        let cached_turntable_scene = if matches!(cfg.kind, CaptureJobKind::Turntable)
-            && cfg.mode == StudioCaptureMode::PathTraced
+        let cached_turntable_scene = if matches!(
+            cfg.kind,
+            CaptureJobKind::Turntable | CaptureJobKind::CameraRail
+        ) && cfg.mode == StudioCaptureMode::PathTraced
         {
             state_clone
                 .borrow()
@@ -961,7 +1155,6 @@ fn launch_wasm_capture_job(
             None
         };
 
-        let is_turntable = matches!(cfg.kind, CaptureJobKind::Turntable);
         for f in 0..cfg.frames {
             if cancel_flag.get() {
                 if let Some(r) = state_clone.borrow_mut().renderer.as_mut() {
@@ -972,7 +1165,7 @@ fn launch_wasm_capture_job(
                 return;
             }
 
-            let cam = frame_camera(base_cam, f, cfg.frames, cfg.orbit_deg_total, is_turntable);
+            let cam = frame_camera_for_path(base_cam, f, cfg.frames, &cfg.camera_path);
             let sim_clock_fs = {
                 let mut st = state_clone.borrow_mut();
                 advance_state_for_frame(&mut st, cfg.kind, f, cfg.frames, view_settings)
