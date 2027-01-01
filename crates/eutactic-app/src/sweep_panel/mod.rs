@@ -152,11 +152,13 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         let mut row1: Vec<View> = vec![
             label("Axis X").caption().secondary().build().no_shrink(),
             select_with_state(&param_labels, &ui.sweep_param_select)
+                .label("Sweep axis X parameter")
                 .build()
                 .key("sweep-param-select")
                 .with_style(|s| s.width(148.0).flex_shrink(0.0)),
             number_input(&ui.sweep_min_input)
                 .key("sweep-min-input")
+                .label("Axis X minimum")
                 .range(range_lo_x, range_hi_x)
                 .step(range_step_x)
                 .build()
@@ -164,6 +166,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             label("–").caption().tertiary().build().no_shrink(),
             number_input(&ui.sweep_max_input)
                 .key("sweep-max-input")
+                .label("Axis X maximum")
                 .range(range_lo_x, range_hi_x)
                 .step(range_step_x)
                 .build()
@@ -174,6 +177,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             row1.push(label("Axis Y").caption().secondary().build().no_shrink());
             row1.push(
                 select_with_state(&y_label_refs, &ui.sweep_param_y_select)
+                    .label("Sweep axis Y parameter")
                     .build()
                     .key("sweep-param-y-select")
                     .with_style(|s| s.width(132.0).flex_shrink(0.0)),
@@ -183,6 +187,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 row1.push(
                     number_input(&ui.sweep_min_y_input)
                         .key("sweep-min-y-input")
+                        .label("Axis Y minimum")
                         .range(lo_y, hi_y)
                         .step(step_y)
                         .build()
@@ -192,6 +197,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 row1.push(
                     number_input(&ui.sweep_max_y_input)
                         .key("sweep-max-y-input")
+                        .label("Axis Y maximum")
                         .range(lo_y, hi_y)
                         .step(step_y)
                         .build()
@@ -232,6 +238,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         let mut row2: Vec<View> = vec![
             label("Objective").caption().secondary().build().no_shrink(),
             select_with_state(DesignObjective::LABELS, &ui.sweep_objective_select)
+                .label("Sweep objective")
                 .build()
                 .key("sweep-objective-select")
                 .with_style(|s| s.width(164.0).flex_shrink(0.0)),
@@ -242,6 +249,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 .no_shrink(),
             number_input(&ui.sweep_steps_input)
                 .key("sweep-steps-input")
+                .label("Initial sweep samples")
                 .range(3.0, 15.0)
                 .step(1.0)
                 .build()
@@ -253,6 +261,7 @@ pub fn build_design_sweep_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             row2.push(
                 number_input(&ui.sweep_bo_steps_input)
                     .key("sweep-bo-steps-input")
+                    .label("Bayesian optimization steps")
                     .range(0.0, 12.0)
                     .step(1.0)
                     .build()

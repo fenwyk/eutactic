@@ -110,6 +110,7 @@ pub fn build_pmf_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             let name_refs: Vec<&str> = mate_names.iter().map(String::as_str).collect();
             items.push(
                 select_with_state(&name_refs, &ui.mate_select)
+                    .label("PMF mate")
                     .in_toolbar()
                     .on_change(clone!([state, ui], move |idx, _| {
                         let mut st = state.borrow_mut();

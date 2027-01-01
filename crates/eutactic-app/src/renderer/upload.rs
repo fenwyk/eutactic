@@ -205,13 +205,14 @@ impl AtomicRenderer {
                 .unwrap_or(DfmSiteStatus::Interior);
             let subbox_role = diag.subbox_roles.and_then(|roles| roles.get(idx).copied());
 
+            let [sem_ok, sem_warn, sem_err] = settings.semantic_colors;
             let rgb = match settings.lens {
                 ViewportLens::ElementCpk => atom.element.cpk_rgb(),
                 ViewportLens::Subassembly => part_palette(atom.part_id),
-                ViewportLens::ClearanceMap => clearance_color(clearance),
+                ViewportLens::ClearanceMap => clearance_color(clearance, settings.semantic_colors),
                 ViewportLens::AtomicDrc => match drc_lvl {
-                    2 => [0.92, 0.24, 0.18],
-                    1 => [0.92, 0.68, 0.16],
+                    2 => sem_err,
+                    1 => sem_warn,
                     _ => [0.34, 0.35, 0.37],
                 },
                 ViewportLens::StrainEnergy => heat_ramp((strain_ev / 0.45).clamp(0.0, 1.0)),
@@ -225,42 +226,42 @@ impl AtomicRenderer {
                     };
                     if let Some(r) = chem_risk {
                         if dfm_status == DfmSiteStatus::Blocked {
-                            [0.92, 0.18, 0.18]
+                            sem_err
                         } else {
                             let t = r.clamp(0.0, 1.0);
                             if t < 0.5 {
                                 let u = t * 2.0;
                                 [
-                                    0.18 + (0.95 - 0.18) * u,
-                                    0.78 + (0.68 - 0.78) * u,
-                                    0.46 + (0.15 - 0.46) * u,
+                                    sem_ok[0] + (sem_warn[0] - sem_ok[0]) * u,
+                                    sem_ok[1] + (sem_warn[1] - sem_ok[1]) * u,
+                                    sem_ok[2] + (sem_warn[2] - sem_ok[2]) * u,
                                 ]
                             } else {
                                 let u = (t - 0.5) * 2.0;
                                 [
-                                    0.95 + (0.92 - 0.95) * u,
-                                    0.68 + (0.22 - 0.68) * u,
-                                    0.15 + (0.18 - 0.15) * u,
+                                    sem_warn[0] + (sem_err[0] - sem_warn[0]) * u,
+                                    sem_warn[1] + (sem_err[1] - sem_warn[1]) * u,
+                                    sem_warn[2] + (sem_err[2] - sem_warn[2]) * u,
                                 ]
                             }
                         }
                     } else {
                         match dfm_status {
-                            DfmSiteStatus::Clear => [0.18, 0.78, 0.46],
-                            DfmSiteStatus::Tight => [0.95, 0.68, 0.15],
-                            DfmSiteStatus::Blocked => [0.92, 0.22, 0.18],
+                            DfmSiteStatus::Clear => sem_ok,
+                            DfmSiteStatus::Tight => sem_warn,
+                            DfmSiteStatus::Blocked => sem_err,
                             DfmSiteStatus::Interior => [0.32, 0.34, 0.37],
                         }
                     }
                 }
                 ViewportLens::SubboxCoupling => {
                     if atom.flags.contains(AtomFlags::ACTIVE_SITE) {
-                        [0.94, 0.24, 0.22]
+                        sem_err
                     } else {
                         match subbox_role {
-                            Some(SubboxRole::SpringCoupled) => [0.94, 0.68, 0.16],
+                            Some(SubboxRole::SpringCoupled) => sem_warn,
                             Some(SubboxRole::BoundaryFixed) => [0.36, 0.42, 0.54],
-                            Some(SubboxRole::CapHydrogen) => [0.46, 0.84, 0.72],
+                            Some(SubboxRole::CapHydrogen) => settings.selection_accent,
                             Some(SubboxRole::Active) | None => atom.element.cpk_rgb(),
                         }
                     }

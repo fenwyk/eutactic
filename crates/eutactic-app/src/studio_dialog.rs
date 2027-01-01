@@ -153,6 +153,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                     .trigger(label("Output resolution").caption().secondary().build())
                     .build(),
                     select_with_state(RESOLUTION_OPTIONS, &ui.studio_res_select)
+                        .label("Output resolution")
                         .build()
                         .key("studio-res-select")
                         .fill_width(),
@@ -179,6 +180,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     number_input(&ui.studio_spp_input)
                         .key("studio-spp-input")
+                        .label("Path-trace samples")
                         .disabled(!is_path_traced)
                         .range(4.0, 128.0)
                         .step(4.0)
@@ -199,6 +201,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     number_input(&ui.studio_frames_input)
                         .key("studio-frames-input")
+                        .label("Clip frames")
                         .range(12.0, 600.0)
                         .step(12.0)
                         .precision(0)
@@ -224,6 +227,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     number_input(&ui.studio_fps_input)
                         .key("studio-fps-input")
+                        .label("Playback rate (fps)")
                         .range(10.0, 60.0)
                         .step(2.0)
                         .precision(0)
@@ -245,6 +249,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     number_input(&ui.studio_orbit_input)
                         .key("studio-orbit-input")
+                        .label("Simulation orbit degrees")
                         .disabled(!can_capture_sim)
                         .range(0.0, 360.0)
                         .step(15.0)
@@ -278,6 +283,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 toggle(&ui.studio_burn_clock, "")
+                    .a11y_label("Simulation clock overlay")
                     .disabled(!can_capture_sim)
                     .build()
                     .key("studio-burn-clock-switch"),
@@ -301,6 +307,7 @@ pub fn build_studio_capture_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     toggle(&ui.studio_denoise_toggle, "")
+                        .a11y_label("Neural WGSL denoiser")
                         .on_change(clone!([state, ui], move |enabled| {
                             let mut st = state.borrow_mut();
                             st.view.pathtrace_denoiser =

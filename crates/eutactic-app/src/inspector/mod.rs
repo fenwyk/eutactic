@@ -457,10 +457,17 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
     let is_simple = ui.workspace_profile.get().is_simple();
     let header_title = if is_simple { "Builder" } else { "Inspector" };
-    let header = hstack([label(header_title).subheading().build(), spacer().build()])
-        .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
-        .build()
-        .no_shrink();
+    let header = hstack([
+        label(header_title)
+            .subheading()
+            .build()
+            .role(lumina::Role::Heading { level: 2 })
+            .label(header_title),
+        spacer().build(),
+    ])
+    .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+    .build()
+    .no_shrink();
 
     let body = with_control_size(ControlSize::Small, || {
         if is_simple {
@@ -634,7 +641,12 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 }
 
 pub(super) fn section_heading(text: &str) -> View {
-    label(text).caption().secondary().build()
+    label(text)
+        .caption()
+        .secondary()
+        .build()
+        .role(lumina::Role::Heading { level: 3 })
+        .label(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -652,14 +664,16 @@ pub(super) fn param_length_row(
         crate::state::LengthUnit::Nanometers => 2,
         crate::state::LengthUnit::Angstroms => 1,
     };
+    let field_label = format!("{base_caption} ({})", unit.suffix());
     hstack([
-        label(format!("{base_caption} ({})", unit.suffix()))
+        label(&field_label)
             .caption()
             .secondary()
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         number_input(num_state)
             .key(key)
+            .label(&field_label)
             .range(unit.from_angstrom_f32(min_a), unit.from_angstrom_f32(max_a))
             .step(unit.from_angstrom_f32(step_a))
             .precision(precision)
@@ -690,6 +704,7 @@ pub(super) fn param_number_row(
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         number_input(num_state)
             .key(key)
+            .label(caption)
             .range(min, max)
             .step(step)
             .on_change(on_commit)
@@ -706,6 +721,7 @@ pub(super) fn passivant_row(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
     vstack([
         label("Surface passivation").caption().secondary().build(),
         select_with_state(PASSIVANT_OPTIONS, &ui.passivant_select)
+            .label("Surface passivation")
             .on_change(clone!([state, ui], move |idx, _| {
                 let species = idx_to_passivant(idx);
                 let mut st = state.borrow_mut();
@@ -746,6 +762,7 @@ pub(super) fn dimer_toggle_row(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         toggle(&ui.recon_toggle, "")
+            .a11y_label("Diamond (100) 2×1 dimers")
             .on_change(clone!([state, ui], move |enabled| {
                 let mut st = state.borrow_mut();
                 match st.params {
@@ -786,6 +803,7 @@ pub(super) fn slice_row(
                     .with_style(|s| s.width(62.0).flex_shrink(0.0)),
                 slider(&sig)
                     .key(&slider_key)
+                    .label(title)
                     .range(0.05, 1.0)
                     .on_change(move |v| cb(v))
                     .build()

@@ -1437,7 +1437,10 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .build()
             .no_shrink(),
         text_input(&ui.cmd_palette_query)
+            .label("Search commands")
             .placeholder("Type a command or goal (e.g. teflon, weld, isolate, samson, drift)…")
+            .request_focus()
+            .consume_vertical_arrows(false)
             .on_change(clone!([ui], move |_| {
                 ui.cmd_palette_idx.set(0);
                 ui.cmd_palette_scroll
@@ -1515,6 +1518,7 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                             execute_palette_command(cmd_id, &state, &ui);
                         }))
                         .build()
+                        .a11y_in_set(idx, match_len)
                         .fill_width(),
                 );
             }
@@ -1524,6 +1528,9 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .align(AlignItems::Stretch)
             .padding(Space::Xs)
             .build()
+            .role(Role::List)
+            .label("Matching commands")
+            .a11y_set_size(match_len)
             .fill_width();
         scroll_view(content)
             .controller(&ui.cmd_palette_scroll)
@@ -1537,6 +1544,8 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .caption()
             .tertiary()
             .build()
+            .role(Role::Status)
+            .live(lumina::Live::Polite)
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         label("↑↓ navigate · Enter run · Esc close")
             .caption()
@@ -1549,6 +1558,11 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
     .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
     .build()
     .fill_width();
+
+    let (pal_w, pal_h) = crate::theme::clamped_dialog_size(560.0, 440.0, 720.0, 560.0);
+    let density = ThemeContext::current_theme().density().scale.max(0.5);
+    let scaled_w = (pal_w * density).round();
+    let scaled_h = (pal_h * density).round();
 
     vstack([
         search_bar,
@@ -1571,9 +1585,11 @@ pub fn build_command_palette_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
     .align(AlignItems::Stretch)
     .build()
     .key("command-palette-shell")
+    .role(Role::Dialog)
+    .label("Command Palette")
     .with_style(move |s| {
-        s.width(560.0)
-            .height(440.0)
+        s.width(scaled_w)
+            .height(scaled_h)
             .background(tc.surface)
             .border(1.0, tc.border)
             .corner_radius(Radius::Md)

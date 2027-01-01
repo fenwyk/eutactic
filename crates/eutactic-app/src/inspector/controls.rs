@@ -73,6 +73,7 @@ pub(super) fn build_kinematic_mate_section(
             let mate_opts: Vec<&str> = mate_names.iter().map(String::as_str).collect();
             sections.push(
                 select_with_state(&mate_opts, &ui.mate_select)
+                    .label("Active kinematic mate")
                     .on_change(clone!([state, ui], move |idx, _| {
                         let mut st = state.borrow_mut();
                         st.active_mate_idx = idx;
@@ -115,6 +116,7 @@ pub(super) fn build_kinematic_mate_section(
                             .fill_width(),
                             slider(&ui.mate_val)
                                 .key("inspector-mate-slider")
+                                .label("Kinematic mate value")
                                 .range(min_f32, max_f32)
                                 .on_change(clone!([state, ui], move |v| {
                                     let paused_playback = {
@@ -252,6 +254,7 @@ pub(super) fn build_cutaway_section(
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 toggle(&ui.show_cutaway_frame_toggle, "")
+                    .a11y_label("Show cutaway frame")
                     .on_change(clone!([state, ui], move |enabled| {
                         state.borrow_mut().set_cutaway_frame(enabled);
                         ui.bump_scene();
@@ -271,6 +274,7 @@ pub(super) fn build_cutaway_section(
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 toggle(&ui.cut_housing_toggle, "")
+                    .a11y_label("Slice housing only")
                     .on_change(clone!([state, ui], move |enabled| {
                         {
                             let mut st = state.borrow_mut();
@@ -295,6 +299,7 @@ pub(super) fn build_cutaway_section(
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 toggle(&ui.hide_h_toggle, "")
+                    .a11y_label("Hide surface hydrogens")
                     .on_change(clone!([state, ui], move |enabled| {
                         let mut st = state.borrow_mut();
                         st.view.hide_hydrogens = enabled;
@@ -461,6 +466,7 @@ pub(super) fn build_energetics_section(
             .build()
             .fill_width(),
             select_with_state(opts, &ui.force_model_select)
+                .label("Force model")
                 .on_change(clone!([state, ui], move |idx, _| {
                     ui.select_force_model(idx, &state);
                 }))
@@ -501,6 +507,7 @@ pub(super) fn build_energetics_section(
                     .build(),
                     spacer().build(),
                     toggle(&ui.fire_warmstart_toggle, "")
+                        .a11y_label("Neural FIRE warm-start")
                         .on_change(clone!([state, ui], move |enabled| {
                             {
                                 let mut st = state.borrow_mut();
@@ -541,6 +548,7 @@ pub(super) fn build_energetics_section(
                     eutactic_phys::PartialChargeMode::LABELS,
                     &ui.inspector_polar_charge_select,
                 )
+                .label("Polar surface charges")
                 .on_change(clone!([state, ui], move |idx, _| {
                     let req = eutactic_phys::PartialChargeMode::from_index(idx);
                     let eff =

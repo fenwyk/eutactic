@@ -196,6 +196,7 @@ pub fn build_trajectory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
 
         let scrubber = slider(&ui.traj_frame_sig)
             .key("traj-frame-slider")
+            .label("Trajectory frame")
             .range(0.0, (n_frames.saturating_sub(1)).max(1) as f32)
             .on_change(clone!([state, ui], move |v| {
                 let idx = v.round().max(0.0) as usize;

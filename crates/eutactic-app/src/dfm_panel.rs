@@ -71,6 +71,7 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         )
         .trigger(
             select_with_state(TOOLTIP_OPTIONS, &ui.dfm_tooltip_select)
+                .label("Mechanosynthetic tooltip")
                 .in_toolbar()
                 .on_change(clone!([state, ui], move |idx, _| {
                     let mut st = state.borrow_mut();
@@ -112,6 +113,7 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         )
         .trigger(
             select_with_state(COMPLIANCE_OPTIONS, &ui.dfm_compliance_select)
+                .label("Manipulator compliance")
                 .in_toolbar()
                 .on_change(clone!([state, ui], move |idx, _| {
                     let mut st = state.borrow_mut();

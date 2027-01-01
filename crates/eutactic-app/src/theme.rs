@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use lumina::{Color, ColorScheme, PreferenceOverrides};
+use lumina::{Color, ColorScheme};
 use lumina_ui::theme::{
     BadgeTheme, BreadcrumbTheme, ButtonOrder, ButtonTheme, CheckboxTheme, CodeEditorTheme,
     ControlPlacement, ControlShape, CustomTheme, DefaultTheme, Density, DialogTheme, DragTheme,
@@ -108,6 +108,9 @@ pub struct AppliedTheme {
     pub clear_color: Option<wgpu::Color>,
     /// Active theme sRGB `[r, g, b]` selection highlight rim color for 3D shaders.
     pub selection_accent: [f32; 3],
+    /// Active theme sRGB `[success, warning, error]` colors for 3D diagnostic lenses
+    /// (keeps 3D atoms 1:1 with the Lens Legend HUD, including High Contrast cobalt success).
+    pub semantic_colors: [[f32; 3]; 3],
     /// Optional plain-language error if a custom theme file could not be loaded.
     pub error: Option<String>,
 }
@@ -253,7 +256,7 @@ impl Palette {
         control_border: Color::hex(0x607186),
         text_primary: Color::hex(0xE6EDF5),
         text_secondary: Color::hex(0x97A6B8),
-        text_tertiary: Color::hex(0x6F8094),
+        text_tertiary: Color::hex(0x8294A8),
         accent: Color::hex(0x38C6D4),
         accent_hover: Color::hex(0x52D4E1),
         accent_pressed: Color::hex(0x28B0BE),
@@ -273,7 +276,7 @@ impl Palette {
         row_stripe: Color::hex(0xD8E6F5).with_alpha(0.025),
         disabled_bg: Color::hex(0x1D242E),
         disabled_text: Color::hex(0x5B697B),
-        toggle_off: Color::hex(0x3C495B),
+        toggle_off: Color::hex(0x607186),
         syn_keyword: Color::hex(0x4AD2DF),
         syn_string: Color::hex(0x74D99F),
         syn_number: Color::hex(0xF0BC5E),
@@ -297,7 +300,7 @@ impl Palette {
         control_border: Color::hex(0x697B8F),
         text_primary: Color::hex(0x131B24),
         text_secondary: Color::hex(0x465568),
-        text_tertiary: Color::hex(0x5E6F84),
+        text_tertiary: Color::hex(0x536377),
         accent: Color::hex(0x0A7382),
         accent_hover: Color::hex(0x086270),
         accent_pressed: Color::hex(0x06525E),
@@ -361,7 +364,7 @@ impl Palette {
         row_stripe: Color::WHITE.with_alpha(0.04),
         disabled_bg: Color::hex(0x1B222C),
         disabled_text: Color::hex(0x9BAAB8),
-        toggle_off: Color::hex(0x3A4554),
+        toggle_off: Color::hex(0x6E7F94),
         syn_keyword: Color::hex(0x5CE1F0),
         syn_string: Color::hex(0x7CE8B2),
         syn_number: Color::hex(0xFFE066),
@@ -390,7 +393,7 @@ impl Palette {
         accent_hover: Color::hex(0x004450),
         accent_pressed: Color::hex(0x00333D),
         accent_ink: Color::WHITE,
-        accent_subtle: Color::hex(0xC7EBF0),
+        accent_subtle: Color::hex(0xE4F6F9),
         success: Color::hex(0x003D80),
         success_subtle: Color::hex(0xE6F2FF),
         warning: Color::hex(0x6B3E00),
@@ -716,7 +719,7 @@ impl LatticeTheme {
             slider: SliderTheme::build(|sl| {
                 sl.track_height = (3.0 * k).round().max(3.0);
                 sl.track_radius = (1.5 * k).max(1.5);
-                sl.track_background = Some(p.border);
+                sl.track_background = Some(p.control_border);
                 sl.track_fill = Some(p.accent);
                 sl.thumb = InteractionStates::uniform(ThumbVisuals::build(|tv| {
                     tv.size = (14.0 * k).round();
@@ -801,19 +804,19 @@ impl LatticeTheme {
                 sv.scrollbar_radius = 3.0;
                 sv.track_color = Some(Color::TRANSPARENT);
                 sv.thumb_color = Some(if is_dark {
-                    Color::hex(0xD8E6F5).with_alpha(if is_hc { 0.45 } else { 0.22 })
+                    Color::hex(0xD8E6F5).with_alpha(if is_hc { 0.68 } else { 0.42 })
                 } else {
-                    Color::hex(0x131B24).with_alpha(if is_hc { 0.55 } else { 0.28 })
+                    Color::hex(0x131B24).with_alpha(if is_hc { 0.72 } else { 0.50 })
                 });
                 sv.thumb_hover_color = Some(if is_dark {
-                    Color::hex(0xD8E6F5).with_alpha(if is_hc { 0.65 } else { 0.38 })
+                    Color::hex(0xD8E6F5).with_alpha(if is_hc { 0.85 } else { 0.58 })
                 } else {
-                    Color::hex(0x131B24).with_alpha(if is_hc { 0.75 } else { 0.48 })
+                    Color::hex(0x131B24).with_alpha(if is_hc { 0.88 } else { 0.68 })
                 });
                 sv.track_gloss = None;
                 sv.thumb_gloss = None;
                 sv.thumb_hover_gloss = None;
-                sv.auto_hide = true;
+                sv.auto_hide = !is_hc;
                 sv.fade_duration = 0.12;
             }),
             tabs: TabsTheme::build(|tb| {
@@ -922,7 +925,7 @@ impl LatticeTheme {
             progress: ProgressTheme::build(|pr| {
                 pr.bar_height = 4.0;
                 pr.bar_radius = 1.5;
-                pr.track_color = Some(p.border);
+                pr.track_color = Some(p.control_border);
                 pr.fill_color = Some(p.accent);
                 pr.spinner_size = 18.0;
                 pr.spinner_stroke_width = 2.0;
@@ -1420,7 +1423,7 @@ pub fn apply_theme(
     accent: Option<Color>,
     custom_source: Option<(&str, &str)>,
 ) -> AppliedTheme {
-    lumina_ui::set_preference_overrides(PreferenceOverrides::new().with_color_scheme(
+    lumina_ui::set_preference_overrides(lumina_ui::preference_overrides().with_color_scheme(
         if dark_mode {
             ColorScheme::Dark
         } else {
@@ -1448,7 +1451,11 @@ pub fn apply_theme(
         ThemeChoice::CustomFile(path) => match load_custom_theme(path, size, custom_source, accent)
         {
             Ok(custom) => {
-                ThemeContext::set_current(ThemeContext::new(custom.clone(), custom));
+                let hc_light = scale_to_custom_theme(&HighContrastTheme::new(), size);
+                let hc_dark = scale_to_custom_theme(&HighContrastTheme::dark(), size);
+                ThemeContext::set_current(
+                    ThemeContext::new(custom.clone(), custom).with_high_contrast(hc_light, hc_dark),
+                );
             }
             Err(msg) => {
                 LatticeTheme::install_context_with_size_and_accent(size, accent);
@@ -1460,7 +1467,10 @@ pub fn apply_theme(
         },
     }
 
-    let active = if dark_mode {
+    let is_hc_active = lumina_ui::preferences().contrast.prefers_more();
+    let active = if is_hc_active {
+        ThemeContext::current_theme_untracked()
+    } else if dark_mode {
         ThemeContext::current_dark()
     } else {
         ThemeContext::current_light()
@@ -1468,6 +1478,9 @@ pub fn apply_theme(
     let colors = active.colors();
     let is_dark = ThemePolarity::from_background(colors.background).is_dark();
     let [sr, sg, sb, _] = colors.primary.to_srgba();
+    let [ok_r, ok_g, ok_b, _] = colors.success.to_srgba();
+    let [wr_r, wr_g, wr_b, _] = colors.warning.to_srgba();
+    let [er_r, er_g, er_b, _] = colors.error.to_srgba();
     let clear_color = if use_lattice_stage {
         None
     } else {
@@ -1478,6 +1491,7 @@ pub fn apply_theme(
         is_dark,
         clear_color,
         selection_accent: [sr, sg, sb],
+        semantic_colors: [[ok_r, ok_g, ok_b], [wr_r, wr_g, wr_b], [er_r, er_g, er_b]],
         error,
     }
 }
@@ -1587,7 +1601,9 @@ fn install_builtin_theme(slug: &str, size: SizePreset, accent: Option<Color>) ->
                 Some(c) => scale_concrete_theme(EmberTheme::with_accent(c), size),
                 None => scale_concrete_theme(EmberTheme::new(), size),
             };
-            ThemeContext::set_current(ThemeContext::from_boxed(a, b));
+            ThemeContext::set_current(
+                ThemeContext::from_boxed(a, b).with_high_contrast(hc_light, hc_dark),
+            );
             true
         }
         "solstice" => {
@@ -1599,7 +1615,9 @@ fn install_builtin_theme(slug: &str, size: SizePreset, accent: Option<Color>) ->
                 Some(c) => scale_concrete_theme(SolsticeTheme::with_accent(c), size),
                 None => scale_concrete_theme(SolsticeTheme::new(), size),
             };
-            ThemeContext::set_current(ThemeContext::from_boxed(a, b));
+            ThemeContext::set_current(
+                ThemeContext::from_boxed(a, b).with_high_contrast(hc_light, hc_dark),
+            );
             true
         }
         "default" => {
@@ -1611,7 +1629,9 @@ fn install_builtin_theme(slug: &str, size: SizePreset, accent: Option<Color>) ->
                 Some(c) => scale_concrete_theme(DefaultTheme::with_accent(c), size),
                 None => scale_concrete_theme(DefaultTheme::new(), size),
             };
-            ThemeContext::set_current(ThemeContext::from_boxed(a, b));
+            ThemeContext::set_current(
+                ThemeContext::from_boxed(a, b).with_high_contrast(hc_light, hc_dark),
+            );
             true
         }
         other => {
@@ -1621,10 +1641,10 @@ fn install_builtin_theme(slug: &str, size: SizePreset, accent: Option<Color>) ->
             let Some(b) = builtin_with_accent(other, accent) else {
                 return false;
             };
-            ThemeContext::set_current(ThemeContext::from_boxed(
-                scale_boxed_theme(a, size),
-                scale_boxed_theme(b, size),
-            ));
+            ThemeContext::set_current(
+                ThemeContext::from_boxed(scale_boxed_theme(a, size), scale_boxed_theme(b, size))
+                    .with_high_contrast(hc_light, hc_dark),
+            );
             true
         }
     }
@@ -1754,12 +1774,32 @@ mod tests {
                 "{variant:?}: secondary text on hover"
             );
             assert!(
+                contrast_ratio(p.text_tertiary, p.surface) >= min_body,
+                "{variant:?}: tertiary text on surface"
+            );
+            assert!(
+                contrast_ratio(p.text_tertiary, p.elevated) >= min_body,
+                "{variant:?}: tertiary text on elevated"
+            );
+            assert!(
+                contrast_ratio(p.text_tertiary, p.background) >= min_body,
+                "{variant:?}: tertiary text on background"
+            );
+            assert!(
                 contrast_ratio(p.control_border, p.surface) >= 3.0,
                 "{variant:?}: control border WCAG 1.4.11"
             );
             assert!(
+                contrast_ratio(p.toggle_off, p.surface) >= 3.0,
+                "{variant:?}: toggle_off track WCAG 1.4.11"
+            );
+            assert!(
                 contrast_ratio(p.accent, p.surface) >= min_body,
                 "{variant:?}: accent on surface"
+            );
+            assert!(
+                contrast_ratio(p.accent, p.accent_subtle) >= min_body,
+                "{variant:?}: accent on accent_subtle"
             );
             assert!(
                 contrast_ratio(p.accent_ink, p.accent) >= min_body,

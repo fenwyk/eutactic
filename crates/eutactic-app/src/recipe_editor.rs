@@ -380,6 +380,7 @@ pub fn build_recipe_editor_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
 
     let controls = with_control_size(ControlSize::Small, || {
         let template_picker = select_with_state(TEMPLATE_LABELS, &ui.recipe_template_select)
+            .label("Starter recipe template")
             .in_toolbar()
             .placeholder("Starter template…")
             .on_change(clone!([state, ui], move |idx, _| {

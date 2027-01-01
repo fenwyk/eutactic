@@ -155,6 +155,7 @@ pub fn build_chemistry_weld_and_links_section(
                     ],
                     &ui.chem_zone_select,
                 )
+                    .label("Chemistry zone")
                     .on_change(clone!([state, ui], move |idx, _| {
                         let default_a = match idx {
                             1 => 14.5_f64,
@@ -180,6 +181,7 @@ pub fn build_chemistry_weld_and_links_section(
                 .trigger(
                     number_input(&ui.chem_zone_value)
                         .key("chem-zone-value")
+                        .label("Zone boundary value")
                         .range(
                             unit.from_angstrom_f32(f64::from(z_min)),
                             unit.from_angstrom_f32(f64::from(z_max)),
@@ -207,6 +209,7 @@ pub fn build_chemistry_weld_and_links_section(
             )
             .trigger(
                 select_with_state(REGION_PASSIVANT_OPTIONS, &ui.chem_passivant_select)
+                    .label("Zone surface passivant")
                     .build()
                     .fill_width(),
             )
@@ -274,6 +277,7 @@ pub fn build_chemistry_weld_and_links_section(
             )
             .trigger(
                 select_with_state(DOPING_PRESET_OPTIONS, &ui.chem_doping_select)
+                    .label("Heteroatomic dopant")
                     .build()
                     .fill_width(),
             )
@@ -435,6 +439,7 @@ pub fn build_chemistry_weld_and_links_section(
             hstack([
                 label("Partner").caption().secondary().build().no_shrink(),
                 select_with_state(&weld_labels, &ui.chem_weld_part_select)
+                    .label("Weld partner part")
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
             ])
@@ -457,6 +462,7 @@ pub fn build_chemistry_weld_and_links_section(
                 .trigger(
                     number_input(&ui.chem_weld_fillet)
                         .key("chem-weld-fillet")
+                        .label("Weld fillet radius")
                         .range(0.0, unit.from_angstrom_f32(8.0))
                         .step(unit.from_angstrom_f32(0.5).max(0.05))
                         .build()
@@ -582,6 +588,7 @@ pub fn build_chemistry_weld_and_links_section(
             hstack([
                 label("Partner").caption().secondary().build().no_shrink(),
                 select_with_state(&link_labels, &ui.chem_link_part_select)
+                    .label("Clearance link partner part")
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
             ])
@@ -604,6 +611,7 @@ pub fn build_chemistry_weld_and_links_section(
                 .trigger(
                     number_input(&ui.chem_link_gap)
                         .key("chem-link-gap")
+                        .label("Target clearance gap")
                         .range(
                             unit.from_angstrom_f32(2.4),
                             unit.from_angstrom_f32(8.0),

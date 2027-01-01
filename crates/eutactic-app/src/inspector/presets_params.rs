@@ -92,6 +92,7 @@ pub(super) fn build_preset_params_sections(
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     toggle(&ui.o_stripes_toggle, "")
+                        .a11y_label("Oxygen exterior stripes")
                         .on_change(clone!([state, ui], move |enabled| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {
@@ -116,6 +117,7 @@ pub(super) fn build_preset_params_sections(
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     toggle(&ui.si_shell_toggle, "")
+                        .a11y_label("Silicon tension bands")
                         .on_change(clone!([state, ui], move |enabled| {
                             let mut st = state.borrow_mut();
                             if let PresetParams::HeteroatomicBearing(ref mut p) = st.params {

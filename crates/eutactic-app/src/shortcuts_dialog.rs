@@ -434,6 +434,7 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
     let body = with_control_size(ControlSize::Small, || {
         let search_input = text_input(&ui.shortcuts.search)
             .key("shortcuts-search-input")
+            .label("Filter keyboard shortcuts")
             .placeholder("Filter shortcuts by action, category, or key…")
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0));
@@ -582,9 +583,7 @@ pub fn build_shortcuts_shell(ui: &WorkbenchUi) -> View {
 
     let (dlg_w, dlg_h) = crate::theme::clamped_dialog_size(740.0, 560.0, 900.0, 680.0);
     dialog_shell("Keyboard Shortcuts", body)
-        .subtitle(
-            "Click any shortcut to remap it. Press Esc to cancel, or right-click a binding to reset or unbind.",
-        )
+        .subtitle("Select any shortcut to remap, reset, or unbind it. Press Esc to cancel.")
         .body_padding(Space::Md)
         .size(dlg_w, dlg_h)
         .footer_leading(reset_all_btn)

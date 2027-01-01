@@ -282,7 +282,7 @@ def render_markdown(md: str) -> tuple[str, list[tuple[int, str, str]], list[tupl
             code_html = html.escape("\n".join(code_lines))
             out.append(
                 f'<div class="code-block"><div class="code-head"><span>{html.escape(lang)}</span>'
-                f'<button type="button" class="copy-btn">Copy</button></div>'
+                f'<button type="button" class="copy-btn" aria-label="Copy {html.escape(lang)} snippet">Copy</button></div>'
                 f'<pre><code class="language-{html.escape(lang)}">{code_html}</code></pre></div>'
             )
             continue
@@ -305,8 +305,8 @@ def render_markdown(md: str) -> tuple[str, list[tuple[int, str, str]], list[tupl
             i += 1
             continue
 
-        # Headings
-        hm = re.match(r"^(#{1,4})\s+(.*)$", line)
+        # Headings (h1-h6)
+        hm = re.match(r"^(#{1,6})\s+(.*)$", line)
         if hm:
             flush_search()
             cur_text_buf = []
@@ -424,7 +424,9 @@ def render_doc_page(
     sidebar_parts: list[str] = []
     for group_title, items in NAV_GROUPS:
         links = "".join(
-            f'<a class="sidebar-link{" active" if s == slug else ""}" href="./{s}.html">{html.escape(t)}</a>'
+            '<a class="sidebar-link'
+            + (' active" aria-current="page"' if s == slug else '"')
+            + f' href="./{s}.html">{html.escape(t)}</a>'
             for (_, s, t, _) in items
         )
         sidebar_parts.append(
@@ -456,7 +458,7 @@ def render_doc_page(
         pager_html = f'<nav class="doc-pager" aria-label="Pagination">{prev_card}{next_card}</nav>'
 
     def nav_active(target: str) -> str:
-        return ' class="active"' if slug == target else ""
+        return ' class="active" aria-current="page"' if slug == target else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="dark" data-base="../">
@@ -473,9 +475,10 @@ def render_doc_page(
     onload="renderMathInElement(document.body, {{delimiters:[{{left:'\\\\[',right:'\\\\]',display:true}},{{left:'\\\\(',right:'\\\\)',display:false}}],throwOnError:false}});"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="topbar">
     <div class="topbar-inner">
-      <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle navigation">Menu</button>
+      <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle navigation" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
       <a class="brand" href="../">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" stroke="#38C6D4" />
@@ -498,7 +501,7 @@ def render_doc_page(
           <span>Search</span><kbd>⌘K</kbd>
         </button>
         <button type="button" class="icon-btn" id="theme-toggle-btn">Light</button>
-        <a class="icon-btn" href="https://github.com/fenwyk/eutactic" target="_blank" rel="noopener">GitHub</a>
+        <a class="icon-btn" href="https://github.com/fenwyk/eutactic" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a>
         <a class="btn btn-primary btn-sm" href="../app/">Launch WebGPU App →</a>
       </div>
     </div>
@@ -508,7 +511,7 @@ def render_doc_page(
     <aside class="docs-sidebar" id="docs-sidebar" aria-label="Documentation navigation">
       {sidebar_html}
     </aside>
-    <main class="docs-main">
+    <main class="docs-main" id="main-content" tabindex="-1">
       <article class="prose">
         {body_html}
       </article>
@@ -522,15 +525,18 @@ def render_doc_page(
     </aside>
   </div>
 
-  <div class="search-backdrop" id="search-backdrop" role="dialog" aria-modal="true" aria-label="Search documentation">
+  <div class="search-backdrop" id="search-backdrop" role="dialog" aria-modal="true" aria-label="Search documentation" aria-hidden="true">
     <div class="search-modal">
       <div class="search-input-row">
+        <label class="sr-only" for="search-input">Search documentation</label>
         <input type="search" id="search-input" placeholder="Search physics, recipes, CLI, LAMMPS, fluids…" autocomplete="off" />
-        <kbd>Esc</kbd>
+        <kbd aria-hidden="true">Esc</kbd>
       </div>
+      <div id="search-status" class="sr-only" role="status" aria-live="polite"></div>
       <div class="search-results" id="search-results"></div>
     </div>
   </div>
+  <div id="site-live-region" class="sr-only" role="status" aria-live="polite"></div>
 
   <script src="../site.js"></script>
 </body>

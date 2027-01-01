@@ -213,6 +213,9 @@ pub struct ViewportSettings {
     pub clear_color: Option<wgpu::Color>,
     /// Active theme sRGB `[r, g, b]` selection rim highlight color for 3D atoms.
     pub selection_accent: [f32; 3],
+    /// Active theme sRGB `[success, warning, error]` colors for 3D diagnostic lenses
+    /// (`AtomicDrc`, `AtomicDfm`, `ClearanceMap`, `SubboxCoupling`), matching the Lens Legend HUD.
+    pub semantic_colors: [[f32; 3]; 3],
     /// Optional `part_id` rendered with a subtle edge-only Fresnel silhouette rim in 3D
     /// (zero buffer rebuild; used for active part selection and right-click context menus).
     pub highlighted_part: Option<u16>,
@@ -263,6 +266,11 @@ impl Default for ViewportSettings {
             is_dark: true,
             clear_color: None,
             selection_accent: [0.22, 0.78, 0.83],
+            semantic_colors: [
+                [0.247, 0.816, 0.545],
+                [0.918, 0.702, 0.282],
+                [0.949, 0.427, 0.427],
+            ],
             highlighted_part: None,
             show_bonds: true,
             active_mate_idx: 0,

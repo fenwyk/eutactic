@@ -58,7 +58,7 @@ impl WorkbenchState {
                 if self.pending_auto_play_machine {
                     self.pending_auto_play_machine = false;
                     self.init_machine_sim();
-                    self.machine_playing = true;
+                    self.machine_playing = !lumina_ui::preferences().motion.prefers_reduced();
                 } else if self.active_mode == WorkbenchMode::Simulate {
                     self.init_machine_sim();
                 }
@@ -154,7 +154,7 @@ impl WorkbenchState {
                 self.frame_dynamic_bonds.clear();
                 self.frame_bond_diff = None;
                 self.traj_frame = 0;
-                self.traj_playing = true;
+                self.traj_playing = !lumina_ui::preferences().motion.prefers_reduced();
                 self.pending_open_traj_tab = true;
                 self.apply_trajectory_frame(0);
                 self.last_build_ms = res.elapsed_ms;

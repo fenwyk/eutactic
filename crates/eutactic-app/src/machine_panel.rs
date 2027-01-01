@@ -186,6 +186,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .build();
 
         let temp_sel = select_with_state(TEMP_OPTIONS, &ui.machine_temp_select)
+            .label("Simulation temperature")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 let temp_k = if idx == 1 { 0.0 } else { 300.0 };
@@ -267,6 +268,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         .build();
 
         let drive_sel = select_with_state(DRIVE_OPTIONS, &ui.machine_drive_select)
+            .label("Drive rate")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 let scale = match idx {

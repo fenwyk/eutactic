@@ -5,14 +5,16 @@ use glam::DVec3;
 
 use super::RenderStyle;
 
+/// Okabe-Ito-inspired colorblind-safe categorical palette for Subassembly lens parts
+/// (eliminates deuteranopia/protanopia green-vs-rose collapse under 3D shading).
 pub(super) fn part_palette(part_id: u16) -> [f32; 3] {
     match part_id % 6 {
-        0 => [0.38, 0.56, 0.74],
-        1 => [0.84, 0.62, 0.28],
-        2 => [0.36, 0.68, 0.50],
-        3 => [0.76, 0.42, 0.48],
-        4 => [0.58, 0.48, 0.78],
-        _ => [0.66, 0.64, 0.58],
+        0 => [0.34, 0.68, 0.90], // sky blue
+        1 => [0.90, 0.62, 0.08], // golden orange
+        2 => [0.08, 0.62, 0.48], // bluish teal
+        3 => [0.84, 0.37, 0.08], // vermilion
+        4 => [0.76, 0.50, 0.72], // reddish purple
+        _ => [0.88, 0.84, 0.34], // warm yellow
     }
 }
 
@@ -317,15 +319,16 @@ pub(super) fn compute_baked_cavity_ao_and_interior(
     (ao, bulk_interior)
 }
 
-pub(super) fn clearance_color(dist_angstrom: f32) -> [f32; 3] {
+pub(super) fn clearance_color(dist_angstrom: f32, semantic: [[f32; 3]; 3]) -> [f32; 3] {
+    let [success, warning, error] = semantic;
     if !dist_angstrom.is_finite() || dist_angstrom > 5.0 {
         [0.42, 0.44, 0.48]
     } else if dist_angstrom < 2.4 {
-        [0.92, 0.22, 0.18]
+        error
     } else if dist_angstrom < 3.1 {
-        [0.92, 0.64, 0.16]
+        warning
     } else if dist_angstrom <= 4.1 {
-        [0.24, 0.74, 0.46]
+        success
     } else {
         [0.34, 0.54, 0.78]
     }

@@ -56,6 +56,7 @@ pub fn build_new_machine_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .secondary()
                 .build(),
             text_input(&ui.new_machine_name)
+                .label("Project name (optional)")
                 .placeholder("Defaults to starter template name")
                 .build()
                 .key("new-machine-name-input")

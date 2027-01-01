@@ -1147,6 +1147,7 @@ pub fn build_shape_fill_inspector_card(
     sections.push(
         hstack([
             select_with_state(SHAPE_MOTIF_LABELS, &ui.shape_motif_select)
+                .label("Shape crystal motif")
                 .on_change(clone!([state, ui], move |idx, _| {
                     state.borrow_mut().authoring.shape_spec.motif = shape_motif_from_index(idx);
                     ui.bump_hud();
@@ -1154,6 +1155,7 @@ pub fn build_shape_fill_inspector_card(
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
             select_with_state(SHAPE_PASSIVANT_LABELS, &ui.shape_passivant_select)
+                .label("Shape surface passivant")
                 .on_change(clone!([state, ui], move |idx, _| {
                     state.borrow_mut().authoring.shape_spec.passivant =
                         shape_passivant_from_index(idx);
@@ -1212,6 +1214,7 @@ pub fn build_shape_fill_inspector_card(
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 number_input(&ui.shape_wall_thickness)
+                    .label("Shape wall thickness")
                     .range(wall_min, wall_max)
                     .step(step)
                     .on_change(move |_| apply_wall())
@@ -1882,6 +1885,7 @@ pub fn build_simple_inspector_sections(
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     toggle(&ui.simple_auto_h_toggle, "")
+                        .a11y_label("Auto-cap open bonds with H")
                         .on_change(clone!([state, ui], move |v| {
                             state.borrow_mut().authoring.auto_passivate_h = v;
                             ui.bump_hud();
@@ -1900,6 +1904,7 @@ pub fn build_simple_inspector_sections(
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     toggle(&ui.simple_auto_relax_toggle, "")
+                        .a11y_label("Auto-relax placed atoms")
                         .on_change(clone!([state, ui], move |v| {
                             state.borrow_mut().authoring.auto_relax = v;
                             ui.bump_hud();
@@ -2101,6 +2106,7 @@ fn shape_num_row(
         label(caption).caption().secondary().build(),
         hstack([
             number_input(nx)
+                .label(format!("{caption} X"))
                 .range(min, max)
                 .step(step)
                 .on_change(clone!([apply], move |_| apply()))
@@ -2112,6 +2118,7 @@ fn shape_num_row(
                 })
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
             number_input(ny)
+                .label(format!("{caption} Y"))
                 .range(min, max)
                 .step(step)
                 .on_change(clone!([apply], move |_| apply()))
@@ -2123,6 +2130,7 @@ fn shape_num_row(
                 })
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
             number_input(nz)
+                .label(format!("{caption} Z"))
                 .range(min, max)
                 .step(step)
                 .on_change(clone!([apply], move |_| apply()))

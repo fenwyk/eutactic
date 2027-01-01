@@ -124,6 +124,8 @@ pub fn build_workbench_shell(
     let guided_playbook = build_guided_playbook_hud(state, ui);
     let center_host = View::new()
         .key("eutactic-viewport-host")
+        .role(Role::Main)
+        .label("3D Atomic Viewport")
         .with_style(|s| {
             s.position(Position::Relative)
                 .column()
@@ -632,6 +634,50 @@ pub fn build_3d_viewport(
                         state.borrow_mut().zoom_viewport_at_cursor(factor);
                         ui.bump_view_span();
                         EventResult::Consume
+                    }
+                    ViewportEvent::KeyDown(e) => {
+                        let KeyEvent::Down { key, modifiers } = e else {
+                            return EventResult::Propagate;
+                        };
+                        if modifiers.ctrl || modifiers.meta || modifiers.alt {
+                            return EventResult::Propagate;
+                        }
+                        match key {
+                            Key::Left | Key::Right | Key::Up | Key::Down => {
+                                let (dx, dy) = match key {
+                                    Key::Left => (-28.0_f32, 0.0_f32),
+                                    Key::Right => (28.0_f32, 0.0_f32),
+                                    Key::Up => (0.0_f32, -28.0_f32),
+                                    Key::Down => (0.0_f32, 28.0_f32),
+                                    _ => (0.0, 0.0),
+                                };
+                                let mut st = state.borrow_mut();
+                                st.clear_zoom_anchor();
+                                if let Some(r) = st.renderer.as_mut() {
+                                    if modifiers.shift {
+                                        r.camera.pan(dx, dy, 600.0);
+                                    } else {
+                                        r.camera.orbit(dx, dy);
+                                    }
+                                }
+                                EventResult::Consume
+                            }
+                            Key::Equal | Key::Plus => {
+                                state.borrow_mut().zoom_viewport_at_cursor(0.86);
+                                ui.bump_view_span();
+                                EventResult::Consume
+                            }
+                            Key::Minus => {
+                                state.borrow_mut().zoom_viewport_at_cursor(1.16);
+                                ui.bump_view_span();
+                                EventResult::Consume
+                            }
+                            Key::Home => {
+                                ui.fit_camera(&state);
+                                EventResult::Consume
+                            }
+                            _ => EventResult::Propagate,
+                        }
                     }
                     _ => EventResult::Propagate,
                 }
@@ -1390,6 +1436,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             ui.preset_select.selected_signal().set(None);
         }
         let preset_picker = select_with_state(PRESET_LABELS, &ui.preset_select)
+            .label("Assembly preset")
             .in_toolbar()
             .placeholder(placeholder_txt)
             .on_change(clone!([state, ui], move |idx, _| {
@@ -1427,6 +1474,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
         .build();
 
         let lens_picker = select_with_state(LENS_LABELS, &ui.lens_select)
+            .label("Viewport color lens")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 ui.select_lens(idx, &state);
@@ -1816,7 +1864,11 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
     };
 
     let header = hstack([
-        label("Assembly").subheading().build(),
+        label("Assembly")
+            .subheading()
+            .build()
+            .role(Role::Heading { level: 2 })
+            .label("Assembly"),
         spacer().build(),
         label(format!("{} parts", parts.len()))
             .caption()
@@ -1894,15 +1946,39 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                     .build(),
                 ])
                 .gap(Space::Px(2.0))
+                .padding_edges(Space::Xs, Space::Xs, Space::Xs, Space::Sm)
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0));
 
                 let sel_tint = lumina_ui::theme::tinted_surface(tc.primary, tc.surface, 0.16, 0.0);
-                let inner = hstack([text_col, vis_btn, more_btn])
+                let select_row = interactive_surface(text_col)
+                    .key(format!("part-row-{part_id}"))
+                    .role(Role::Button)
+                    .label(format!("{}, {} atoms", part.name, count))
+                    .selected(is_sel)
+                    .on_click(clone!([state, ui], move || {
+                        toggle_or_select_part_and_sync(&state, &ui, part_id);
+                    }))
+                    .build()
+                    .with_style(|s| {
+                        let mut s = s
+                            .flex_grow(1.0)
+                            .min_width(0.0)
+                            .min_height(crate::theme::scaled_px(32.0));
+                        s.align_items = AlignItems::Center;
+                        s
+                    });
+
+                hstack([select_row, vis_btn, more_btn])
                     .gap(Space::Xs)
                     .align(AlignItems::Center)
-                    .padding_edges(Space::Xs, Space::Sm, Space::Xs, Space::Sm)
+                    .padding_edges(Space::Px(0.0), Space::Sm, Space::Px(0.0), Space::Px(0.0))
                     .build()
+                    .key(format!("part-list-item-{part_id}"))
+                    .role(Role::ListItem)
+                    .label(format!("{}, {} atoms", part.name, count))
+                    .a11y_selected(is_sel)
+                    .a11y_in_set(idx, parts.len())
                     .with_style(move |s| {
                         let s = s.width_percent(100.0);
                         if is_sel {
@@ -1910,17 +1986,7 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                         } else {
                             s
                         }
-                    });
-
-                interactive_surface(inner)
-                    .key(format!("part-row-{part_id}"))
-                    .role(Role::ListItem)
-                    .label(format!("{}, {} atoms", part.name, count))
-                    .selected(is_sel)
-                    .on_click(clone!([state, ui], move || {
-                        toggle_or_select_part_and_sync(&state, &ui, part_id);
-                    }))
-                    .build()
+                    })
                     .on_context_menu(clone!([state, ui], move |e| {
                         select_part_and_sync(&state, &ui, part_id);
                         ui.open_part_context_menu(part_id, e.x, e.y);
@@ -1932,7 +1998,13 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
     });
 
     let part_ids: Vec<u16> = parts.iter().map(|p| p.id).collect();
-    let list_inner = vstack(rows).gap(Space::Px(1.0)).build().fill_width();
+    let list_inner = vstack(rows)
+        .gap(Space::Px(1.0))
+        .build()
+        .role(Role::List)
+        .label("Assembly parts")
+        .a11y_set_size(part_ids.len())
+        .fill_width();
     let scroller = scroll_view(list_inner)
         .controller(&ui.left_scroll)
         .key_prefix("parts-scroll")
@@ -1981,6 +2053,10 @@ fn build_assembly_tree(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
                     }
                     ui.sync_selected_part_inputs(&st);
                 }
+                ui.left_scroll.scroll_signal().update(|s| {
+                    let vh = s.viewport_height().max(240.0);
+                    s.scroll_to_item(next_pos, 42.0, vh);
+                });
                 ui.sync_chemistry_preview(&state);
                 ui.bump_scene();
             }
@@ -2214,6 +2290,8 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             .tabular_nums()
                             .build()
                             .key("status-capture-progress-label")
+                            .role(Role::Status)
+                            .live(lumina::Live::Polite)
                             .no_shrink(),
                         cancel_btn,
                     ])
@@ -2455,9 +2533,13 @@ mod headless_tests {
             .and_then(|id| tree.get_bounds(id))
             .expect("assembly panel must have layout");
         let row0 = tree
+            .find_view_by_key("part-list-item-0")
+            .and_then(|id| tree.get_bounds(id))
+            .expect("part list item 0 must have layout");
+        let select_btn0 = tree
             .find_view_by_key("part-row-0")
             .and_then(|id| tree.get_bounds(id))
-            .expect("part row 0 must have layout");
+            .expect("part row 0 button must have layout");
         assert!(
             panel.width >= 420.0,
             "widened left sidebar failed to fill split pane: {panel:?}"
@@ -2465,6 +2547,10 @@ mod headless_tests {
         assert!(
             (row0.width - panel.width).abs() <= 2.0,
             "part row failed to stretch to widened sidebar width: row={row0:?} panel={panel:?}"
+        );
+        assert!(
+            select_btn0.height >= 28.0 && select_btn0.width >= 300.0,
+            "part row select target collapsed: {select_btn0:?}"
         );
     }
 
@@ -5515,6 +5601,266 @@ mod headless_tests {
                 .iter()
                 .any(|c| c.id == crate::command_palette::CommandId::IncreaseUiSize),
             "Command Palette should find UI magnification commands"
+        );
+    }
+
+    /// Wave 3 automated accessibility guardrail: walks the laid-out `ViewTree`
+    /// across all workbench modes, Design drawer tabs, Simple mode, and all
+    /// modal dialogs, asserting zero unlabeled or generically `"Select"`-named
+    /// controls, zero nested interactive controls, and required landmarks/roles.
+    #[test]
+    fn accessibility_tree_invariants_across_modes_and_modals() {
+        fn is_interactive_role(role: Role) -> bool {
+            matches!(
+                role,
+                Role::Button
+                    | Role::Switch
+                    | Role::Checkbox
+                    | Role::RadioButton
+                    | Role::ComboBox
+                    | Role::Slider
+                    | Role::TextField
+                    | Role::Tab
+                    | Role::Link
+            )
+        }
+
+        fn collect_descendant_text(view: &View, out: &mut String) {
+            if view.a11y().hidden {
+                return;
+            }
+            if let Some(tc) = view.text_content() {
+                let t = tc.text.trim();
+                if !t.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(t);
+                }
+            }
+            for child in view.child_views() {
+                collect_descendant_text(child, out);
+            }
+        }
+
+        fn walk_a11y(
+            view: &View,
+            inside_interactive: Option<(Role, String)>,
+            context: &str,
+            violations: &mut Vec<String>,
+        ) {
+            let a11y = view.a11y();
+            if a11y.hidden {
+                return;
+            }
+            let role = a11y.role;
+            let key = view.get_key().unwrap_or("<anon>");
+            let explicit_label = a11y
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let next_interactive = if is_interactive_role(role) {
+                if let Some((parent_role, ref parent_desc)) = inside_interactive {
+                    // Composite TextField widgets (`NumberInput` steppers, `TextInput` clear/suffix
+                    // actions) intentionally place internal `Role::Button` adornments inside their
+                    // `Role::TextField` wrapper; forbid all other nested interactive combinations.
+                    let is_allowed_textfield_adornment =
+                        parent_role == Role::TextField && role == Role::Button;
+                    if !is_allowed_textfield_adornment {
+                        violations.push(format!(
+                            "[{context}] nested interactive control: {role:?} (key={key:?}, label={explicit_label:?}) inside {parent_role:?} ({parent_desc})"
+                        ));
+                    }
+                }
+
+                // Form controls and buttons must carry an accessible name.
+                let mut desc_text = String::new();
+                if matches!(
+                    role,
+                    Role::Button
+                        | Role::Tab
+                        | Role::Link
+                        | Role::Switch
+                        | Role::Checkbox
+                        | Role::RadioButton
+                ) {
+                    collect_descendant_text(view, &mut desc_text);
+                }
+                let has_name =
+                    explicit_label.is_some() || a11y.labelled_by.is_some() || !desc_text.is_empty();
+                if !has_name {
+                    violations.push(format!(
+                        "[{context}] unnamed {role:?} control (key={key:?})"
+                    ));
+                }
+                if role == Role::ComboBox && explicit_label == Some("Select") {
+                    violations.push(format!(
+                        "[{context}] ComboBox fell back to generic \"Select\" label (key={key:?})"
+                    ));
+                }
+
+                let self_desc = explicit_label
+                    .map(ToOwned::to_owned)
+                    .or_else(|| (!desc_text.is_empty()).then_some(desc_text))
+                    .unwrap_or_else(|| format!("key={key:?}"));
+                Some((role, self_desc))
+            } else {
+                inside_interactive
+            };
+
+            for child in view.child_views() {
+                walk_a11y(child, next_interactive.clone(), context, violations);
+            }
+        }
+
+        fn audit_tree(root: View, width: f32, height: f32, context: &str) -> ViewTree {
+            let mut tree = ViewTree::new(root)
+                .unwrap_or_else(|e| panic!("[{context}] ViewTree build failed: {e:?}"));
+            tree.compute_layout(width, height)
+                .unwrap_or_else(|e| panic!("[{context}] layout failed: {e:?}"));
+            let mut violations = Vec::new();
+            walk_a11y(tree.root(), None, context, &mut violations);
+            assert!(
+                violations.is_empty(),
+                "[{context}] accessibility violations ({}):\n  - {}",
+                violations.len(),
+                violations.join("\n  - ")
+            );
+            tree
+        }
+
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        ui.drawer_open.set(true);
+        // Select Part 0 so Part Properties / Chemistry / Authoring panels render too.
+        select_part_and_sync(&state, &ui, 0);
+
+        // 1. Main workbench across all Design drawer tabs (0..=6).
+        for tab in 0..=6 {
+            ui.set_workbench_mode(WorkbenchMode::Design, &state);
+            ui.drawer_tab.set(tab);
+            let vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, vp);
+            let tree = audit_tree(root, 1360.0, 840.0, &format!("Design/tab-{tab}"));
+
+            // Verify required landmarks & tab semantics on Design mode.
+            let mut has_main = false;
+            let mut has_tablist = false;
+            let mut has_tabpanel = false;
+            let mut tab_count = 0usize;
+            let mut has_list = false;
+            tree.for_each_view(|v| match v.a11y().role {
+                Role::Main => has_main = true,
+                Role::TabList => has_tablist = true,
+                Role::TabPanel => has_tabpanel = true,
+                Role::Tab => tab_count += 1,
+                Role::List => has_list = true,
+                _ => {}
+            });
+            assert!(has_main, "Design/tab-{tab} missing Role::Main landmark");
+            assert!(has_tablist, "Design/tab-{tab} missing Role::TabList");
+            assert!(has_tabpanel, "Design/tab-{tab} missing Role::TabPanel");
+            assert!(
+                tab_count >= 7,
+                "Design/tab-{tab} expected >=7 Role::Tab nodes, got {tab_count}"
+            );
+            assert!(
+                has_list,
+                "Design/tab-{tab} missing Role::List for Assembly parts"
+            );
+        }
+
+        // 2. Place, Simulate, and Factory workbench modes.
+        for mode in [
+            WorkbenchMode::Place,
+            WorkbenchMode::Simulate,
+            WorkbenchMode::Factory,
+        ] {
+            ui.set_workbench_mode(mode, &state);
+            let vp = View::new()
+                .key("eutactic-3d-viewport")
+                .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+            let root = build_workbench_shell(&state, &ui, vp);
+            let _ = audit_tree(root, 1360.0, 840.0, &format!("Mode/{mode:?}"));
+        }
+
+        // 3. Simple (Beginner) mode.
+        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+        ui.set_workspace_profile(WorkspaceProfile::Simple, &state);
+        let vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, vp);
+        let _ = audit_tree(root, 1360.0, 840.0, "SimpleMode");
+        ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+
+        // 4. Preferences modal across all 4 tabs.
+        ui.open_preferences_dialog(&state);
+        for tab in 0..4 {
+            ui.prefs_tab.set(tab);
+            let shell = crate::prefs_dialog::build_preferences_shell(&state, &ui);
+            let _ = audit_tree(shell, 1360.0, 840.0, &format!("Preferences/tab-{tab}"));
+        }
+        ui.cancel_preferences_dialog(&state);
+
+        // 5. Export Assembly modal across all 4 tabs.
+        for tab in 0..4 {
+            ui.export_tab.set(tab);
+            let shell = crate::export_dialog::build_export_shell(&state, &ui);
+            let _ = audit_tree(shell, 1360.0, 840.0, &format!("Export/tab-{tab}"));
+        }
+
+        // 6. Studio Capture, Command Palette, Keyboard Shortcuts, New Machine, Round-Trip modals.
+        let _ = audit_tree(
+            crate::studio_dialog::build_studio_capture_shell(&state, &ui),
+            1360.0,
+            840.0,
+            "StudioCapture",
+        );
+        let pal_tree = audit_tree(
+            crate::command_palette::build_command_palette_shell(&state, &ui),
+            1360.0,
+            840.0,
+            "CommandPalette",
+        );
+        let mut pal_has_dialog = false;
+        let mut pal_has_status_live = false;
+        pal_tree.for_each_view(|v| {
+            if v.a11y().role == Role::Dialog {
+                pal_has_dialog = true;
+            }
+            if v.a11y().role == Role::Status && v.a11y().live == lumina::Live::Polite {
+                pal_has_status_live = true;
+            }
+        });
+        assert!(pal_has_dialog, "CommandPalette missing Role::Dialog");
+        assert!(
+            pal_has_status_live,
+            "CommandPalette missing Live::Polite Role::Status match count"
+        );
+
+        let _ = audit_tree(
+            crate::shortcuts_dialog::build_shortcuts_shell(&ui),
+            1360.0,
+            840.0,
+            "ShortcutsDialog",
+        );
+        let _ = audit_tree(
+            crate::new_machine_dialog::build_new_machine_shell(&state, &ui),
+            1360.0,
+            840.0,
+            "NewMachineDialog",
+        );
+        let _ = audit_tree(
+            crate::roundtrip_dialog::build_roundtrip_shell(&state, &ui),
+            1360.0,
+            840.0,
+            "RoundtripDialog",
         );
     }
 }

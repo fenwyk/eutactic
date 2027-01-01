@@ -526,6 +526,7 @@ pub fn build_selected_part_properties_section(
         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         number_input(&ui.part_polar_count)
             .key("part-polar-count")
+            .label("Polar array count")
             .range(1.0, 12.0)
             .step(1.0)
             .build()
@@ -758,6 +759,7 @@ fn compact_num_row(
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         number_input(num_state)
             .key(key)
+            .label(caption)
             .range(min, max)
             .step(step)
             .build()
@@ -786,18 +788,21 @@ fn triple_num_row(
             .with_style(|s| s.width(26.0).flex_shrink(0.0)),
         number_input(a.1)
             .key(a.0)
+            .label(format!("{caption} X"))
             .range(min, max)
             .step(step)
             .build()
             .with_style(|s| s.flex(1.0).min_width(0.0)),
         number_input(b.1)
             .key(b.0)
+            .label(format!("{caption} Y"))
             .range(min, max)
             .step(step)
             .build()
             .with_style(|s| s.flex(1.0).min_width(0.0)),
         number_input(c.1)
             .key(c.0)
+            .label(format!("{caption} Z"))
             .range(min, max)
             .step(step)
             .build()

@@ -282,6 +282,7 @@ pub(super) fn build_selection_and_edit_sections(
             edit_rows.push(
                 hstack([
                     select_with_state(TRANSMUTE_ELEMENT_OPTIONS, &ui.transmute_select)
+                        .label("Transmute element")
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     button("Transmute")
@@ -316,6 +317,7 @@ pub(super) fn build_selection_and_edit_sections(
             edit_rows.push(
                 hstack([
                     select_with_state(GROUP_OPTIONS, &ui.group_select)
+                        .label("Attach functional group")
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     button("Attach")
@@ -361,6 +363,7 @@ pub(super) fn build_selection_and_edit_sections(
             edit_rows.push(
                         hstack([
                             select_with_state(MOTIF_OPTIONS, &ui.motif_select)
+                                .label("Graft motif")
                                 .build()
                                 .key("inspector-motif-select")
                                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
@@ -370,6 +373,7 @@ pub(super) fn build_selection_and_edit_sections(
                             .trigger(
                                 number_input(&ui.motif_twist_input)
                                     .key("inspector-motif-twist")
+                                    .label("Graft axial twist")
                                     .range(0.0, 360.0)
                                     .step(15.0)
                                     .precision(0)

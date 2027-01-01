@@ -989,6 +989,7 @@ impl WorkbenchUi {
         st.view.is_dark = applied.is_dark;
         st.view.clear_color = applied.clear_color;
         st.view.selection_accent = applied.selection_accent;
+        st.view.semantic_colors = applied.semantic_colors;
         st.gpu_dirty = true;
     }
 

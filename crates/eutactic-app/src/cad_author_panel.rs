@@ -237,6 +237,7 @@ pub fn build_visual_cad_and_mate_sections(
     // Row 1: Add parametric primitive part OR Import external structure with full resolvable path.
     let add_part_row = hstack([
         select_with_state(PART_TEMPLATE_OPTIONS, &ui.cad_part_template_select)
+            .label("Parametric part template")
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         Tooltip::new(
@@ -372,6 +373,7 @@ pub fn build_visual_cad_and_mate_sections(
                 ],
                 &ui.cad_boolean_select,
             )
+                .label("Boolean operation")
                 .on_change(clone!([ui], move |idx, _| {
                     let u = ui.length_unit.get_untracked();
                     let default_val = match idx {
@@ -386,6 +388,7 @@ pub fn build_visual_cad_and_mate_sections(
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
             number_input(&ui.cad_bool_param)
                 .key("cad-boolean-param-input")
+                .label("Boolean operation parameter")
                 .range(b_min, b_max)
                 .step(b_step)
                 .build()
@@ -457,9 +460,11 @@ pub fn build_visual_cad_and_mate_sections(
         // Row 3: Selected part Material & Passivation + Freeze / Delete.
         let mat_row = hstack([
         select_with_state(MOTIF_OPTIONS, &ui.cad_motif_select)
+            .label("Part crystal motif")
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         select_with_state(PART_PASSIVANT_OPTIONS, &ui.cad_part_passivant_select)
+            .label("Part surface passivant")
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         Tooltip::new(
@@ -715,6 +720,7 @@ pub fn build_visual_cad_and_mate_sections(
         hstack([
             label("Ref").caption().secondary().build().no_shrink(),
             select_with_state(&ref_label_slices, &ui.mate_ref_part_select)
+                .label("Mate reference part")
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         ])
@@ -725,6 +731,7 @@ pub fn build_visual_cad_and_mate_sections(
         hstack([
             label("Joint").caption().secondary().build().no_shrink(),
             select_with_state(MATE_KIND_OPTIONS, &ui.mate_kind_select)
+                .label("Mate joint type")
                 .on_change(clone!([ui], move |idx, _| {
                     let u = ui.length_unit.get_untracked();
                     let default_param = match idx {
@@ -769,6 +776,7 @@ pub fn build_visual_cad_and_mate_sections(
             if mate_kind_idx == 0 {
                 number_input(&ui.mate_clearance_input)
                     .key("mate-clearance-input")
+                    .label("Mate clearance")
                     .range(
                         unit.from_angstrom_f32(2.0),
                         unit.from_angstrom_f32(12.0),
@@ -779,6 +787,7 @@ pub fn build_visual_cad_and_mate_sections(
             } else {
                 number_input(&ui.mate_param_input)
                     .key("mate-param-input")
+                    .label("Mate parameter")
                     .range(p_min, p_max)
                     .step(p_step)
                     .build()

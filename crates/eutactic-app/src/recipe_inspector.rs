@@ -285,6 +285,7 @@ pub fn build_recipe_inspector_sections(
             let key_for_cb = key.clone();
             let input = number_input(&num_state)
                 .key(format!("recipe-num-{key}"))
+                .label(lbl.as_str())
                 .range(lo, hi)
                 .step(step)
                 .on_change(clone!([state, ui, key_for_cb], move |v| {

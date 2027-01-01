@@ -71,6 +71,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
 
     let controls = with_control_size(ControlSize::Small, || {
         let scen_picker = select_with_state(SCENARIO_OPTIONS, &ui.reactive_scenario_select)
+            .label("Reactive scenario")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 let mut st = state.borrow_mut();
@@ -81,6 +82,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .build();
 
         let arm_picker = select_with_state(ARM_SCALE_OPTIONS, &ui.reactive_arm_select)
+            .label("Manipulator arm stiffness")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 let mut st = state.borrow_mut();
@@ -100,6 +102,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .build();
 
         let backend_picker = select_with_state(BACKEND_OPTIONS, &ui.reactive_backend_select)
+            .label("Reactive force backend")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 let mut st = state.borrow_mut();
@@ -282,6 +285,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         }
         if backend == ReactiveBackendKind::MlipHttp {
             let url_box = text_input(&ui.mlip_url_state)
+                .label("MLIP endpoint URL")
                 .placeholder("http://127.0.0.1:8765/evaluate")
                 .on_change(clone!([state], move |val| {
                     state.borrow_mut().mlip_endpoint_url = val.to_string();

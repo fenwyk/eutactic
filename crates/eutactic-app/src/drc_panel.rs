@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_core::DrcSeverity;
-use lumina::{AlignItems, Overflow, Role, Space, View, clone};
+use lumina::{AlignItems, EventResult, Key, KeyEvent, Overflow, Role, Space, View, clone};
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
@@ -75,21 +75,27 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .icon(icons::DRAWER)
                     .active(active_tab == 0)
                     .on_click(clone!([ui], move || ui.drawer_tab.set(0)))
-                    .build();
+                    .build()
+                    .role(Role::Tab)
+                    .a11y_selected(active_tab == 0);
 
                 let pmf_tab = button("PMF")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::ACTIVITY)
                     .active(active_tab == 1)
                     .on_click(clone!([ui], move || ui.drawer_tab.set(1)))
-                    .build();
+                    .build()
+                    .role(Role::Tab)
+                    .a11y_selected(active_tab == 1);
 
                 let traj_tab = button("Trajectory")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::FILM)
                     .active(active_tab == 2)
                     .on_click(clone!([ui], move || ui.drawer_tab.set(2)))
-                    .build();
+                    .build()
+                    .role(Role::Tab)
+                    .a11y_selected(active_tab == 2);
 
                 let dfm_tab = button("Atomic DFM")
                     .variant(ButtonVariant::Ghost)
@@ -104,7 +110,9 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         drop(st);
                         ui.bump_scene();
                     }))
-                    .build();
+                    .build()
+                    .role(Role::Tab)
+                    .a11y_selected(active_tab == 3);
 
                 let reactive_tab = button("Reactive")
                     .variant(ButtonVariant::Ghost)
@@ -114,7 +122,9 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         ui.drawer_tab.set(4);
                         ui.bump_scene();
                     }))
-                    .build();
+                    .build()
+                    .role(Role::Tab)
+                    .a11y_selected(active_tab == 4);
 
                 let recipe_tab = button("Recipe Editor")
                     .variant(ButtonVariant::Ghost)
@@ -127,7 +137,9 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         ui.drawer_tab.set(5);
                     }))
                     .build()
-                    .key("drawer-tab-recipe-editor");
+                    .key("drawer-tab-recipe-editor")
+                    .role(Role::Tab)
+                    .a11y_selected(active_tab == 5);
 
                 let sweep_tab = button("Design Sweep")
                     .variant(ButtonVariant::Ghost)
@@ -140,9 +152,11 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         ui.drawer_tab.set(6);
                     }))
                     .build()
-                    .key("drawer-tab-design-sweep");
+                    .key("drawer-tab-design-sweep")
+                    .role(Role::Tab)
+                    .a11y_selected(active_tab == 6);
 
-                let mut items = vec![
+                let tab_strip = hstack([
                     drc_tab.no_shrink(),
                     pmf_tab.no_shrink(),
                     traj_tab.no_shrink(),
@@ -150,7 +164,41 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     reactive_tab.no_shrink(),
                     recipe_tab.no_shrink(),
                     sweep_tab.no_shrink(),
-                ];
+                ])
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .role(Role::TabList)
+                .label("Analysis drawer tabs")
+                .on_key_down(clone!([state, ui], move |ev: &KeyEvent| {
+                    let Some(key) = ev.key() else {
+                        return EventResult::Propagate;
+                    };
+                    let cur = ui.drawer_tab.get_untracked().min(6);
+                    let next = match key {
+                        Key::Right => (cur + 1) % 7,
+                        Key::Left => (cur + 6) % 7,
+                        Key::Home => 0,
+                        Key::End => 6,
+                        _ => return EventResult::Propagate,
+                    };
+                    if matches!(next, 5 | 6) && ui.drawer_height.get_untracked() < 260.0 {
+                        ui.drawer_height.set(280.0);
+                    }
+                    ui.drawer_tab.set(next);
+                    if next == 3 {
+                        let mut st = state.borrow_mut();
+                        if st.dfm.is_none() && !st.worker.is_busy() {
+                            st.request_dfm();
+                        }
+                        drop(st);
+                        ui.bump_scene();
+                    }
+                    EventResult::Consume
+                }))
+                .no_shrink();
+
+                let mut items = vec![tab_strip];
                 if active_tab == 0 {
                     items.push(err_badge);
                     items.push(warn_badge);
@@ -188,7 +236,12 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         .color(tc.primary)
                         .build()
                         .no_shrink(),
-                    label("Build / Place").subheading().build().no_shrink(),
+                    label("Build / Place")
+                        .subheading()
+                        .build()
+                        .role(Role::Heading { level: 2 })
+                        .label("Build / Place")
+                        .no_shrink(),
                     label("Live Reactive Mechanosynthesis")
                         .caption()
                         .secondary()
@@ -219,7 +272,12 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                         .color(tc.primary)
                         .build()
                         .no_shrink(),
-                    label("Machine Sim").subheading().build().no_shrink(),
+                    label("Machine Sim")
+                        .subheading()
+                        .build()
+                        .role(Role::Heading { level: 2 })
+                        .label("Machine Sim")
+                        .no_shrink(),
                     label("Coupled BAOAB Multibody Co-Simulator")
                         .caption()
                         .secondary()
@@ -253,6 +311,8 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     label("Additive Nanofactory")
                         .subheading()
                         .build()
+                        .role(Role::Heading { level: 2 })
+                        .label("Additive Nanofactory")
                         .no_shrink(),
                     label("Atomic CAM & Live-Verified Motif Cache")
                         .caption()
@@ -725,6 +785,21 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .overflow(Overflow::Hidden)
             })
             .child(list_view)
+    };
+
+    let body_view = if mode == WorkbenchMode::Design {
+        let tab_panel_name = match active_tab {
+            1 => "PMF Curve",
+            2 => "Trajectory",
+            3 => "DFM",
+            4 => "Reactive Lab",
+            5 => "Recipe Editor",
+            6 => "Design Sweep",
+            _ => "Atomic DRC",
+        };
+        body_view.role(Role::TabPanel).label(tab_panel_name)
+    } else {
+        body_view
     };
 
     vstack([header, divider().build(), body_view])

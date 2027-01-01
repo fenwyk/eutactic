@@ -87,6 +87,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
 
     let controls = with_control_size(ControlSize::Small, || {
         let op_picker = select_with_state(OP_OPTIONS, &ui.mechanosynth_op_select)
+            .label("Mechanosynthesis operation")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 state.borrow_mut().mechanosynth_op_idx = idx;
@@ -95,6 +96,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .build();
 
         let stiff_picker = select_with_state(STIFFNESS_OPTIONS, &ui.mechanosynth_stiffness_select)
+            .label("Manipulator stiffness")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 state.borrow_mut().mechanosynth_stiffness_idx = idx;
@@ -103,6 +105,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .build();
 
         let backend_picker = select_with_state(BACKEND_OPTIONS, &ui.mechanosynth_backend_select)
+            .label("Reactive force backend")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 state.borrow_mut().mechanosynth_backend = ReactiveBackendKind::from_live_index(idx);
@@ -303,6 +306,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         }
         if backend == ReactiveBackendKind::MlipHttp {
             let url_box = text_input(&ui.mlip_url_state)
+                .label("MLIP endpoint URL")
                 .placeholder("http://127.0.0.1:8765/evaluate")
                 .on_change(clone!([state], move |val| {
                     state.borrow_mut().mlip_endpoint_url = val.to_string();

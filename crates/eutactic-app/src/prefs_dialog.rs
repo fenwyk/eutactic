@@ -88,6 +88,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 select_with_state(ThemeChoice::SELECTOR_LABELS, &ui.prefs_theme_select)
+                    .label("Theme")
                     .on_change(clone!([state, ui], move |_, _| {
                         ui.preview_preferences_draft(&state);
                     }))
@@ -141,7 +142,15 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 .fill_width(),
             );
             if let Some(err) = theme_error {
-                theme_items.push(label(err).caption().color(tc.error).wrap().build());
+                theme_items.push(
+                    label(err)
+                        .caption()
+                        .color(tc.error)
+                        .wrap()
+                        .build()
+                        .role(lumina::Role::Alert)
+                        .live(lumina::Live::Assertive),
+                );
             } else {
                 theme_items.push(
                     label("Load any Lumina TOML or JSON theme file to restyle the workbench.")
@@ -152,7 +161,15 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 );
             }
         } else if let Some(err) = theme_error {
-            theme_items.push(label(err).caption().color(tc.error).wrap().build());
+            theme_items.push(
+                label(err)
+                    .caption()
+                    .color(tc.error)
+                    .wrap()
+                    .build()
+                    .role(lumina::Role::Alert)
+                    .live(lumina::Live::Assertive),
+            );
         }
 
         if supports_dark {
@@ -163,6 +180,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     toggle(&ui.prefs_dark_toggle, "")
+                        .a11y_label("Dark appearance")
                         .on_change(clone!([state, ui], move |_| {
                             ui.preview_preferences_draft(&state);
                         }))
@@ -190,6 +208,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 select_with_state(SizePreset::LABELS, &ui.prefs_ui_size_select)
+                    .label("UI size")
                     .on_change(clone!([state, ui], move |_, _| {
                         ui.preview_preferences_draft(&state);
                     }))
@@ -211,6 +230,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 toggle(&ui.prefs_accent_enabled, "")
+                    .a11y_label("Custom accent color")
                     .on_change(clone!([state, ui], move |_| {
                         ui.preview_preferences_draft(&state);
                     }))
@@ -726,11 +746,16 @@ fn short_display_path(path: &str) -> String {
 }
 
 fn section_heading(text: &str) -> View {
-    label(text).caption().secondary().build()
+    label(text)
+        .caption()
+        .secondary()
+        .build()
+        .role(lumina::Role::Heading { level: 3 })
+        .label(text)
 }
 
 fn toggle_row(caption: &str, sig: &lumina::Signal<bool>, key: Option<&'static str>) -> View {
-    let mut t = toggle(sig, "").build();
+    let mut t = toggle(sig, "").a11y_label(caption).build();
     if let Some(k) = key {
         t = t.key(k);
     }
@@ -759,6 +784,7 @@ fn select_row(
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         select_with_state(options, sel)
+            .label(caption)
             .build()
             .with_style(|s| s.width(scaled_px(230.0)))
             .key(key),

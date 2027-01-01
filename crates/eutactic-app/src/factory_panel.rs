@@ -156,6 +156,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
 
     let controls = with_control_size(ControlSize::Small, || {
         let target_sel = select_with_state(TARGET_OPTIONS, &ui.factory_target_select)
+            .label("Nanofactory target")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 let mut st = state.borrow_mut();
@@ -184,6 +185,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .no_shrink();
 
         let stiff_sel = select_with_state(STIFFNESS_OPTIONS, &ui.factory_stiffness_select)
+            .label("Manipulator stiffness")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 state.borrow_mut().factory_stiffness_idx = idx;
@@ -193,6 +195,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .no_shrink();
 
         let backend_sel = select_with_state(BACKEND_OPTIONS, &ui.mechanosynth_backend_select)
+            .label("Reactive force backend")
             .in_toolbar()
             .on_change(clone!([state, ui], move |idx, _| {
                 state.borrow_mut().mechanosynth_backend = ReactiveBackendKind::from_live_index(idx);
