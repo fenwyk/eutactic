@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>eutactic — Interactive Atomic CAD &amp; 60 fps Atomistic Physics</title>
-  <meta name="description" content="Pure-Rust atomic CAD, live-FIRE bottom-up sculpting, 60 fps AIREBO/ORB3-D3 Δ-NN multibody & fluid simulation, WGSL path-traced studio stills, Atomic DRC, and zero-install WebGPU workbench." />
+  <meta name="description" content="Pure-Rust atomic CAD, live-FIRE sculpting, 60 fps AIREBO/ORB3-D3 Δ-NN multibody &amp; fluid simulation, 8 embedded pure-Rust/WebGPU neural &amp; GP solvers (~634 KB, 100% opt-out), live path-traced GI viewport, Atomic DFM/CAM, and zero-install WebGPU workbench." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <script>
     // Preserve 100% backward compatibility for legacy https://fenwyk.github.io/eutactic/?tour=<key> links.
@@ -32,6 +32,7 @@
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="./docs/physics.html">Physics</a>
+        <a href="./docs/neural-solvers.html">Neural Solvers</a>
         <a href="./docs/recipes.html">Recipes</a>
         <a href="./docs/cli-and-interop.html">CLI &amp; Interop</a>
         <a href="./docs/m1-spec.html">Architecture</a>
@@ -57,8 +58,10 @@
           <h1>Interactive atomic CAD with 60 fps atomistic physics.</h1>
           <p class="lead">
             Design, passivate, verify, and co-simulate diamondoid nanomachines—gears, bearings,
-            flexures, Stewart arms, and molecular fluid pumps—at interactive frame rates with
-            quantitative parity against <code>LAMMPS CH.airebo</code> and <code>ORB-v3 + PBE-D3</code>.
+            flexures, Stewart arms, and molecular fluid pumps—with an embedded <strong>~634 KB</strong>
+            pure-Rust &amp; WebGPU physics, reactive, DFM, denoiser, and GP-optimization suite
+            (100% opt-out, zero Python/CUDA) verified against <code>LAMMPS CH.airebo</code> and
+            <code>ORB-v3 + PBE-D3</code>.
           </p>
           <div class="hero-ctas">
             <a class="btn btn-primary btn-lg" href="./app/?tour=co2">Launch WebGPU Workbench →</a>
@@ -66,8 +69,8 @@
           </div>
           <div class="hero-meta tabular">
             <span><strong>0.019 Å</strong> vs. live AIREBO</span>
-            <span><strong>60–127 fps</strong> 6-DOF + Modal + Fluid</span>
-            <span><strong>Zero</strong> Python / CUDA deps</span>
+            <span><strong>60–484 fps</strong> GPU AO + 6-DOF + Fluid</span>
+            <span><strong>8 models · ~634 KB</strong> · 100% opt-out</span>
           </div>
         </div>
 
@@ -165,8 +168,8 @@
         <article class="ladder-card">
           <span class="tier-pill accent">Phase 4</span>
           <h3>Explicit 6-DOF Working Fluid</h3>
-          <p>Rigid 3/5/6-DOF gas molecules (<code>Ne</code>, <code>CH₄</code>, <code>H₂O</code>, <code>C₂H₂</code>) with exact Newton's 3rd Law wrenches &amp; virial pressure.</p>
-          <div class="ladder-stat"><strong>292 MPa</strong> pump · <strong>+10.45 Å</strong> valve lift</div>
+          <p>Rigid 3/5/6-DOF gas molecules &amp; mixtures (<code>Ne</code>, <code>H₂</code>, <code>CO₂</code>, <code>CH₄</code>, <code>H₂O</code>) with exact Newton's 3rd Law wrenches &amp; virial pressure.</p>
+          <div class="ladder-stat"><strong>417 MPa</strong> pump · <strong>100%</strong> CO₂ sieve capture</div>
         </article>
         <article class="ladder-card">
           <span class="tier-pill accent">Ground Truth Handoff</span>
@@ -223,8 +226,8 @@
                 endcaps—exposing axial walk-off immediately if an endcap is missing.
               </p>
               <div class="phase-metrics tabular">
-                <span class="metric-chip">First Law 2.6e-5 live</span>
-                <span class="metric-chip">+53.3 Å uncapped ejection</span>
+                <span class="metric-chip">First Law 9.3e-7 live</span>
+                <span class="metric-chip">28–39 pm axial · +52.3 Å uncapped</span>
                 <span class="metric-chip">Live runout / tilt HUD</span>
               </div>
               <a href="./docs/physics.html#phase-2-unconstrained-6-dof-rigid-body-dynamics-free-6-dof">Read Phase 2 details →</a>
@@ -265,9 +268,9 @@
                 (<code>mol/ns</code>), and physically lift passive check-valves with zero scripted pressure waves.
               </p>
               <div class="phase-metrics tabular">
-                <span class="metric-chip">1.8% / 5.1% Ne/CH₄ EOS</span>
-                <span class="metric-chip">292 MPa → +10.45 Å lift</span>
-                <span class="metric-chip">0.0000 Å dry control</span>
+                <span class="metric-chip">417 MPa → +2.94 Å caged lift</span>
+                <span class="metric-chip">100% CO₂ trapped · pure H₂</span>
+                <span class="metric-chip">0 blow-by · 0.029 Å dry</span>
               </div>
               <a href="./docs/physics.html#phase-4-explicit-6-dof-working-fluid-feedstock-molecules">Read Phase 4 details →</a>
             </div>
@@ -307,8 +310,8 @@
             </tr>
             <tr>
               <td><strong>Free 6-DOF Bearing Retention vs. Uncapped Shock</strong></td>
-              <td>Capped <code>+4.5 Å</code> retained · Uncapped <code>+53.3 Å</code> ejected</td>
-              <td>DLM NVE <code>&lt; 1e-6</code>, <code>3 k_B T</code> bath</td>
+              <td>Capped <code>28–39 pm</code> axial (<code>9.3e-7</code>) · Uncapped <code>+52.3 Å</code> ejected</td>
+              <td>Dual-sided <code>(111)</code> thrust caps · DLM NVE <code>&lt; 1e-6</code></td>
               <td><code>68.5 µs</code> / 5 fs micro-step</td>
             </tr>
             <tr>
@@ -324,9 +327,9 @@
               <td><code>89 µs</code> / 3 fs micro-step</td>
             </tr>
             <tr>
-              <td><strong>64-Molecule Working Fluid EOS &amp; Molecular Pump</strong></td>
-              <td><code>Ne</code> <code>1.8%</code> / <code>CH₄</code> <code>5.1%</code> · <code>292 MPa</code> lifts valve <code>+10.45 Å</code></td>
-              <td>Clausius virial / Ideal-vdW + <code>0.0000 Å</code> dry control</td>
+              <td><strong>Explicit 6-DOF Working Fluids (Pump &amp; CO₂ Sieve)</strong></td>
+              <td><code>64 Ne</code> <code>417.3 MPa</code> → <code>+2.94 Å</code> caged lift · <code>100% CO₂</code> trapped (<code>0</code> blow-by)</td>
+              <td>Clausius virial EOS · <code>0.029 Å</code> dry · First Law <code>9.8e-6</code></td>
               <td><code>69 fps</code> live cutaway</td>
             </tr>
             <tr>
@@ -342,10 +345,10 @@
               <td><code>0.38 ms/step</code> · <code>2,396/s</code> (60 fps)</td>
             </tr>
             <tr>
-              <td><strong>WGSL Path-Traced Studio Stills (<code>F9</code>) &amp; Turntables</strong></td>
-              <td><code>1600×1000 × 48 spp</code> multi-bounce GI · 12-frame <code>.apng</code> in <code>0.96 s</code></td>
-              <td>Strict WebGPU <code>naga</code> validation (<code>&lt;= 6</code> storage buffers)</td>
-              <td><code>646–1,001 ms</code> (M4 Metal)</td>
+              <td><strong>Live Path-Traced Viewport &amp; WGSL Denoiser (<code>EDNS0001</code>)</strong></td>
+              <td><code>+4.96 dB</code> @ <code>4 spp</code> (<code>35.90 dB</code>, SSIM <code>0.9906</code>) · <code>1/255</code> PyTorch↔WGSL</td>
+              <td><code>512 spp</code> unbiased MC reference · strict WebGPU <code>naga</code></td>
+              <td><code>29–34 ms</code> @ <code>1600×1000</code></td>
             </tr>
           </tbody>
         </table>
@@ -355,92 +358,169 @@
     <div class="section-alt">
       <section class="section">
         <div class="section-header">
-          <div class="section-kicker">Authoring &amp; Studio Presentation</div>
-          <h2>From bottom-up sculpting to publication-grade stills—in desktop and browser.</h2>
+          <div class="section-kicker">Embedded Pure-Rust &amp; WebGPU AI Suite</div>
+          <h2>8 domain-specialized models in ~634 KB—zero Python, 100% opt-out.</h2>
           <p>
-            Combine code-first parametric recipes with hands-on interactive atomic sculpting, real browser
-            file I/O offloaded to a Web Worker, and built-in WGSL ray-traced studio capture.
+            Every bundled model compiles directly into native desktop, headless CLI, and browser WebGPU binaries
+            with strict <code>unsafe_code = "forbid"</code>, exact physical conservation/invariance guarantees,
+            and individual or 1-click bulk opt-out in <strong>Preferences (⌘,) → Neural Models</strong>, CLI flags,
+            and Cargo <code>--no-default-features</code>.
           </p>
         </div>
-        <div class="phase-grid">
-          <article class="phase-card">
-            <div class="phase-img">
-              <img src="./assets/workflow_sculpt_motif_palette.jpg" alt="Live-FIRE Sculpt (S) drag of a grafted DCB6Ge tooltip alongside the 8-motif Nanomechanics Motif Palette" />
-            </div>
-            <div class="phase-body">
-              <span class="tier-pill">Bottom-Up Sculpting</span>
-              <h3>Live-FIRE <code>Sculpt (S)</code> &amp; Nanomechanics Motif Palette</h3>
-              <p>
-                Grab and pull any surface atom in the view plane with <code>&lt; 2 ms</code> bounded-radius FIRE
-                relaxation (<code>UFF</code> or active <code>Two-Scale Δ-NN</code>) and <code>&lt; 50 µs</code>
-                partial GPU updates. Covalently graft 8 APM/diamondoid motifs (<em>Adamantane</em>,
-                <em>Diamantane</em>, <em>DCB6Ge</em>, <em>Ethynyl Radical</em>, <em>Ortho-Benzyne</em>,
-                <em>(5,5) CNT Stub</em>, <em>Alkyne Linker</em>, <em>Fluorosilane</em>), click
-                <strong>Settle Local</strong>, and <strong>Export Part (<code>.mmp</code> / <code>.mol2</code>)</strong>
-                straight back into parametric recipes.
-              </p>
-              <div class="phase-metrics tabular">
-                <span class="metric-chip">&lt; 2 ms local FIRE</span>
-                <span class="metric-chip">8 APM motifs · 0 DRC err</span>
-                <span class="metric-chip">Single-step ⌘Z Undo</span>
-              </div>
-              <a href="./docs/cli-and-interop.html#browser-wasm32-authoring-i-o-standalone-sculpted-part-reuse">Explore sculpting &amp; export →</a>
-            </div>
-          </article>
-
-          <article class="phase-card">
-            <div class="phase-img">
-              <img src="./assets/studio_pathtrace_stewart.jpg" alt="1600x1000 48-spp WGSL path-traced studio still of the 32,798-atom 6-DOF Stewart Mechanical Arm" />
-            </div>
-            <div class="phase-body">
-              <span class="tier-pill accent">Studio Capture · F9</span>
-              <h3>Real-Time <code>Studio</code> PCF Shadows &amp; WGSL Path Tracer</h3>
-              <p>
-                Toggle opt-in <strong><code>Studio</code></strong> mode for <code>2048²</code> analytical-sphere
-                cast shadows and hemisphere lighting at <code>60 fps</code> (zero extra draw calls when off).
-                Press <strong><code>F9</code></strong> for progressive multi-bounce WGSL path-traced stills
-                (<code>.png</code>), lossless Animated PNG (<code>.apng</code>) 360° turntables &amp; live
-                simulation clips, or headless CLI batch renders—plus full browser drag-and-drop, Web Worker
-                builds, and async WebGPU FIRE/MD in Chrome, Edge, and Safari.
-              </p>
-              <div class="phase-metrics tabular">
-                <span class="metric-chip">646 ms @ 1600×1000 × 48 spp</span>
-                <span class="metric-chip">Lossless APNG turntables</span>
-                <span class="metric-chip">Zero-COOP Web Worker</span>
-              </div>
-              <a href="./docs/cli-and-interop.html#studio-stills-f9-360-turntables-headless-gpu-capture">Read Studio &amp; CLI capture docs →</a>
-            </div>
-          </article>
+        <div class="table-wrap tabular">
+          <table>
+            <thead>
+              <tr>
+                <th>Model / Subsystem</th>
+                <th>Size &amp; Format</th>
+                <th>Role &amp; Ground-Truth Accuracy</th>
+                <th>Guide</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Two-Scale Conservative Δ-NN</strong></td>
+                <td><code>40.4 KB</code> + <code>278.2 KB</code> (<code>EDELTA01</code>)</td>
+                <td><code>C/H</code> AIREBO &amp; 9-element <code>ORB-v3 + PBE-D3(BJ)</code> v2; <code>0.000 meV</code> covalent leakage across sliding interfaces (<code>56–99 meV/Å</code> median, <code>4.5e-6 eV/Å</code> WGSL parity).</td>
+                <td><a href="./docs/neural-solvers.html">Docs →</a></td>
+              </tr>
+              <tr>
+                <td><strong>Offline Reactive Mechanosynthesis</strong></td>
+                <td><code>171.3 KB</code> (<code>EREACT01</code>)</td>
+                <td>Topology-free <code>ZBL + 1-hop ACE</code> (<code>C, H, Ge</code>); <code>59.8 meV/Å</code> held-out MAE, <code>1.31 ms/eval</code> pure Rust, <code>5/5</code> M10 strokes &amp; <code>1,000+</code>-atom M12 Factory builds offline &amp; in WebGPU.</td>
+                <td><a href="./docs/reactive-mechanosynth.html">Docs →</a></td>
+              </tr>
+              <tr>
+                <td><strong>WGSL Path-Tracer Denoiser</strong></td>
+                <td><code>79.7 KB</code> (<code>EDNS0001</code>)</td>
+                <td>Demodulated log-irradiance <code>f16</code> WebGPU U-Net powering the <strong>Live Path-Traced Viewport</strong> &amp; <code>F9</code> stills (<code>+6.12 dB</code> @ <code>2 spp</code>, <code>+4.96 dB</code> @ <code>4 spp</code>, exact sky bypass).</td>
+                <td><a href="./docs/denoiser.html">Docs →</a></td>
+              </tr>
+              <tr>
+                <td><strong>Chemical Yield &amp; Side-Reaction Risk</strong></td>
+                <td><code>33.05 KB</code> (<code>EYIELD01</code>)</td>
+                <td><code>O(3)</code>-invariant advisory DFM/CAM predictor (<code>76.9%</code> unseen Acc, <code>0.886</code> AUROC, <code>6.69 nN</code> <code>r = 0.948</code>) driving the 3D <strong>Chem Risk</strong> lens &amp; defect-minimizing CAM order.</td>
+                <td><a href="./docs/chemical-yield.html">Docs →</a></td>
+              </tr>
+              <tr>
+                <td><strong>Polar Surface Physics (DFT)</strong></td>
+                <td><code>15.02 KB</code> (<code>EPOLR001</code>)</td>
+                <td><code>PySCF PBE/def2-SVP</code> bond-transfer partial charges across 12 elements (<code>2.86×</code> lower unseen vdW-ESP RMSE, <code>&lt; 1e-15 e</code> neutrality, 3D <strong>Surface Charge</strong> lens).</td>
+                <td><a href="./docs/polar-charges.html">Docs →</a></td>
+              </tr>
+              <tr>
+                <td><strong>Equivariant FIRE Warm-Starter</strong></td>
+                <td><code>13.55 KB</code> (<code>EFIRE001</code>)</td>
+                <td><code>O(3)</code>-equivariant SPD Hessian-Laplacian preconditioner + P-LBFGS (<code>1.74×</code> total / up to <code>16.1×</code> wall-time speedup; exact conservative forces gate every step).</td>
+                <td><a href="./docs/fire-warmstart.html">Docs →</a></td>
+              </tr>
+              <tr>
+                <td><strong>Learned Multi-Bounce Cavity AO</strong></td>
+                <td><code>2.58 KB</code> (<code>ECAO0001</code>)</td>
+                <td>Live GPU <code>64³</code> multi-scale density grid + 6-pole Ambient Cube for moving contact shadows during <code>Simulate</code>, <code>Sculpt</code> &amp; <code>177k+</code> scenes (<code>2.78×</code> lower unseen MAE, <code>389–484 fps</code> M4).</td>
+                <td><a href="./docs/cavity-ao.html">Docs →</a></td>
+              </tr>
+              <tr>
+                <td><strong>Design-Sweep GP &amp; Bayes Opt</strong></td>
+                <td><code>0 KB</code> (online Rust)</td>
+                <td>Multi-output ARD Matérn-5/2 Gaussian Process + Constrained EI fitting <code>1D–4D</code> recipe parameters in <code>~1.5 ms</code> for interactive <code>12×12</code> 2D heatmaps, <code>+1 Bayes Step</code>, &amp; <code>LIVE GP PREVIEW</code>.</td>
+                <td><a href="./docs/design-sweep-surrogate.html">Docs →</a></td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
     </div>
 
     <section class="section">
       <div class="section-header">
-        <div class="section-kicker">Zero-Install WebGPU Showcase</div>
-        <h2>Try 9 interactive scenes—or drag-and-drop your own files—in the browser.</h2>
+        <div class="section-kicker">Authoring, Accessibility &amp; Studio Presentation</div>
+        <h2>From Simple Mode &amp; GP sweeps to live path-traced GI—in desktop and browser.</h2>
         <p>
-          Runs the exact same Rust + <code>wgpu</code> engine compiled to <code>wasm32-unknown-unknown</code>
-          with full browser file pickers, drag-and-drop (<code>.mmp</code>, <code>.pdb</code>, <code>.mol2</code>,
-          <code>.xyz</code>, <code>.eutactic.toml</code>, <code>.eutactic</code>), a COOP/COEP-free Web Worker,
-          async WebGPU FIRE/MD, and downloadable <code>F9</code> path-traced stills &amp; APNG turntables.
+          Combine freehand-to-box authoring, faithful <strong>Fork as Recipe</strong> across all 15 presets and imports,
+          interactive 2D Bayesian optimization, WCAG AA/AAA &amp; CVD-safe accessibility, and built-in denoised
+          WGSL path-traced studio capture.
         </p>
       </div>
+      <div class="phase-grid">
+        <article class="phase-card">
+          <div class="phase-img">
+            <img src="./assets/workflow_sculpt_motif_palette.jpg" alt="Live-FIRE Sculpt (S) drag of a grafted DCB6Ge tooltip alongside the 8-motif Nanomechanics Motif Palette" />
+          </div>
+          <div class="phase-body">
+            <span class="tier-pill">Authoring &amp; Accessibility</span>
+            <h3>Simple Mode, Freehand <code>Draw (A)</code> / <code>Box (B)</code> &amp; <code>Sculpt (S)</code></h3>
+            <p>
+              Switch freely between calm <strong>Simple (Beginner) Mode</strong> and Full Engineering Mode with
+              live <strong>Draw (A)</strong> valence snapping, <strong>Box Fill (B)</strong> hollow/solid/carve
+              crystal volumes, <code>&lt; 2 ms</code> live-FIRE <strong>Sculpt (S)</strong>, 8 covalently grafted
+              APM motifs, faithful <strong>Fork as Recipe</strong> + 2D GP Design Sweeps, 4-tier
+              <strong>UI Magnification</strong> (<code>100%–150%</code>), and WCAG AA/AAA + High Contrast +
+              Okabe–Ito CVD-safe 3D lenses with full keyboard navigation.
+            </p>
+            <div class="phase-metrics tabular">
+              <span class="metric-chip">73 ⌘K commands</span>
+              <span class="metric-chip">100%–150% UI scale</span>
+              <span class="metric-chip">WCAG AA/AAA + CVD-safe</span>
+            </div>
+            <a href="./docs/ui-design-system.html">Explore UI &amp; accessibility →</a>
+          </div>
+        </article>
+
+        <article class="phase-card">
+          <div class="phase-img">
+            <img src="./assets/studio_pathtrace_stewart.jpg" alt="1600x1000 48-spp WGSL path-traced studio still of the 32,798-atom 6-DOF Stewart Mechanical Arm" />
+          </div>
+          <div class="phase-body">
+            <span class="tier-pill accent">Live GI Viewport &amp; Studio · F9</span>
+            <h3>Live Path-Traced Viewport, WGSL Denoiser &amp; AV1 MP4 Capture</h3>
+            <p>
+              Toggle the <strong><code>Path Trace</code></strong> viewport chip to orbit at <code>60–120 fps</code>
+              with live GPU neural Cavity AO and automatically refine to denoised multi-bounce GI (~90 ms after
+              stillness) via the <code>79.7 KB</code> WGSL U-Net. Press <strong><code>F9</code></strong> for
+              path-traced stills, <strong>royalty-free AV1 <code>.mp4</code></strong> &amp; lossless
+              <code>.apng</code> turntables or simulation clips (with optional <code>fs/ps/ns</code> clock burn-in),
+              or headless CLI renders—plus browser drag-and-drop and COOP-free Web Worker builds.
+            </p>
+            <div class="phase-metrics tabular">
+              <span class="metric-chip">29–34 ms denoised @ 1600×1000</span>
+              <span class="metric-chip">AV1 MP4 &amp; APNG clips</span>
+              <span class="metric-chip">Zero-COOP Web Worker</span>
+            </div>
+            <a href="./docs/denoiser.html">Read Denoiser &amp; Studio docs →</a>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <div class="section-alt">
+      <section class="section">
+        <div class="section-header">
+          <div class="section-kicker">Zero-Install WebGPU Showcase</div>
+          <h2>Try 9 interactive scenes—or drag-and-drop your own files—in the browser.</h2>
+          <p>
+            Runs the exact same Rust + <code>wgpu</code> engine compiled to <code>wasm32-unknown-unknown</code>
+            with full browser file pickers, drag-and-drop (<code>.mmp</code>, <code>.pdb</code>, <code>.mol2</code>,
+            <code>.xyz</code>, <code>.eutactic.toml</code>, <code>.eutactic</code>), offline <code>EREACT01</code>
+            reactive mechanosynthesis &amp; Factory builds, a COOP/COEP-free Web Worker, async WebGPU FIRE/MD, and
+            downloadable denoised <code>F9</code> stills &amp; turntables.
+          </p>
+        </div>
         <div class="tour-grid">
           <a class="tour-card" href="./app/?tour=co2">
             <span class="tour-num">01 · CO₂ SEPARATOR</span>
             <strong>CO₂ Cam Filter</strong>
-            <span>14° tilted annular cam · sealed barrel compressing 16 CO₂ + 16 N₂ under cutaway</span>
+            <span>20° swashplate + desmodromic C-yoke · 16 CO₂ + 16 H₂ polar fluorinated sieve</span>
           </a>
           <a class="tour-card" href="./app/?tour=pump">
             <span class="tour-num">02 · FLUIDS</span>
             <strong>Molecular Fluid Pump</strong>
-            <span>64 explicit Ne molecules · passive check-valve under housing cutaway</span>
+            <span>Concentric CNT seal · 64 Ne @ 417 MPa lifting a caged passive check-valve</span>
           </a>
           <a class="tour-card" href="./app/?tour=gears">
             <span class="tour-num">03 · FREE 6-DOF</span>
             <strong>90° Orthogonal Gears</strong>
-            <span>Spoked diamondoid gears on CNT axles &amp; hex endcaps · AIREBO Δ-NN</span>
+            <span>Spoked diamondoid gears on CNT axles &amp; dual (111) thrust caps · AIREBO Δ-NN</span>
           </a>
           <a class="tour-card" href="./app/?tour=simulate">
             <span class="tour-num">04 · GEARBOX</span>
@@ -450,7 +530,7 @@
           <a class="tour-card" href="./app/?tour=bearing">
             <span class="tour-num">05 · BEARING</span>
             <strong>Strained-Shell Bearing</strong>
-            <span>7-element C/Si/O/S/N/F/H cutaway with baked cavity ambient occlusion</span>
+            <span>7-element C/Si/O/S/N/F/H cutaway with live GPU multi-bounce neural Cavity AO</span>
           </a>
           <a class="tour-card" href="./app/?tour=stewart">
             <span class="tour-num">06 · MANIPULATOR</span>
@@ -459,43 +539,45 @@
           </a>
           <a class="tour-card" href="./app/?tour=dfm">
             <span class="tour-num">07 · ATOMIC DFM</span>
-            <strong>Tooltip Reachability</strong>
-            <span>5-axis DCB6Ge mechanosynthetic approach-cone audit lens</span>
+            <strong>Tooltip &amp; Chem Risk Audit</strong>
+            <span>5-axis DCB6Ge approach-cone clearance + <code>EYIELD01</code> chemical yield risk lens</span>
           </a>
           <a class="tour-card" href="./app/?tour=reactive">
-            <span class="tour-num">08 · MULTISCALE</span>
+            <span class="tour-num">08 · REACTIVE NN</span>
             <strong>Reactive Sub-Box</strong>
-            <span>Graph-convex active zone coupled via calibrated 6×6 boundary springs</span>
+            <span>Offline 171 KB <code>C/H/Ge</code> neural reactive specialist running live in WebGPU</span>
           </a>
           <a class="tour-card" href="./app/?tour=recipe">
             <span class="tour-num">09 · CODE-FIRST</span>
             <strong>Live Recipe Editor</strong>
-            <span>Edit declarative <code>.eutactic.toml</code> geometry and press ⌘Enter to build</span>
+            <span>Edit <code>.eutactic.toml</code>, press ⌘Enter, and run 2D GP Design Sweeps</span>
           </a>
         </div>
       </section>
+    </div>
 
-    <div class="section-alt">
-      <section class="section">
-        <div class="section-header">
-          <div class="section-kicker">Native Desktop &amp; CLI</div>
-          <h2>Run locally in one command.</h2>
-          <p>Full Apple Metal / Vulkan / DX12 acceleration, bundled <code>AIREBO</code> &amp; <code>ORB3-D3</code> neural Δ-packs, and headless CI &amp; GPU studio capture commands.</p>
+    <section class="section">
+      <div class="section-header">
+        <div class="section-kicker">Native Desktop &amp; CLI</div>
+        <h2>Run locally in one command.</h2>
+        <p>Full Apple Metal / Vulkan / DX12 acceleration, all 8 embedded pure-Rust/WebGPU models (100% opt-out), GP design sweeps, and headless CI &amp; AV1 MP4 studio capture.</p>
+      </div>
+      <div class="code-block">
+        <div class="code-head">
+          <span>bash</span>
+          <button type="button" class="copy-btn" aria-label="Copy bash snippet">Copy</button>
         </div>
-        <div class="code-block">
-          <div class="code-head">
-            <span>bash</span>
-            <button type="button" class="copy-btn" aria-label="Copy bash snippet">Copy</button>
-          </div>
-          <pre><code># Launch the native 3D workbench with bundled 9-element DFT Δ-NN (press S to Sculpt, F9 for Studio Capture)
+        <pre><code># Launch the native 3D workbench with bundled 9-element DFT Δ-NN (press S to Sculpt, F9 for Studio Capture)
 cargo run --release -p eutactic-app -- --delta-potential bundled-dft
 
-# Run 90° orthogonal gears in Free 6-DOF + Modal Elasticity or render a 1600×1000 WGSL path-traced studio still
+# Run 90° orthogonal gears in Free 6-DOF + Modal Elasticity, or run a 2D GP Bayesian Design Sweep
 cargo run --release -p eutactic-cad --bin eutactic -- machine --preset orthogonal-gears --free-6dof --modal-elastic --steps 2000
-cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --spp 48 --render-still ./bearing.png</code></pre>
-        </div>
-      </section>
-    </div>
+cargo run --release -p eutactic-cad --bin eutactic -- sweep --preset heteroatomic-bearing --param bore_radius=13.0:16.5 --pmf --jitter
+
+# Render a denoised 1600×1000 WGSL path-traced studio still (8 spp + EDNS0001 denoiser)
+cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --width 1600 --height 1000 --spp 8 --denoise --render-still ./bearing.png</code></pre>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
