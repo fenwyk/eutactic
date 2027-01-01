@@ -221,16 +221,24 @@ def eval_pair_np(
     return e, forces
 
 
-def load_frames(data_dirs: list[Path]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def load_frames(
+    data_dirs: list[Path],
+    max_force_filter: float = 250.0,
+    anchor_mode: bool = False,
+    anchor_weight: float = 0.15,
+    start_traj_id: int = 0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     train_frames: list[dict[str, Any]] = []
     val_frames: list[dict[str, Any]] = []
     files: list[Path] = []
     for d in data_dirs:
         files.extend(sorted(Path(p) for p in glob.glob(str(d / "*.json"))))
     if not files:
+        if anchor_mode:
+            return [], []
         raise FileNotFoundError(f"No dataset JSON files found in {[str(d) for d in data_dirs]}")
 
-    traj_id = 0
+    traj_id = start_traj_id
     for fpath in files:
         with open(fpath, "r", encoding="utf-8") as f:
             ds = json.load(f)
@@ -242,8 +250,12 @@ def load_frames(data_dirs: list[Path]) -> tuple[list[dict[str, Any]], list[dict[
         for idx in ds.get("active_indices", range(n)):
             if 0 <= idx < n:
                 active_mask[idx] = 1.0
-        # Weight active + spring-coupled atoms 3x higher than frozen substrate boundary atoms.
-        atom_w = np.where(active_mask > 0.5, 3.0, 1.0).astype(np.float32)
+        if anchor_mode:
+            # Anchor mode: supervise ONLY non-active spectator/bulk/shank atoms (zero weight on reactive core!)
+            atom_w = np.where(active_mask > 0.5, 0.0, float(anchor_weight)).astype(np.float32)
+        else:
+            # Weight active + spring-coupled atoms 3x higher than frozen substrate boundary atoms.
+            atom_w = np.where(active_mask > 0.5, 3.0, 1.0).astype(np.float32)
         split = ds.get("split", "train")
         is_pair_scan = "pair_scan" in ds["name"]
         for fr in ds["frames"]:
@@ -252,18 +264,19 @@ def load_frames(data_dirs: list[Path]) -> tuple[list[dict[str, Any]], list[dict[
             f_tot = np.asarray(fr["forces_ev_a"], dtype=np.float64)
             if not math.isfinite(e_tot) or not np.all(np.isfinite(f_tot)):
                 continue
-            # Filter any extreme unphysical nuclear overlap (> 250 eV/Å)
-            if float(np.max(np.linalg.norm(f_tot, axis=-1))) > 250.0:
+            # Filter any extreme unphysical nuclear overlap (> max_force_filter eV/Å)
+            if float(np.max(np.linalg.norm(f_tot, axis=-1))) > max_force_filter:
                 continue
-            # Class-balance rare Ge atoms (<0.5% of dataset) and their immediate bonded shell (<2.4 Å)
             fr_atom_w = atom_w.copy()
-            ge_idx = np.nonzero(sp == 2)[0]
-            if len(ge_idx) > 0:
-                d_ge = np.linalg.norm(pos[:, None, :] - pos[None, ge_idx, :], axis=-1)
-                near_ge = np.any(d_ge < 2.4, axis=-1)
-                fr_atom_w = np.where(near_ge, fr_atom_w * 3.0, fr_atom_w)
+            if not anchor_mode:
+                # Class-balance rare Ge atoms (<0.5% of dataset) and their immediate bonded shell (<2.4 Å)
+                ge_idx = np.nonzero(sp == 2)[0]
+                if len(ge_idx) > 0:
+                    d_ge = np.linalg.norm(pos[:, None, :] - pos[None, ge_idx, :], axis=-1)
+                    near_ge = np.any(d_ge < 2.4, axis=-1)
+                    fr_atom_w = np.where(near_ge, fr_atom_w * 3.0, fr_atom_w)
             rec = {
-                "traj_id": traj_id,
+                "traj_id": -1 if anchor_mode else traj_id,
                 "name": ds["name"],
                 "tag": fr["tag"],
                 "sp": sp,
@@ -272,9 +285,10 @@ def load_frames(data_dirs: list[Path]) -> tuple[list[dict[str, Any]], list[dict[
                 "f_tot": f_tot,
                 "atom_w": fr_atom_w,
                 "active_mask": active_mask,
-                "is_pair_scan": is_pair_scan,
+                "is_pair_scan": is_pair_scan or anchor_mode,
+                "is_anchor": anchor_mode,
             }
-            if split == "val":
+            if split == "val" and not anchor_mode:
                 val_frames.append(rec)
             else:
                 train_frames.append(rec)
@@ -699,13 +713,15 @@ def export_ereact(
     out_path: Path,
     mixed_f16: bool,
     notes: str,
+    model_name: str = "reactive-mechanosynth-chge-v1",
+    teacher: str = "orb-v3-conservative-inf-omat + PBE-D3(BJ)",
 ) -> int:
     header = {
         "metadata": {
             "schema_version": 1,
-            "name": "reactive-mechanosynth-chge-v1",
+            "name": model_name,
             "license": "MIT OR Apache-2.0",
-            "teacher": "orb-v3-conservative-inf-omat + PBE-D3(BJ)",
+            "teacher": teacher,
             "notes": notes,
         },
         "species": SPECIES,
@@ -868,10 +884,18 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=260)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument("--weight-decay", type=float, default=2e-4)
+    parser.add_argument("--max-force-filter", type=float, default=250.0, help="Skip frames with max|F| above threshold (eV/A)")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--init-from", default=None, help="Warm-start weights and pair floor from an existing .ereact pack")
+    parser.add_argument("--refit-pair-floor", action="store_true", help="Refit analytical e0 + pair spline to the new teacher when warm-starting with --init-from")
+    parser.add_argument("--anchor-data", nargs="*", default=[], help="Optional full-subbox spectator/bulk force-only anchor dirs (zero energy or active-core weight)")
+    parser.add_argument("--anchor-weight", type=float, default=0.15, help="Force weight multiplier for spectator/bulk anchor frames")
+    parser.add_argument("--name", default="reactive-mechanosynth-chge-v1", help="Model metadata name")
+    parser.add_argument("--teacher", default=None, help="Teacher metadata string (auto-detected from dataset if omitted)")
     parser.add_argument("--no-f16", action="store_true", help="Export f32 weights instead of mixed f16/f32")
+    parser.add_argument("--no-zbl", action="store_true", help="Skip ZBL core subtraction (for training Δ-correction teachers)")
     args = parser.parse_args()
 
     t_start = time.perf_counter()
@@ -880,27 +904,54 @@ def main() -> None:
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     print(f"Training on {device} | D_env={D_ENV}, D_s2={D_S2}, H_env={ENV_HIDDEN_DIM}, H2={HIDDEN_DIM}", flush=True)
 
-    train_frames, val_frames = load_frames([Path(d) for d in args.data])
+    train_frames, val_frames = load_frames([Path(d) for d in args.data], max_force_filter=args.max_force_filter)
+    anchor_frames: list[dict[str, Any]] = []
+    if args.anchor_data:
+        anchor_frames, _ = load_frames(
+            [Path(d) for d in args.anchor_data],
+            max_force_filter=args.max_force_filter,
+            anchor_mode=True,
+            anchor_weight=args.anchor_weight,
+            start_traj_id=100000,
+        )
+        print(
+            f"Loaded {len(anchor_frames)} spectator/bulk force-anchor frames "
+            f"({sum(len(f['sp']) for f in anchor_frames):,} atoms, weight={args.anchor_weight}, zero energy/core weight).",
+            flush=True,
+        )
+    all_train_frames = train_frames + anchor_frames
     print(
-        f"Loaded {len(train_frames)} train frames ({sum(len(f['sp']) for f in train_frames):,} atoms) "
+        f"Loaded {len(train_frames)} pure-teacher train frames ({sum(len(f['sp']) for f in train_frames):,} atoms) "
         f"and {len(val_frames)} strictly held-out val frames ({sum(len(f['sp']) for f in val_frames):,} atoms).",
         flush=True,
     )
 
-    # Step 1: Subtract exact analytical ZBL core from all frames
+    # Step 1: Subtract exact analytical ZBL core from all frames (unless --no-zbl for Δ-teacher)
     t0 = time.perf_counter()
-    for fr in train_frames + val_frames:
-        e_zbl, f_zbl = eval_zbl_np(fr["pos"], fr["sp"])
-        fr["e_zbl_res"] = fr["e_tot"] - e_zbl
-        fr["f_zbl_res"] = fr["f_tot"] - f_zbl
-    print(f"Subtracted analytical ZBL core in {time.perf_counter() - t0:.2f} s.", flush=True)
+    for fr in all_train_frames + val_frames:
+        if args.no_zbl:
+            fr["e_zbl_res"] = fr["e_tot"]
+            fr["f_zbl_res"] = fr["f_tot"]
+        else:
+            e_zbl, f_zbl = eval_zbl_np(fr["pos"], fr["sp"])
+            fr["e_zbl_res"] = fr["e_tot"] - e_zbl
+            fr["f_zbl_res"] = fr["f_tot"] - f_zbl
+    print(f"{'Skipped' if args.no_zbl else 'Subtracted'} analytical ZBL core in {time.perf_counter() - t0:.2f} s.", flush=True)
 
     # Step 2: Fit analytical e0 + 2-body radial pair baseline (or load from --init-from)
     t0 = time.perf_counter()
     init_model = ReactiveAceTorch(np.zeros((S, D_ENV)), np.ones((S, D_ENV))).to(device)
     if args.init_from:
         atomic_e0, pair_weights = load_ereact_into_model(Path(args.init_from), init_model, device)
-        print(f"Warm-started pair floor + weights from {args.init_from} (e0={np.round(atomic_e0, 3)}).", flush=True)
+        if args.refit_pair_floor:
+            atomic_e0, pair_weights = fit_analytical_pair_floor(train_frames)
+            print(
+                f"Warm-started neural weights from {args.init_from} + refitted pair floor on new teacher "
+                f"(e0={np.round(atomic_e0, 3)}, max|w|={np.max(np.abs(pair_weights)):.2f} eV).",
+                flush=True,
+            )
+        else:
+            print(f"Warm-started pair floor + weights from {args.init_from} (e0={np.round(atomic_e0, 3)}).", flush=True)
     else:
         atomic_e0, pair_weights = fit_analytical_pair_floor(train_frames)
         print(f"Fitted e0={np.round(atomic_e0, 3)} + 2-body pair spline (max|w|={np.max(np.abs(pair_weights)):.2f} eV) in {time.perf_counter() - t0:.2f} s.", flush=True)
@@ -908,7 +959,7 @@ def main() -> None:
     # Step 3: Subtract pair baseline & prebuild edge lists + torch tensors
     t0 = time.perf_counter()
     pair_f_errs = []
-    for fr in train_frames + val_frames:
+    for fr in all_train_frames + val_frames:
         e_p, f_p = eval_pair_np(fr["pos"], fr["sp"], atomic_e0, pair_weights)
         fr["e_ace_res"] = fr["e_zbl_res"] - e_p
         fr["f_ace_res"] = fr["f_zbl_res"] - f_p
@@ -924,6 +975,7 @@ def main() -> None:
         fr["env_dst_t"] = torch.tensor(edst, dtype=torch.long)
         fr["s2_src_t"] = torch.tensor(ssrc, dtype=torch.long)
         fr["s2_dst_t"] = torch.tensor(sdst, dtype=torch.long)
+    train_frames = all_train_frames
     print(
         f"Prebuilt neighbor graphs in {time.perf_counter() - t0:.2f} s | "
         f"ZBL+Pair baseline val |F_res| MAE = {np.mean(pair_f_errs) if pair_f_errs else 0.0:.1f} meV/Å.",
@@ -992,7 +1044,7 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters()) + len(atomic_e0) + len(pair_weights)
     print(f"Total trainable parameters: {n_params:,}", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=2e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.02)
 
     rng = np.random.default_rng(args.seed)
@@ -1039,7 +1091,8 @@ def main() -> None:
 
             # Vectorized within-trajectory relative reaction energy loss (nails barriers & reaction ΔE!)
             tids = bg["traj_ids"]
-            same_traj = (tids[:, None] == tids[None, :]) & torch.triu(
+            valid_t = (tids[:, None] >= 0) & (tids[None, :] >= 0)
+            same_traj = valid_t & (tids[:, None] == tids[None, :]) & torch.triu(
                 torch.ones((len(chunk), len(chunk)), dtype=torch.bool, device=device), diagonal=1
             )
             if torch.any(same_traj):
@@ -1090,9 +1143,31 @@ def main() -> None:
         f"heldout F_act={final_val.get('f_act_mae_mev_a', 0.0):.1f} meV/A, "
         f"rel_dE={final_val.get('rel_e_mae_mev', 0.0):.1f} meV."
     )
+    teacher_str = args.teacher
+    if not teacher_str:
+        # Auto-detect teacher label from first dataset JSON
+        teacher_str = "orb-v3-conservative-inf-omat + PBE-D3(BJ)"
+        for d in args.data:
+            for jp in sorted(Path(d).glob("*.json")):
+                try:
+                    tval = json.loads(jp.read_text(encoding="utf-8")).get("teacher")
+                    if tval:
+                        teacher_str = str(tval)
+                        break
+                except Exception:
+                    continue
+            if teacher_str != "orb-v3-conservative-inf-omat + PBE-D3(BJ)":
+                break
     out_path = Path(args.out)
     n_bytes = export_ereact(
-        model, atomic_e0, pair_weights, out_path, mixed_f16=not args.no_f16, notes=notes
+        model,
+        atomic_e0,
+        pair_weights,
+        out_path,
+        mixed_f16=not args.no_f16,
+        notes=notes,
+        model_name=args.name,
+        teacher=teacher_str,
     )
     print(
         f"\nExported {out_path} ({n_bytes / 1024.0:.2f} KB, {'mixed f16/f32' if not args.no_f16 else 'f32'}) "

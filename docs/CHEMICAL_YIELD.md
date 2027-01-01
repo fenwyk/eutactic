@@ -1,8 +1,8 @@
 # Chemical Yield & Side-Reaction Risk Predictor (`EYIELD01`) — Architecture & Training Guide
 
-`eutactic` embeds a compact (**`33.05 KB`** `EYIELD01` mixed `f16`/`f32`, `16,262` parameters), pure-safe Rust (`unsafe_code = "forbid"`, `wasm32`-clean, zero Python/PyTorch/CUDA runtime deps) **Chemical Yield & Side-Reaction Risk Predictor** (`crates/eutactic-core/src/yield_predictor.rs`) trained directly on live **`ORB-v3 + PBE-D3(BJ)`** reactive mechanosynthesis trajectory outcomes (`MIT OR Apache-2.0`).
+`eutactic` embeds a compact (**`33.09 KB`** `EYIELD01` mixed `f16`/`f32`, `16,262` parameters), pure-safe Rust (`unsafe_code = "forbid"`, `wasm32`-clean, zero Python/PyTorch/CUDA runtime deps) **Chemical Yield & Side-Reaction Risk Predictor** (`crates/eutactic-core/src/yield_predictor.rs`) trained directly on live **open-shell hybrid-DFT (`UKS ωB97M-D3(BJ)/def2-SVP` + Δ-distilled `ORB-v3`)** reactive mechanosynthesis trajectory outcomes (`MIT OR Apache-2.0`).
 
-Upgrading the **Atomic DFM** lens beyond pure 5-axis geometric cone reachability, `ChemicalYieldPredictor` estimates calibrated per-site reaction yield (`P(success)`), benign non-transfer (`P(failed)`), unwanted side-reaction/tip-damage risk (`P(side)`), effective forward activation barrier (`ΔE‡` in eV), peak tool-tip force (`F_peak` in nN), and Freitas–Merkle per-step defect probability (`p_err`) at **`~7–10 µs/site`**. In **Atomic CAM** (`crates/eutactic-core/src/cam.rs`), it greedily ranks deposition order within each additive layer to minimize cumulative defect probability while logging a transparent advisory A/B comparison against naive Y–X raster order.
+Upgrading the **Atomic DFM** lens beyond pure 5-axis geometric cone reachability, `ChemicalYieldPredictor` estimates calibrated per-site reaction yield (`P(success)`), benign non-transfer (`P(failed)`), unwanted side-reaction/tip-damage risk (`P(side)`), effective forward activation barrier (`ΔE‡` in eV), peak tool-tip force (`F_peak` in nN), and Freitas–Merkle per-step defect probability (`p_err`) at **`~5.9 µs/site`**. In **Atomic CAM** (`crates/eutactic-core/src/cam.rs`), it greedily ranks deposition order within each additive layer to minimize cumulative defect probability while logging a transparent advisory A/B comparison against naive Y–X raster order.
 
 > **Strict Advisory Boundary:** Predictions are strictly advisory design/CAM guidance (`is_advisory == true`). They **never** mutate physics, **never** override deterministic 5-axis geometric DFM collisions (`Blocked` sites always force `P(success) = 0.0`, `p_err = 1.0`), and **never** replace `ExecutionProvenance::LiveReactive` motif verification in the M12 Additive Factory.
 
@@ -36,7 +36,7 @@ Every target site (single atom for `H-Abstraction`/`H-Donation`, or 2-atom epita
 4. **Block D (`60..80`) — Covariant Cylindrical Approach Corridor (`r < 7.5 Å`):** `3×3` axial/radial `(t, ρ)` steric occupancy grid above the reaction plane, minimum apex (`t ∈ [0.3, 3.8] Å`) and neck (`t ∈ [3.8, 7.5] Å`) clearance margins relative to the physical tooltip envelope, closest apex obstacle height, apex chemical composition, subsurface mechanical backing (`t < -0.5 Å`), frozen-base proximity, and local surface concavity/mean-curvature proxies.
 
 ### Multi-Task Calibrated Output Heads (`YIELD_OUTPUT_DIM = 6`)
-- **3-Class Outcome Softmax (Temperature-Scaled, `T = 2.535`):** Calibrated probabilities `[P(success), P(failed), P(side_reaction)]` over `TransferSucceeded`, `TransferFailed`, and `SideReaction | TipDamaged`.
+- **3-Class Outcome Softmax (Temperature-Scaled, `T = 3.349`):** Calibrated probabilities `[P(success), P(failed), P(side_reaction)]` over `TransferSucceeded`, `TransferFailed`, and `SideReaction | TipDamaged`.
 - **Activation Barrier `ΔE‡` (`eV`):** `softplus(out[3])`, clamped to `[0, 15] eV`.
 - **Peak Tip Force `F_peak` (`nN`):** `softplus(out[4]) * 10.0`, clamped to `[0, 400] nN`.
 - **Freitas–Merkle Per-Step Defect Probability `p_err`:** `10^(clamp(out[5], -15, 0))`, preserving clean Boltzmann thermal rates (`1e-15..1e-6`) on predicted succeeding strokes while enforcing `p_err >= 0.5 * (1 - P(success))` whenever `P(success) < 0.50` and hard-clamping geometrically `Blocked` sites to `P(success) = 0.0, p_err = 1.0`.
@@ -52,54 +52,58 @@ Every target site (single atom for `H-Abstraction`/`H-Donation`, or 2-atom epita
 ## 3. Compact `EYIELD01` Binary Format (`.eyield`)
 
 `ChemicalYieldPredictor::{from_file, from_bytes, to_bytes}` uses `eutactic-core`'s shared zero-`unsafe` `binary_codec` envelope (`8`-byte `EYIELD01` magic + `u32` little-endian JSON header length + JSON metadata + `f32` standardization stats & layer biases + IEEE-754 `f16` weight matrices):
-- **Bundled pack:** `training/models/chemical_yield_v1.eyield` — **`33,841` bytes (`33.05 KB`)** (`16,262` params, `MIT OR Apache-2.0`).
-- **Clean license provenance:** Trained exclusively on live `orb-v3-conservative-inf-omat` (`Apache-2.0`) + analytical `PBE-D3(BJ)` reactive mechanosynthesis strokes recorded by `yield_dataset_lab.rs`—zero ASL/FAIR or proprietary teacher data.
+- **Bundled pack:** `training/models/chemical_yield_v2.eyield` — **`33,889` bytes (`33.09 KB`)** (`16,262` params, `MIT OR Apache-2.0`).
+- **Clean license provenance:** Trained exclusively on live `orb-v3-conservative-inf-omat + PBE-D3(BJ) + Δ(UKS ωB97M-D3(BJ)/def2-SVP)` (`Apache-2.0` + self-generated `GPU4PySCF` hybrid DFT) reactive mechanosynthesis strokes recorded by `yield_dataset_lab.rs`—zero ASL/FAIR or proprietary teacher data.
 
 ---
 
-## 4. Reproducing `chemical_yield_v1.eyield` (RTX 5090 CUDA)
+## 4. Reproducing `chemical_yield_v2.eyield` (RTX 5090 CUDA)
 
-Everything runs end-to-end against `training/serve_mlip.py` (`~11 min` total for all `210` live `ORB-v3 + PBE-D3(BJ)` reactive trajectories + `~18 s` for 7-seed CUDA `f16` QAT training on RTX 5090):
+Everything runs end-to-end against `training/serve_mlip.py --hybrid-delta` (`~11–17 min` for all `210` live hybrid-DFT reactive trajectories + `~24 s` for 12-seed CUDA `f16` QAT training on RTX 5090):
 
 ```bash
-# 1. Start the local ORB-v3 + PBE-D3(BJ) teacher server
-training/.venv/bin/python training/serve_mlip.py --port 8765 --quiet
+# 1. Start the local hybrid-DFT teacher server (ORB-v3 + PBE-D3(BJ) + Δ(UKS wB97M-D3(BJ)))
+training/.venv/bin/python training/serve_mlip.py \
+  --hybrid-delta training/data_hybrid_dft/delta_hyb_teacher.ereact --port 8765 --quiet
 
 # 2. Record 171 training strokes (14 diverse templates: terraces, edges, corners,
 #    stepped risers, narrow trenches/slots, tensile/compressive strain, adjacent
 #    radical crowding, (111) facets, F/Cl/O/N/S/Si/Ge surfaces) + 39 strictly unseen
 #    validation strokes (SteppedAnvil, ConcaveChannel, Cl/F/Si-doped slab)
 cargo run --release -p eutactic-cad --example yield_dataset_lab -- \
-  record-teacher training/data_yield --mlip-url http://127.0.0.1:8765/evaluate --resume
+  record-teacher training/data_yield_v2_thyb --mlip-url http://127.0.0.1:8765/evaluate --resume
 
-# 3. Self-test packer & train 7-seed f16 QAT EYIELD01 model with validation temperature scaling
+# 3. Self-test packer & train 12-seed f16 QAT EYIELD01 v2 model with validation temperature scaling
 training/.venv/bin/python training/train_chemical_yield_cuda.py --self-test
 training/.venv/bin/python training/train_chemical_yield_cuda.py \
-  --data training/data_yield \
-  --out training/models/chemical_yield_v1.eyield --seeds 7
+  --data training/data_yield_v2_thyb \
+  --out training/models/chemical_yield_v2.eyield --version-tag v2 \
+  --dropout 0.20 --weight-decay 8e-3 --feat-noise 0.035 --epochs 300 --lr 2.2e-3 --seeds 12
 
 # 4. Benchmark in pure safe Rust f64 & verify live O(3) invariance on SteppedAnvil
 cargo run --release -p eutactic-cad --example yield_dataset_lab -- \
-  benchmark training/models/chemical_yield_v1.eyield training/data_yield
+  benchmark training/models/chemical_yield_v2.eyield training/data_yield_v2_thyb
 ```
 
 ---
 
-## 5. Verified Strictly Held-Out Unseen Scorecard
+## 5. Verified Strictly Held-Out Unseen Scorecard (`v2`, Hybrid-DFT Teacher)
 
-Evaluated in pure-safe Rust `f64` (`yield_dataset_lab benchmark`) across **39 strictly held-out unseen `ORB-v3 + PBE-D3(BJ)` strokes** spanning 3 never-seen assemblies (`SteppedAnvil`, `ConcaveChannel`, and an unseen `Cl/F/Si`-decorated diamond slab) vs. the `171` training strokes:
+Evaluated in pure-safe Rust `f64` (`yield_dataset_lab benchmark`) across **39 strictly held-out unseen `UKS ωB97M-D3(BJ) + ORB-v3` strokes** spanning 3 never-seen assemblies (`SteppedAnvil`, `ConcaveChannel`, and an unseen `Cl/F/Si`-decorated diamond slab) vs. the `171` training strokes:
 
-| Metric (`ORB-v3 + PBE-D3(BJ)` Live Reactive Ground Truth) | Training (`N = 171`, 14 templates) | **Strictly Held-Out Unseen Val (`N = 39`, 3 assemblies)** |
+| Metric (Hybrid-DFT `T_hyb` Live Reactive Ground Truth) | Training (`N = 171`, 14 templates) | **Strictly Held-Out Unseen Val (`N = 39`, 3 assemblies)** |
 | :--- | :---: | :---: |
-| **3-Class Outcome Accuracy** (`Succeeded / Failed / Side+TipDmg`) | `98.2%` | **`76.9%`** |
-| **Clean Yield `P(success)` AUROC** | `1.000` | **`0.886`** |
-| **Side-Reaction / Tip-Damage `P(side)` AUROC** | `0.999` | **`0.782`** |
-| **Brier Score (`P(success)`) / 5-Bin ECE** | `0.0288` / `0.1267` | **`0.1159` / `0.1140`** |
-| **Forward Activation Barrier `ΔE‡` MAE** | `0.135 eV` | **`0.099 eV`** |
-| **Peak Tool-Tip Force `F_peak` MAE (`r`)** | `1.59 nN` (`r = 0.998`) | **`6.69 nN` (`r = 0.948`)** |
-| **Defect Rate `log10(p_err)` MAE (`r`)** | `0.90` (`r = 0.966`) | **`2.50` (`r = 0.655`)** |
-| **Single-Threaded Pure-Rust `f64` Throughput** | `6.80 µs/site` | **`10.16 µs/site`** (`~100k–150k sites/s`) |
+| **3-Class Outcome Accuracy** (`Succeeded / Failed / Side+TipDmg`) | `98.2%` | **`71.8%`** |
+| **Clean Yield `P(success)` AUROC** | `0.999` | **`0.871`** |
+| **Side-Reaction / Tip-Damage `P(side)` AUROC** | `0.999` | **`0.737`** |
+| **Brier Score (`P(success)`) / 5-Bin ECE** | `0.0620` / `0.2027` | **`0.1295` / `0.1606`** |
+| **Forward Activation Barrier `ΔE‡` MAE (`r`)** | `0.326 eV` (`r = 0.588`) | **`0.256 eV` (`r = 0.336`)** |
+| **Peak Tool-Tip Force `F_peak` MAE (`r`)** | `1.65 nN` (`r = 0.998`) | **`7.02 nN` (`r = 0.940`)** |
+| **Defect Rate `log10(p_err)` MAE (`r`)** | `1.18` (`r = 0.938`) | **`2.95` (`r = 0.515`)** |
+| **Single-Threaded Pure-Rust `f64` Throughput** | `5.91 µs/site` | **`5.91 µs/site`** (`~169k sites/s`) |
 | **Live $O(3)$ Reflection + Rotation Parity (`SteppedAnvil`)** | — | **`0.00e0`** (exact) |
+| **Live `concave-channel` Compliance Shift (`12 nm` vs. `Degraded`)** | — | **`69.2% → 7.0%` mean `P(ok)`** (`79.4 → 0.5 nN`) |
+| **Live `SteppedAnvil` CAM Advisory Yield Lift (vs. Y–X Raster)** | — | **`59.06%` vs. `30.38%`** (`+28.7 pp`, `143.7 ms`) |
 
 ### Verification Commands
 ```bash

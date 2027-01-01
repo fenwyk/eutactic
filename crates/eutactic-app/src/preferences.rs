@@ -543,7 +543,7 @@ pub struct UserPreferences {
     /// Sweep (`0 KB` bundled weights; set `false` for uniform grid sweeps only).
     pub use_design_sweep_surrogate: bool,
     /// Advisory chemical yield & side-reaction risk predictor for Atomic DFM heatmaps and CAM
-    /// build-order ranking (`Neural` = `ORB-v3`-trained `EYIELD01`, `Off` = geometry-only DFM & raster CAM).
+    /// build-order ranking (`Neural` = hybrid-DFT `EYIELD01`, `Off` = geometry-only DFM & raster CAM).
     pub chemical_yield_mode: eutactic_core::ChemicalYieldMode,
 }
 

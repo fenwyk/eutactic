@@ -291,7 +291,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
         if backend == ReactiveBackendKind::NeuralMechanosynth {
             control_rows.push(
                 hstack([
-                    label("Offline ZBL+ACE reactive neural specialist (C, H, Ge · 171 KB · live DCB6Ge & GeH3 tips). Exact bond-graph & DRC checks still gate every commit; switch to LAMMPS or MLIP Server to opt out.")
+                    label("Offline ZBL+ACE reactive neural specialist (C, H, Ge · 171 KB · Hybrid-DFT wB97M-D3 teacher · live DCB6Ge & GeH3 tips). Exact bond-graph & DRC checks still gate every commit; switch to LAMMPS or MLIP Server to opt out.")
                         .caption()
                         .secondary()
                         .wrap()

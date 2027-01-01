@@ -128,7 +128,9 @@ pub use reactive::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use reactive::{discover_lammps_potential_dir, discover_local_lammps_binary};
 #[cfg(feature = "bundled-reactive-mechanosynth")]
-pub use reactive_nn::BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V1_EREACT;
+pub use reactive_nn::{
+    BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V1_EREACT, BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V2_EREACT,
+};
 pub use reactive_nn::{
     EREACT_MAGIC, EnvEncoderMlp, REACTIVE_NN_SCHEMA_VERSION, REACTIVE_NN_UI_EXPLANATION,
     ReactiveAcePotential, ReactiveEnergyMlp, ReactiveEvaluation, ReactivePotentialError,

@@ -19,5 +19,7 @@ orb-models>=0.5
 # `train_polar_charges.py`, `train_two_scale_delta.py`)
 mlx>=0.20; sys_platform == "darwin" and platform_machine == "arm64"
 
-# Optional ab-initio DFT dataset generator (`generate_polar_dft_dataset.py`, Linux/macOS):
+# Optional ab-initio DFT dataset generators (`generate_polar_dft_dataset.py`,
+# `label_hybrid_dft_reactive.py`, Linux/macOS):
 # pyscf>=2.6
+# gpu4pyscf-cuda13x>=1.9  # CUDA GPU acceleration for UKS wB97M-D3(BJ)/def2-SVP hybrid DFT

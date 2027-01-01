@@ -8,7 +8,8 @@
 //! cylindrical approach-corridor steric profile, tooltip chemistry, and manipulator compliance.
 //!
 //! **Advisory boundary:** Predictions are strictly advisory design/CAM guidance trained on live
-//! `ORB-v3 + PBE-D3(BJ)` reactive mechanosynthesis trajectories (`MIT OR Apache-2.0`). They
+//! hybrid-DFT (`UKS ωB97M-D3(BJ)/def2-SVP` + Δ-distilled `ORB-v3`) reactive mechanosynthesis
+//! trajectories (`MIT OR Apache-2.0`). They
 //! never mutate physics, never override deterministic 5-axis geometric DFM collisions, and never
 //! replace `ExecutionProvenance::LiveReactive` motif verification in the M12 Factory.
 
@@ -44,13 +45,13 @@ pub const YIELD_FEATURE_DIM: usize = 80;
 pub const YIELD_OUTPUT_DIM: usize = 6;
 
 /// Plain-language UI explanation shown across Atomic DFM, Preferences, and Factory tooltips.
-pub const YIELD_PREDICTOR_UI_EXPLANATION: &str = "Advisory local neural model trained on ORB-v3 + PBE-D3(BJ) reactive trajectories (~35 KB, 100% offline). Estimates per-site reaction yield, side-reaction risk, activation barrier, and peak tip force for Atomic DFM heatmaps and CAM step ordering. Exact 5-axis geometry still gates DFM reachability, and live reactive physics still verifies Factory motifs; turn off for geometry-only DFM and raster CAM order.";
+pub const YIELD_PREDICTOR_UI_EXPLANATION: &str = "Advisory local neural model trained on open-shell hybrid-DFT (UKS wB97M-D3(BJ)) + ORB-v3 reactive trajectories (~33 KB, 100% offline). Estimates per-site reaction yield, side-reaction risk, activation barrier, and peak tip force for Atomic DFM heatmaps and CAM step ordering. Exact 5-axis geometry still gates DFM reachability, and live reactive physics still verifies Factory motifs; turn off for geometry-only DFM and raster CAM order.";
 
 /// User-selectable operating mode for the Chemical Yield & Side-Reaction Risk Predictor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChemicalYieldMode {
-    /// Advisory neural yield & side-reaction risk predictions (trained on `ORB-v3 + PBE-D3(BJ)`).
+    /// Advisory neural yield & side-reaction risk predictions (trained on hybrid-DFT `UKS ωB97M-D3(BJ)` + `ORB-v3` trajectories).
     #[default]
     Neural,
     /// Disabled: run strictly geometric 5-axis DFM reachability and raster CAM order.
@@ -59,7 +60,7 @@ pub enum ChemicalYieldMode {
 
 impl ChemicalYieldMode {
     /// Dropdown selector labels in index order.
-    pub const LABELS: &[&str] = &["Neural Yield & Risk (ORB-v3)", "Off (Geometry Only)"];
+    pub const LABELS: &[&str] = &["Neural Yield & Risk (Hybrid DFT)", "Off (Geometry Only)"];
 
     /// Default mode for this Cargo build (`Neural` when `bundled-yield-predictor` is enabled,
     /// otherwise `Off`).
@@ -79,7 +80,7 @@ impl ChemicalYieldMode {
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Neural => "Neural Yield & Risk (ORB-v3)",
+            Self::Neural => "Neural Yield & Risk (Hybrid DFT)",
             Self::Off => "Off (Geometry Only)",
         }
     }
@@ -267,7 +268,7 @@ impl ChemicalYieldPredictor {
             static BUNDLED: OnceLock<Result<ChemicalYieldPredictor, String>> = OnceLock::new();
             let res = BUNDLED.get_or_init(|| {
                 let bytes: &[u8] =
-                    include_bytes!("../../../training/models/chemical_yield_v1.eyield");
+                    include_bytes!("../../../training/models/chemical_yield_v2.eyield");
                 Self::from_bytes(bytes).map_err(|e| e.to_string())
             });
             match res {

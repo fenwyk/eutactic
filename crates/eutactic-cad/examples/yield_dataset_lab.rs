@@ -39,8 +39,8 @@ use eutactic_core::{
 use eutactic_phys::{
     BOLTZMANN_EV_PER_K, FireConfig, ForceFieldTopology, MechanosynthConfig, MlipClientConfig,
     MlipError, MlipEvaluateRequest, MlipEvaluateResponse, MlipEvaluator, MlipHttpClient,
-    ReactiveBackendKind, ReactiveDriveProtocol, execute_mechanosynthetic_stroke_with_evaluator,
-    relax_fire_cpu,
+    ReactiveAcePotential, ReactiveBackendKind, ReactiveDriveProtocol,
+    execute_mechanosynthetic_stroke_with_evaluator, relax_fire_cpu,
 };
 use glam::{DMat3, DQuat, DVec3};
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,28 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("record-hybrid") => {
+            let out_dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("training/data_yield_v2"));
+            let Some(weights_str) = flag_value(&args, "--reactive-weights") else {
+                eprintln!(
+                    "Usage: yield_dataset_lab record-hybrid <out_dir> --reactive-weights <v2.ereact> [--hetero-dir <dir>] [--resume]"
+                );
+                return ExitCode::from(2);
+            };
+            let weights_path = PathBuf::from(weights_str);
+            let hetero_dir = flag_value(&args, "--hetero-dir").map(PathBuf::from);
+            let resume = args.iter().any(|a| a == "--resume");
+            match run_record_hybrid(&out_dir, &weights_path, hetero_dir.as_deref(), resume) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("record-hybrid failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("benchmark") => {
             let (Some(model_path), Some(data_dir)) = (
                 args.get(1).map(PathBuf::from),
@@ -119,6 +141,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "Usage:\n  \
                  yield_dataset_lab record-teacher <out_dir> [--mlip-url URL] [--resume]\n  \
+                 yield_dataset_lab record-hybrid <out_dir> --reactive-weights <v2.ereact> [--hetero-dir DIR] [--resume]\n  \
                  yield_dataset_lab benchmark <model.eyield> <data_dir>"
             );
             ExitCode::from(2)
@@ -516,8 +539,8 @@ fn compute_physics_perr(
     }
 }
 
-fn execute_probe(
-    client: &MlipHttpClient,
+fn execute_probe<E: MlipEvaluator>(
+    client: &E,
     template: &str,
     split: &str,
     probe: &ProbeSpec,
@@ -2074,6 +2097,138 @@ fn run_record_teacher(out_dir: &Path, mlip_url: &str, resume: bool) -> Result<()
 
     println!(
         "\nDataset complete: {} live ORB-v3 strokes in {:.1}s | classes: Succeeded={} Failed={} Side/TipDmg={}",
+        total_recorded,
+        t_all.elapsed().as_secs_f64(),
+        class_counts[0],
+        class_counts[1],
+        class_counts[2]
+    );
+    Ok(())
+}
+
+fn is_chge_only_probe(probe: &ProbeSpec) -> bool {
+    probe
+        .asm
+        .atoms
+        .iter()
+        .all(|a| matches!(a.element, Element::C | Element::H | Element::Ge))
+}
+
+fn run_record_hybrid(
+    out_dir: &Path,
+    weights_path: &Path,
+    hetero_dir: Option<&Path>,
+    resume: bool,
+) -> Result<(), String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    let pot = ReactiveAcePotential::from_file(weights_path)
+        .map_err(|e| format!("load {}: {e}", weights_path.display()))?;
+    let teacher_label = format!(
+        "{} ({}) + ORB-v3 hetero",
+        pot.metadata.name, pot.metadata.teacher
+    );
+    println!(
+        "Loaded pure-Rust reactive specialist: {} (teacher: {})",
+        pot.metadata.name, pot.metadata.teacher
+    );
+
+    let suite = build_all_template_probes();
+    let t_all = Instant::now();
+    let mut total_recorded = 0usize;
+    let mut class_counts = [0usize; 3];
+
+    for (tpl_idx, (tpl_name, split, probes)) in suite.iter().enumerate() {
+        let out_path = out_dir.join(format!("{tpl_name}.json"));
+        if resume
+            && out_path.is_file()
+            && let Ok(text) = fs::read_to_string(&out_path)
+            && let Ok(existing) = serde_json::from_str::<TemplateYieldDataset>(&text)
+        {
+            for r in &existing.records {
+                class_counts[usize::from(r.verdict_class).min(2)] += 1;
+            }
+            total_recorded += existing.records.len();
+            println!(
+                "[{:>2}/{}] RESUME {:<30} ({}) -> {} cached records",
+                tpl_idx + 1,
+                suite.len(),
+                tpl_name,
+                split,
+                existing.records.len()
+            );
+            continue;
+        }
+
+        let all_chge = probes.iter().all(is_chge_only_probe);
+        if !all_chge {
+            if let Some(hdir) = hetero_dir {
+                let src = hdir.join(format!("{tpl_name}.json"));
+                if src.is_file() {
+                    let text = fs::read_to_string(&src)
+                        .map_err(|e| format!("read hetero {}: {e}", src.display()))?;
+                    let existing: TemplateYieldDataset = serde_json::from_str(&text)
+                        .map_err(|e| format!("parse hetero {}: {e}", src.display()))?;
+                    for r in &existing.records {
+                        class_counts[usize::from(r.verdict_class).min(2)] += 1;
+                    }
+                    total_recorded += existing.records.len();
+                    fs::write(&out_path, &text)
+                        .map_err(|e| format!("copy hetero {}: {e}", out_path.display()))?;
+                    println!(
+                        "[{:>2}/{}] HETERO {:<30} ({}) -> {} ORB-v3 records copied",
+                        tpl_idx + 1,
+                        suite.len(),
+                        tpl_name,
+                        split,
+                        existing.records.len()
+                    );
+                    continue;
+                }
+            }
+            println!(
+                "[{:>2}/{}] SKIP   {:<30} ({}) -> contains non-{{C,H,Ge}} elements and no --hetero-dir file",
+                tpl_idx + 1,
+                suite.len(),
+                tpl_name,
+                split
+            );
+            continue;
+        }
+
+        println!(
+            "[{:>2}/{}] Recording {:<30} ({}, {} {{C,H,Ge}} probes via hybrid-DFT EREACT01 v2)...",
+            tpl_idx + 1,
+            suite.len(),
+            tpl_name,
+            split,
+            probes.len()
+        );
+        let mut records = Vec::with_capacity(probes.len());
+        for probe in probes {
+            if let Some(rec) = execute_probe(&pot, tpl_name, split, probe) {
+                class_counts[usize::from(rec.verdict_class).min(2)] += 1;
+                records.push(rec);
+            }
+        }
+        let ds = TemplateYieldDataset {
+            template: tpl_name.clone(),
+            split: split.clone(),
+            teacher: teacher_label.clone(),
+            records,
+        };
+        let text = serde_json::to_string(&ds).map_err(|e| format!("serialize {tpl_name}: {e}"))?;
+        fs::write(&out_path, text).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        total_recorded += ds.records.len();
+        println!(
+            "  saved {} records -> {} (elapsed {:.1}s)",
+            ds.records.len(),
+            out_path.display(),
+            t_all.elapsed().as_secs_f64()
+        );
+    }
+
+    println!(
+        "\nHybrid yield dataset complete: {} strokes in {:.1}s | classes: Succeeded={} Failed={} Side/TipDmg={}",
         total_recorded,
         t_all.elapsed().as_secs_f64(),
         class_counts[0],

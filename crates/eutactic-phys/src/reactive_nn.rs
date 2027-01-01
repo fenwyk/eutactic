@@ -46,19 +46,25 @@ pub const REACTIVE_NN_SCHEMA_VERSION: u32 = 1;
 /// Magic header for compact `.ereact` v1 binary weight packs (`EREACT01`).
 pub const EREACT_MAGIC: &[u8; 8] = b"EREACT01";
 
-/// Bundled offline `{C, H, Ge}` reactive mechanosynthesis specialist (`171.3 KB` mixed `f16`/`f32`,
-/// `83,538` parameters, distilled from `orb-v3-conservative-inf-omat + PBE-D3(BJ)`, `MIT OR Apache-2.0`).
+/// Bundled offline `{C, H, Ge}` reactive mechanosynthesis specialist v2 (`171.32 KB` mixed
+/// `f16`/`f32`, `83,538` parameters, distilled from spin-unrestricted hybrid DFT
+/// `UKS wB97M-D3(BJ)/def2-SVP` + Δ-distilled `orb-v3-conservative-inf-omat`, `MIT OR Apache-2.0`).
+#[cfg(feature = "bundled-reactive-mechanosynth")]
+pub const BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V2_EREACT: &[u8] =
+    include_bytes!("../../../training/models/reactive_mechanosynth_chge_v2.ereact");
+
+/// Compatibility alias for [`BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V2_EREACT`].
 #[cfg(feature = "bundled-reactive-mechanosynth")]
 pub const BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V1_EREACT: &[u8] =
-    include_bytes!("../../../training/models/reactive_mechanosynth_chge_v1.ereact");
+    BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V2_EREACT;
 
 /// Plain-language explanation shown in Workbench UI surfaces whenever the offline reactive
 /// mechanosynthesis neural backend is selectable or active.
 pub const REACTIVE_NN_UI_EXPLANATION: &str = "Runs a compact offline ZBL + 1-hop conservative \
-ACE-MLP (C, H, Ge) distilled from ORB-v3 + PBE-D3(BJ) directly in pure Rust/WebAssembly for live \
-DCB6Ge, GeH3, and H-abstraction strokes without Python, CUDA, or LAMMPS. Exact post-retraction \
-bond-graph classification and Atomic DRC still gate every commit; switch to Local LAMMPS AIREBO \
-or a Localhost MLIP Server at any time to disable the bundled reactive neural weights.";
+ACE-MLP (C, H, Ge) trained against open-shell hybrid DFT (UKS wB97M-D3(BJ)) directly in pure \
+Rust/WebAssembly for live DCB6Ge, GeH3, and H-abstraction strokes without Python, CUDA, or LAMMPS. \
+Exact post-retraction bond-graph classification and Atomic DRC still gate every commit; switch to \
+Local LAMMPS AIREBO or a Localhost MLIP Server at any time to disable the bundled reactive neural weights.";
 
 /// Coulomb constant `e² / (4 π ε₀)` in `eV · Å`.
 const ZBL_KE_EV_A: f64 = 14.399_645_478_425_67;
@@ -1655,21 +1661,22 @@ impl ReactiveAcePotential {
     // Serialization (`EREACT01` compact mixed f16/f32 binary & JSON)
     // -------------------------------------------------------------------------
 
-    /// Parses and validates the bundled `{C, H, Ge}` offline reactive mechanosynthesis specialist.
+    /// Parses and validates the bundled `{C, H, Ge}` offline reactive mechanosynthesis specialist v2
+    /// (distilled from spin-unrestricted `UKS wB97M-D3(BJ)/def2-SVP` hybrid DFT + Δ-distilled ORB-v3).
     ///
     /// Available on both native desktop and `wasm32` targets without filesystem, Python, CUDA, or
     /// LAMMPS dependencies.
     #[cfg(feature = "bundled-reactive-mechanosynth")]
-    pub fn bundled_mechanosynth_chge_v1() -> Result<Self, ReactivePotentialError> {
-        Self::from_ereact_bytes(BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V1_EREACT)
+    pub fn bundled_mechanosynth_chge_v2() -> Result<Self, ReactivePotentialError> {
+        Self::from_ereact_bytes(BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V2_EREACT)
     }
 
-    /// Returns a process-cached [`Arc`] handle to the bundled `{C, H, Ge}` reactive specialist.
+    /// Returns a process-cached [`Arc`] handle to the bundled `{C, H, Ge}` reactive specialist v2.
     #[cfg(feature = "bundled-reactive-mechanosynth")]
-    pub fn cached_bundled_mechanosynth_chge_v1() -> Result<Arc<Self>, ReactivePotentialError> {
+    pub fn cached_bundled_mechanosynth_chge_v2() -> Result<Arc<Self>, ReactivePotentialError> {
         static CACHED: OnceLock<Result<Arc<ReactiveAcePotential>, String>> = OnceLock::new();
         let entry = CACHED.get_or_init(|| {
-            Self::bundled_mechanosynth_chge_v1()
+            Self::bundled_mechanosynth_chge_v2()
                 .map(Arc::new)
                 .map_err(|e| e.to_string())
         });
@@ -1677,6 +1684,18 @@ impl ReactiveAcePotential {
             Ok(arc) => Ok(Arc::clone(arc)),
             Err(msg) => Err(ReactivePotentialError::InvalidModel(msg.clone())),
         }
+    }
+
+    /// Compatibility alias for [`Self::bundled_mechanosynth_chge_v2`].
+    #[cfg(feature = "bundled-reactive-mechanosynth")]
+    pub fn bundled_mechanosynth_chge_v1() -> Result<Self, ReactivePotentialError> {
+        Self::bundled_mechanosynth_chge_v2()
+    }
+
+    /// Compatibility alias for [`Self::cached_bundled_mechanosynth_chge_v2`].
+    #[cfg(feature = "bundled-reactive-mechanosynth")]
+    pub fn cached_bundled_mechanosynth_chge_v1() -> Result<Arc<Self>, ReactivePotentialError> {
+        Self::cached_bundled_mechanosynth_chge_v2()
     }
 
     /// Loads a custom `.ereact`/`.json` reactive specialist from `path`, or returns the bundled
@@ -1687,7 +1706,7 @@ impl ReactiveAcePotential {
         }
         #[cfg(feature = "bundled-reactive-mechanosynth")]
         {
-            Self::cached_bundled_mechanosynth_chge_v1()
+            Self::cached_bundled_mechanosynth_chge_v2()
         }
         #[cfg(not(feature = "bundled-reactive-mechanosynth"))]
         {
@@ -2327,10 +2346,11 @@ mod tests {
 
     #[cfg(feature = "bundled-reactive-mechanosynth")]
     #[test]
-    fn bundled_reactive_mechanosynth_chge_v1_validates_and_matches_fd() {
-        let pot_arc = ReactiveAcePotential::cached_bundled_mechanosynth_chge_v1()
+    fn bundled_reactive_mechanosynth_chge_v2_validates_and_matches_fd() {
+        let pot_arc = ReactiveAcePotential::cached_bundled_mechanosynth_chge_v2()
             .expect("bundled reactive pack");
         let pot = pot_arc.as_ref();
+        assert_eq!(pot.metadata.name, "reactive-mechanosynth-chge-v2");
         assert_eq!(pot.species, vec![Element::C, Element::H, Element::Ge]);
         assert!(pot.parameter_count() > 50_000);
         let (positions, elements) = test_chge_cluster();

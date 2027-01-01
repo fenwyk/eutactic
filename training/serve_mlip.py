@@ -36,6 +36,58 @@ if str(_SCRIPT_DIR) not in sys.path:
 from label_orb3_d3 import TEACHER_LABEL, build_teacher_calculator, find_cached_orb_weights
 
 
+class HybridDeltaWrapper:
+    """Adds a trained Δ-hybrid-DFT correction (e.g. UKS wB97M-D3(BJ) - ORB-v3) to ORB-v3."""
+
+    def __init__(self, ereact_path: Path, device: str) -> None:
+        import torch
+        from train_reactive_mechanosynth_cuda import (
+            D_ENV,
+            R_CUT_ENV,
+            R_CUT_S2,
+            SPECIES_MAP,
+            ReactiveAceTorch,
+            S,
+            build_directed_edges_np,
+            eval_pair_np,
+            load_ereact_into_model,
+        )
+
+        self.torch = torch
+        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
+        self.species_map = SPECIES_MAP
+        self.r_cut_env = R_CUT_ENV
+        self.r_cut_s2 = R_CUT_S2
+        self.build_edges = build_directed_edges_np
+        self.eval_pair = eval_pair_np
+        self.model = ReactiveAceTorch(np.zeros((S, D_ENV)), np.ones((S, D_ENV))).to(self.device)
+        self.e0, self.pw = load_ereact_into_model(ereact_path, self.model, self.device)
+        self.model.eval()
+        self.path = ereact_path
+
+    def evaluate(self, elements: list[str], positions: np.ndarray) -> tuple[float, np.ndarray]:
+        if not all(el in self.species_map for el in elements):
+            return 0.0, np.zeros_like(positions)
+        sp = np.array([self.species_map[s] for s in elements], dtype=np.int64)
+        ep, fp = self.eval_pair(positions, sp, self.e0, self.pw)
+        esrc, edst, _ = self.build_edges(positions, self.r_cut_env)
+        ssrc, sdst, _ = self.build_edges(positions, self.r_cut_s2)
+        pt = self.torch.tensor(positions, dtype=self.torch.float32, device=self.device, requires_grad=True)
+        spt = self.torch.tensor(sp, dtype=self.torch.long, device=self.device)
+        ea = self.model.forward_per_atom_energy(
+            pt,
+            spt,
+            self.torch.tensor(esrc, dtype=self.torch.long, device=self.device),
+            self.torch.tensor(edst, dtype=self.torch.long, device=self.device),
+            self.torch.tensor(ssrc, dtype=self.torch.long, device=self.device),
+            self.torch.tensor(sdst, dtype=self.torch.long, device=self.device),
+            qat=False,
+        )
+        esum = ea.sum()
+        fa = -self.torch.autograd.grad(esum, pt)[0].detach().cpu().numpy()
+        return float(ep + esum.item()), fp + fa
+
+
 def build_calculator(device: str, precision: str, use_d3: bool) -> tuple[Any, str]:
     """Construct an ASE calculator for ORB-v3 conservative (+ optional PBE-D3(BJ))."""
     if use_d3:
@@ -88,11 +140,19 @@ def warmup_calculator(calc: Any) -> float:
 
 
 class MlipServerState:
-    def __init__(self, calc: Any, model_name: str, device: str, quiet: bool) -> None:
+    def __init__(
+        self,
+        calc: Any,
+        model_name: str,
+        device: str,
+        quiet: bool,
+        hybrid_delta: HybridDeltaWrapper | None = None,
+    ) -> None:
         self.calc = calc
         self.model_name = model_name
         self.device = device
         self.quiet = quiet
+        self.hybrid_delta = hybrid_delta
         self.eval_count = 0
         self.total_eval_ms = 0.0
 
@@ -114,6 +174,10 @@ class MlipServerState:
         atoms.calc = self.calc
         energy_ev = float(atoms.get_potential_energy())
         forces = np.asarray(atoms.get_forces(), dtype=np.float64)
+        if self.hybrid_delta is not None:
+            de_ev, df_ev_a = self.hybrid_delta.evaluate(elements, positions)
+            energy_ev += de_ev
+            forces = forces + df_ev_a
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         if not math.isfinite(energy_ev) or not np.all(np.isfinite(forces)):
@@ -212,6 +276,11 @@ def main() -> None:
         action="store_true",
         help="Disable analytical PBE-D3(BJ) dispersion correction",
     )
+    parser.add_argument(
+        "--hybrid-delta",
+        default=None,
+        help="Optional .ereact Δ-hybrid-DFT correction pack (adds ΔE, ΔF on {C,H,Ge})",
+    )
     parser.add_argument("--quiet", action="store_true", help="Suppress periodic eval timing logs")
     args = parser.parse_args()
 
@@ -221,10 +290,21 @@ def main() -> None:
         flush=True,
     )
     calc, model_name = build_calculator(args.device, args.precision, use_d3=not args.no_d3)
+    hybrid_delta: HybridDeltaWrapper | None = None
+    if args.hybrid_delta:
+        hybrid_delta = HybridDeltaWrapper(Path(args.hybrid_delta), args.device)
+        model_name = f"{model_name} + delta(UKS wB97M-D3(BJ)/def2-SVP)"
+        print(f"Loaded hybrid-DFT Δ-correction: {args.hybrid_delta}", flush=True)
     warmup_ms = warmup_calculator(calc)
     print(f"Warmup eval complete in {warmup_ms:.1f} ms.", flush=True)
 
-    state = MlipServerState(calc=calc, model_name=model_name, device=args.device, quiet=args.quiet)
+    state = MlipServerState(
+        calc=calc,
+        model_name=model_name,
+        device=args.device,
+        quiet=args.quiet,
+        hybrid_delta=hybrid_delta,
+    )
     server = HTTPServer((args.host, args.port), make_handler(state))
 
     def _handle_sig(_signum: int, _frame: Any) -> None:

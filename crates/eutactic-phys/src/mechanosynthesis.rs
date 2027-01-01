@@ -843,13 +843,16 @@ fn build_oriented_tooltip(
             payload_local_indices.push(h_donor);
 
             if use_ge {
-                // Closed-shell methylgermane anchor (H3Ge–CH3): tetrahedral Ge(sp3) carrying the
-                // weak H_donor (1.53 Å, BDE ~3.6 eV) and two spectator H atoms, bonded to a fully
-                // H-passivated methyl carbon anchor (eliminating bare-carbon radical rearrangements).
+                // C3v-symmetric trimethylgermane (H–Ge(CH3)3) H-donation tooltip:
+                // Ge at +1.53 Å along +Z bonded to axial H_donor at (0, 0, 0) and three
+                // 3-fold symmetric tetrahedral spring-coupled back-carbons at 0°/120°/240°
+                // (exact 109.47° tetrahedral angles, matching the Freitas-Merkle Ge-adamantane
+                // H-donor motif and preventing lateral propeller torsion during approach).
+                let ge_pos = DVec3::new(0.0, 0.0, 1.53);
                 let ge = push_bonded_atom(
                     &mut atoms,
                     h_donor,
-                    DVec3::new(0.0, 0.0, 1.53),
+                    ge_pos,
                     Element::Ge,
                     Hybridization::Sp3,
                     BondOrder::Single,
@@ -857,51 +860,50 @@ fn build_oriented_tooltip(
                     next_uid,
                     AtomFlags::SURFACE,
                 );
-                let anc = push_bonded_atom(
-                    &mut atoms,
-                    ge,
-                    DVec3::new(0.0, 0.0, 3.47),
-                    Element::C,
-                    Hybridization::Sp3,
-                    BondOrder::Single,
-                    part_id,
-                    next_uid,
-                    AtomFlags::SURFACE,
-                );
                 spring_local_indices.push(ge);
-                spring_local_indices.push(anc);
-                for k in 0..2 {
-                    let ang = (k as f64) * std::f64::consts::PI;
-                    let _ = push_bonded_atom(
+                let sin_tet = (8.0_f64).sqrt() / 3.0;
+                let cos_tet = 1.0 / 3.0;
+                for leg_k in 0..3 {
+                    let leg_ang = (leg_k as f64) * std::f64::consts::TAU / 3.0;
+                    let u_gec =
+                        DVec3::new(sin_tet * leg_ang.cos(), sin_tet * leg_ang.sin(), cos_tet);
+                    let anc_pos = ge_pos + u_gec * 1.95;
+                    let anc = push_bonded_atom(
                         &mut atoms,
                         ge,
-                        DVec3::new(ang.cos() * 1.44, ang.sin() * 1.44, 2.04),
-                        Element::H,
-                        Hybridization::Terminal,
+                        anc_pos,
+                        Element::C,
+                        Hybridization::Sp3,
                         BondOrder::Single,
                         part_id,
                         next_uid,
-                        AtomFlags::PASSIVANT.with(AtomFlags::SURFACE),
+                        AtomFlags::SURFACE,
                     );
-                }
-                for k in 0..3 {
-                    let ang =
-                        (k as f64) * std::f64::consts::TAU / 3.0 + std::f64::consts::FRAC_PI_6;
-                    let _ = push_bonded_atom(
-                        &mut atoms,
-                        anc,
-                        DVec3::new(ang.cos() * 1.03, ang.sin() * 1.03, 3.83),
-                        Element::H,
-                        Hybridization::Terminal,
-                        BondOrder::Single,
-                        part_id,
-                        next_uid,
-                        AtomFlags::PASSIVANT.with(AtomFlags::SURFACE),
-                    );
+                    spring_local_indices.push(anc);
+                    let perp1 =
+                        DVec3::new(-cos_tet * leg_ang.cos(), -cos_tet * leg_ang.sin(), sin_tet);
+                    let perp2 = DVec3::new(-leg_ang.sin(), leg_ang.cos(), 0.0);
+                    for k in 0..3 {
+                        let ang =
+                            (k as f64) * std::f64::consts::TAU / 3.0 + std::f64::consts::FRAC_PI_3;
+                        let u_ch =
+                            u_gec * cos_tet + (perp1 * ang.cos() + perp2 * ang.sin()) * sin_tet;
+                        let _ = push_bonded_atom(
+                            &mut atoms,
+                            anc,
+                            anc_pos + u_ch * 1.09,
+                            Element::H,
+                            Hybridization::Terminal,
+                            BondOrder::Single,
+                            part_id,
+                            next_uid,
+                            AtomFlags::PASSIVANT.with(AtomFlags::SURFACE),
+                        );
+                    }
                 }
                 (
                     2.30,
-                    1.35,
+                    1.50,
                     3.80,
                     "GeH3 weak hydrogen-donation passivation tooltip".to_string(),
                 )

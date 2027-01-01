@@ -17,6 +17,7 @@
 //!    arm check, M5b scenarios, and per-eval latency).
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,7 +29,8 @@ use eutactic_cad::{
 };
 use eutactic_core::{
     Assembly, BuildBudget, DrcConfig, Element, MechanosyntheticOp, MechanosyntheticVerdict,
-    SubboxRole, TooltipKind, TooltipRack, find_diamond_100_epitaxial_pairs, run_drc,
+    SubboxAtomOrigin, SubboxRole, TooltipKind, TooltipRack, find_diamond_100_epitaxial_pairs,
+    run_drc,
 };
 use eutactic_phys::{
     MechanosynthConfig, MlipClientConfig, MlipError, MlipEvaluateRequest, MlipEvaluateResponse,
@@ -165,6 +167,65 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("export-dft-cores") => {
+            let out_dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("training/data_hybrid_dft/raw_cores"));
+            let model_path = flag_value(&args, "--model").map(PathBuf::from);
+            match run_export_dft_cores(&out_dir, model_path.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("export-dft-cores failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("eval-dft-benchmark") => {
+            let (Some(model_path), Some(data_dir)) = (
+                args.get(1).map(PathBuf::from),
+                args.get(2).map(PathBuf::from),
+            ) else {
+                eprintln!(
+                    "Usage: reactive_mechanosynth_lab eval-dft-benchmark <model.ereact> <dft_data_dir> [--all]"
+                );
+                return ExitCode::from(2);
+            };
+            let include_train = args.iter().any(|a| a == "--all");
+            match run_eval_dft_benchmark(&model_path, &data_dir, include_train) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("eval-dft-benchmark failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("export-spectator-anchors") => {
+            let out_dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("training/data_hybrid_dft/spectator_anchors"));
+            match run_export_spectator_anchors(&out_dir) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("export-spectator-anchors failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("diagnose") => {
+            let Some(model_path) = args.get(1).map(PathBuf::from) else {
+                eprintln!("Usage: reactive_mechanosynth_lab diagnose <model.ereact>");
+                return ExitCode::from(2);
+            };
+            match run_diagnose(&model_path) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("diagnose failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("benchmark") => {
             let Some(model_path) = args.get(1).map(PathBuf::from) else {
                 eprintln!("Usage: reactive_mechanosynth_lab benchmark <model.ereact>");
@@ -189,6 +250,8 @@ fn main() -> ExitCode {
                 "Usage:\n  \
                  reactive_mechanosynth_lab record-teacher <out_dir> [--mlip-url URL]\n  \
                  reactive_mechanosynth_lab dagger-harvest <model.ereact> <out_dir> [--mlip-url URL]\n  \
+                 reactive_mechanosynth_lab export-dft-cores <out_dir> [--model path.ereact]\n  \
+                 reactive_mechanosynth_lab eval-dft-benchmark <model.ereact> <dft_data_dir> [--all]\n  \
                  reactive_mechanosynth_lab benchmark <model.ereact>"
             );
             ExitCode::from(2)
@@ -1623,4 +1686,1189 @@ fn run_benchmark(model_path: &Path) -> Result<bool, String> {
         }
     );
     Ok(all_pass)
+}
+
+// ============================================================================
+// Hybrid-DFT Core Carving (`export-dft-cores`) & Pure-Rust DFT Evaluation
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UnlabeledDftFrame {
+    tag: String,
+    positions: Vec<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UnlabeledDftCoreDataset {
+    name: String,
+    split: String,
+    spin: u32,
+    broken_symmetry: bool,
+    radical_indices: Vec<usize>,
+    elements: Vec<String>,
+    active_indices: Vec<usize>,
+    frames: Vec<UnlabeledDftFrame>,
+}
+
+fn atomic_number(el: Element) -> u32 {
+    match el {
+        Element::H => 1,
+        Element::C => 6,
+        Element::Ge => 32,
+        _ => u32::from(el.atomic_number()),
+    }
+}
+
+/// Carves a ring-closed, H-passivated local DFT core (`~32-56` atoms) from a full M10 sub-box
+/// trajectory so every severed C-C bond is capped with a clash-free H at `1.09 Å` and exact
+/// electron parity / spin multiplicity is preserved.
+fn carve_dft_core_from_report(
+    name: &str,
+    split: &str,
+    rep: &eutactic_phys::MechanosynthStrokeReport,
+    op: MechanosyntheticOp,
+    hop_depth: usize,
+    max_frames: usize,
+) -> Result<UnlabeledDftCoreDataset, String> {
+    let asm = &rep.plan.subbox.assembly;
+    let origins = &rep.plan.subbox_map.origins;
+    let n_total = asm.atoms.len();
+
+    // 1. Seed kept heavy atoms with all target workpiece host carbons + tooltip atoms.
+    let mut kept_wp_heavy = vec![false; n_total];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    for &ti in &rep.plan.subbox_map.target_subbox_indices {
+        if ti < n_total {
+            if asm.atoms[ti].element == Element::H {
+                for b in &asm.atoms[ti].bonds {
+                    let nb = b.target();
+                    if asm.atoms[nb].element != Element::H && !kept_wp_heavy[nb] {
+                        kept_wp_heavy[nb] = true;
+                        queue.push_back((nb, 0));
+                    }
+                }
+            } else if !kept_wp_heavy[ti] {
+                kept_wp_heavy[ti] = true;
+                queue.push_back((ti, 0));
+            }
+        }
+    }
+
+    // BFS along workpiece heavy-atom covalent bonds up to `hop_depth`.
+    // For DonateHydrogen on a freshly deposited dimer, limit initial BFS to 3 heavy neighbors
+    // so ring-closure stays compact (~6-10 carbons) instead of cascading across the slab.
+    let max_bfs_heavy = if matches!(op, MechanosyntheticOp::DonateHydrogen { .. }) {
+        4usize
+    } else {
+        10usize
+    };
+    while let Some((u, depth)) = queue.pop_front() {
+        if depth >= hop_depth {
+            continue;
+        }
+        for b in &asm.atoms[u].bonds {
+            let v = b.target();
+            if v < n_total
+                && asm.atoms[v].element != Element::H
+                && matches!(origins[v], SubboxAtomOrigin::Workpiece(_))
+                && !kept_wp_heavy[v]
+            {
+                if kept_wp_heavy.iter().filter(|&&x| x).count() >= max_bfs_heavy {
+                    break;
+                }
+                kept_wp_heavy[v] = true;
+                queue.push_back((v, depth + 1));
+            }
+        }
+    }
+
+    // Iterative ring-closure: include any dropped workpiece heavy atom bonded to >= 2 kept heavy
+    // atoms so no two H-caps ever collide near a shared bridging carbon.
+    loop {
+        let mut added = false;
+        for i in 0..n_total {
+            if kept_wp_heavy[i]
+                || asm.atoms[i].element == Element::H
+                || !matches!(origins[i], SubboxAtomOrigin::Workpiece(_))
+            {
+                continue;
+            }
+            let kept_nb_count = asm.atoms[i]
+                .bonds
+                .iter()
+                .filter(|b| kept_wp_heavy[b.target()])
+                .count();
+            if kept_nb_count >= 2 {
+                kept_wp_heavy[i] = true;
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // 2. Collect all kept real atoms:
+    //    - All kept workpiece heavy atoms
+    //    - All workpiece / cap hydrogens bonded to a kept workpiece heavy atom
+    //    - All tooltip atoms (shank + payload)
+    let mut kept_atoms: Vec<usize> = Vec::new();
+    let mut old_to_new: HashMap<usize, usize> = HashMap::new();
+    let mut has_new_cap = vec![false; n_total];
+    let mut severed_bonds: Vec<(usize, usize)> = Vec::new(); // (kept_c_old_idx, dropped_c_old_idx)
+
+    for i in 0..n_total {
+        let keep = match origins[i] {
+            SubboxAtomOrigin::TooltipShank | SubboxAtomOrigin::TooltipPayload => true,
+            SubboxAtomOrigin::Workpiece(_) | SubboxAtomOrigin::BoundaryCapHydrogen => {
+                if asm.atoms[i].element != Element::H {
+                    kept_wp_heavy[i]
+                } else {
+                    asm.atoms[i].bonds.iter().any(|b| kept_wp_heavy[b.target()])
+                }
+            }
+        };
+        if keep {
+            let new_i = kept_atoms.len();
+            kept_atoms.push(i);
+            old_to_new.insert(i, new_i);
+        }
+    }
+
+    for &old_i in &kept_atoms {
+        if kept_wp_heavy[old_i] {
+            for b in &asm.atoms[old_i].bonds {
+                let nb = b.target();
+                if asm.atoms[nb].element != Element::H
+                    && matches!(origins[nb], SubboxAtomOrigin::Workpiece(_))
+                    && !kept_wp_heavy[nb]
+                {
+                    severed_bonds.push((old_i, nb));
+                    has_new_cap[old_i] = true;
+                }
+            }
+        }
+    }
+
+    // 3. Assemble elements, active_indices, spin, and radical_indices.
+    let mut elements: Vec<String> = kept_atoms
+        .iter()
+        .map(|&i| asm.atoms[i].element.symbol().to_owned())
+        .collect();
+    for _ in &severed_bonds {
+        elements.push("H".to_owned());
+    }
+
+    let mut active_indices: Vec<usize> = Vec::new();
+    for (new_i, &old_i) in kept_atoms.iter().enumerate() {
+        let is_core_active = match origins[old_i] {
+            SubboxAtomOrigin::TooltipPayload | SubboxAtomOrigin::TooltipShank => true,
+            SubboxAtomOrigin::Workpiece(_) => !has_new_cap[old_i],
+            SubboxAtomOrigin::BoundaryCapHydrogen => false,
+        };
+        if is_core_active {
+            active_indices.push(new_i);
+        }
+    }
+
+    let total_z: u32 = kept_atoms
+        .iter()
+        .map(|&i| atomic_number(asm.atoms[i].element))
+        .sum::<u32>()
+        + (severed_bonds.len() as u32);
+    let spin = total_z % 2;
+
+    let mut radical_indices: Vec<usize> = Vec::new();
+    let broken_symmetry = matches!(
+        op,
+        MechanosyntheticOp::DepositDimer { .. } | MechanosyntheticOp::DonateHydrogen { .. }
+    ) && spin == 0;
+    if broken_symmetry {
+        for &ti in &rep.plan.subbox_map.target_subbox_indices {
+            if let Some(&ni) = old_to_new.get(&ti) {
+                radical_indices.push(ni);
+            }
+        }
+        // For spin=0 DonateHydrogen (e.g. GeH3 onto a C=C dimer), pair the target carbon with Ge
+        if radical_indices.len() < 2
+            && let Some(ge_idx) = elements.iter().position(|e| e == "Ge")
+        {
+            radical_indices.push(ge_idx);
+        }
+    }
+
+    // 4. Select keyframes along the trajectory (initial, approach, TS peak window, dwell, retract).
+    let traj = &rep.reactive.trajectory.frames;
+    if traj.is_empty() {
+        return Err(format!("{name}: empty trajectory"));
+    }
+    let nf = traj.len();
+    let mut chosen: BTreeSet<usize> = BTreeSet::new();
+    // Always start DAgger/core sampling cleanly; for DCB6Ge initial frame 0 has an unquenched
+    // 1.40 Å Ge-Ge template distance (60 eV/Å spike) before Stage-0 quench settles to frame 1.
+    let start_f = if nf > 2 && matches!(op, MechanosyntheticOp::DepositDimer { .. }) {
+        1
+    } else {
+        0
+    };
+    chosen.insert(start_f);
+    chosen.insert(nf - 1);
+    // Find frame with highest energy after start_f (transition-state peak) or mid-stroke approach
+    let peak_idx = traj
+        .iter()
+        .enumerate()
+        .skip(start_f)
+        .max_by(|(_, a), (_, b)| {
+            a.energy_ev
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&b.energy_ev.unwrap_or(f64::NEG_INFINITY))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(nf / 2);
+    for off in [-2isize, -1, 0, 1, 2] {
+        let idx = (peak_idx as isize + off).clamp(start_f as isize, (nf - 1) as isize) as usize;
+        chosen.insert(idx);
+    }
+    // Fill remaining slots evenly across the trajectory
+    let target_n = max_frames.min(nf.saturating_sub(start_f));
+    for k in 0..target_n {
+        let idx = start_f + (k * (nf - 1 - start_f)) / target_n.saturating_sub(1).max(1);
+        chosen.insert(idx);
+        if chosen.len() >= target_n {
+            break;
+        }
+    }
+
+    let mut frames: Vec<UnlabeledDftFrame> = Vec::with_capacity(chosen.len());
+    let mut global_min_dist = f64::INFINITY;
+    for &fi in &chosen {
+        let fpos = &traj[fi].positions;
+        let mut pos_out: Vec<[f64; 3]> = Vec::with_capacity(elements.len());
+        for &old_i in &kept_atoms {
+            let p = fpos[old_i];
+            pos_out.push([p.x, p.y, p.z]);
+        }
+        for &(kept_c, dropped_c) in &severed_bonds {
+            let pc = fpos[kept_c];
+            let pd = fpos[dropped_c];
+            let dir = (pd - pc).normalize_or(DVec3::NEG_Z);
+            let hp = pc + dir * 1.09;
+            pos_out.push([hp.x, hp.y, hp.z]);
+        }
+        let mut frame_min_d = f64::INFINITY;
+        for a in 0..pos_out.len() {
+            for b in (a + 1)..pos_out.len() {
+                let dx = pos_out[a][0] - pos_out[b][0];
+                let dy = pos_out[a][1] - pos_out[b][1];
+                let dz = pos_out[a][2] - pos_out[b][2];
+                let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                if d < frame_min_d {
+                    frame_min_d = d;
+                }
+            }
+        }
+        if frame_min_d < 0.72 {
+            continue;
+        }
+        if frame_min_d < global_min_dist {
+            global_min_dist = frame_min_d;
+        }
+        frames.push(UnlabeledDftFrame {
+            tag: format!("{name}_f{fi:03}"),
+            positions: pos_out,
+        });
+    }
+
+    println!(
+        "  carved [{:5}] {:<26} | {:>2} atoms ({:>2} active, {:>2} new H-caps) | spin={} bs={} | min_d={:.3} Å | {:>2} frames",
+        split,
+        name,
+        elements.len(),
+        active_indices.len(),
+        severed_bonds.len(),
+        spin,
+        broken_symmetry,
+        global_min_dist,
+        frames.len()
+    );
+    if frames.is_empty() {
+        return Err(format!("{name}: all carved frames had collisions"));
+    }
+
+    Ok(UnlabeledDftCoreDataset {
+        name: name.to_owned(),
+        split: split.to_owned(),
+        spin,
+        broken_symmetry,
+        radical_indices,
+        elements,
+        active_indices,
+        frames,
+    })
+}
+
+fn save_unlabeled_core(dir: &Path, ds: &UnlabeledDftCoreDataset) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{}.json", ds.name));
+    let text = serde_json::to_string(ds).map_err(|e| format!("serialize {}: {e}", ds.name))?;
+    fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn run_export_dft_cores(out_dir: &Path, model_path: Option<&Path>) -> Result<(), String> {
+    let pot = if let Some(p) = model_path {
+        ReactiveAcePotential::from_file(p).map_err(|e| format!("load {}: {e}", p.display()))?
+    } else {
+        ReactiveAcePotential::bundled_mechanosynth_chge_v1()
+            .map_err(|e| format!("load bundled reactive specialist: {e}"))?
+    };
+    println!(
+        "Exporting carved DFT cores using {} -> {}",
+        pot.metadata.name,
+        out_dir.display()
+    );
+
+    let seed0 = build_seed()?;
+    let dimers = find_diamond_100_epitaxial_pairs(&seed0);
+    if dimers.len() < 2 {
+        return Err("expected >= 2 epitaxial dimer sites".to_owned());
+    }
+
+    let proto = ReactiveDriveProtocol {
+        mlip_frames_per_stage: 8,
+        mlip_relax_substeps: 18,
+        temperature_k: 80.0,
+        timestep_ps: 0.0005,
+        ..ReactiveDriveProtocol::default()
+    };
+    let cfg_ge = MechanosynthConfig {
+        backend: ReactiveBackendKind::MlipHttp,
+        use_heteroatomic_ge_tips: true,
+        stiffness_scale: 1.0,
+        protocol: proto,
+        ..MechanosynthConfig::default()
+    };
+    let cfg_ch = MechanosynthConfig {
+        use_heteroatomic_ge_tips: false,
+        ..cfg_ge.clone()
+    };
+    let cfg_deg = MechanosynthConfig {
+        stiffness_scale: 0.002,
+        ..cfg_ge.clone()
+    };
+    let cfg_off = MechanosynthConfig {
+        stiffness_scale: 0.03,
+        jitter_seed: 77_701,
+        ..cfg_ge.clone()
+    };
+
+    let mut work = seed0.clone();
+    let mut rack = TooltipRack::new_loaded();
+    let d0 = dimers[0];
+    let c_a_sid = work.atoms[d0.carbon_a].stable_id;
+    let c_b_sid = work.atoms[d0.carbon_b].stable_id;
+    let h_a = d0.hydrogen_a.ok_or("missing H_a")?;
+
+    let prefix = if model_path.is_some() {
+        "dagger"
+    } else {
+        "core"
+    };
+    let fallback_pot = ReactiveAcePotential::bundled_mechanosynth_chge_v1()
+        .map_err(|e| format!("load fallback reactive specialist: {e}"))?;
+
+    // Helper: commit report if succeeded, else advance workpiece via fallback so downstream DAgger
+    // steps (DCB6Ge, GeH3) still harvest candidate model's visited trajectories.
+    let advance_or_fallback = |rep: &eutactic_phys::MechanosynthStrokeReport,
+                               work: &mut Assembly,
+                               rack: &mut TooltipRack,
+                               op: MechanosyntheticOp,
+                               cfg: &MechanosynthConfig,
+                               tip: TooltipKind|
+     -> Result<(), String> {
+        println!(
+            "    [verdict] {:?} | peakF={:.2} nN | {}",
+            rep.outcome.verdict, rep.reactive.peak_tip_force_nn, rep.outcome.explanation
+        );
+        if rep.outcome.verdict.is_success() {
+            rep.commit_to_assembly(work, rack)
+                .map_err(|e| format!("commit {tip:?}: {e}"))?;
+            rack.recharge(tip);
+            Ok(())
+        } else {
+            let fb = execute_mechanosynthetic_stroke_with_evaluator(work, op, cfg, &fallback_pot)
+                .map_err(|e| format!("fallback {tip:?}: {e}"))?;
+            if fb.outcome.verdict.is_success() {
+                fb.commit_to_assembly(work, rack)
+                    .map_err(|e| format!("fallback commit {tip:?}: {e}"))?;
+                rack.recharge(tip);
+            }
+            Ok(())
+        }
+    };
+
+    // 1. H-Abs A (nominal, off-axis, degraded)
+    let op_ha = MechanosyntheticOp::AbstractHydrogen { target_atom: h_a };
+    let r1 = execute_mechanosynthetic_stroke_with_evaluator(&work, op_ha, &cfg_ge, &pot)
+        .map_err(|e| format!("h_abs_a: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report(
+            &format!("{prefix}_train_h_abs_a_nom"),
+            "train",
+            &r1,
+            op_ha,
+            1,
+            10,
+        )?,
+    )?;
+    let r1_off = execute_mechanosynthetic_stroke_with_evaluator(&work, op_ha, &cfg_off, &pot)
+        .map_err(|e| format!("h_abs_off: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report(
+            &format!("{prefix}_train_h_abs_offaxis"),
+            "train",
+            &r1_off,
+            op_ha,
+            1,
+            6,
+        )?,
+    )?;
+    let r1_deg = execute_mechanosynthetic_stroke_with_evaluator(&work, op_ha, &cfg_deg, &pot)
+        .map_err(|e| format!("h_abs_deg: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report(
+            &format!("{prefix}_train_h_abs_degraded"),
+            "train",
+            &r1_deg,
+            op_ha,
+            1,
+            6,
+        )?,
+    )?;
+    advance_or_fallback(
+        &r1,
+        &mut work,
+        &mut rack,
+        op_ha,
+        &cfg_ge,
+        TooltipKind::HAbstraction,
+    )?;
+
+    // 2. H-Abs B (nominal)
+    let cb_idx = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_b_sid)
+        .ok_or("lost c_b")?;
+    let op_hb = MechanosyntheticOp::AbstractHydrogen {
+        target_atom: cb_idx,
+    };
+    let r2 = execute_mechanosynthetic_stroke_with_evaluator(&work, op_hb, &cfg_ge, &pot)
+        .map_err(|e| format!("h_abs_b: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report(
+            &format!("{prefix}_train_h_abs_b_nom"),
+            "train",
+            &r2,
+            op_hb,
+            1,
+            10,
+        )?,
+    )?;
+    advance_or_fallback(
+        &r2,
+        &mut work,
+        &mut rack,
+        op_hb,
+        &cfg_ge,
+        TooltipKind::HAbstraction,
+    )?;
+
+    // 3. DCB6Ge & DCB6 C/H (nominal, off-axis, degraded)
+    let ca_idx = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_a_sid)
+        .ok_or("lost c_a")?;
+    let cb_idx = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_b_sid)
+        .ok_or("lost c_b")?;
+    let pre_n = work.atoms.len();
+    let op_dep = MechanosyntheticOp::DepositDimer {
+        site_a: ca_idx,
+        site_b: cb_idx,
+    };
+    let r3 = execute_mechanosynthetic_stroke_with_evaluator(&work, op_dep, &cfg_ge, &pot)
+        .map_err(|e| format!("dcb6ge: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report(
+            &format!("{prefix}_train_dcb6ge_nom"),
+            "train",
+            &r3,
+            op_dep,
+            1,
+            10,
+        )?,
+    )?;
+    let r3_off = execute_mechanosynthetic_stroke_with_evaluator(&work, op_dep, &cfg_off, &pot)
+        .map_err(|e| format!("dcb6ge_off: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report(
+            &format!("{prefix}_train_dcb6ge_offaxis"),
+            "train",
+            &r3_off,
+            op_dep,
+            1,
+            6,
+        )?,
+    )?;
+    let r3_deg = execute_mechanosynthetic_stroke_with_evaluator(&work, op_dep, &cfg_deg, &pot)
+        .map_err(|e| format!("dcb6ge_deg: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report(
+            &format!("{prefix}_train_dcb6ge_degraded"),
+            "train",
+            &r3_deg,
+            op_dep,
+            1,
+            6,
+        )?,
+    )?;
+    let r3_ch = execute_mechanosynthetic_stroke_with_evaluator(&work, op_dep, &cfg_ch, &pot)
+        .map_err(|e| format!("dcb6_ch: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report(
+            &format!("{prefix}_train_dcb6_ch_nom"),
+            "train",
+            &r3_ch,
+            op_dep,
+            1,
+            8,
+        )?,
+    )?;
+    advance_or_fallback(
+        &r3,
+        &mut work,
+        &mut rack,
+        op_dep,
+        &cfg_ge,
+        TooltipKind::Dcb6Ge,
+    )?;
+
+    // 4. GeH3 H-Donation A & B + C/H H-Don + degraded
+    if work.atoms.len() >= pre_n + 2 {
+        let new_c1_sid = work.atoms[pre_n].stable_id;
+        let new_c2_sid = work.atoms[pre_n + 1].stable_id;
+        let c1_idx = work
+            .atoms
+            .iter()
+            .position(|a| a.stable_id == new_c1_sid)
+            .ok_or("lost c1")?;
+        let op_d1 = MechanosyntheticOp::DonateHydrogen {
+            target_atom: c1_idx,
+        };
+        let r4a = execute_mechanosynthetic_stroke_with_evaluator(&work, op_d1, &cfg_ge, &pot)
+            .map_err(|e| format!("geh3_a: {e}"))?;
+        save_unlabeled_core(
+            out_dir,
+            &carve_dft_core_from_report(
+                &format!("{prefix}_train_geh3_a_nom"),
+                "train",
+                &r4a,
+                op_d1,
+                1,
+                10,
+            )?,
+        )?;
+        let r4_deg = execute_mechanosynthetic_stroke_with_evaluator(&work, op_d1, &cfg_deg, &pot)
+            .map_err(|e| format!("geh3_deg: {e}"))?;
+        save_unlabeled_core(
+            out_dir,
+            &carve_dft_core_from_report(
+                &format!("{prefix}_train_geh3_degraded"),
+                "train",
+                &r4_deg,
+                op_d1,
+                1,
+                6,
+            )?,
+        )?;
+        let r4_ch = execute_mechanosynthetic_stroke_with_evaluator(&work, op_d1, &cfg_ch, &pot)
+            .map_err(|e| format!("h_don_ch: {e}"))?;
+        save_unlabeled_core(
+            out_dir,
+            &carve_dft_core_from_report(
+                &format!("{prefix}_train_h_don_ch_nom"),
+                "train",
+                &r4_ch,
+                op_d1,
+                1,
+                8,
+            )?,
+        )?;
+        advance_or_fallback(
+            &r4a,
+            &mut work,
+            &mut rack,
+            op_d1,
+            &cfg_ge,
+            TooltipKind::HDonation,
+        )?;
+        if let Some(c2_idx) = work.atoms.iter().position(|a| a.stable_id == new_c2_sid) {
+            let op_d2 = MechanosyntheticOp::DonateHydrogen {
+                target_atom: c2_idx,
+            };
+            let r4b = execute_mechanosynthetic_stroke_with_evaluator(&work, op_d2, &cfg_ge, &pot)
+                .map_err(|e| format!("geh3_b: {e}"))?;
+            println!(
+                "    [verdict] {:?} | peakF={:.2} nN | {}",
+                r4b.outcome.verdict, r4b.reactive.peak_tip_force_nn, r4b.outcome.explanation
+            );
+            save_unlabeled_core(
+                out_dir,
+                &carve_dft_core_from_report(
+                    &format!("{prefix}_train_geh3_b_nom"),
+                    "train",
+                    &r4b,
+                    op_d2,
+                    1,
+                    8,
+                )?,
+            )?;
+        }
+    }
+
+    // Only export held-out validation cores on initial export (not during DAgger training harvests!)
+    if model_path.is_some() {
+        return Ok(());
+    }
+
+    // 5. Strictly held-out validation: unseen dimer #1 @ 20 nm (0.35x arm)
+    let mut work_v = seed0.clone();
+    let mut rack_v = TooltipRack::new_loaded();
+    let d1 = dimers[1];
+    let va_sid = work_v.atoms[d1.carbon_a].stable_id;
+    let vb_sid = work_v.atoms[d1.carbon_b].stable_id;
+    let vh_a = d1.hydrogen_a.ok_or("missing val H_a")?;
+    let cfg_val = MechanosynthConfig {
+        stiffness_scale: 0.35,
+        jitter_seed: 99_999,
+        ..cfg_ge.clone()
+    };
+    let op_vha = MechanosyntheticOp::AbstractHydrogen { target_atom: vh_a };
+    let vr1 = execute_mechanosynthetic_stroke_with_evaluator(&work_v, op_vha, &cfg_val, &pot)
+        .map_err(|e| format!("val_h_abs: {e}"))?;
+    save_unlabeled_core(
+        out_dir,
+        &carve_dft_core_from_report("core_val_h_abs_20nm", "val", &vr1, op_vha, 1, 8)?,
+    )?;
+    if vr1.outcome.verdict.is_success() {
+        let _ = vr1.commit_to_assembly(&mut work_v, &mut rack_v);
+        rack_v.recharge(TooltipKind::HAbstraction);
+        if let Some(vb_idx) = work_v.atoms.iter().position(|a| a.stable_id == vb_sid) {
+            let op_vhb = MechanosyntheticOp::AbstractHydrogen {
+                target_atom: vb_idx,
+            };
+            let vr2 =
+                execute_mechanosynthetic_stroke_with_evaluator(&work_v, op_vhb, &cfg_val, &pot)
+                    .map_err(|e| format!("val_h_abs_b: {e}"))?;
+            if vr2.outcome.verdict.is_success() {
+                let _ = vr2.commit_to_assembly(&mut work_v, &mut rack_v);
+                rack_v.recharge(TooltipKind::HAbstraction);
+                if let (Some(va_i), Some(vb_i)) = (
+                    work_v.atoms.iter().position(|a| a.stable_id == va_sid),
+                    work_v.atoms.iter().position(|a| a.stable_id == vb_sid),
+                ) {
+                    let pre_v = work_v.atoms.len();
+                    let op_vdep = MechanosyntheticOp::DepositDimer {
+                        site_a: va_i,
+                        site_b: vb_i,
+                    };
+                    let vr3 = execute_mechanosynthetic_stroke_with_evaluator(
+                        &work_v, op_vdep, &cfg_val, &pot,
+                    )
+                    .map_err(|e| format!("val_dcb6ge: {e}"))?;
+                    save_unlabeled_core(
+                        out_dir,
+                        &carve_dft_core_from_report(
+                            "core_val_dcb6ge_20nm",
+                            "val",
+                            &vr3,
+                            op_vdep,
+                            1,
+                            8,
+                        )?,
+                    )?;
+                    if vr3.outcome.verdict.is_success() {
+                        let _ = vr3.commit_to_assembly(&mut work_v, &mut rack_v);
+                        if work_v.atoms.len() > pre_v {
+                            let op_vdon = MechanosyntheticOp::DonateHydrogen { target_atom: pre_v };
+                            let vr4 = execute_mechanosynthetic_stroke_with_evaluator(
+                                &work_v, op_vdon, &cfg_val, &pot,
+                            )
+                            .map_err(|e| format!("val_geh3: {e}"))?;
+                            save_unlabeled_core(
+                                out_dir,
+                                &carve_dft_core_from_report(
+                                    "core_val_geh3_20nm",
+                                    "val",
+                                    &vr4,
+                                    op_vdon,
+                                    1,
+                                    8,
+                                )?,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run_eval_dft_benchmark(
+    model_path: &Path,
+    data_dir: &Path,
+    include_train: bool,
+) -> Result<(), String> {
+    let pot = ReactiveAcePotential::from_file(model_path)
+        .map_err(|e| format!("load {}: {e}", model_path.display()))?;
+    println!(
+        "Evaluating {} (teacher: {}) against DFT benchmarks in {}",
+        pot.metadata.name,
+        pot.metadata.teacher,
+        data_dir.display()
+    );
+    let mut paths: Vec<PathBuf> = fs::read_dir(data_dir)
+        .map_err(|e| format!("read_dir {}: {e}", data_dir.display()))?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+
+    let mut tot_f_abs = 0.0_f64;
+    let mut tot_f_cnt = 0usize;
+    let mut tot_fa_abs = 0.0_f64;
+    let mut tot_fa_cnt = 0usize;
+    let mut tot_rel_e = Vec::new();
+    let mut tot_bar_err = Vec::new();
+
+    for p in paths {
+        let text = fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        let ds: ReactiveTrajectoryDataset = match serde_json::from_str(&text) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        if !include_train && ds.split != "val" {
+            continue;
+        }
+        let elems: Vec<Element> = ds
+            .elements
+            .iter()
+            .map(|s| Element::from_symbol(s).unwrap_or(Element::C))
+            .collect();
+        let active_set: BTreeSet<usize> = ds.active_indices.iter().copied().collect();
+        let mut pred_e = Vec::with_capacity(ds.frames.len());
+        let mut true_e = Vec::with_capacity(ds.frames.len());
+        let mut f_abs = 0.0_f64;
+        let mut f_cnt = 0usize;
+        let mut fa_abs = 0.0_f64;
+        let mut fa_cnt = 0usize;
+
+        for fr in &ds.frames {
+            let pos: Vec<DVec3> = fr
+                .positions
+                .iter()
+                .map(|c| DVec3::new(c[0], c[1], c[2]))
+                .collect();
+            let eval = pot
+                .evaluate(&pos, &elems)
+                .map_err(|e| format!("eval {}/{}: {e}", ds.name, fr.tag))?;
+            pred_e.push(eval.total_energy_ev);
+            true_e.push(fr.energy_ev);
+            for (i, (fp, ft)) in eval.forces.iter().zip(fr.forces_ev_a.iter()).enumerate() {
+                let err = (fp.x - ft[0]).abs() + (fp.y - ft[1]).abs() + (fp.z - ft[2]).abs();
+                f_abs += err;
+                f_cnt += 3;
+                if active_set.contains(&i) {
+                    fa_abs += err;
+                    fa_cnt += 3;
+                }
+            }
+        }
+        tot_f_abs += f_abs;
+        tot_f_cnt += f_cnt;
+        tot_fa_abs += fa_abs;
+        tot_fa_cnt += fa_cnt;
+
+        let mean_p = pred_e.iter().sum::<f64>() / (pred_e.len().max(1) as f64);
+        let mean_t = true_e.iter().sum::<f64>() / (true_e.len().max(1) as f64);
+        let mut ds_rel = 0.0_f64;
+        for (ep, et) in pred_e.iter().zip(true_e.iter()) {
+            let r = ((ep - mean_p) - (et - mean_t)).abs();
+            ds_rel += r;
+            tot_rel_e.push(r);
+        }
+        ds_rel /= pred_e.len().max(1) as f64;
+
+        let bar_t = true_e.iter().copied().fold(f64::NEG_INFINITY, f64::max) - true_e[0];
+        let bar_p = pred_e.iter().copied().fold(f64::NEG_INFINITY, f64::max) - pred_e[0];
+        let de_t = true_e[true_e.len() - 1] - true_e[0];
+        let de_p = pred_e[pred_e.len() - 1] - pred_e[0];
+        tot_bar_err.push((bar_p - bar_t).abs());
+
+        println!(
+            "  [{:5}] {:<32} | F_act={:5.1} F_all={:5.1} meV/Å | relΔE={:5.1} meV | bar={:+.3} (ref {:+.3}) dE={:+.3} (ref {:+.3}) eV",
+            ds.split,
+            ds.name,
+            1000.0 * fa_abs / (fa_cnt.max(1) as f64),
+            1000.0 * f_abs / (f_cnt.max(1) as f64),
+            1000.0 * ds_rel,
+            bar_p,
+            bar_t,
+            de_p,
+            de_t,
+        );
+    }
+
+    let mean_rel = if tot_rel_e.is_empty() {
+        0.0
+    } else {
+        1000.0 * tot_rel_e.iter().sum::<f64>() / (tot_rel_e.len() as f64)
+    };
+    let mean_bar = if tot_bar_err.is_empty() {
+        0.0
+    } else {
+        1000.0 * tot_bar_err.iter().sum::<f64>() / (tot_bar_err.len() as f64)
+    };
+    println!(
+        "\nAGGREGATE: F_act={:.1} meV/Å | F_all={:.1} meV/Å | relΔE={:.1} meV | barrier_MAE={:.1} meV",
+        1000.0 * tot_fa_abs / (tot_fa_cnt.max(1) as f64),
+        1000.0 * tot_f_abs / (tot_f_cnt.max(1) as f64),
+        mean_rel,
+        mean_bar
+    );
+    Ok(())
+}
+
+fn run_diagnose(model_path: &Path) -> Result<(), String> {
+    let pot = ReactiveAcePotential::from_file(model_path)
+        .map_err(|e| format!("load {}: {e}", model_path.display()))?;
+    let fb_pot = ReactiveAcePotential::bundled_mechanosynth_chge_v1()
+        .map_err(|e| format!("load v1: {e}"))?;
+    let seed0 = build_seed()?;
+    let dimers = find_diamond_100_epitaxial_pairs(&seed0);
+    let d0 = dimers[0];
+    let c_a_sid = seed0.atoms[d0.carbon_a].stable_id;
+    let c_b_sid = seed0.atoms[d0.carbon_b].stable_id;
+    let h_a = d0.hydrogen_a.ok_or("no H_a")?;
+
+    let mut work = seed0.clone();
+    let mut rack = TooltipRack::new_loaded();
+    let cfg = MechanosynthConfig {
+        backend: ReactiveBackendKind::MlipHttp,
+        use_heteroatomic_ge_tips: true,
+        stiffness_scale: 1.0,
+        ..MechanosynthConfig::default()
+    };
+
+    let inspect = |label: &str, rep: &eutactic_phys::MechanosynthStrokeReport| {
+        let asm = &rep.plan.subbox.assembly;
+        let orig = &rep.plan.subbox_map.origins;
+        let f0 = &rep.reactive.trajectory.frames[0].positions;
+        let ff = &rep.final_positions;
+        println!(
+            "\n[{label}] verdict={:?} peakF={:.2} nN | {}",
+            rep.outcome.verdict, rep.reactive.peak_tip_force_nn, rep.outcome.explanation
+        );
+        if let (Some(&t_idx), Some(&p_idx)) = (
+            rep.plan.subbox_map.target_subbox_indices.first(),
+            rep.plan.subbox_map.payload_subbox_indices.first(),
+        ) {
+            let ge_idx = asm.atoms.iter().position(|a| a.element == Element::Ge);
+            let mut min_tp = f64::INFINITY;
+            let mut min_f = 0usize;
+            for (fi, fr) in rep.reactive.trajectory.frames.iter().enumerate() {
+                let d = fr.positions[t_idx].distance(fr.positions[p_idx]);
+                if d < min_tp {
+                    min_tp = d;
+                    min_f = fi;
+                }
+            }
+            let ge_str = if let Some(gi) = ge_idx {
+                let f_min = &rep.reactive.trajectory.frames[min_f].positions;
+                format!(
+                    " | at min_f={min_f}: d(t,Ge)={:.2}, d(p,Ge)={:.2} | final d(t,p)={:.2}, d(p,Ge)={:.2}",
+                    f_min[t_idx].distance(f_min[gi]),
+                    f_min[p_idx].distance(f_min[gi]),
+                    ff[t_idx].distance(ff[p_idx]),
+                    ff[p_idx].distance(ff[gi]),
+                )
+            } else {
+                format!(" | final d(t,p)={:.2}", ff[t_idx].distance(ff[p_idx]))
+            };
+            println!("  geom: min d(target,payload)={min_tp:.2} Å{ge_str}");
+        }
+        for &(i, j) in &rep.reactive.bonds_formed_final {
+            println!(
+                "  +FORMED ({i}:{:?} {:?}) -- ({j}:{:?} {:?}) | d0={:.2} -> df={:.2} Å",
+                asm.atoms[i].element,
+                orig[i],
+                asm.atoms[j].element,
+                orig[j],
+                f0[i].distance(f0[j]),
+                ff[i].distance(ff[j])
+            );
+        }
+        for &(i, j) in &rep.reactive.bonds_broken_final {
+            println!(
+                "  -BROKEN ({i}:{:?} {:?}) -- ({j}:{:?} {:?}) | d0={:.2} -> df={:.2} Å",
+                asm.atoms[i].element,
+                orig[i],
+                asm.atoms[j].element,
+                orig[j],
+                f0[i].distance(f0[j]),
+                ff[i].distance(ff[j])
+            );
+        }
+    };
+
+    let advance = |rep: &eutactic_phys::MechanosynthStrokeReport,
+                   work: &mut Assembly,
+                   rack: &mut TooltipRack,
+                   op: MechanosyntheticOp,
+                   tip: TooltipKind| {
+        if rep.outcome.verdict.is_success() {
+            let _ = rep.commit_to_assembly(work, rack);
+            rack.recharge(tip);
+        } else if let Ok(fb) =
+            execute_mechanosynthetic_stroke_with_evaluator(work, op, &cfg, &fb_pot)
+            && fb.outcome.verdict.is_success()
+        {
+            let _ = fb.commit_to_assembly(work, rack);
+            rack.recharge(tip);
+        }
+    };
+
+    let op1 = MechanosyntheticOp::AbstractHydrogen { target_atom: h_a };
+    let r1 = execute_mechanosynthetic_stroke_with_evaluator(&work, op1, &cfg, &pot)
+        .map_err(|e| e.to_string())?;
+    inspect("Step 1 H-Abs A", &r1);
+    advance(&r1, &mut work, &mut rack, op1, TooltipKind::HAbstraction);
+
+    let cb = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_b_sid)
+        .ok_or("cb")?;
+    let op2 = MechanosyntheticOp::AbstractHydrogen { target_atom: cb };
+    let r2 = execute_mechanosynthetic_stroke_with_evaluator(&work, op2, &cfg, &pot)
+        .map_err(|e| e.to_string())?;
+    inspect("Step 2 H-Abs B", &r2);
+    advance(&r2, &mut work, &mut rack, op2, TooltipKind::HAbstraction);
+
+    let ca = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_a_sid)
+        .ok_or("ca")?;
+    let cb = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_b_sid)
+        .ok_or("cb2")?;
+    let pre_n = work.atoms.len();
+    let op3 = MechanosyntheticOp::DepositDimer {
+        site_a: ca,
+        site_b: cb,
+    };
+    let r3 = execute_mechanosynthetic_stroke_with_evaluator(&work, op3, &cfg, &pot)
+        .map_err(|e| e.to_string())?;
+    inspect("Step 3 DCB6Ge", &r3);
+    advance(&r3, &mut work, &mut rack, op3, TooltipKind::Dcb6Ge);
+
+    if work.atoms.len() >= pre_n + 2 {
+        let s1 = work.atoms[pre_n].stable_id;
+        let s2 = work.atoms[pre_n + 1].stable_id;
+        let i1 = work
+            .atoms
+            .iter()
+            .position(|a| a.stable_id == s1)
+            .ok_or("c1")?;
+        let op4a = MechanosyntheticOp::DonateHydrogen { target_atom: i1 };
+        let r4a = execute_mechanosynthetic_stroke_with_evaluator(&work, op4a, &cfg, &pot)
+            .map_err(|e| e.to_string())?;
+        inspect("Step 4a GeH3", &r4a);
+        advance(&r4a, &mut work, &mut rack, op4a, TooltipKind::HDonation);
+
+        if let Some(i2) = work.atoms.iter().position(|a| a.stable_id == s2) {
+            let op4b = MechanosyntheticOp::DonateHydrogen { target_atom: i2 };
+            let r4b = execute_mechanosynthetic_stroke_with_evaluator(&work, op4b, &cfg, &pot)
+                .map_err(|e| e.to_string())?;
+            inspect("Step 4b GeH3", &r4b);
+        }
+    }
+    Ok(())
+}
+
+/// Exports full `141`-atom M10 sub-box trajectories evaluated by bundled `v1` where EVERY atom
+/// within `4.2 Å` of the reaction center or tooltip payload is placed in `active_indices`.
+/// When passed via `--anchor-data` to `train_reactive_mechanosynth_cuda.py`, those `active_indices`
+/// receive **exact `0.0` weight** (and energies/barriers receive `0.0` weight), so ONLY distant
+/// spectator `(100) 2×1` slab & shank atoms act as a structural replay anchor while 100% of
+/// reactive chemistry, barriers, and energies come strictly from `UKS wB97M-D3(BJ)/def2-SVP`.
+fn run_export_spectator_anchors(out_dir: &Path) -> Result<(), String> {
+    let pot = ReactiveAcePotential::bundled_mechanosynth_chge_v1()
+        .map_err(|e| format!("load v1: {e}"))?;
+    let seed0 = build_seed()?;
+    let dimers = find_diamond_100_epitaxial_pairs(&seed0);
+    let d0 = dimers.first().ok_or("no dimer")?;
+    let c_a_sid = seed0.atoms[d0.carbon_a].stable_id;
+    let c_b_sid = seed0.atoms[d0.carbon_b].stable_id;
+    let h_a = d0.hydrogen_a.ok_or("no H_a")?;
+
+    let mut work = seed0.clone();
+    let mut rack = TooltipRack::new_loaded();
+    let cfg = MechanosynthConfig {
+        backend: ReactiveBackendKind::MlipHttp,
+        use_heteroatomic_ge_tips: true,
+        stiffness_scale: 1.0,
+        ..MechanosynthConfig::default()
+    };
+
+    let record_anchor = |name: &str,
+                         asm: &Assembly,
+                         op: MechanosyntheticOp,
+                         c: &MechanosynthConfig,
+                         stride: usize|
+     -> Result<eutactic_phys::MechanosynthStrokeReport, String> {
+        let rec = RecordingEvaluator::new(&pot, name, stride);
+        let rep = execute_mechanosynthetic_stroke_with_evaluator(asm, op, c, &rec)
+            .map_err(|e| format!("anchor {name}: {e}"))?;
+        let (_, frames) = rec.take_frames();
+        let sub_asm = &rep.plan.subbox.assembly;
+        let orig = &rep.plan.subbox_map.origins;
+        let center = rep.plan.resolved.site_center;
+        let mut core_mask_indices = Vec::new();
+        for (i, a) in sub_asm.atoms.iter().enumerate() {
+            let near_core = a.position().distance(center) < 4.2
+                || matches!(orig[i], SubboxAtomOrigin::TooltipPayload);
+            if near_core {
+                core_mask_indices.push(i);
+            }
+        }
+        let ds = ReactiveTrajectoryDataset {
+            name: name.to_owned(),
+            split: "train".to_owned(),
+            teacher: "spectator-bulk-anchor-only".to_owned(),
+            elements: subbox_elements(sub_asm),
+            active_indices: core_mask_indices,
+            frames,
+        };
+        save_dataset(out_dir, &ds)?;
+        Ok(rep)
+    };
+
+    let op1 = MechanosyntheticOp::AbstractHydrogen { target_atom: h_a };
+    let r1 = record_anchor("anchor_h_abs_a", &work, op1, &cfg, 12)?;
+    let _ = record_anchor(
+        "anchor_h_abs_deg",
+        &work,
+        op1,
+        &MechanosynthConfig {
+            stiffness_scale: 0.002,
+            ..cfg.clone()
+        },
+        20,
+    )?;
+    r1.commit_to_assembly(&mut work, &mut rack)
+        .map_err(|e| e.to_string())?;
+    rack.recharge(TooltipKind::HAbstraction);
+
+    let cb = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_b_sid)
+        .ok_or("cb")?;
+    let op2 = MechanosyntheticOp::AbstractHydrogen { target_atom: cb };
+    let r2 = record_anchor("anchor_h_abs_b", &work, op2, &cfg, 12)?;
+    r2.commit_to_assembly(&mut work, &mut rack)
+        .map_err(|e| e.to_string())?;
+    rack.recharge(TooltipKind::HAbstraction);
+
+    let ca = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_a_sid)
+        .ok_or("ca")?;
+    let cb = work
+        .atoms
+        .iter()
+        .position(|a| a.stable_id == c_b_sid)
+        .ok_or("cb2")?;
+    let pre_n = work.atoms.len();
+    let op3 = MechanosyntheticOp::DepositDimer {
+        site_a: ca,
+        site_b: cb,
+    };
+    let r3 = record_anchor("anchor_dcb6ge", &work, op3, &cfg, 12)?;
+    let _ = record_anchor(
+        "anchor_dcb6_ch",
+        &work,
+        op3,
+        &MechanosynthConfig {
+            use_heteroatomic_ge_tips: false,
+            ..cfg.clone()
+        },
+        16,
+    )?;
+    r3.commit_to_assembly(&mut work, &mut rack)
+        .map_err(|e| e.to_string())?;
+    rack.recharge(TooltipKind::Dcb6Ge);
+
+    if work.atoms.len() >= pre_n + 2 {
+        let s1 = work.atoms[pre_n].stable_id;
+        let s2 = work.atoms[pre_n + 1].stable_id;
+        let i1 = work
+            .atoms
+            .iter()
+            .position(|a| a.stable_id == s1)
+            .ok_or("c1")?;
+        let op4a = MechanosyntheticOp::DonateHydrogen { target_atom: i1 };
+        let r4a = record_anchor("anchor_geh3_a", &work, op4a, &cfg, 12)?;
+        let _ = record_anchor(
+            "anchor_h_don_ch",
+            &work,
+            op4a,
+            &MechanosynthConfig {
+                use_heteroatomic_ge_tips: false,
+                ..cfg.clone()
+            },
+            16,
+        )?;
+        r4a.commit_to_assembly(&mut work, &mut rack)
+            .map_err(|e| e.to_string())?;
+        rack.recharge(TooltipKind::HDonation);
+
+        let i2 = work
+            .atoms
+            .iter()
+            .position(|a| a.stable_id == s2)
+            .ok_or("c2")?;
+        let op4b = MechanosyntheticOp::DonateHydrogen { target_atom: i2 };
+        let _ = record_anchor("anchor_geh3_b", &work, op4b, &cfg, 14)?;
+    }
+    Ok(())
 }

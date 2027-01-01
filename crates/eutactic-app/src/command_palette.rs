@@ -583,7 +583,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         id: CommandId::ToggleChemicalYieldPredictor,
         title: "Toggle Chemical Yield & Side-Reaction Risk Predictor (DFM/CAM)",
-        subtitle: "Toggle 33 KB ORB-v3 advisory yield heatmap and CAM risk ranking on or off (geometry only)",
+        subtitle: "Toggle 33 KB hybrid-DFT advisory yield heatmap and CAM risk ranking on or off (geometry only)",
         category: "Physics",
         keywords: "yield risk side reaction dfm cam neural orb3 advisory opt-out",
     },

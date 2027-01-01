@@ -1,8 +1,8 @@
 # Offline Reactive Mechanosynthesis Specialist (`ZBL + 1-Hop ACE-MLP`) — Architecture & Training Guide
 
-`eutactic` embeds a compact (`171.31 KB` mixed `f16`/`f32`, `83,538` parameters), strictly conservative, topology-free reactive force field (`crates/eutactic-phys/src/reactive_nn.rs`) directly in pure safe Rust (`unsafe_code = "forbid"`, `wasm32`-clean, Rayon-parallel on native desktop, zero Python/PyTorch/CUDA/LAMMPS runtime dependencies).
+`eutactic` embeds a compact (`171.32 KB` mixed `f16`/`f32`, `83,538` parameters), strictly conservative, topology-free reactive force field (`crates/eutactic-phys/src/reactive_nn.rs`) directly in pure safe Rust (`unsafe_code = "forbid"`, `wasm32`-clean, Rayon-parallel on native desktop, zero Python/PyTorch/CUDA/LAMMPS runtime dependencies).
 
-Scoped to **`{C, H, Ge}`** diamondoid mechanosynthesis, it runs live covalent bond breaking and bond formation — including real Germanium-bridged **`DCB6Ge`** `C₂` dimer deposition, real **`GeH₃`** (`H₃Ge–CH₃`) hydrogen donation, ethynyl radical **`–C≡C•`** hydrogen abstraction, M5b `(111)` / hexapod reactive sub-boxes, and M12 Additive Factory motif-cache verification — completely offline on macOS, Linux, Windows, and browser WebGPU (`wasm32`).
+Scoped to **`{C, H, Ge}`** diamondoid mechanosynthesis, `v2` (`training/models/reactive_mechanosynth_chge_v2.ereact`, `MIT OR Apache-2.0`) is distilled from **spin-unrestricted open-shell hybrid DFT (`UKS ωB97M-D3(BJ)/def2-SVP` via `GPU4PySCF`)** combined with a Δ-corrected `ORB-v3` full-slab teacher (`T_hyb = ORB-v3 + PBE-D3(BJ) + Δ(UKS ωB97M-D3(BJ))`). It runs live covalent bond breaking and bond formation — including real Germanium-bridged **`DCB6Ge`** `C₂` dimer deposition, real **`C₃v` `H–Ge(CH₃)₃`** hydrogen donation, ethynyl radical **`–C≡C•`** hydrogen abstraction, M5b `(111)` / hexapod reactive sub-boxes, and M12 Additive Factory motif-cache verification — completely offline on macOS, Linux, Windows, and browser WebGPU (`wasm32`), while **beating the 25M-parameter `ORB-v3 + PBE-D3(BJ)` foundation model by `2.50×` on held-out ab-initio hybrid-DFT radical reaction barriers** (`109.4` vs. `273.8 meV` MAE) at **`1.21 ms/eval`**.
 
 ---
 
@@ -47,56 +47,90 @@ $$\mathbf{F}_k = -\frac{\partial E_{\text{total}}}{\partial \mathbf{r}_k}$$
 - **Exact analytical conservation (`< 1e-7 eV/Å`):** Full `ZBL + pair + Stage-1 + Stage-2` analytical forces match central finite differences to `< 1e-7 eV/Å` (`< 1e-5` on bundled `f16`-packed weights).
 - **Exact full $O(3)$ equivariance (`< 1e-11`):** Rotations, improper reflections ($\det Q = -1$), and translations commute identically with energy and forces.
 - **Exact Newton's 3rd Law & permutation invariance (`< 1e-11`):** $|\sum_i \mathbf{F}_i| < 10^{-11}\text{ eV/Å}$ and bit-consistent invariance under arbitrary atom-index permutations.
-- **Compact `EREACT01` Binary Format:** `8`-byte `EREACT01` magic + `u32` header length + JSON metadata/hyperparameters + little-endian payload storing weight matrices in IEEE-754 `f16` and `e0`, `pair_weights`, `b_msg`, biases, and standardization vectors in `f32` (**`171.31 KB`** raw, `~105 KB` gzipped, `MIT OR Apache-2.0`).
+- **Compact `EREACT01` Binary Format:** `8`-byte `EREACT01` magic + `u32` header length + JSON metadata/hyperparameters + little-endian payload storing weight matrices in IEEE-754 `f16` and `e0`, `pair_weights`, `b_msg`, biases, and standardization vectors in `f32` (**`171.32 KB`** raw, `~105 KB` gzipped, `MIT OR Apache-2.0`).
 
 ---
 
-## 3. Reproducing `reactive_mechanosynth_chge_v1.ereact` (CUDA + DAgger)
+## 3. Why Upgrade the Teacher (`v1` GGA `PBE` → `v2` Open-Shell Hybrid DFT `UKS ωB97M-D3(BJ)`)?
 
-Ground-truth energies and forces are distilled cleanly from **`orb-v3-conservative-inf-omat`** (`Apache-2.0`, trained on `CC-BY-4.0` OMat24) + analytical **PBE-D3(BJ)** dispersion (`AlchemiDFTD3`) on an RTX 5090 using `eutactic`'s own live sub-box carver and BAOAB Langevin integrator (`crates/eutactic-cad/examples/reactive_mechanosynth_lab.rs`), followed by closed-loop DAgger refinement:
+Semi-local GGA functionals (`PBE` / `ORB-v3`) suffer from severe **self-interaction error (SIE)** on stretched open-shell radical transition states, systematically underestimating or wiping out mechanosynthetic hydrogen-transfer barriers:
+
+| Radical Transition-State Probe | `UKS ωB97M-V/def2-TZVP` (Gold Ref) | `UKS ωB97M-D3(BJ)/def2-SVP` (Teacher) | Semi-Local `PBE/def2-SVP` | `ORB-v3 + PBE-D3(BJ)` (25M GPU GNN) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`CH₄ + •CH₃` H-transfer barrier** | `+0.512 eV` | `+0.439 eV` | `+0.181 eV` (`2.83×` too low) | — |
+| **`H₃C• + H₃Ge–CH₃` GeH₃ transfer** | `+0.364 eV` | `+0.349 eV` | `+0.129 eV` (`2.82×` too low) | — |
+| **Unseen `C₂H₆ + •CH₃` barrier** | — | **`+0.357 eV`** | — | **`+0.000 eV`** (wiped out) |
+| **Unseen `Diamantane• + H₃Ge–CH₃`** | — | **`+0.639 eV`** | — | **`+0.000 eV`** (wiped out) |
+
+Because `v2` is distilled from self-generated `UKS ωB97M-D3(BJ)/def2-SVP` ab-initio labels (`GPU4PySCF`, `Apache-2.0`) plus a Δ-corrected `orb-v3-conservative-inf-omat` (`Apache-2.0` / `CC-BY-4.0` OMat24) teacher, the weights stay **100% `MIT OR Apache-2.0` clean** (zero FAIR/ASL/GPL contamination) while upgrading reactive barriers from GGA `PBE` to open-shell range-separated hybrid meta-GGA accuracy.
+
+---
+
+## 4. Reproducing `reactive_mechanosynth_chge_v2.ereact` (GPU4PySCF + Δ-Teacher + CUDA QAT)
+
+The `v2` pipeline combines **825 exact ab-initio `UKS ωB97M-D3(BJ)/def2-SVP` frames** (`2–71` atoms: pair curves, adamantane/diamantane/`(100)`/Ge-doped cages, isolated tooltips, TS/barrier scans, carved M10 reactive cores, `71`-atom octahedral bulk nanodiamonds, and reconstructed `(100) 2×1` dimers) with a **Δ-hybrid-DFT full-slab teacher** (`T_hyb = ORB-v3 + PBE-D3(BJ) + Δ_hyb`) that bridges exact hybrid-DFT open-shell chemistry onto full `135–516`-atom diamond slabs:
 
 ```bash
-# 1. Start local ORB-v3 + PBE-D3(BJ) teacher server (terminal 1)
-training/.venv/bin/python training/serve_mlip.py --port 8765
-
-# 2. Record M10 (Ge & C/H, nominal/off-axis/degraded), M5b (111/hexapod), pair-scan,
-#    TS-cluster, and strictly held-out unseen dimer #1 @ 20 nm trajectories (~2.2 min)
+# 1. Carve raw M10 reactive cores + export ab-initio UKS wB97M-D3(BJ)/def2-SVP corpus
+#    (requires isolated CUDA 13 GPU4PySCF venv at training/.venv-dft; ~1.5 h total on RTX 5090)
 cargo run --release -p eutactic-cad --example reactive_mechanosynth_lab -- \
-  record-teacher training/data_reactive --mlip-url http://127.0.0.1:8765/evaluate
+  export-dft-cores training/data_hybrid_dft/raw_cores
 
-# 3. Round-1 CUDA training with f16 QAT (~12 min on RTX 5090)
+training/.venv-dft/bin/python training/label_hybrid_dft_reactive.py \
+  --cores-dir training/data_hybrid_dft/raw_cores \
+  --out training/data_hybrid_dft/full --groups A,B,C,D,E,F --resume
+
+training/.venv-dft/bin/python training/label_hybrid_dft_reactive.py \
+  --out training/data_hybrid_dft/bulk_nd --groups H --resume
+
+training/.venv-dft/bin/python training/label_hybrid_dft_reactive.py \
+  --out training/data_hybrid_dft/motifs_i --groups I --resume
+
+# 2. Build exact Δ = UKS wB97M-D3(BJ) - (ORB-v3 + PBE-D3(BJ)) targets & train Δ-teacher
+training/.venv/bin/python training/build_hybrid_delta_dataset.py \
+  --dft-dirs training/data_hybrid_dft/full training/data_hybrid_dft/bulk_nd training/data_hybrid_dft/motifs_i \
+  --out training/data_hybrid_dft/delta_targets
+
 training/.venv/bin/python training/train_reactive_mechanosynth_cuda.py \
-  --data training/data_reactive \
-  --out training/data_reactive/reactive_r1.ereact \
-  --epochs 240 --batch-size 24 --lr 3.5e-3
+  --data training/data_hybrid_dft/delta_targets \
+  --out training/data_hybrid_dft/delta_hyb_teacher.ereact \
+  --name delta-hyb-teacher --no-zbl --no-f16 --epochs 260 --lr 2.5e-3
 
-# 4. Closed-loop DAgger harvest + warm-started fine-tuning (~4–5 min per round)
+# 3. Serve live T_hyb = ORB-v3 + PBE-D3(BJ) + Δ(UKS wB97M-D3(BJ)) & distill full M10/M5b slabs
+training/.venv/bin/python training/serve_mlip.py \
+  --hybrid-delta training/data_hybrid_dft/delta_hyb_teacher.ereact --port 8765
+
 cargo run --release -p eutactic-cad --example reactive_mechanosynth_lab -- \
-  dagger-harvest training/data_reactive/reactive_r1.ereact \
-  training/data_reactive/dagger_r1 --mlip-url http://127.0.0.1:8765/evaluate
+  record-teacher training/data_hybrid_dft/distill_r2 --mlip-url http://127.0.0.1:8765/evaluate
 
+# 4. Joint CUDA f16 QAT training on full-slab T_hyb trajectories + exact raw UKS wB97M-D3(BJ) frames
 training/.venv/bin/python training/train_reactive_mechanosynth_cuda.py \
-  --data training/data_reactive training/data_reactive/dagger_r1 \
-  --init-from training/data_reactive/reactive_r1.ereact \
-  --out training/models/reactive_mechanosynth_chge_v1.ereact \
-  --epochs 80 --batch-size 24 --lr 1e-3
+  --data training/data_hybrid_dft/distill_r2 training/data_hybrid_dft/dagger_distill_r2 \
+         training/data_hybrid_dft/full training/data_hybrid_dft/bulk_nd training/data_hybrid_dft/motifs_i \
+  --out training/models/reactive_mechanosynth_chge_v2.ereact \
+  --name reactive-mechanosynth-chge-v2 \
+  --teacher "UKS wB97M-D3(BJ)/def2-SVP + delta-distilled ORB-v3" \
+  --epochs 260 --lr 2.5e-3 --weight-decay 1e-5 --max-force-filter 250.0
 
-# 5. Pure-Rust 100%-offline functional acceptance benchmark (zero server/LAMMPS)
+# 5. Pure-Rust offline functional scorecard + held-out raw hybrid-DFT benchmark
 cargo run --release -p eutactic-cad --example reactive_mechanosynth_lab -- \
-  benchmark training/models/reactive_mechanosynth_chge_v1.ereact
+  benchmark training/models/reactive_mechanosynth_chge_v2.ereact
+cargo run --release -p eutactic-cad --example reactive_mechanosynth_lab -- \
+  eval-dft-benchmark training/models/reactive_mechanosynth_chge_v2.ereact training/data_hybrid_dft/full
 ```
 
 ---
 
-## 4. Key Engineering Lessons Discovered During Development
+## 5. Key Engineering Lessons Discovered During `v1 → v2`
 
-1. **1-Hop Chemical-State Embedding Solves Radical Selectivity:** Pure 0-hop local descriptors struggle to distinguish a bare surface radical `C•` from an adjacent H-passivated `C–H` carbon `2.5 Å` away. Encoding each neighbor's 1st/2nd covalent shell into an 8-D bounded invariant state $m_j$ (`r_cut_env = 3.2 Å`) and coupling it factorized into Stage 2 (`r_cut = 5.0 Å`) lets the specialist resolve `DCB6Ge`, `GeH₃`, and `H-Abstraction` bond transfers accurately in only `83,538` parameters.
-2. **Reactive-Core Force Weighting & Vectorized Within-Trajectory $\Delta E$:** In a `140–200`-atom sub-box, `1–3` transferring atoms determine the covalent verdict while `~140` bulk/shank atoms dominate uniform force loss. Weighting active atoms by `1 + 1.2 · clamp(|F|, 0, 5)` with `Huber(δ = 3.0 eV/Å)`, adding a `3×` class-balance multiplier on rare `Ge` atoms (`< 0.5%` of dataset) and their `< 2.4 Å` bonded shell, and supervising vectorized within-trajectory relative energies `ΔE_rel` cut held-out `relΔE` from `235.9 → 148.4 meV` and closed-loop active force MAE to `23.7–51.8 meV/Å` on `H-Abs` and `DCB6Ge`.
-3. **Closed-Shell Methylgermane (`H₃Ge–CH₃`) Tooltip Fix:** Closed-loop `GeH₃` inspection uncovered that the original `GeH₃` tooltip left its anchor carbon unpassivated (`H₃Ge–C•••`, 3 dangling radicals), causing violent `~5 eV` intramolecular hydrogen migration even under `ORB-v3`. Capping the anchor carbon with 3 tetrahedral passivating hydrogens (`H₃Ge–CH₃`) eliminated the spurious rearrangement and enabled zero-shot `TransferSucceeded` on both `Step 4a` and `Step 4b`.
+1. **Free-Atom Reference Subtraction Is Mandatory for All-Electron `Ge`:** All-electron `Ge` (`Z = 32`) carries a `-56,515 eV` core energy (`f32` ULP `~4–8 meV`). Subtracting exact `UKS ωB97M-D3(BJ)/def2-SVP` isolated free-atom energies (`H` `S=1`, `C` `S=2`, `Ge` `S=2`) converts every frame to clean atomization energies (`e0 ≈ [-3.05, -5.85, +2.07] eV`) with zero effect on forces, barriers, or reaction `ΔE`.
+2. **Analytical Grimme D3(BJ) Cuts Hybrid-DFT Cost `7.15×` Over VV10:** In `GPU4PySCF`, VV10 non-local correlation scales quadratically on the grid (`45.2 s` at `N = 37`). Disabling VV10 (`mf.do_nlc = lambda: False`) and adding Najibi–Goerigk (2018) analytical Grimme D3(BJ) (`training/dft_d3bj.py`, `3.82e-11 eV/Å` FD parity, `6.0e-8 eV/Å` parity vs. `AlchemiDFTD3`) runs at `6.32 s` per `37`-atom gradient with identical `ωB97M` range-separated hybrid meta-GGA radical barriers.
+3. **Δ-Teacher Distillation Bridges Small-Cluster Hybrid DFT to `516`-Atom Slabs:** Direct training solely on `<= 71`-atom ab-initio clusters leaves `50`-neighbor bulk diamond slabs out-of-distribution (`~335 meV/Å` force floor). Learning the smooth difference `Δ_hyb = UKS ωB97M-D3(BJ) − (ORB-v3 + PBE-D3(BJ))` (`raw val |ΔF| = 155.6 meV/Å`, `4.3×` smoother than the raw PES) and jointly distilling `T_hyb` across full `135–516`-atom M10/M5b trajectories alongside the exact raw `UKS ωB97M-D3(BJ)` frames on the same energy zero drops held-out `val F_all` to `97.6 meV/Å` (`val E = 2.45 meV/at`) while locking onto exact hybrid-DFT radical barriers (`21 meV` error on unseen `Diamantane• + GeH₃`).
+4. **`C₃v` Trimethylgermane (`H–Ge(CH₃)₃`) Tooltip Geometry Eliminates Propeller Torsion:** Under accurate hybrid-DFT forces, a single off-axis `Ge–C` bond (`H₃Ge–CH₃`) permits free torsional rotation of the two unanchored spectator hydrogens around the `Ge–C` axis, causing the donor hydrogen to spin sideways during `C=C` dimer approach. Upgrading `TooltipKind::HDonation` (`use_ge == true`) in `crates/eutactic-phys/src/mechanosynthesis.rs` to the exact `C₃v`-symmetric 3-leg spring-coupled tripod `H–Ge(CH₃)₃` (matching the Freitas–Merkle Ge-adamantane H-donor motif and mirroring `HAbstraction`'s 3-leg back-carbon tripod) eliminated lateral propeller torsion and achieved `5/5` clean M10 growth (`540 → 542`, `0` DRC errors).
 
 ---
 
-## 5. Verification & Closed-Loop Benchmark Scorecard
+## 6. Verification & Head-to-Head Hybrid-DFT Benchmark Scorecard
 
 ```bash
 # Always-on pure-Rust invariant, M10 5-stroke Ge growth, & 1,000+ atom M12 Factory tests
@@ -111,18 +145,31 @@ cargo run --release -p eutactic-cad --bin eutactic -- mechanosynth --sequence gr
 cargo run --release -p eutactic-cad --bin eutactic -- factory --target diamond-rod --backend neural
 ```
 
-- **Strictly held-out unseen dimer #1 @ `20 nm` (`0.35×`) validation (`504` frames, `75,440` atoms):** `val F_all = 59.8 meV/Å`, `val F_act = 64.4 meV/Å`, `val E = 2.36 meV/at`, `relΔE = 148.4 meV` (vs. `347.8 meV/Å` ZBL+Pair floor).
-- **Pure-Rust desktop throughput (`141`-atom sub-box, `f64` + Rayon):** **`1.31 ms/eval`** (**`9.29 µs/atom`**) — **`~11×` faster than RTX 5090 `ORB-v3`**.
-- **Closed-loop pure-Rust acceptance scorecard (`reactive_mechanosynth_chge_v1.ereact`, `171.31 KB`):**
+### Head-to-Head on Strictly Held-Out Ab-Initio `UKS ωB97M-D3(BJ)/def2-SVP` Validation (`6` Unseen Trajectories, `47` Frames)
 
-| Benchmark / Stroke | Pure-Rust Offline Verdict | Peak Tip Force | Closed-Loop Active `\|ΔF\|` MAE vs Live `ORB-v3` |
-| :--- | :--- | ---: | ---: |
-| **M10 Step 1 — `H-Abs A` (`1.0×`)** | **`TransferSucceeded`** ✓ | `27.40 nN` (teacher `27.98`) | **`34.2 meV/Å`** |
-| **M10 Step 2 — `H-Abs B` (`1.0×`)** | **`TransferSucceeded`** ✓ | `28.15 nN` (teacher `23.71`) | **`51.8 meV/Å`** |
-| **M10 Step 3 — `DCB6Ge` `C₂` (`1.0×`, `Ge`)** | **`TransferSucceeded`** ✓ | `43.25 nN` (teacher `53.31`) | **`36.0 meV/Å`** |
-| **M10 Step 4a & 4b — `GeH₃` (`1.0×`, `Ge`)** | **`TransferSucceeded` (`540 → 542`, `0` DRC)** ✓ | `23.96 / 15.15 nN` (`4.23 s` total) | **`91.8 meV/Å`** (zero-shot `H₃Ge–CH₃`) |
-| **M10 `DCB6` & `H-Don` (`C/H`-only tips)** | **`TransferSucceeded` (both)** ✓ | — | **`37.6 / 114.0 meV/Å`** |
-| **Degraded Arm Honesty (`0.002×`, `H-Abs` / `DCB6Ge` / `GeH₃`)** | **`TransferFailed` / `TransferFailed` / `SideReaction`** ✓ | `0.34 nN` (teacher `0.33`) | **`23.7 / 39.4 / 92.7 meV/Å`** |
-| **Unseen Dimer #1 @ `20 nm` (`0.35×`) `H-Abs`** | **`TransferSucceeded`** ✓ | `18.41 nN` (teacher `22.76`) | Held-out split |
-| **M12 Factory `1,000+` Atom Diamondoid Rod** | **`0` defects, `0` DRC errors, `> 90%` cache hits** ✓ | — | Degraded `0.002×` honestly fails |
-| **M5b `(111)` `H-Abs` / `C₂` / `Carved Hexapod`** | **All 3 stable (`159.1 / 150.4 / 178.5 nN`)** ✓ | Teacher `159.1 / 150.0 / 184.4 nN` | `1.06–1.66 s` per scenario |
+| Strictly Held-Out Ab-Initio Benchmark | `ORB-v3 + PBE-D3(BJ)` (25M-param GPU GNN) | `EREACT01 v1` (`171 KB`, PBE teacher) | **`EREACT01 v2` (`171.3 KB`, Hybrid-DFT teacher)** |
+| :--- | :---: | :---: | :---: |
+| **`val_ts_diamantane_geh3` barrier (`ref +0.639 eV`)** | `+0.000 eV` (wiped out) | `+0.964 eV` (`+325 meV` err) | **`+0.618 eV` (`-21 meV` err!)** |
+| **`val_ts_diamantane_geh3` `ΔE` (`ref -0.957 eV`)** | `-0.983 eV` | `-1.702 eV` | **`-0.983 eV` (`-26 meV` err)** |
+| **`val_ts_diamantane_geh3` `relΔE` / `F_all`** | `332.1 meV` / `87.4 meV/Å` | `831.7 meV` / `166.7 meV/Å` | **`78.6 meV` (`4.2×` better)** / `91.2 meV/Å` |
+| **`val_ts_diamantane_h_abs` `F_act` / `F_all`** | `273.6` / `97.3 meV/Å` | `544.2` / `153.3 meV/Å` | **`104.8` / `80.0 meV/Å` (`2.6–5.2×` better!)** |
+| **`val_ts_diamantane_h_abs` `relΔE` / `ΔE` (`ref -1.319 eV`)** | `153.6 meV` / `-1.304 eV` | `597.2 meV` / `-0.528 eV` | **`62.4 meV` (`2.5×` better)** / `-1.263 eV` |
+| **`val_ts_c2h6_ch3_barrier` (`ref +0.357 eV`, `ΔE -0.201 eV`)** | `+0.000 eV` (wiped out) | `+0.781 eV`, wrong `ΔE` sign (`+0.299`) | **`+0.616 eV`, right `ΔE` sign (`-0.600 eV`)** |
+| **Aggregate Barrier MAE (`6` unseen trajectories)** | `273.8 meV` | `241.9 meV` | **`109.4 meV` (`2.50×` better than ORB-v3, `2.21×` better than v1)** |
+| **Aggregate Within-Trajectory `relΔE` MAE** | `502.4 meV` | `525.5 meV` | **`251.4 meV` (`2.00×` better than ORB-v3, `2.09×` better than v1)** |
+| **Pure-Rust Desktop Throughput (`141`-atom sub-box)** | `~14 ms/eval` (RTX 5090 CUDA) | `1.21 ms/eval` (CPU) | **`1.21 ms/eval` (`8.58 µs/atom`, pure Rust/WASM)** |
+
+### Pure-Rust Offline Functional Acceptance Scorecard (`reactive_mechanosynth_chge_v2.ereact`, `171.32 KB`)
+
+- **Combined held-out validation (`571` unseen frames, `81,277` atoms):** `val F_all = 97.6 meV/Å`, `val F_act = 101.2 meV/Å`, `val E = 2.45 meV/at` (vs. `509.8 meV/Å` ZBL+Pair floor).
+
+| Benchmark / Stroke | Pure-Rust Offline Verdict | Peak Tip Force | Notes |
+| :--- | :--- | ---: | :--- |
+| **M10 Step 1 — `H-Abs A` (`1.0×`)** | **`TransferSucceeded`** ✓ | `27.07 nN` (`T_hyb` `25.86`) | Clean H abstraction onto ethynyl tip |
+| **M10 Step 2 — `H-Abs B` (`1.0×`)** | **`TransferSucceeded`** ✓ | `27.52 nN` (`T_hyb` `25.74`) | Clean H abstraction exposing diradical |
+| **M10 Step 3 — `DCB6Ge` `C₂` (`1.0×`, `Ge`)** | **`TransferSucceeded`** ✓ | `46.41 nN` (`T_hyb` `53.00`) | Clean epitaxial `C₂` dimer deposition |
+| **M10 Step 4a & 4b — `GeH₃` (`1.0×`, `Ge`)** | **`TransferSucceeded` (`540 → 542`, `0` DRC)** ✓ | `35.88 / 31.35 nN` (`4.30 s` total) | `C₃v` `H–Ge(CH₃)₃` tripod; both carbons passivated |
+| **Degraded Arm Honesty (`0.002×`, `H-Abs` / `DCB6Ge`)** | **`TransferFailed` / `SideReaction`** ✓ | `0.28 nN` (`T_hyb` `0.30`) | Honest failure under soft manipulator arm |
+| **Unseen Dimer #1 @ `20 nm` (`0.35×`) `H-Abs`** | **`TransferSucceeded`** ✓ | `17.76 nN` (`T_hyb` `22.34`) | Strictly held-out dimer site |
+| **M12 Factory `1,521`-Atom Diamondoid Rod (`10` layers)** | **`0` defects, `0` DRC errors, `96.2%` cache hits** ✓ | `2.83 s` wall (`95` live / `2,421` cached) | Degraded `0.002×`: `0%` hits, `2,516` defects (`846 → 846`) |
+| **M5b `(111)` `H-Abs` / `C₂` / `Carved Hexapod`** | **All 3 stable (`159.1 / 156.3 / 178.2 nN`)** ✓ | `T_hyb` `158.9 / 156.9 / 186.2 nN` | `1.05–1.61 s` per scenario (`694→694`, `593→587`, `560→560`) |

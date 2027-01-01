@@ -374,7 +374,7 @@ def main() -> None:
     )
     parser.add_argument("--self-test", action="store_true", help="Run packing self-test and exit")
     parser.add_argument("--data", type=Path, default=Path("training/data_yield"))
-    parser.add_argument("--out", type=Path, default=Path("training/models/chemical_yield_v1.eyield"))
+    parser.add_argument("--out", type=Path, default=Path("training/models/chemical_yield_v2.eyield"))
     parser.add_argument("--h1", type=int, default=96)
     parser.add_argument("--h2", type=int, default=64)
     parser.add_argument("--h3", type=int, default=32)
