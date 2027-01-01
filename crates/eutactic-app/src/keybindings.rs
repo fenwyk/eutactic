@@ -485,6 +485,7 @@ pub fn parse_overrides_json(raw: &str) -> BTreeMap<String, Option<Shortcut>> {
 }
 
 /// Serializes overrides into a pretty `KeybindingsFile` JSON string.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn serialize_overrides_pretty(
     overrides: &BTreeMap<String, Option<Shortcut>>,
 ) -> Result<String, serde_json::Error> {

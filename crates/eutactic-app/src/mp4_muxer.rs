@@ -15,6 +15,7 @@ pub enum Mp4VideoCodec {
         level_idx: u8,
     },
     /// VP9 (`vp09` + `vpcC`, Profile 0, 8-bit 4:2:0 — used as `wasm32` WebCodecs fallback).
+    #[allow(dead_code)]
     Vp9 {
         /// VP9 level multiplied by 10 (e.g., `31` = Level 3.1, `41` = Level 4.1).
         level: u8,
@@ -80,12 +81,6 @@ impl Mp4Muxer {
             sync_samples: Vec::new(),
             av1_config_obus: Vec::new(),
         }
-    }
-
-    /// Number of encoded video frames pushed so far.
-    #[must_use]
-    pub fn sample_count(&self) -> usize {
-        self.sample_sizes.len()
     }
 
     /// Appends one encoded video frame sample.

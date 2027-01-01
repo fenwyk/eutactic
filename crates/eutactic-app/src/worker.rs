@@ -72,6 +72,7 @@ pub enum DeltaJobSpec {
 
 impl DeltaJobSpec {
     /// Encodes an optional active potential into a compact worker-transferable selector.
+    #[cfg(target_arch = "wasm32")]
     #[must_use]
     pub fn from_delta(delta: Option<&TwoScaleDeltaPotential>) -> Self {
         let Some(d) = delta else {

@@ -7,6 +7,7 @@
 //! `%APPDATA%\eutactic\preferences.json` on Windows). On `wasm32`, preferences
 //! live in memory for the current session.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,7 @@ impl FrameRateLimit {
     }
 
     /// Returns the numeric FPS cap (`None` for `Unlimited`, or detected display Hz for `Vsync`).
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn fps_cap(self, display_refresh_hz: Option<f64>) -> Option<f64> {
         match self {
@@ -107,6 +109,7 @@ impl FrameRateLimit {
     ///
     /// Returns `None` for `Unlimited`, and also returns `None` for `Vsync` when hardware
     /// `PresentationMode::Vsync` (`Fifo`) is already active on the swapchain.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn min_frame_interval(
         self,
@@ -126,6 +129,7 @@ impl FrameRateLimit {
     ///
     /// Returns `(Some(preset), None)` for exact presets, or `(None, Some(custom_fps))` for a custom
     /// numeric cap.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn parse_cli_spec(raw: &str) -> Option<(Option<Self>, Option<u16>)> {
         let s = raw.trim().to_ascii_lowercase();
@@ -161,9 +165,6 @@ pub enum WorkspaceProfile {
 }
 
 impl WorkspaceProfile {
-    /// Dropdown selector labels in index order.
-    pub const LABELS: &[&str] = &["Engineering (Full)", "Simple (Beginner)"];
-
     /// Converts a dropdown index into a [`WorkspaceProfile`].
     #[must_use]
     pub const fn from_index(idx: usize) -> Self {
@@ -179,15 +180,6 @@ impl WorkspaceProfile {
         match self {
             Self::Full => 0,
             Self::Simple => 1,
-        }
-    }
-
-    /// Plain-language display label.
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Full => "Engineering (Full)",
-            Self::Simple => "Simple (Beginner)",
         }
     }
 
@@ -213,9 +205,6 @@ pub enum MateGizmoMode {
 }
 
 impl MateGizmoMode {
-    /// Dropdown selector labels in index order.
-    pub const LABELS: &[&str] = &["Off", "While scrubbing", "Always on"];
-
     /// Converts a dropdown index into a [`MateGizmoMode`].
     #[must_use]
     pub const fn from_index(idx: usize) -> Self {
@@ -233,16 +222,6 @@ impl MateGizmoMode {
             Self::Off => 0,
             Self::WhileScrubbing => 1,
             Self::Always => 2,
-        }
-    }
-
-    /// Plain-language display name.
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::WhileScrubbing => "While scrubbing",
-            Self::Always => "Always on",
         }
     }
 }
@@ -497,6 +476,7 @@ impl SizePreset {
     }
 
     /// Parses a CLI `--ui-size` argument (`compact`, `default`, `large`, `xl`, or `100`..`150`).
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn parse_cli_spec(raw: &str) -> Option<Self> {
         let norm = raw
@@ -624,6 +604,7 @@ impl UserPreferences {
     }
 
     /// Parses preferences JSON, falling back gracefully to defaults on malformed input.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn from_json_str(text: &str) -> Self {
         serde_json::from_str::<Self>(text)
@@ -632,6 +613,7 @@ impl UserPreferences {
     }
 
     /// Serializes preferences as pretty JSON.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(&self.clone().sanitized())
     }

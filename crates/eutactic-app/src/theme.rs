@@ -517,39 +517,11 @@ pub struct LatticeTheme {
 }
 
 impl LatticeTheme {
-    /// Creates the default **Lattice Dark** (machined graphite) theme.
-    #[must_use]
-    pub fn dark() -> Self {
-        Self::new(LatticeVariant::Dark)
-    }
-
-    /// Creates the **Lattice Light** (cleanroom silica quartz) theme.
-    #[must_use]
-    pub fn light() -> Self {
-        Self::new(LatticeVariant::Light)
-    }
-
-    /// Creates the WCAG AAA **Lattice High Contrast Dark** theme.
-    #[must_use]
-    pub fn high_contrast_dark() -> Self {
-        Self::new(LatticeVariant::HighContrastDark)
-    }
-
-    /// Creates the WCAG AAA **Lattice High Contrast Light** theme.
-    #[must_use]
-    pub fn high_contrast_light() -> Self {
-        Self::new(LatticeVariant::HighContrastLight)
-    }
-
     /// Installs the complete Lattice theme context (Light + Dark + High-Contrast
     /// Light/Dark pair) as the active [`ThemeContext`].
+    #[cfg(test)]
     pub fn install_context() {
         Self::install_context_with_size_and_accent(SizePreset::Compact, None);
-    }
-
-    /// Installs the complete Lattice theme context with an optional custom accent color.
-    pub fn install_context_with_accent(accent: Option<Color>) {
-        Self::install_context_with_size_and_accent(SizePreset::Compact, accent);
     }
 
     /// Installs the complete Lattice theme context with the requested [`SizePreset`] and
@@ -565,19 +537,6 @@ impl LatticeTheme {
                 Self::with_size_and_accent(LatticeVariant::HighContrastDark, size, accent),
             ),
         );
-    }
-
-    /// Builds a [`LatticeTheme`] for the requested [`LatticeVariant`].
-    #[must_use]
-    pub fn new(variant: LatticeVariant) -> Self {
-        Self::with_size_and_accent(variant, SizePreset::Compact, None)
-    }
-
-    /// Builds a [`LatticeTheme`] for `variant`, optionally re-tinting accent, focus,
-    /// selection, and interactive highlight tokens to a WCAG-verified `accent`.
-    #[must_use]
-    pub fn with_accent(variant: LatticeVariant, accent: Option<Color>) -> Self {
-        Self::with_size_and_accent(variant, SizePreset::Compact, accent)
     }
 
     /// Builds a [`LatticeTheme`] for `variant` at `size`, optionally re-tinting accent,

@@ -969,12 +969,6 @@ impl GpuPathTraceDenoiser {
         }
     }
 
-    /// Returns the loaded model metadata header.
-    #[must_use]
-    pub fn header(&self) -> &DenoiserHeader {
-        &self.header
-    }
-
     fn effective_max_binding_bytes(&self) -> u64 {
         let limits = self.device.limits();
         let hw = limits
@@ -1418,7 +1412,7 @@ impl GpuPathTraceDenoiser {
 
     /// Runs the GPU denoiser directly on uploaded raw `accum`, `gbuf_albedo`, and `gbuf_normal`
     /// slices and reads back packed `RGBA8` pixels (native desktop GPU; used for PyTorch parity).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn denoise_raw_slices_sync(
         &mut self,
         accum: &[[f32; 4]],

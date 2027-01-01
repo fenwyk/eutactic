@@ -1,6 +1,6 @@
 //! COOP/COEP-free dedicated module Web Worker transport bridge for `eutactic-app`.
 //!
-//! Serializes the unified [`WorkerJob`] / [`WorkerPayload`] protocol from [`crate::worker`] across
+//! Serializes the unified `WorkerJob` / `WorkerPayload` protocol from `crate::worker` across
 //! `postMessage` so CPU-intensive crystal builds, passivation, Atomic DRC/DFM, PMF sweeps, `6×6`
 //! stiffness probes, modal extraction, offline neural mechanosynthesis, Factory verification, and
 //! `Design Sweep` all run off the browser UI thread on static hosts (such as GitHub Pages) without
@@ -9,45 +9,43 @@
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
 
+#[cfg(any(target_arch = "wasm32", test))]
 use eutactic_core::MaterializeError;
+#[cfg(any(target_arch = "wasm32", test))]
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_arch = "wasm32", test))]
 use web_time::Instant;
 
-use crate::worker::{DeltaJobSpec, WorkerJob, WorkerJobResult, WorkerPayload, execute_worker_job};
-
-/// Backwards-compatible alias for [`DeltaJobSpec`].
-pub type WasmDeltaSpec = DeltaJobSpec;
-
-/// Backwards-compatible alias for [`WorkerJob`].
-pub type WasmWorkerJob = WorkerJob;
-
-/// Backwards-compatible alias for [`WorkerPayload`].
-pub type WasmWorkerPayload = WorkerPayload;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::worker::{WorkerJob, WorkerJobResult, WorkerPayload, execute_worker_job};
 
 /// Request envelope transmitted to the Web Worker.
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WasmWorkerRequest {
+pub(crate) struct WasmWorkerRequest {
     /// Monotonic job ID used to discard stale completions.
-    pub job_id: u64,
+    pub(crate) job_id: u64,
     /// Concrete job payload.
-    pub job: WorkerJob,
+    pub(crate) job: WorkerJob,
 }
 
 /// Response envelope returned from the Web Worker back to the main browser thread.
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WasmWorkerResponse {
+pub(crate) struct WasmWorkerResponse {
     /// Matching request job ID.
-    pub job_id: u64,
+    pub(crate) job_id: u64,
     /// Worker-side execution time in milliseconds.
-    pub elapsed_ms: f64,
+    pub(crate) elapsed_ms: f64,
     /// Completed payload or plain-language error string.
-    pub outcome: Result<WorkerPayload, String>,
+    pub(crate) outcome: Result<WorkerPayload, String>,
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 impl WasmWorkerResponse {
-    /// Converts a deserialized worker response into the standard [`WorkerJobResult`].
+    /// Converts a deserialized worker response into the standard `WorkerJobResult`.
     #[must_use]
-    pub fn into_job_result(self) -> WorkerJobResult {
+    pub(crate) fn into_job_result(self) -> WorkerJobResult {
         WorkerJobResult {
             job_id: self.job_id,
             elapsed_ms: self.elapsed_ms,
@@ -56,10 +54,11 @@ impl WasmWorkerResponse {
     }
 }
 
-/// Executes one [`WasmWorkerRequest`] deterministically via the shared [`execute_worker_job`]
+/// Executes one `WasmWorkerRequest` deterministically via the shared `execute_worker_job`
 /// pipeline inside the Web Worker (or native unit tests).
+#[cfg(any(target_arch = "wasm32", test))]
 #[must_use]
-pub fn execute_wasm_worker_request(req: WasmWorkerRequest) -> WasmWorkerResponse {
+pub(crate) fn execute_wasm_worker_request(req: WasmWorkerRequest) -> WasmWorkerResponse {
     let start = Instant::now();
     let job_id = req.job_id;
     let outcome = execute_worker_job(job_id, req.job, None, None).map_err(|e| e.to_string());
@@ -118,7 +117,7 @@ pub fn run_wasm_worker_entry() {
 
 /// Main-thread handle to the dedicated module Web Worker on `wasm32` with graceful sync fallback.
 #[cfg(target_arch = "wasm32")]
-pub struct WasmWorkerClient {
+pub(crate) struct WasmWorkerClient {
     worker: Option<web_sys::Worker>,
     ready: std::rc::Rc<std::cell::Cell<bool>>,
     failed: std::rc::Rc<std::cell::Cell<bool>>,
@@ -130,7 +129,7 @@ pub struct WasmWorkerClient {
 impl WasmWorkerClient {
     /// Spawns the dedicated `./worker.js` module Web Worker and attaches response handlers.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         completed: std::rc::Rc<RefCell<std::collections::VecDeque<WorkerJobResult>>>,
     ) -> Self {
         use std::cell::Cell;
@@ -273,7 +272,7 @@ impl WasmWorkerClient {
     }
 
     /// Sends `req` to the Web Worker (queuing during handshake, or falling back synchronously on failure).
-    pub fn submit(&self, req: WasmWorkerRequest) {
+    pub(crate) fn submit(&self, req: WasmWorkerRequest) {
         if self.failed.get() {
             let resp = execute_wasm_worker_request(req);
             self.completed
@@ -346,6 +345,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::worker::DeltaJobSpec;
     use eutactic_cad::{
         AssemblyRecipe, PresetParams, RecipeTemplate, SleeveBearingParams,
         default_machine_spec_for_preset,

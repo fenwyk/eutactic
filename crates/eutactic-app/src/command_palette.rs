@@ -183,8 +183,6 @@ pub struct PaletteCommand {
     pub subtitle: &'static str,
     /// Category tag shown on the right.
     pub category: &'static str,
-    /// Optional shortcut hint badge.
-    pub shortcut: &'static str,
     /// Plain-language intent & domain keywords matched during fuzzy search.
     pub keywords: &'static str,
 }
@@ -196,7 +194,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "New Machine Wizard…",
         subtitle: "Start a DRC-clean nanomechanical assembly from 5 starter architectures",
         category: "Create",
-        shortcut: "⌘N",
         keywords: "new machine starter wizard create blank block bearing gear flexure",
     },
     PaletteCommand {
@@ -204,7 +201,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Create Rotary Sleeve Bearing",
         subtitle: "Diamondoid housing + concentric CNT rotor shaft at 0.34 nm clearance",
         category: "Create",
-        shortcut: "",
         keywords: "bearing rotary shaft sleeve tube create new",
     },
     PaletteCommand {
@@ -212,7 +208,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Create Meshing Spur Gear Train",
         subtitle: "Two coupled 8-tooth diamondoid spur gears at exact vdW clearance",
         category: "Create",
-        shortcut: "",
         keywords: "gear spur train tooth mesh rotation create new",
     },
     PaletteCommand {
@@ -220,7 +215,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Create Compliant Flexure Stage",
         subtitle: "Anchored diamondoid guide rail + compliant linear flexure shuttle",
         category: "Create",
-        shortcut: "",
         keywords: "flexure stage linear guide compliant spring create new",
     },
     PaletteCommand {
@@ -228,7 +222,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Fork Current Preset as Editable Recipe",
         subtitle: "Convert read-only showcase preset into editable .eutactic.toml CAD",
         category: "Edit",
-        shortcut: "",
         keywords: "fork recipe toml edit unlock preset",
     },
     PaletteCommand {
@@ -236,7 +229,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Insert Auto-Fit Concentric CNT (0.34 nm)",
         subtitle: "Add an armchair carbon nanotube sized automatically for the selected bore",
         category: "Parts",
-        shortcut: "",
         keywords: "cnt nanotube shaft sleeve autofit clearance bore concentric",
     },
     PaletteCommand {
@@ -244,7 +236,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Duplicate Selected Part",
         subtitle: "Clone the selected part with an automatic non-clashing clearance offset",
         category: "Parts",
-        shortcut: "",
         keywords: "duplicate clone copy part",
     },
     PaletteCommand {
@@ -252,7 +243,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Isolate Selected Part / Show All Parts",
         subtitle: "Hide every other part to inspect buried shafts or teeth, or restore all",
         category: "View",
-        shortcut: "",
         keywords: "isolate solo hide show all parts visibility focus",
     },
     PaletteCommand {
@@ -260,7 +250,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Focus Camera on Selected Part",
         subtitle: "Frame the 3D viewport camera squarely around the selected part",
         category: "View",
-        shortcut: "",
         keywords: "focus camera frame center zoom part",
     },
     PaletteCommand {
@@ -268,7 +257,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle 3D Move Gizmo",
         subtitle: "Drag X/Y/Z axis arrows with real-time Min Inter-Part Clearance readout",
         category: "Parts",
-        shortcut: "W",
         keywords: "move translate gizmo arrows position drag",
     },
     PaletteCommand {
@@ -276,7 +264,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle 3D Rotate Gizmo",
         subtitle: "Drag X/Y/Z rotation rings with live clearance feedback",
         category: "Parts",
-        shortcut: "E",
         keywords: "rotate spin gizmo rings angle orientation",
     },
     PaletteCommand {
@@ -284,7 +271,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle 3D Sculpt / Live FIRE Displacer Mode",
         subtitle: "Drag any atom in the view plane with real-time bounded-radius FIRE relaxation",
         category: "Edit",
-        shortcut: "S",
         keywords: "sculpt displacer drag atom fire live relax pull bend interactive",
     },
     PaletteCommand {
@@ -292,7 +278,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Freehand Atom & Bond Draw Mode",
         subtitle: "Click atoms or hydrogens to grow molecules, drag atom to atom to bond, or click space to drop",
         category: "Edit",
-        shortcut: "A",
         keywords: "freehand draw atom bond build molecule click sketch msep",
     },
     PaletteCommand {
@@ -300,7 +285,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "3D Box / Cylinder / Sphere Crystal Fill Mode",
         subtitle: "Drag 3D wireframe handles and fill or carve passivated crystal volumes",
         category: "Parts",
-        shortcut: "B",
         keywords: "box fill shape crystal cylinder sphere wireframe carve hollow",
     },
     PaletteCommand {
@@ -308,7 +292,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "2D Box / Marquee Atom Selection Mode",
         subtitle: "Drag a selection box over atoms or double-click to select a whole molecule",
         category: "Edit",
-        shortcut: "Q",
         keywords: "box select marquee lasso cluster molecule copy paste",
     },
     PaletteCommand {
@@ -316,7 +299,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "New Empty Freehand Canvas",
         subtitle: "Start a blank 0-atom sandbox ready for freehand drawing and 3D Box Fill",
         category: "Parts",
-        shortcut: "",
         keywords: "empty blank freehand canvas scratch new sandbox",
     },
     PaletteCommand {
@@ -324,7 +306,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle Simple (Beginner) / Engineering Mode",
         subtitle: "Switch between the streamlined beginner builder and the full engineering workbench",
         category: "View",
-        shortcut: "",
         keywords: "simple beginner mode easy basic engineering workspace preference",
     },
     PaletteCommand {
@@ -332,7 +313,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Settle Local Patch Around Selected Atom (FIRE)",
         subtitle: "Relax the 2-hop covalent neighborhood around selected atom(s) in milliseconds",
         category: "Edit",
-        shortcut: "",
         keywords: "settle local patch fire relax junction strain motif",
     },
     PaletteCommand {
@@ -340,7 +320,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Graft Adamantane Cage (C₁₀H₁₅) & Settle",
         subtitle: "Covalently attach a rigid tetrahedral diamondoid cage onto the selected atom",
         category: "Edit",
-        shortcut: "",
         keywords: "graft motif adamantane cage diamondoid attach build bottom up",
     },
     PaletteCommand {
@@ -348,7 +327,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Graft DCB6Ge Tooltip Head (GeC₂) & Settle",
         subtitle: "Covalently attach a Freitas-Merkle GeC₂ mechanosynthetic tooltip head",
         category: "Edit",
-        shortcut: "",
         keywords: "graft motif dcb6ge tooltip germanium dimer mechanosynthesis tip",
     },
     PaletteCommand {
@@ -356,7 +334,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Export Selected Part (.mmp)…",
         subtitle: "Save only the selected sculpted part as a centered NanoEngineer-1 file for recipes",
         category: "Export",
-        shortcut: "",
         keywords: "export part standalone mmp nanoengineer sculpted import reusable",
     },
     PaletteCommand {
@@ -364,7 +341,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Export Selected Part (.mol2)…",
         subtitle: "Save only the selected sculpted part as a bond-preserving Tripos .mol2 file",
         category: "Export",
-        shortcut: "",
         keywords: "export part standalone mol2 tripos samson sculpted import reusable",
     },
     PaletteCommand {
@@ -372,7 +348,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Passivate Inner Bore with Fluorine (F)",
         subtitle: "Apply low-friction Teflon-like C–F coating on Inner Bore ≤ 12.5 Å",
         category: "Chemistry",
-        shortcut: "",
         keywords: "passivate fluorine teflon ptfe bore raceway friction cold weld dangling",
     },
     PaletteCommand {
@@ -380,7 +355,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Dope Outer Rim with Silicon (Si) Tension Band",
         subtitle: "Valence-safe 4-bond Si substitution on Outer Rim ≥ 14.5 Å (0 DRC errors)",
         category: "Chemistry",
-        shortcut: "",
         keywords: "dope silicon si heteroatomic strain tension band rim",
     },
     PaletteCommand {
@@ -388,7 +362,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Link Concentric Clearance (3.4 Å Shared Params)",
         subtitle: "Bind housing bore and inner rotor via [params] with passivant protrusion compensation",
         category: "Chemistry",
-        shortcut: "",
         keywords: "link gap clearance parametric params bore vdw shaft",
     },
     PaletteCommand {
@@ -396,7 +369,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Scale Assembly 1.25× (Invariant vdW Gap)",
         subtitle: "Grow machine geometry and chemistry zones 1.25× while locking 3.4 Å gap",
         category: "Chemistry",
-        shortcut: "",
         keywords: "scale resize bigger larger 1.25 multi-scale invariant gap",
     },
     PaletteCommand {
@@ -404,7 +376,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Scale Assembly 0.75× (Invariant vdW Gap)",
         subtitle: "Shrink machine geometry and chemistry zones 0.75× while locking 3.4 Å gap",
         category: "Chemistry",
-        shortcut: "",
         keywords: "scale resize smaller shrink 0.75 multi-scale invariant gap",
     },
     PaletteCommand {
@@ -412,7 +383,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Open Surface Chemistry, Weld & Scale (3D Zone Preview)",
         subtitle: "Expand chemistry accordion and show live glowing 3D zone boundary ring",
         category: "Chemistry",
-        shortcut: "",
         keywords: "surface chemistry weld smoothunion preview ring zone passivate dope",
     },
     PaletteCommand {
@@ -420,7 +390,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Relax Geometry (GPU FIRE Minimization)",
         subtitle: "Relieve covalent bond strain and settle atoms into equilibrium",
         category: "Physics",
-        shortcut: "F",
         keywords: "relax fire minimize energy strain equilibrium optimize",
     },
     PaletteCommand {
@@ -428,7 +397,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Run 300 K Thermal MD (Langevin Dynamics)",
         subtitle: "Simulate room-temperature thermal vibration on the GPU",
         category: "Physics",
-        shortcut: "M",
         keywords: "md molecular dynamics 300k thermal temperature heat langevin",
     },
     PaletteCommand {
@@ -436,7 +404,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Run Driven Full-Atom MD (Tooth-Contact Dynamics)",
         subtitle: "Drive primary shafts on the GPU while follower gears spin via interatomic contact",
         category: "Physics",
-        shortcut: "",
         keywords: "md driven gear rotate torque full-atom contact samson dynamics",
     },
     PaletteCommand {
@@ -444,7 +411,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle Atomic DRC Diagnostics Drawer",
         subtitle: "Inspect clashes, dangling bonds, bond strain, and one-click Auto-Fix actions",
         category: "Physics",
-        shortcut: "D",
         keywords: "drc design rule check clash dangling error warning fix",
     },
     PaletteCommand {
@@ -452,7 +418,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Lens: Element (CPK Colors)",
         subtitle: "Standard chemical element coloring (C gray, H white, F emerald, Si tan)",
         category: "View",
-        shortcut: "",
         keywords: "lens color cpk element default",
     },
     PaletteCommand {
@@ -460,7 +425,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Lens: Inter-Part Clearance Map",
         subtitle: "Highlight bearing & gear gaps (< 2.6 Å clash, 3.2–3.8 Å ideal emerald)",
         category: "View",
-        shortcut: "",
         keywords: "lens clearance gap clash bearing color map heatmap",
     },
     PaletteCommand {
@@ -468,7 +432,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Lens: Atomic DRC Violations",
         subtitle: "Dim healthy atoms and highlight errors (red) and warnings (amber)",
         category: "View",
-        shortcut: "",
         keywords: "lens drc error warning violation highlight",
     },
     PaletteCommand {
@@ -476,7 +439,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Lens: Strain Energy Heatmap",
         subtitle: "Color every atom by covalent and steric strain energy (eV/atom)",
         category: "View",
-        shortcut: "",
         keywords: "lens strain stress energy heatmap",
     },
     PaletteCommand {
@@ -484,7 +446,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Lens: 3D Relaxed Drift Heatmap",
         subtitle: "Color atoms by LAMMPS/SAMSON displacement vs. ideal CAD (0 → 0.55 Å)",
         category: "View",
-        shortcut: "",
         keywords: "lens drift rmsd relaxed lammps samson heatmap displacement",
     },
     PaletteCommand {
@@ -492,7 +453,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle Cutaway Planes Section",
         subtitle: "Expand cross-section X/Y/Z slice sliders and Hide Surface Hydrogens",
         category: "View",
-        shortcut: "",
         keywords: "cutaway slice cross section hydrogens hide",
     },
     PaletteCommand {
@@ -500,7 +460,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Export to LAMMPS, SAMSON, GROMACS, OpenMM…",
         subtitle: "Stream simulation-ready LAMMPS decks, SAMSON .mol2 + .py bundles & review packages",
         category: "Export",
-        shortcut: "⌘E",
         keywords: "export lammps samson mol2 pdb gromacs openmm reaxff mace mlip",
     },
     PaletteCommand {
@@ -508,7 +467,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle Studio Shadows (Real-Time PCF)",
         subtitle: "Enable 2048² analytical directional cast shadows and studio hemisphere fill",
         category: "View",
-        shortcut: "",
         keywords: "studio shadow lighting pcf realistic depth presentation render",
     },
     PaletteCommand {
@@ -516,7 +474,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle Live Path-Traced Viewport (WGSL GI)",
         subtitle: "Fast impostors while orbiting, automatic 4–16 spp denoised multi-bounce GI on pause",
         category: "View",
-        shortcut: "",
         keywords: "pathtrace raytrace gi studio live viewport denoise global illumination",
     },
     PaletteCommand {
@@ -524,7 +481,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle Neural Path-Trace Denoiser",
         subtitle: "Switch between the compact 79 KB WebGPU U-Net denoiser and raw unbiased Monte Carlo",
         category: "View",
-        shortcut: "",
         keywords: "denoise denoiser neural unet monte carlo raw pathtrace opt-out",
     },
     PaletteCommand {
@@ -532,7 +488,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Cycle Cavity Shading Mode (Live GPU Neural / Classic CPU / Off)",
         subtitle: "Switch between live 2.6 KB GPU multi-bounce cavity AO, static CPU AO, or flat unoccluded shading",
         category: "View",
-        shortcut: "",
         keywords: "ao ambient occlusion cavity shadow gpu neural shading opt-out",
     },
     PaletteCommand {
@@ -540,7 +495,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Cycle Polar Surface Charge Model (Neural DFT / Gasteiger / Off)",
         subtitle: "Switch between 15 KB PBE/def2-SVP DFT neural partial charges, Classic Gasteiger, or nonpolar Off",
         category: "Physics",
-        shortcut: "",
         keywords: "polar charge electrostatic dipole gasteiger dft wolf surface opt-out",
     },
     PaletteCommand {
@@ -548,7 +502,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Studio Still & Turntable Capture…",
         subtitle: "Render WGSL path-traced stills (F9), 360° turntables & simulation APNGs",
         category: "Export",
-        shortcut: "F9",
         keywords: "studio still pathtrace raytrace turntable video apng png capture render",
     },
     PaletteCommand {
@@ -556,7 +509,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Quick Render Path-Traced Studio Still (.png)",
         subtitle: "Trace a 32-spp multi-bounce soft-shadow studio PNG of the current view",
         category: "Export",
-        shortcut: "",
         keywords: "pathtrace raytrace still png photo publication render quick",
     },
     PaletteCommand {
@@ -564,7 +516,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Compare Relaxed Structure (LAMMPS / SAMSON)…",
         subtitle: "Import relaxed .mol2/.pdb/.xyz/.lammpstrj and audit RMSD, bond diffs & DRC",
         category: "Export",
-        shortcut: "⇧⌘L",
         keywords: "compare relaxed roundtrip verify rmsd lammps samson drift",
     },
     PaletteCommand {
@@ -572,7 +523,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Save Project Bundle (.eutactic)…",
         subtitle: "Persist recipe, edits, calipers, camera views, and verified MotifCache",
         category: "Export",
-        shortcut: "⌘S",
         keywords: "save project bundle file archive",
     },
     PaletteCommand {
@@ -580,7 +530,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Snap Selected Part to 0.34 nm vdW Contact",
         subtitle: "Slide selected part along exact closest-atom normal to hit 3.40 Å sliding clearance",
         category: "Parts",
-        shortcut: "",
         keywords: "snap contact 0.34 3.4 clearance align gap closest beam",
     },
     PaletteCommand {
@@ -588,7 +537,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Open Parametric Design-Space Sweep & Auto-Optimizer",
         subtitle: "Sweep any recipe parameter to plot DRC, clearance, and energy per atom",
         category: "Physics",
-        shortcut: "",
         keywords: "sweep optimize trade space chart curve bore clearance parameter",
     },
     PaletteCommand {
@@ -596,7 +544,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Boolean Cut / Subtract Part (A − B)",
         subtitle: "Carve another crystal part out of the selected part to make cutaway windows or notches",
         category: "Parts",
-        shortcut: "",
         keywords: "cut subtract boolean carve pocket cutaway window notch csg",
     },
     PaletteCommand {
@@ -604,7 +551,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Set Recipe Hero Camera View",
         subtitle: "Save current 3D orbit angle as the recipe's default opening camera view",
         category: "View",
-        shortcut: "",
         keywords: "camera hero view angle default azimuth framing cutaway recipe",
     },
     PaletteCommand {
@@ -612,7 +558,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Play / Pause Simulation or Trajectory",
         subtitle: "Start or pause live multibody machine simulation, trajectory, or factory growth",
         category: "Physics",
-        shortcut: "Space",
         keywords: "play pause start stop run simulation trajectory factory space",
     },
     PaletteCommand {
@@ -620,7 +565,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Switch to Design Mode",
         subtitle: "Design parts, inspect clearances, run relaxation, and edit recipes",
         category: "Mode",
-        shortcut: "",
         keywords: "mode design cad drc recipe workspace",
     },
     PaletteCommand {
@@ -628,7 +572,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Switch to Place (Mechanosynthesis) Mode",
         subtitle: "Run step-by-step reactive covalent placement with live tool-tips",
         category: "Mode",
-        shortcut: "",
         keywords: "mode place build mechanosynthesis tooltip deposit abstract",
     },
     PaletteCommand {
@@ -636,7 +579,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Switch to Simulate (Machine Co-Simulator) Mode",
         subtitle: "Simulate coupled multi-part nanomachines live with atomic contact",
         category: "Mode",
-        shortcut: "",
         keywords: "mode simulate machine dynamics motor bearing gear physics",
     },
     PaletteCommand {
@@ -644,7 +586,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Switch to Factory (Additive Nanofactory) Mode",
         subtitle: "Compile and animate layer-by-layer additive nanofactory builds",
         category: "Mode",
-        shortcut: "",
         keywords: "mode factory cam additive grow nanofactory",
     },
     PaletteCommand {
@@ -652,7 +593,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Undo Last Edit",
         subtitle: "Step backward through atomic, transform, relaxation, and recipe edits",
         category: "Edit",
-        shortcut: "⌘Z",
         keywords: "undo revert back history",
     },
     PaletteCommand {
@@ -660,7 +600,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Redo Edit",
         subtitle: "Reapply the most recently undone edit",
         category: "Edit",
-        shortcut: "⇧⌘Z",
         keywords: "redo forward history",
     },
     PaletteCommand {
@@ -668,7 +607,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Fit Camera to Assembly",
         subtitle: "Reset orbit camera framing to show the entire assembly cleanly",
         category: "View",
-        shortcut: "R",
         keywords: "fit camera reset frame center view zoom",
     },
     PaletteCommand {
@@ -676,7 +614,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Clear Selection",
         subtitle: "Deselect the active part, selected atoms, and 3D caliper measurements",
         category: "Edit",
-        shortcut: "Esc",
         keywords: "clear deselect selection part atom caliper",
     },
     PaletteCommand {
@@ -684,7 +621,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle Dark / Light Appearance",
         subtitle: "Switch between dark and light Lattice workbench themes",
         category: "View",
-        shortcut: "",
         keywords: "theme dark light appearance color mode",
     },
     PaletteCommand {
@@ -692,7 +628,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Increase UI Size",
         subtitle: "Step UI magnification up for larger icons, controls, and text",
         category: "View",
-        shortcut: "⌘]",
         keywords: "ui size magnification zoom scale bigger larger icons text accessibility",
     },
     PaletteCommand {
@@ -700,7 +635,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Decrease UI Size",
         subtitle: "Step UI magnification down for denser workbench chrome",
         category: "View",
-        shortcut: "⌘[",
         keywords: "ui size magnification zoom scale smaller compact density",
     },
     PaletteCommand {
@@ -708,7 +642,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Reset UI Size (Compact 100%)",
         subtitle: "Return UI magnification to the default 100% compact CAD scale",
         category: "View",
-        shortcut: "⌘0",
         keywords: "ui size magnification zoom scale reset 100 compact default",
     },
     PaletteCommand {
@@ -716,7 +649,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "UI Size: Compact (100%)",
         subtitle: "Switch UI magnification directly to Compact (12 px body)",
         category: "View",
-        shortcut: "",
         keywords: "ui size magnification zoom scale compact 100 dense",
     },
     PaletteCommand {
@@ -724,7 +656,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "UI Size: Default (117%)",
         subtitle: "Switch UI magnification directly to Default (14 px body)",
         category: "View",
-        shortcut: "",
         keywords: "ui size magnification zoom scale default standard medium 117",
     },
     PaletteCommand {
@@ -732,7 +663,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "UI Size: Large (133%)",
         subtitle: "Switch UI magnification directly to Large (16 px body)",
         category: "View",
-        shortcut: "",
         keywords: "ui size magnification zoom scale large big 133 icons",
     },
     PaletteCommand {
@@ -740,7 +670,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "UI Size: Extra Large (150%)",
         subtitle: "Switch UI magnification directly to Extra Large (18 px body)",
         category: "View",
-        shortcut: "",
         keywords: "ui size magnification zoom scale extra large xl 150 accessibility",
     },
     PaletteCommand {
@@ -748,7 +677,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Open Preferences…",
         subtitle: "Configure theme, display units, render style, frame rate limit, and workspace mode",
         category: "View",
-        shortcut: "⌘,",
         keywords: "preferences settings options units fps theme profile",
     },
     PaletteCommand {
@@ -756,7 +684,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Toggle Guided Nanomachine Build Playbook",
         subtitle: "Show or hide the interactive 5-step newcomer checklist HUD",
         category: "View",
-        shortcut: "",
         keywords: "guide tutorial onboarding playbook learn steps beginner newcomer",
     },
     PaletteCommand {
@@ -764,7 +691,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Keyboard Shortcuts Directory",
         subtitle: "Browse all navigation, physics, editing, and authoring shortcuts",
         category: "View",
-        shortcut: "?",
         keywords: "shortcuts keys hotkeys help reference",
     },
 ];

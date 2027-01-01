@@ -5,8 +5,8 @@
 
 use eutactic_core::Assembly;
 use eutactic_phys::{
-    LammpsDeck, LammpsExportOptions, LammpsWriteReport, ReactiveLammpsDeck, SamsonExportReport,
-    TopologyExportReport, write_gromacs_streaming, write_lammps_deck, write_lammps_deck_streaming,
+    LammpsExportOptions, LammpsWriteReport, ReactiveLammpsDeck, SamsonExportReport,
+    TopologyExportReport, write_gromacs_streaming, write_lammps_deck_streaming,
     write_psf_pdb_streaming, write_reactive_lammps_deck, write_samson_bundle,
 };
 
@@ -40,39 +40,6 @@ pub fn save_reactive_lammps_deck(
         .and_then(|()| download_text("in.lmp", &deck.input_script))
         .and_then(|()| download_text("coupling.json", &deck.coupling_json))
         .map(|()| Some("atoms.data, in.lmp & coupling.json".to_string()));
-    on_result(res);
-}
-
-/// Saves a LAMMPS deck (`atoms.data` + `in.lmp`) to a chosen folder on desktop, or triggers
-/// browser downloads on `wasm32`. Delivers `Ok(Some(label))` on save, `Ok(None)` if cancelled.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn save_lammps_deck(
-    deck: LammpsDeck,
-    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
-) {
-    let cfg = lumina::FileDialogConfig::new().title("Export LAMMPS Deck Folder");
-    lumina::FileDialog::present_open_directory(cfg, move |dir| {
-        let Some(dir) = dir else {
-            on_result(Ok(None));
-            return;
-        };
-        let res = write_lammps_deck(&deck, &dir)
-            .map(|()| Some(dir.display().to_string()))
-            .map_err(|e| e.to_string());
-        on_result(res);
-    });
-}
-
-/// Downloads `atoms.data` and `in.lmp` as browser Blobs on `wasm32`.
-#[cfg(target_arch = "wasm32")]
-pub fn save_lammps_deck(
-    deck: LammpsDeck,
-    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
-) {
-    let _ = write_lammps_deck;
-    let res = download_text("atoms.data", &deck.data_file)
-        .and_then(|()| download_text("in.lmp", &deck.input_script))
-        .map(|()| Some("atoms.data & in.lmp".to_string()));
     on_result(res);
 }
 
@@ -1013,29 +980,6 @@ pub fn save_png_file(
     on_result(res);
 }
 
-/// Saves a rendered lossless Animated PNG (`.apng` / `.png`) on desktop or downloads it on `wasm32`.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn save_apng_file(
-    default_name: &str,
-    apng_bytes: Vec<u8>,
-    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
-) {
-    let cfg = lumina::FileDialogConfig::new()
-        .title("Save Animated PNG (.apng)")
-        .default_name(default_name)
-        .filter(lumina::FileFilter::new("Animated PNG", &["apng", "png"]));
-    lumina::FileDialog::present_save_file(cfg, move |path| {
-        let Some(path) = path else {
-            on_result(Ok(None));
-            return;
-        };
-        let res = std::fs::write(&path, apng_bytes)
-            .map(|()| Some(path.display().to_string()))
-            .map_err(|e| format!("Could not write APNG: {e}"));
-        on_result(res);
-    });
-}
-
 /// Downloads a rendered lossless Animated PNG via a browser Blob on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn save_apng_file(
@@ -1046,29 +990,6 @@ pub fn save_apng_file(
     let res = download_bytes(default_name, &apng_bytes, "image/apng")
         .map(|()| Some(default_name.to_owned()));
     on_result(res);
-}
-
-/// Saves a rendered MP4 video (`.mp4`) on desktop or downloads it as a Blob on `wasm32`.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn save_mp4_file(
-    default_name: &str,
-    mp4_bytes: Vec<u8>,
-    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
-) {
-    let cfg = lumina::FileDialogConfig::new()
-        .title("Save MP4 Video (.mp4)")
-        .default_name(default_name)
-        .filter(lumina::FileFilter::new("MP4 Video", &["mp4"]));
-    lumina::FileDialog::present_save_file(cfg, move |path| {
-        let Some(path) = path else {
-            on_result(Ok(None));
-            return;
-        };
-        let res = std::fs::write(&path, mp4_bytes)
-            .map(|()| Some(path.display().to_string()))
-            .map_err(|e| format!("Could not write MP4 video: {e}"));
-        on_result(res);
-    });
 }
 
 /// Downloads a rendered MP4 video via a browser Blob on `wasm32`.

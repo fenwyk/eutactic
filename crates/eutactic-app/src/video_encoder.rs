@@ -15,19 +15,6 @@ pub enum VideoExportFormat {
 }
 
 impl VideoExportFormat {
-    /// Ordered list for UI selectors.
-    pub const ALL: [Self; 3] = [Self::Mp4Av1, Self::Apng, Self::PngSequence];
-
-    /// Plain-language display label for UI dropdowns.
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Mp4Av1 => "MP4 Video (AV1, .mp4)",
-            Self::Apng => "Animated PNG (Lossless, .apng)",
-            Self::PngSequence => "PNG Frame Sequence (Folder)",
-        }
-    }
-
     /// Converts a dropdown index into a [`VideoExportFormat`].
     #[must_use]
     pub const fn from_index(idx: usize) -> Self {
@@ -39,6 +26,7 @@ impl VideoExportFormat {
     }
 
     /// Parses a CLI `--format` flag (`mp4`, `apng`, `png`).
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn from_cli_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -60,6 +48,7 @@ pub fn even_video_dimensions(width: u32, height: u32) -> (u32, u32) {
 
 /// Converts an RGBA8 frame (`src_w × src_h`) into 8-bit limited-range BT.709 planar YUV420
 /// (`y_plane`, `u_plane`, `v_plane`) cropped cleanly to even `(dst_w, dst_h)`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn rgba8_to_yuv420p_bt709(
     rgba: &[u8],
     src_size: (u32, u32),
@@ -226,12 +215,6 @@ impl Av1Mp4Encoder {
             u_scratch: vec![0u8; cw * ch],
             v_scratch: vec![0u8; cw * ch],
         })
-    }
-
-    /// Encoded video width/height (guaranteed even).
-    #[must_use]
-    pub const fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
     }
 
     /// Encodes one RGBA8 frame (`src_w × src_h`) and drains any ready AV1 packets straight into the MP4 muxer.

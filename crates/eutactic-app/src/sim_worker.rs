@@ -12,7 +12,6 @@
 
 use eutactic_phys::{
     FluidSiteRender, JointDriveKind, MachineSpec, MultibodySimulation, MultibodyTelemetry,
-    PartInertia,
 };
 
 /// Smoothed simulation throughput telemetry emitted by [`MachineSimWorker`].
@@ -28,6 +27,7 @@ pub struct SimPerfStats {
 #[derive(Debug, Clone)]
 pub struct SimSnapshot {
     /// Monotonic checkout generation so stale frames from a prior session are discarded.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub generation: u64,
     /// Latest column-major `4×4` GPU transforms for every assembly part.
     pub part_transforms: Vec<[[f32; 4]; 4]>,
@@ -71,8 +71,6 @@ pub struct MachineUiSnapshot {
     pub spec: MachineSpec,
     /// Active global drive effort/speed multiplier.
     pub drive_scale: f64,
-    /// Per-part atomistic inertias (used by 3D torque/thrust overlays).
-    pub part_inertias: Vec<PartInertia>,
     /// Per-joint UI metadata aligned with `spec.joints`.
     pub joint_meta: Vec<MachineJointUiMeta>,
 }
@@ -97,7 +95,6 @@ impl MachineUiSnapshot {
         Self {
             spec: sim.spec.clone(),
             drive_scale: sim.drive_scale,
-            part_inertias: sim.part_inertias.clone(),
             joint_meta,
         }
     }

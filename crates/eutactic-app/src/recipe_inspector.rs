@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eutactic_cad::{AssemblyRecipe, RecipeFormat, RecipeTemplate};
+use eutactic_cad::{AssemblyRecipe, RecipeFormat};
 use lumina::{AlignItems, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
@@ -340,32 +340,4 @@ pub fn build_recipe_inspector_sections(
     }
 
     sections
-}
-
-/// Loads one of the built-in starter declarative recipes directly into the workbench.
-pub fn load_starter_recipe_into_workbench(
-    template: RecipeTemplate,
-    state: &Rc<RefCell<WorkbenchState>>,
-    ui: &WorkbenchUi,
-) {
-    ui.sync_recipe_editor_text(template.toml_source());
-    if let Some(idx) = RecipeTemplate::ALL.iter().position(|&t| t == template) {
-        ui.recipe_template_select.selected_signal().set(Some(idx));
-    }
-    let res = state
-        .borrow_mut()
-        .load_recipe_text(template.toml_source(), None, true);
-    match res {
-        Ok(rec) => {
-            ui.preset_select.selected_signal().set(None);
-            ui.sync_recipe_param_inputs(&rec);
-            let _ = ui
-                .toasts
-                .success(format!("Loaded starter recipe '{}'.", rec.name));
-            ui.bump_scene();
-        }
-        Err(err) => {
-            let _ = ui.toasts.error(err);
-        }
-    }
 }
