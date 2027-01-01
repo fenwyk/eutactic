@@ -74,8 +74,15 @@ Each part declares `id` (unique slug referenced by mates), `name` (plain-languag
   - `cubic_diamond` (optional `a`, default `3.567 Å`)
   - `silicon` (optional `a`, default `5.431 Å`)
   - `sic_3c` (optional `a`, default `4.3596 Å`)
-  - `lonsdaleite`
-  - `custom` (`name`, `abc = [a, b, c]`, optional `angles_deg`, `sites = [{ element, frac, hybridization }]`)
+  - `lonsdaleite` (hexagonal diamond)
+  - `germanium` (optional `a`, default `5.658 Å`)
+  - `hexagonal_bn` (layered `h-BN`, `P6₃/mmc`, `sp²`)
+  - `graphite` (Bernal `AB` graphite, `P6₃/mmc`, `sp²`)
+  - `sic_2h` (wurtzite `2H-SiC`, `P6₃mc`)
+  - `alpha_quartz` (`α-SiO₂`, trigonal `P3₁21`)
+  - `black_phosphorus` (orthorhombic `Cmce` puckered sheets)
+  - `cif` (`path` relative to the recipe file, optional `name` — expands space-group symmetry operations and infers `sp²`/`sp³` hybridization automatically)
+  - `custom` (`name`, `abc = [a, b, c]`, optional `angles_deg = [α, β, γ]`, `sites = [{ element, frac, hybridization }]`)
 - **Crystal placement & orientation:** `align_miller_to_z = [h, k, l]` (e.g. `[1, 1, 1]` for `(111)` surfaces), `rotation_deg = [rx, ry, rz]`, and `translation = [x, y, z]` move the entire crystal part (lattice, local `volume`, `substitutions`, `freeze_regions`, `active_site_regions`, and `passivation.regions`) uniformly in world space—identical to `kind = "cnt"` and `kind = "import"`. Use `lattice_offset = [dx, dy, dz]` when you want to shift only the crystal lattice phase inside a fixed volume.
 - **Analytic CSG volumes (`op`):**
   - `aabb { min, max }`

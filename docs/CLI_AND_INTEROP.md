@@ -10,7 +10,7 @@ Nearly every `eutactic` subcommand accepts any of four geometry sources:
 
 | Flag | Example | Description |
 | :--- | :--- | :--- |
-| `--preset <name>` | `--preset orthogonal-gears` | Any of the 14 built-in nanomechanical showcase presets (`eutactic list-presets`) |
+| `--preset <name>` | `--preset orthogonal-gears` | Any of the 15 built-in nanomechanical showcase presets (`eutactic list-presets`) |
 | `--recipe <file>` | `--recipe examples/recipes/molecular_pump.eutactic.toml` | Declarative `.eutactic.toml` / `.eutactic.json` recipe (supports `--set key=val` overrides) |
 | `--project <path>` | `--project ./my_design.eutactic` | Schema-v1 single-file `.eutactic` archive or git-diffable `.eutactic/` directory bundle |
 | `--input <file>` | `--input ./bearing.mmp` | Direct external import (`.mmp`, `.pdb`, `.data`, `.xyz`/`.extxyz`, `.cif`, `.gro`, `.mol`/`.sdf`, `.mol2`) |
@@ -22,7 +22,7 @@ Nearly every `eutactic` subcommand accepts any of four geometry sources:
 ### Design, Verification & Presets
 
 ```bash
-# List all 14 built-in presets and audit every preset for 0 static & swept DRC errors
+# List all 15 built-in presets and audit every preset for 0 static & swept DRC errors
 eutactic list-presets
 eutactic audit-presets
 
@@ -56,7 +56,7 @@ eutactic project pack --in ./my_design_dir.eutactic --out ./my_design.eutactic
 
 ### Real-Time Atomistic Machine Simulation (`eutactic machine`)
 
-Defaults to **`Atomic Contact`** with auto-selected **`AIREBO C/H`** or **`ORB3-D3 Hetero-8`** Δ-NN pair LUTs:
+Defaults to **`Atomic Contact`** with auto-selected **`AIREBO C/H`** or **`ORB3-D3 Hetero-9 v2`** Δ-NN pair LUTs:
 
 ```bash
 # 90° orthogonal gears in unconstrained Free 6-DOF + Craig-Bampton covalent modal elasticity

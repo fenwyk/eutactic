@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>eutactic — Interactive Atomic CAD &amp; 60 fps Atomistic Physics</title>
-  <meta name="description" content="Pure-Rust atomic CAD, live-FIRE sculpting, 60 fps AIREBO/ORB3-D3 Δ-NN multibody &amp; fluid simulation, 8 embedded pure-Rust/WebGPU neural &amp; GP solvers (~634 KB, 100% opt-out), live path-traced GI viewport, Atomic DFM/CAM, and zero-install WebGPU workbench." />
+  <meta name="description" content="Pure-Rust atomic CAD with composable atom selection, arbitrary/CIF crystal unit cells, live-FIRE sculpting, 60 fps AIREBO/ORB3-D3 Δ-NN multibody &amp; fluid simulation, 8 embedded pure-Rust/WebGPU neural &amp; GP solvers (~634 KB, 100% opt-out), live path-traced GI &amp; keyframed AV1 camera rails, Atomic DFM/CAM, and zero-install WebGPU workbench." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <script>
     // Preserve 100% backward compatibility for legacy https://fenwyk.github.io/eutactic/?tour=<key> links.
@@ -435,11 +435,12 @@
     <section class="section">
       <div class="section-header">
         <div class="section-kicker">Authoring, Accessibility &amp; Studio Presentation</div>
-        <h2>From Simple Mode &amp; GP sweeps to live path-traced GI—in desktop and browser.</h2>
+        <h2>From Simple Mode, custom CIF crystals &amp; composable selection to keyframed path-traced GI.</h2>
         <p>
-          Combine freehand-to-box authoring, faithful <strong>Fork as Recipe</strong> across all 15 presets and imports,
-          interactive 2D Bayesian optimization, WCAG AA/AAA &amp; CVD-safe accessibility, and built-in denoised
-          WGSL path-traced studio capture.
+          Combine freehand-to-box authoring with an 8-spoke Radial Tool Wheel, symmetry-expanded <code>.cif</code> &amp;
+          arbitrary triclinic unit cells, NSL-style composable atom selection, faithful <strong>Fork as Recipe</strong>
+          across all 15 presets and imports, interactive 2D Bayesian optimization, WCAG AA/AAA &amp; CVD-safe
+          accessibility, and built-in denoised WGSL path-traced studio capture with keyframed camera rails.
         </p>
       </div>
       <div class="phase-grid">
@@ -449,21 +450,70 @@
           </div>
           <div class="phase-body">
             <span class="tier-pill">Authoring &amp; Accessibility</span>
-            <h3>Simple Mode, Freehand <code>Draw (A)</code> / <code>Box (B)</code> &amp; <code>Sculpt (S)</code></h3>
+            <h3>Simple Mode, Radial Tool Wheel, <code>Draw (A)</code> &amp; <code>Sculpt (S)</code></h3>
             <p>
-              Switch freely between calm <strong>Simple (Beginner) Mode</strong> and Full Engineering Mode with
-              live <strong>Draw (A)</strong> valence snapping, <strong>Box Fill (B)</strong> hollow/solid/carve
-              crystal volumes, <code>&lt; 2 ms</code> live-FIRE <strong>Sculpt (S)</strong>, 8 covalently grafted
-              APM motifs, faithful <strong>Fork as Recipe</strong> + 2D GP Design Sweeps, 4-tier
+              Switch freely between calm <strong>Simple (Beginner) Mode</strong>—with its <strong>8-spoke Radial Tool
+              Wheel</strong> on empty-viewport right-click or idle <code>Space</code>—and Full Engineering Mode with
+              live <strong>Draw (A)</strong> valence snapping, <code>&lt; 2 ms</code> live-FIRE <strong>Sculpt (S)</strong>,
+              8 covalently grafted APM motifs, faithful <strong>Fork as Recipe</strong> + 2D GP Design Sweeps, 4-tier
               <strong>UI Magnification</strong> (<code>100%–150%</code>), and WCAG AA/AAA + High Contrast +
               Okabe–Ito CVD-safe 3D lenses with full keyboard navigation.
             </p>
             <div class="phase-metrics tabular">
-              <span class="metric-chip">73 ⌘K commands</span>
-              <span class="metric-chip">100%–150% UI scale</span>
-              <span class="metric-chip">WCAG AA/AAA + CVD-safe</span>
+              <span class="metric-chip">82 ⌘K commands</span>
+              <span class="metric-chip">8-spoke Radial Wheel</span>
+              <span class="metric-chip">WCAG AA/AAA + 100%–150%</span>
             </div>
             <a href="./docs/ui-design-system.html">Explore UI &amp; accessibility →</a>
+          </div>
+        </article>
+
+        <article class="phase-card">
+          <div class="phase-img">
+            <img src="./assets/workflow_selection_dsl.jpg" alt="Composable atom selection query @polar_coat and within 6A of part:rotor highlighting 497 matching atoms with live Optical Teal 3D halos" />
+          </div>
+          <div class="phase-body">
+            <span class="tier-pill">Precision Targeting · Q / ⇧Q</span>
+            <h3>Composable Atom Selection DSL, 3D Halos &amp; <code>@sets</code></h3>
+            <p>
+              Combine 2D marquee box selection with a pure-Rust NSL-style query bar (<code>element:F and within 4A of
+              part:rotor</code>, <code>strain &gt; 150meV</code>, <code>clearance &lt; 0.34nm</code>, <code>drc:error</code>,
+              <code>bonded to active</code>) and 4-way set algebra (<strong>Replace / Add / Subtract / Intersect</strong>).
+              Grow by bonds or whole molecules, inspect live Optical Teal 3D halos across every matched atom, save
+              persistent <code>@name</code> bookmarks in <code>.eutactic</code> bundles, and script identical queries in
+              CI via <code>eutactic select</code>.
+            </p>
+            <div class="phase-metrics tabular">
+              <span class="metric-chip">Boolean + spatial + physics</span>
+              <span class="metric-chip">Persistent @sets</span>
+              <span class="metric-chip">eutactic select CLI</span>
+            </div>
+            <a href="./docs/cli-and-interop.html#design-verification-presets">Read Selection CLI docs →</a>
+          </div>
+        </article>
+
+        <article class="phase-card">
+          <div class="phase-img">
+            <img src="./assets/workflow_unit_cell_cif.jpg" alt="Custom Crystal and Unit-Cell Editor modal showing symmetry-expanded hexagonal BN (h-BN) lattice parameters, fractional basis sites, and saved custom motifs" />
+          </div>
+          <div class="phase-body">
+            <span class="tier-pill">Crystallography · Box Fill (B)</span>
+            <h3>10 Built-In Crystals, Arbitrary Unit Cells &amp; Symmetry-Aware <code>.cif</code></h3>
+            <p>
+              Fill solid or hollow-shell boxes, cylinders, and spheres—or author parametric recipe parts—from
+              <strong>10 physically verified crystals</strong> (<em>Diamond</em>, <em>Si</em>, <em>3C-SiC</em>,
+              <em>Lonsdaleite</em>, <em>Ge</em>, <em>h-BN</em>, <em>Graphite</em>, <em>2H-SiC</em>,
+              <em>α-Quartz</em>, <em>Black Phosphorus</em>). Import any <strong><code>.cif</code></strong> file with
+              automatic space-group symmetry expansion and <code>sp²</code>/<code>sp³</code> hybridization inference, or
+              author arbitrary triclinic <code>(a, b, c, α, β, γ)</code> unit cells persisted in <code>.eutactic</code>
+              bundles and <code>.eutactic.toml</code> recipes.
+            </p>
+            <div class="phase-metrics tabular">
+              <span class="metric-chip">10 built-in crystals</span>
+              <span class="metric-chip">Symmetry-aware .cif</span>
+              <span class="metric-chip">Triclinic (a,b,c,α,β,γ)</span>
+            </div>
+            <a href="./docs/recipes.html#2-parts-parts">Read Crystal &amp; Recipe docs →</a>
           </div>
         </article>
 
@@ -473,19 +523,20 @@
           </div>
           <div class="phase-body">
             <span class="tier-pill accent">Live GI Viewport &amp; Studio · F9</span>
-            <h3>Live Path-Traced Viewport, WGSL Denoiser &amp; AV1 MP4 Capture</h3>
+            <h3>Live Path-Traced GI, Keyframed Camera Rails &amp; AV1 MP4</h3>
             <p>
               Toggle the <strong><code>Path Trace</code></strong> viewport chip to orbit at <code>60–120 fps</code>
               with live GPU neural Cavity AO and automatically refine to denoised multi-bounce GI (~90 ms after
               stillness) via the <code>79.7 KB</code> WGSL U-Net. Press <strong><code>F9</code></strong> for
-              path-traced stills, <strong>royalty-free AV1 <code>.mp4</code></strong> &amp; lossless
-              <code>.apng</code> turntables or simulation clips (with optional <code>fs/ps/ns</code> clock burn-in),
-              or headless CLI renders—plus browser drag-and-drop and COOP-free Web Worker builds.
+              path-traced stills, 360° turntables, <strong>multi-keyframe Catmull–Rom Camera Rails</strong> (live
+              <code>60 fps</code> preview, Camera View import, <code>.eutactic</code> persistence, headless
+              <code>--camera-rail</code>), and <strong>royalty-free AV1 <code>.mp4</code></strong> / lossless
+              <code>.apng</code> simulation clips with optional <code>fs/ps/ns</code> clock burn-in.
             </p>
             <div class="phase-metrics tabular">
               <span class="metric-chip">29–34 ms denoised @ 1600×1000</span>
+              <span class="metric-chip">Keyframed Camera Rails</span>
               <span class="metric-chip">AV1 MP4 &amp; APNG clips</span>
-              <span class="metric-chip">Zero-COOP Web Worker</span>
             </div>
             <a href="./docs/denoiser.html">Read Denoiser &amp; Studio docs →</a>
           </div>
@@ -500,10 +551,11 @@
           <h2>Try 9 interactive scenes—or drag-and-drop your own files—in the browser.</h2>
           <p>
             Runs the exact same Rust + <code>wgpu</code> engine compiled to <code>wasm32-unknown-unknown</code>
-            with full browser file pickers, drag-and-drop (<code>.mmp</code>, <code>.pdb</code>, <code>.mol2</code>,
-            <code>.xyz</code>, <code>.eutactic.toml</code>, <code>.eutactic</code>), offline <code>EREACT01</code>
-            reactive mechanosynthesis &amp; Factory builds, a COOP/COEP-free Web Worker, async WebGPU FIRE/MD, and
-            downloadable denoised <code>F9</code> stills &amp; turntables.
+            with full browser file pickers, drag-and-drop (<code>.mmp</code>, <code>.pdb</code>, <code>.cif</code>,
+            <code>.mol2</code>, <code>.xyz</code>, <code>.eutactic.toml</code>, <code>.eutactic</code>), symmetry-aware
+            custom crystal imports, composable atom selection queries, offline <code>EREACT01</code> reactive
+            mechanosynthesis &amp; Factory builds, a COOP/COEP-free Web Worker, async WebGPU FIRE/MD, and downloadable
+            denoised <code>F9</code> stills, keyframed camera rails &amp; turntables.
           </p>
         </div>
         <div class="tour-grid">
@@ -567,15 +619,17 @@
           <span>bash</span>
           <button type="button" class="copy-btn" aria-label="Copy bash snippet">Copy</button>
         </div>
-        <pre><code># Launch the native 3D workbench with bundled 9-element DFT Δ-NN (press S to Sculpt, F9 for Studio Capture)
+        <pre><code># Launch the native 3D workbench with bundled 9-element DFT Δ-NN (press Q to Query Select, B for Crystal Fill, S to Sculpt, F9 for Studio &amp; Camera Rails)
 cargo run --release -p eutactic-app -- --delta-potential bundled-dft
 
-# Run 90° orthogonal gears in Free 6-DOF + Modal Elasticity, or run a 2D GP Bayesian Design Sweep
+# Run 90° orthogonal gears in Free 6-DOF + Modal Elasticity, composable selection queries, or 2D GP Bayesian Design Sweeps
 cargo run --release -p eutactic-cad --bin eutactic -- machine --preset orthogonal-gears --free-6dof --modal-elastic --steps 2000
+cargo run --release -p eutactic-cad --bin eutactic -- select --preset heteroatomic-bearing --query "element:F and within 4.5A of part:housing" --json
 cargo run --release -p eutactic-cad --bin eutactic -- sweep --preset heteroatomic-bearing --param bore_radius=13.0:16.5 --pmf --jitter
 
-# Render a denoised 1600×1000 WGSL path-traced studio still (8 spp + EDNS0001 denoiser)
-cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --width 1600 --height 1000 --spp 8 --denoise --render-still ./bearing.png</code></pre>
+# Render a denoised 1600×1000 WGSL path-traced studio still or keyframed AV1 MP4 flythrough
+cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --width 1600 --height 1000 --spp 8 --denoise --render-still ./bearing.png
+cargo run --release -p eutactic-app -- --preset heteroatomic-bearing --cutaway-x 0.55 --pathtrace --width 1280 --height 720 --spp 8 --denoise --frames 48 --fps 24 --camera-rail ./flythrough.json --render-rail ./bearing_rail.mp4</code></pre>
       </div>
     </section>
   </main>
