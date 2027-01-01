@@ -1574,7 +1574,9 @@ fn compute_cutaway_clip_bounds(
 
 #[cfg(test)]
 mod tests {
-    use super::ao_cpu::compute_baked_cavity_ao_and_interior;
+    use super::ao_cpu::{
+        SPHERE_COVER_DIRS_64, compute_baked_cavity_ao_and_interior, compute_bulk_interior_only,
+    };
     use super::overlays::*;
     use super::*;
     use eutactic_core::Element;
@@ -1725,6 +1727,12 @@ mod tests {
             &visible_parts,
             false,
         );
+        let fast_interior =
+            compute_bulk_interior_only(&built.assembly, &positions, &visible_parts, false);
+        assert_eq!(
+            interior, fast_interior,
+            "Classic CPU AO and Neural/Off fast bulk-interior paths must agree bit-for-bit"
+        );
         let n_interior = interior.iter().filter(|&&b| b).count();
         let n_total = built.assembly.atoms.len();
         assert!(
@@ -1739,6 +1747,145 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bulk_interior_never_culls_curved_inner_bore_atoms_at_any_rotation() {
+        use eutactic_core::{Assembly, Atom, Hybridization, PartMeta};
+
+        // Reproduce the barrel-tapered 34-fold inner-bore oxygen shell from Drexler's large
+        // molecular bearing (`r = 11.52 Å` at `z = ±1.23 Å`, `r = 11.48 Å` at `z = ±3.63 Å`),
+        // where axial `O` neighbors sit `0.04 Å` radially inward and previously fooled the
+        // world-axis Cartesian octant check on diagonal azimuth arcs.
+        let mut asm = Assembly::new("Curved Bore");
+        asm.parts.push(PartMeta {
+            id: 0,
+            name: "Inner Shaft".to_string(),
+            material_summary: "C/O".to_string(),
+            visible: true,
+            frozen: false,
+        });
+        let mut uid = 1u32;
+        let n_ring = 34usize;
+        let o_layers = [
+            (-6.00_f64, 11.29_f64),
+            (-3.63, 11.48),
+            (-1.23, 11.52),
+            (1.23, 11.52),
+            (3.63, 11.48),
+            (6.00, 11.29),
+        ];
+        for &(z, r) in &o_layers {
+            for k in 0..n_ring {
+                let th = std::f64::consts::TAU * (k as f64) / (n_ring as f64);
+                asm.atoms.push(Atom::new(
+                    [r * th.cos(), r * th.sin(), z],
+                    Element::O,
+                    Hybridization::Sp3,
+                    0,
+                    uid,
+                ));
+                uid += 1;
+            }
+        }
+        // Back the oxygen bore wall with dense carbon backing rings (`r = 12.3..14.0 Å`) just like
+        // the real bearing shaft so every `O` has `>= 4` close heavy neighbors within `2.25 Å`.
+        let c_layers = [
+            (-4.89_f64, 12.21_f64, 0.0_f64),
+            (-2.46, 12.33, 0.0),
+            (0.00, 12.31, 0.0),
+            (2.46, 12.33, 0.0),
+            (4.89, 12.21, 0.0),
+            (-2.51, 13.23, 0.5),
+            (0.00, 13.17, 0.5),
+            (2.51, 13.23, 0.5),
+        ];
+        for &(z, r, phase) in &c_layers {
+            for k in 0..n_ring {
+                let th = std::f64::consts::TAU * ((k as f64) + phase) / (n_ring as f64);
+                asm.atoms.push(Atom::new(
+                    [r * th.cos(), r * th.sin(), z],
+                    Element::C,
+                    Hybridization::Sp3,
+                    0,
+                    uid,
+                ));
+                uid += 1;
+            }
+        }
+
+        let visible_parts = vec![true];
+        let base_positions = asm.posed_positions();
+        let rotations = [
+            glam::DQuat::IDENTITY,
+            glam::DQuat::from_rotation_z(0.65),
+            glam::DQuat::from_euler(glam::EulerRot::XYZ, 0.42, -0.71, 1.13),
+            glam::DQuat::from_euler(glam::EulerRot::XYZ, -1.2, 0.88, -0.35),
+        ];
+        for rot in rotations {
+            let rotated: Vec<glam::DVec3> = base_positions.iter().map(|&p| rot * p).collect();
+            let (_ao, classic) =
+                compute_baked_cavity_ao_and_interior(&asm, &rotated, &visible_parts, false);
+            let fast = compute_bulk_interior_only(&asm, &rotated, &visible_parts, false);
+            assert_eq!(
+                classic, fast,
+                "Classic and fast bulk-interior masks must match under rotation {rot:?}"
+            );
+            let culled_o = asm
+                .atoms
+                .iter()
+                .zip(fast.iter())
+                .filter(|(a, is_int)| a.element == Element::O && **is_int)
+                .count();
+            assert_eq!(
+                culled_o, 0,
+                "inner-bore oxygen atoms face an open cavity and must never be culled (rot={rot:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_interior_never_seals_atoms_using_neighbors_from_another_part() {
+        use eutactic_core::{Assembly, Atom, Hybridization, PartMeta};
+
+        let mut asm = Assembly::new("Two-Part Contact");
+        for (id, name) in [(0u16, "Rotor"), (1u16, "Housing")] {
+            asm.parts.push(PartMeta {
+                id,
+                name: name.to_string(),
+                material_summary: "C".to_string(),
+                visible: true,
+                frozen: id == 1,
+            });
+        }
+        // Center atom on Part 0 completely surrounded by a tight shell of Part 1 atoms at 1.54 Å.
+        asm.atoms.push(Atom::new(
+            [0.0, 0.0, 0.0],
+            Element::C,
+            Hybridization::Sp3,
+            0,
+            1,
+        ));
+        for (uid, &[ux, uy, uz]) in (2u32..).zip(SPHERE_COVER_DIRS_64[..16].iter()) {
+            asm.atoms.push(Atom::new(
+                [ux * 1.54, uy * 1.54, uz * 1.54],
+                Element::C,
+                Hybridization::Sp3,
+                1,
+                uid,
+            ));
+        }
+
+        let positions = asm.posed_positions();
+        let visible_parts = vec![true, true];
+        let (_ao, classic) =
+            compute_baked_cavity_ao_and_interior(&asm, &positions, &visible_parts, false);
+        let fast = compute_bulk_interior_only(&asm, &positions, &visible_parts, false);
+        assert_eq!(classic, fast);
+        assert!(
+            !fast[0],
+            "Part 0 atom must not be sealed by Part 1 neighbors (housing may slice or move)"
+        );
     }
 
     #[test]
