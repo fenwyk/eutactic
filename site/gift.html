@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-base="./">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gift — eutactic</title>
+  <meta name="description" content="eutactic is open-source under MIT / Apache-2.0 with no paid tier. An optional tip address for anyone who wants to say thanks." />
+  <meta property="og:title" content="Gift — eutactic" />
+  <meta property="og:description" content="eutactic is open-source under MIT / Apache-2.0 with no paid tier. Optional appreciation address." />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" stroke="#38C6D4" />
+          <line x1="12" y1="2" x2="12" y2="22" stroke="#38C6D4" stroke-opacity="0.7" />
+          <line x1="3" y1="7" x2="21" y2="17" stroke="#38C6D4" stroke-opacity="0.55" />
+          <line x1="21" y1="7" x2="3" y2="17" stroke="#38C6D4" stroke-opacity="0.55" />
+        </svg>
+        <span>eutactic</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./docs/physics.html">Physics</a>
+        <a href="./docs/neural-solvers.html">Neural Solvers</a>
+        <a href="./docs/recipes.html">Recipes</a>
+        <a href="./docs/cli-and-interop.html">CLI &amp; Interop</a>
+        <a href="./docs/m1-spec.html">Architecture</a>
+        <a href="./docs/roadmap.html">Roadmap</a>
+      </nav>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-actions">
+        <button type="button" class="icon-btn" id="search-open-btn" aria-label="Search documentation">
+          <span>Search</span><kbd>⌘K</kbd>
+        </button>
+        <button type="button" class="icon-btn" id="theme-toggle-btn">Light</button>
+        <a class="icon-btn" href="https://github.com/fenwyk/eutactic" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a>
+        <a class="btn btn-primary btn-sm" href="./app/">Launch WebGPU App →</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="prose-page" tabindex="-1">
+    <h1>Free and open source</h1>
+
+    <p>
+      <code>eutactic</code> is dual-licensed under MIT and Apache-2.0, with no paid tier and no
+      commercial restrictions. You don't owe anything to use it, fork it, or ship
+      designs with&nbsp;it.
+    </p>
+
+    <p>
+      If <code>eutactic</code> has been useful to you and you'd like to send a tip, there is an
+      Ethereum address below. It's completely optional and comes with no strings,
+      perks, or obligations — just an easy way to say&nbsp;thanks.
+    </p>
+
+    <div class="gift-address">
+      <div class="gift-address-head">
+        <div class="gift-address-label">ETH &middot; Mainnet / Base / Arbitrum / Optimism</div>
+        <button type="button" class="copy-btn" data-copy="0xbAd25f709066a1A0ea047b57DFEbeDdcA53e7d50" aria-label="Copy Ethereum address">Copy</button>
+      </div>
+      <code>0xbAd25f709066a1A0ea047b57DFEbeDdcA53e7d50</code>
+    </div>
+
+    <p class="prose-close">
+      This is not a purchase, a service contract, or formal project funding — just
+      optional appreciation. The best support is always using <code>eutactic</code>, filing clear
+      bug reports, and sharing what you&nbsp;build.
+    </p>
+
+    <div class="prose-back">
+      <a href="./">&larr; Back to eutactic</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>eutactic</strong> — Dual-licensed MIT / Apache-2.0 · Pure Rust (<code>unsafe_code = "forbid"</code>)</div>
+      <div class="footer-links">
+        <a href="./docs/physics.html">Physics Docs</a>
+        <a href="./docs/neural-solvers.html">Neural Solvers</a>
+        <a href="./docs/recipes.html">Recipes</a>
+        <a href="./docs/cli-and-interop.html">CLI &amp; Interop</a>
+        <a href="./app/">WebGPU Workbench</a>
+        <a href="https://github.com/fenwyk/eutactic" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a>
+        <a href="https://github.com/fenwyk/steric" target="_blank" rel="noopener">steric EDA<span class="sr-only"> (opens in a new tab)</span></a>
+        <a href="./gift.html" aria-current="page">Gift</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="search-backdrop" id="search-backdrop" role="dialog" aria-modal="true" aria-label="Search documentation" aria-hidden="true">
+    <div class="search-modal">
+      <div class="search-input-row">
+        <label class="sr-only" for="search-input">Search documentation</label>
+        <input type="search" id="search-input" placeholder="Search physics, recipes, CLI, LAMMPS, fluids…" autocomplete="off" />
+        <kbd aria-hidden="true">Esc</kbd>
+      </div>
+      <div id="search-status" class="sr-only" role="status" aria-live="polite"></div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+  <div id="site-live-region" class="sr-only" role="status" aria-live="polite"></div>
+
+  <script src="./site.js"></script>
+</body>
+</html>

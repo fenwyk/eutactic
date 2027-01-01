@@ -557,7 +557,7 @@ def main() -> None:
     (out_dir / "docs").mkdir(parents=True, exist_ok=True)
 
     # Copy landing page & static files
-    for fname in ("index.html", "style.css", "site.js", "favicon.svg"):
+    for fname in ("index.html", "gift.html", "style.css", "site.js", "favicon.svg"):
         shutil.copy2(SITE_DIR / fname, out_dir / fname)
 
     # Copy shared visual assets from docs/assets/
