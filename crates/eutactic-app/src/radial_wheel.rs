@@ -139,8 +139,8 @@ impl RadialWheelMetrics {
     /// Computes magnification-aware radial dimensions so spokes never overlap across `100%–150%`.
     #[must_use]
     pub fn current() -> Self {
-        let spoke_w = crate::theme::scaled_px(78.0);
-        let spoke_h = crate::theme::scaled_px(56.0);
+        let spoke_w = crate::theme::scaled_px(72.0);
+        let spoke_h = spoke_w;
         let ring_radius = crate::theme::scaled_px(130.0);
         let hub_diameter = crate::theme::scaled_px(76.0);
         let outer_diameter = ring_radius * 2.0;
@@ -478,7 +478,7 @@ pub fn build_radial_wheel_overlay(
                     .justify(JustifyContent::Center)
                     .build()
                     .with_style(move |s| {
-                        let s = s.fill().corner_radius(Radius::Md);
+                        let s = s.fill().corner_radius(Radius::Full);
                         if active {
                             s.background(tc.primary.with_alpha(0.16))
                         } else {
@@ -492,7 +492,7 @@ pub fn build_radial_wheel_overlay(
                 .selected(active)
                 .disabled(disabled)
                 .background(bg)
-                .corner_radius(Radius::Md)
+                .corner_radius(Radius::Full)
                 .border(if active { 2.0 } else { 1.0 }, border_col)
                 .on_click(clone!([state, ui], move || {
                     if !disabled {
@@ -568,7 +568,13 @@ mod tests {
     #[test]
     fn radial_wheel_spokes_never_overlap_and_stay_within_bounds() {
         let metrics = RadialWheelMetrics::current();
+        assert_eq!(
+            metrics.spoke_w, metrics.spoke_h,
+            "medallion spokes must be circular (equal width and height)"
+        );
+        let half = metrics.container_size * 0.5;
         let mut rects = Vec::new();
+        let mut centers = Vec::new();
         for i in 0..RADIAL_SPOKES.len() {
             let (x, y) = metrics.spoke_top_left(i);
             assert!(x >= 0.0 && y >= 0.0, "spoke {i} went negative: ({x}, {y})");
@@ -578,7 +584,27 @@ mod tests {
                 "spoke {i} exceeded container {}",
                 metrics.container_size
             );
+            let cx = x + metrics.spoke_w * 0.5;
+            let cy = y + metrics.spoke_h * 0.5;
+            let radial_dist = (cx - half).hypot(cy - half);
+            assert!(
+                (radial_dist - metrics.ring_radius).abs() <= 1.0,
+                "spoke {i} radial distance {radial_dist:.2} deviated from ring_radius {}",
+                metrics.ring_radius
+            );
+            centers.push((cx, cy));
             rects.push((x, y, x + metrics.spoke_w, y + metrics.spoke_h));
+        }
+        let expected_chord = 2.0 * metrics.ring_radius * (std::f32::consts::PI / 8.0).sin();
+        for i in 0..centers.len() {
+            let (ax, ay) = centers[i];
+            let (bx, by) = centers[(i + 1) % centers.len()];
+            let chord = (ax - bx).hypot(ay - by);
+            assert!(
+                (chord - expected_chord).abs() <= 1.5,
+                "adjacent spokes {i}..{} spacing {chord:.2} deviated from uniform {expected_chord:.2}",
+                (i + 1) % centers.len()
+            );
         }
         for i in 0..rects.len() {
             for j in (i + 1)..rects.len() {
