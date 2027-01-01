@@ -54,6 +54,17 @@ impl AtomicRenderer {
             }
         }
 
+        // Precompute per-atom multi-selection mask for O(1) 3D halo lookup.
+        let mut batch_selected_mask: Vec<bool> = Vec::new();
+        if !diag.selected_atoms.is_empty() {
+            batch_selected_mask.resize(n, false);
+            for &sel_idx in diag.selected_atoms {
+                if let Some(slot) = batch_selected_mask.get_mut(sel_idx) {
+                    *slot = true;
+                }
+            }
+        }
+
         // Precompute per-atom DRC severity map for fast O(1) coloring.
         let mut atom_drc_level = vec![0u8; n];
         for f in &drc.findings {
@@ -283,8 +294,9 @@ impl AtomicRenderer {
 
             let drift_a = diag.per_atom_drift_a.get(idx).copied().unwrap_or(0.0);
             let is_caliper = settings.caliper_atoms.contains(&Some(idx));
+            let is_batch_selected = batch_selected_mask.get(idx).copied().unwrap_or(false);
             let is_reactive_evt = reactive_atom_mark.get(idx).copied().unwrap_or(false);
-            let state = if settings.selected_atom == Some(idx) || is_caliper {
+            let state = if settings.selected_atom == Some(idx) || is_caliper || is_batch_selected {
                 1u32
             } else if (settings.lens == ViewportLens::AtomicDrc && drc_lvl == 2)
                 || (settings.lens == ViewportLens::AtomicDfm

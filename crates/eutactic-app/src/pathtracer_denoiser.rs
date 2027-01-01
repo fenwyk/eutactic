@@ -1766,6 +1766,7 @@ mod tests {
                 per_atom_force: &zeros,
                 per_atom_drift_a: &zeros,
                 per_atom_charge_e: &[],
+                selected_atoms: &[],
                 geometry_rev: 1,
                 reuse_cached_ao: false,
             },

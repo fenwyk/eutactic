@@ -11,10 +11,13 @@ use eutactic_cad::{
 };
 use eutactic_core::{
     BuildBudget, ChemicalYieldMode, ChemicalYieldPredictor, ComplianceClass, DfmBuildMode,
-    DfmConfig, DrcConfig, ImportOptions, TooltipKind, import_structure_str,
-    run_atomic_dfm_with_predictor, run_drc,
+    DfmConfig, DrcConfig, ImportOptions, NamedSelectionSet, SelectionContext, SelectionExpr,
+    TooltipKind, evaluate_selection, import_structure_str, run_atomic_dfm_with_predictor, run_drc,
+    summarize_selection,
 };
-use eutactic_phys::MachineSpec;
+use eutactic_phys::{
+    ForceFieldTopology, MachineSpec, PartialChargeMode, compute_partial_charges, evaluate_forces,
+};
 
 use crate::args::{CliArgs, CliAssemblySource};
 
@@ -793,4 +796,152 @@ pub(crate) fn run_project_cli(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+pub(crate) fn run_select_cli(args: &[String]) -> ExitCode {
+    let mut cli = CliArgs::new(args);
+    let source = match CliAssemblySource::parse(&mut cli) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let query = match cli.value("--query") {
+        Ok(Some(q)) => q.to_string(),
+        Ok(None) => {
+            eprintln!(
+                "Missing --query \"<expr>\" (for example: --query \"element:F and within 4A of part:rotor\")."
+            );
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let show_indices = cli.bool_flag("--indices");
+    let as_json = cli.bool_flag("--json");
+    if let Err(err) = cli.finish() {
+        eprintln!("{err}");
+        return ExitCode::from(2);
+    }
+
+    let expr = match SelectionExpr::parse(&query) {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("Selection query error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let named_sets: Vec<NamedSelectionSet> = source
+        .project_path
+        .as_ref()
+        .and_then(|p| ProjectBundle::read_path(&PathBuf::from(p)).ok())
+        .map(|b| b.edits.named_selections)
+        .unwrap_or_default();
+
+    let built = match source.build() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let posed = built.assembly.posed_positions();
+    let (strain_ev, force_mag) = if expr.needs_strain_or_force() {
+        let topo = ForceFieldTopology::from_assembly(&built.assembly, &[]);
+        let eval = evaluate_forces(&topo, &posed);
+        (eval.per_atom_strain_ev, eval.per_atom_force_mag)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let charges_e: Vec<f32> = if expr.needs_partial_charges() {
+        compute_partial_charges(&built.assembly, PartialChargeMode::default(), None)
+            .into_iter()
+            .map(|q| q as f32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut ctx = SelectionContext::new(&built.assembly, Some(&built.drc));
+    ctx.posed_positions = Some(&posed);
+    ctx.per_atom_strain_ev = &strain_ev;
+    ctx.per_atom_force_ev_a = &force_mag;
+    ctx.per_atom_charge_e = &charges_e;
+    ctx.named_sets = &named_sets;
+
+    let matched = match evaluate_selection(&expr, &ctx) {
+        Ok(ids) => ids,
+        Err(err) => {
+            eprintln!("Selection evaluation error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let summary = summarize_selection(&built.assembly, &matched, Some(&posed));
+
+    if as_json {
+        let mut payload = serde_json::json!({
+            "assembly": built.assembly.name,
+            "query": query,
+            "matched_atoms": summary.matched_atoms,
+            "total_atoms": summary.total_atoms,
+            "element_counts": summary.element_counts,
+            "part_counts": summary.part_counts,
+            "center_angstrom": summary.center_angstrom,
+            "radius_angstrom": summary.radius_angstrom,
+        });
+        if show_indices && let Some(obj) = payload.as_object_mut() {
+            let one_based: Vec<usize> = matched.iter().map(|&i| i + 1).collect();
+            obj.insert(
+                "atom_indices_1based".to_string(),
+                serde_json::json!(one_based),
+            );
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            println!("{json}");
+        }
+    } else {
+        let pct = if summary.total_atoms > 0 {
+            100.0 * (summary.matched_atoms as f64) / (summary.total_atoms as f64)
+        } else {
+            0.0
+        };
+        println!("Assembly:  {}", built.assembly.name);
+        println!("Query:     {query}");
+        println!(
+            "Matched:   {} / {} atoms ({pct:.1}%)",
+            summary.matched_atoms, summary.total_atoms
+        );
+        if !summary.element_counts.is_empty() {
+            let elems: Vec<String> = summary
+                .element_counts
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect();
+            println!("Elements:  {}", elems.join("  "));
+        }
+        if !summary.part_counts.is_empty() {
+            let parts: Vec<String> = summary
+                .part_counts
+                .iter()
+                .map(|(k, v)| format!("{k} ({v})"))
+                .collect();
+            println!("Parts:     {}", parts.join(" · "));
+        }
+        if let Some([cx, cy, cz]) = summary.center_angstrom {
+            println!(
+                "Bounds:    center ({cx:.2}, {cy:.2}, {cz:.2}) Å · radius {:.2} Å",
+                summary.radius_angstrom
+            );
+        }
+        if show_indices && !matched.is_empty() {
+            let list: Vec<String> = matched.iter().map(|&i| (i + 1).to_string()).collect();
+            println!("Atoms:     {}", list.join(", "));
+        }
+    }
+    ExitCode::SUCCESS
 }

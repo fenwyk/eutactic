@@ -348,23 +348,27 @@ impl WorkbenchState {
                 let hits = self.renderer.as_ref().map_or_else(Vec::new, |r| {
                     r.pick_atoms_in_marquee(u0, v0, u1, v1, self.view)
                 });
-                if additive {
-                    let mut set: HashSet<usize> =
-                        self.batch_selected_atoms.iter().copied().collect();
-                    set.extend(hits);
-                    let mut merged: Vec<usize> = set.into_iter().collect();
-                    merged.sort_unstable();
-                    self.batch_selected_atoms = merged;
+                let combine = if additive {
+                    eutactic_core::SelectionCombineMode::Add
                 } else {
-                    self.batch_selected_atoms = hits;
-                }
+                    self.selection_combine_mode
+                };
+                let cur = self.active_edit_atoms();
+                self.caliper_atoms.clear();
+                self.view.caliper_atoms = [None; 4];
+                self.batch_selected_atoms = eutactic_core::combine_selections(
+                    combine,
+                    &cur,
+                    &hits,
+                    self.assembly.atoms.len(),
+                );
                 self.view.selected_atom = self.batch_selected_atoms.first().copied();
                 self.gpu_dirty = true;
                 let count = self.batch_selected_atoms.len();
                 return Some(if count == 0 {
                     "Cleared selection.".to_string()
                 } else {
-                    format!("Selected {count} atom(s).")
+                    format!("{} selection: {} atom(s).", combine.display_name(), count)
                 });
             }
             // Click in BoxSelect mode: double-click selects connected molecule, single-click selects atom.

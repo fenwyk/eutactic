@@ -2081,3 +2081,107 @@ fn simple_mode_radial_tool_wheel_and_f9_camera_rails_e2e() -> Result<(), TestErr
 
     Ok(())
 }
+
+#[test]
+fn composable_atom_selection_query_bar_and_sets_e2e() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1360, 840)?;
+
+    // 1. Activate Select (Q) in Full Pro mode -> both floating query bar and Inspector card mount cleanly.
+    state
+        .borrow_mut()
+        .activate_transform_gizmo_mode(crate::renderer::TransformGizmoMode::BoxSelect);
+    ui.bump_scene();
+    ui.bump_hud();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    let query_bar = harness.find(&by_key("selection-query-input"))?;
+    let apply_btn = harness.find(&by_key("selection-query-apply-btn"))?;
+    let card = harness.find(&by_key("inspector-composable-selection-card"))?;
+    assert!(
+        query_bar.bounds.width >= 180.0
+            && apply_btn.bounds.width >= 36.0
+            && card.bounds.width >= 200.0,
+        "selection query bar and inspector card must lay out cleanly: bar={:?} apply={:?} card={:?}",
+        query_bar.bounds,
+        apply_btn.bounds,
+        card.bounds
+    );
+
+    // 2. Click the 'Fluorine' quick-filter chip -> selects all fluorine atoms and updates Inspector card.
+    harness.click(&by_key("selection-chip-fluorine"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let n_f = state.borrow().batch_selected_atoms.len();
+    assert!(n_f > 0, "Fluorine quick chip must select fluorine atoms");
+
+    // 3. Save selection as @bore_f via the Inspector Save Set button.
+    ui.selection_set_name_input.set("bore_f");
+    ui.bump_hud();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("inspector-selection-save-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(state.borrow().named_selections.len(), 1);
+    assert_eq!(state.borrow().named_selections[0].name, "bore_f");
+    let saved_row = harness.find(&by_key("saved-selection-apply-bore_f"))?;
+    assert!(
+        saved_row.bounds.x + saved_row.bounds.width <= card.bounds.x + card.bounds.width + 1.5,
+        "saved selection row must stay within Inspector card width: row={:?} card={:?}",
+        saved_row.bounds,
+        card.bounds
+    );
+
+    // 4. Switch combine mode to Add, enter `element:O`, click floating Apply -> union F ∪ O.
+    state.borrow_mut().selection_combine_mode = eutactic_core::SelectionCombineMode::Add;
+    ui.selection_query_input.set("element:O");
+    ui.bump_hud();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("selection-query-apply-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let n_fo = state.borrow().batch_selected_atoms.len();
+    assert!(
+        n_fo > n_f,
+        "Add combine mode with element:O must grow selection beyond fluorine count ({n_fo} > {n_f})"
+    );
+
+    // 5. Click 'Grow +1 Bond' in Inspector -> strictly expands selection to bonded neighbors.
+    harness.click(&by_key("inspector-selection-grow-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let n_grown = state.borrow().batch_selected_atoms.len();
+    assert!(
+        n_grown > n_fo,
+        "Grow +1 Bond must expand selection ({n_grown} > {n_fo})"
+    );
+
+    // 6. Switch to Simple mode with Select active -> Simple Builder hosts the composable selection card cleanly.
+    ui.set_workspace_profile(crate::preferences::WorkspaceProfile::Simple, &state);
+    ui.bump_scene();
+    ui.bump_hud();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let simple_card = harness.find(&by_key("simple-composable-selection-card"))?;
+    assert!(
+        simple_card.bounds.width >= 200.0 && simple_card.bounds.height >= 160.0,
+        "Simple mode Select tab must render composable selection card cleanly: {:?}",
+        simple_card.bounds
+    );
+    let starter_card = harness.find(&by_key("simple-builder-header-card"))?;
+    let active_part_btn = harness.find(&by_key("simple-active-part-cycle-btn"))?;
+    let solo_btn = harness.find(&by_key("simple-active-part-solo-btn"))?;
+    assert!(
+        active_part_btn.bounds.x + active_part_btn.bounds.width
+            <= starter_card.bounds.x + starter_card.bounds.width + 1.0
+            && solo_btn.bounds.x + solo_btn.bounds.width
+                <= starter_card.bounds.x + starter_card.bounds.width + 1.0,
+        "Simple mode Active part and Solo controls must stay strictly inside starter card: card={:?} cycle={:?} solo={:?}",
+        starter_card.bounds,
+        active_part_btn.bounds,
+        solo_btn.bounds
+    );
+
+    // 7. Project bundle preserves named selection sets.
+    let bundle = state
+        .borrow()
+        .export_project_bundle(ui.workbench_mode.get_untracked());
+    assert_eq!(bundle.edits.named_selections.len(), 1);
+    assert_eq!(bundle.edits.named_selections[0].name, "bore_f");
+
+    Ok(())
+}

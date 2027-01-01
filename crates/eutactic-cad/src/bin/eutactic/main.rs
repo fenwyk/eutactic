@@ -13,7 +13,7 @@ use eutactic_cad::PresetKind;
 
 use build::{
     run_audit_presets_cli, run_build_or_drc, run_dfm_cli, run_import_info, run_init_recipe,
-    run_project_cli, run_report_cli, run_validate_recipe,
+    run_project_cli, run_report_cli, run_select_cli, run_validate_recipe,
 };
 use export::{
     run_compare_relaxed, run_export_gromacs, run_export_lammps, run_export_mmp, run_export_pdb,
@@ -41,6 +41,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "build" | "drc" => run_build_or_drc(&args[1..]),
+        "select" => run_select_cli(&args[1..]),
         "import-info" => run_import_info(&args[1..]),
         "init-recipe" => run_init_recipe(&args[1..]),
         "validate-recipe" => run_validate_recipe(&args[1..]),
@@ -95,6 +96,9 @@ fn print_usage() {
     );
     println!(
         "  drc                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--json]"
+    );
+    println!(
+        "  select             (--preset <slug> | --recipe <file> | --project <path> | --input <file>) --query \"<expr>\" [--set key=val ...] [--indices] [--json]"
     );
     println!(
         "  dfm                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--compliance 12nm|20nm|degraded] [--yield-risk neural|off] [--no-yield-risk] [--yield-weights <path.eyield>] [--json]"

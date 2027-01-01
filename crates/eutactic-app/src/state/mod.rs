@@ -280,8 +280,14 @@ pub struct WorkbenchState {
     pub view: ViewportSettings,
     /// Ordered 3D caliper atom selection (up to 4 atoms for Distance / Angle / Dihedral).
     pub caliper_atoms: Vec<usize>,
-    /// Optional batch multi-selection (e.g. from "Select Part" or "Select Element") for bulk edits.
+    /// Optional batch multi-selection (e.g. from "Select Part", marquee, or composable query) for bulk edits.
     pub batch_selected_atoms: Vec<usize>,
+    /// Active set-algebra combine mode (`Replace`, `Add`, `Subtract`, `Intersect`) for queries, marquee, and saved sets.
+    pub selection_combine_mode: eutactic_core::SelectionCombineMode,
+    /// User-bookmarked named atom selections persisted inside `.eutactic` project bundles (`@name`).
+    pub named_selections: Vec<eutactic_core::NamedSelectionSet>,
+    /// Last applied composable atom selection query expression.
+    pub last_selection_query: String,
     /// Bounded undo stack of pre-edit assembly snapshots for direct atomic & visual CAD editing.
     pub undo_stack: Vec<Assembly>,
     /// Bounded redo stack of undone assembly snapshots for direct atomic & visual CAD editing.
@@ -610,6 +616,9 @@ impl WorkbenchState {
             view,
             caliper_atoms: Vec::new(),
             batch_selected_atoms: Vec::new(),
+            selection_combine_mode: eutactic_core::SelectionCombineMode::Replace,
+            named_selections: Vec::new(),
+            last_selection_query: String::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             recipe_undo_stack: Vec::new(),
@@ -757,6 +766,7 @@ impl WorkbenchState {
             edits: ProjectEdits {
                 caliper_atoms: self.caliper_atoms.clone(),
                 selected_part: self.selected_part,
+                named_selections: self.named_selections.clone(),
                 active_mate_idx: self.active_mate_idx,
                 has_direct_overrides,
                 assembly_override,
@@ -845,6 +855,15 @@ impl WorkbenchState {
             .take(4)
             .collect();
         self.selected_part = bundle.edits.selected_part;
+        self.named_selections = bundle
+            .edits
+            .named_selections
+            .into_iter()
+            .map(|mut s| {
+                s.atom_indices.retain(|&i| i < n_atoms);
+                s
+            })
+            .collect();
         self.active_mate_idx = bundle
             .edits
             .active_mate_idx

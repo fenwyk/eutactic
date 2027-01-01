@@ -177,6 +177,8 @@ pub struct SceneDiagnostics<'a> {
     pub per_atom_drift_a: &'a [f32],
     /// Per-atom partial electrostatic charge (`e`) from the active polar surface charge model.
     pub per_atom_charge_e: &'a [f32],
+    /// Multi-atom batch / query selection highlighted in 3D with Optical Teal selection halos.
+    pub selected_atoms: &'a [usize],
     /// Monotonic revision bumped only when rest atom coordinates or topology change, so
     /// selection/lens/gizmo/overlay re-uploads reuse baked cavity AO without rebuilding the spatial hash.
     pub geometry_rev: u64,

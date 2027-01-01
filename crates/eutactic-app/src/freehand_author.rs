@@ -10,14 +10,15 @@ use eutactic_cad::{
 };
 use eutactic_core::{Assembly, BondOrder, Element, GhostValenceSite, NanomechMotif};
 use glam::Vec3;
-use lumina::{AlignItems, Position, Radius, Space, View, clone};
+use lumina::{AlignItems, Overflow, Position, Radius, Role, Space, View, clone};
 use lumina_ui::component;
-use lumina_ui::layout::{divider, hstack, label, vstack};
+use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    BadgeVariant, ButtonVariant, ControlSize, NumberInputState, badge, button, number_input,
-    segmented_control_controlled, select_with_state, toggle, with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, NumberInputState, badge, button, icon,
+    interactive_surface, number_input, segmented_control_controlled, select_with_state, toggle,
+    with_control_size,
 };
 
 use crate::icons;
@@ -925,83 +926,12 @@ pub fn build_viewport_authoring_subbar(
                     .build()
                 }
                 TransformGizmoMode::BoxSelect => {
-                    let mut items: Vec<View> = vec![
-                        badge(if sel_count == 0 {
-                            "Drag box to select · Double-click molecule".to_string()
-                        } else {
-                            format!("{sel_count} atom(s) selected")
-                        })
-                        .variant(if sel_count > 0 {
-                            BadgeVariant::Success
-                        } else {
-                            BadgeVariant::Info
-                        })
-                        .build()
-                        .key("marquee-sel-badge")
-                        .no_shrink(),
-                    ];
-                    if sel_count > 0 {
-                        items.push(
-                            button("Copy")
-                                .variant(ButtonVariant::Ghost)
-                                .icon(icons::COPY)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.copy_selected_cluster(&state);
-                                }))
-                                .build()
-                                .key("marquee-copy-btn")
-                                .no_shrink(),
-                        );
-                        items.push(
-                            button("Duplicate")
-                                .variant(ButtonVariant::Ghost)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.duplicate_selected_cluster(&state);
-                                }))
-                                .build()
-                                .key("marquee-dup-btn")
-                                .no_shrink(),
-                        );
-                        items.push(
-                            button("Split Part")
-                                .variant(ButtonVariant::Ghost)
-                                .icon(icons::SPLIT_PART)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.split_selected_cluster_to_part(&state);
-                                }))
-                                .build()
-                                .key("marquee-split-btn")
-                                .no_shrink(),
-                        );
-                        items.push(
-                            button("Delete")
-                                .variant(ButtonVariant::Ghost)
-                                .icon(icons::TRASH)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.delete_selected_atoms(&state);
-                                }))
-                                .build()
-                                .key("marquee-del-btn")
-                                .no_shrink(),
-                        );
-                    }
-                    if has_clipboard {
-                        items.push(
-                            button("Paste")
-                                .variant(ButtonVariant::Secondary)
-                                .on_click(clone!([state, ui], move || {
-                                    ui.paste_clipboard_cluster(&state);
-                                }))
-                                .build()
-                                .key("marquee-paste-btn")
-                                .no_shrink(),
-                        );
-                    }
-                    hstack(items)
-                        .gap(Space::Xs)
-                        .align(AlignItems::Center)
-                        .padding(Space::Px(3.0))
-                        .build()
+                    crate::selection_query::build_select_subbar_content(
+                        &state,
+                        &ui,
+                        sel_count,
+                        has_clipboard,
+                    )
                 }
                 _ => View::new(),
             });
@@ -1468,38 +1398,20 @@ pub fn build_simple_inspector_sections(
         let next_idx = (active_idx + 1) % part_summaries.len();
         let next_pid = part_summaries[next_idx].0;
         let next_name = part_summaries[next_idx].1.clone();
+        let cycle_bg = tc.surface;
+        let cycle_border = tc.border;
         header_rows.push(
             hstack([
-                label("Active part")
-                    .caption()
-                    .secondary()
-                    .build()
-                    .no_shrink(),
-                Tooltip::new(format!(
-                    "Currently targeting '{cur_name}'. Click to cycle to '{next_name}'."
+                label(format!(
+                    "Active part ({}/{})",
+                    active_idx + 1,
+                    part_summaries.len()
                 ))
-                .trigger(
-                    button(format!(
-                        "{cur_name} ({}/{})",
-                        active_idx + 1,
-                        part_summaries.len()
-                    ))
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(clone!([state, ui], move || {
-                        {
-                            let mut st = state.borrow_mut();
-                            st.selected_part = Some(next_pid);
-                            st.gpu_dirty = true;
-                        }
-                        ui.sync_selected_part_inputs(&state.borrow());
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("simple-active-part-cycle-btn")
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                )
+                .caption()
+                .secondary()
                 .build()
-                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                .no_shrink(),
+                spacer().build(),
                 Tooltip::new(if is_isolated {
                     "Show all parts"
                 } else {
@@ -1515,6 +1427,7 @@ pub fn build_simple_inspector_sections(
                             ui.bump_scene();
                         }))
                         .build()
+                        .key("simple-active-part-solo-btn")
                         .no_shrink(),
                 )
                 .build()
@@ -1525,9 +1438,59 @@ pub fn build_simple_inspector_sections(
             .build()
             .fill_width(),
         );
+        header_rows.push(
+            Tooltip::new(format!(
+                "Currently targeting '{cur_name}'. Click to cycle to '{next_name}'."
+            ))
+            .trigger(
+                interactive_surface(
+                    hstack([
+                        label(cur_name.as_str())
+                            .caption()
+                            .wrap()
+                            .build()
+                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                        icon(icons::CHEVRON_RIGHT)
+                            .size(crate::theme::scaled_px(13.0))
+                            .color(tc.text_secondary)
+                            .build()
+                            .no_shrink(),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .padding_edges(Space::Px(4.0), Space::Sm, Space::Px(4.0), Space::Sm)
+                    .build()
+                    .fill_width(),
+                )
+                .role(Role::Button)
+                .label(format!("Cycle active part ({cur_name})"))
+                .on_click(clone!([state, ui], move || {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.selected_part = Some(next_pid);
+                        st.gpu_dirty = true;
+                    }
+                    ui.sync_selected_part_inputs(&state.borrow());
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("simple-active-part-cycle-btn")
+                .with_style(move |s| {
+                    s.width_percent(100.0)
+                        .min_width(0.0)
+                        .overflow(Overflow::Hidden)
+                        .background(cycle_bg)
+                        .corner_radius(Radius::Sm)
+                        .border(1.0, cycle_border)
+                }),
+            )
+            .build()
+            .fill_width(),
+        );
     }
     let starter_card = vstack(header_rows.drain(..))
         .gap(Space::Xs)
+        .align(AlignItems::Stretch)
         .padding(Space::Sm)
         .build()
         .key("simple-builder-header-card")
@@ -1577,27 +1540,10 @@ pub fn build_simple_inspector_sections(
             sections.extend(build_shape_fill_inspector_card(state, ui));
         }
         TransformGizmoMode::BoxSelect => {
-            sections.push(
-                hstack([
-                    label("SELECT & CLUSTER")
-                        .caption()
-                        .secondary()
-                        .build()
-                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                    badge(format!("{sel_count} selected"))
-                        .variant(if sel_count > 0 {
-                            BadgeVariant::Success
-                        } else {
-                            BadgeVariant::Info
-                        })
-                        .build()
-                        .no_shrink(),
-                ])
-                .gap(Space::Xs)
-                .align(AlignItems::Center)
-                .build()
-                .fill_width(),
+            sections.extend(
+                crate::selection_query::build_composable_selection_inspector_card(state, ui, true),
             );
+            sections.push(divider().build());
             sections.push(
                 label("Drag a rectangle in the viewport to select atoms, or double-click any atom to select its whole molecule.")
                     .caption()

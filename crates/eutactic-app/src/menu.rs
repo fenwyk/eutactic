@@ -231,6 +231,44 @@ pub fn build_app_menu_bar(
             .shortcut_opt(sc(keybindings::EDIT_SELECT_ALL))
             .action(|| lumina_ui::dispatch_command(StandardCommand::SelectAll))
             .into(),
+        menu_item("Select by Query…")
+            .shortcut_opt(sc(keybindings::EDIT_SELECTION_QUERY))
+            .action(clone!([state, ui], move || {
+                ui.set_workbench_mode(crate::state::WorkbenchMode::Design, &state);
+                state
+                    .borrow_mut()
+                    .activate_transform_gizmo_mode(crate::renderer::TransformGizmoMode::BoxSelect);
+                ui.selection_query_focus_rev
+                    .set(ui.selection_query_focus_rev.get_untracked().wrapping_add(1));
+                ui.bump_scene();
+                ui.bump_hud();
+            }))
+            .into(),
+        menu_item("Grow Selection (+1 Bond)")
+            .disabled(!has_selection)
+            .action(clone!([state, ui], move || {
+                let n = state.borrow_mut().grow_active_selection_bonds(1);
+                let _ = ui
+                    .toasts
+                    .info(format!("Expanded selection to {n} atom(s)."));
+                ui.bump_scene();
+            }))
+            .into(),
+        menu_item("Invert Selection")
+            .action(clone!([state, ui], move || {
+                let n = state.borrow_mut().invert_active_selection();
+                let _ = ui.toasts.info(format!("Inverted selection ({n} atoms)."));
+                ui.bump_scene();
+            }))
+            .into(),
+        menu_item("Frame Selected Atoms")
+            .disabled(!has_selection)
+            .action(clone!([state, ui], move || {
+                if state.borrow_mut().frame_active_selection() {
+                    ui.bump_scene();
+                }
+            }))
+            .into(),
         menu_separator(),
         menu_item("Command Palette…")
             .shortcut_opt(sc(keybindings::VIEW_COMMAND_PALETTE))

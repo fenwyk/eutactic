@@ -13,6 +13,7 @@ pub mod lattice;
 pub mod mechanosynthesis;
 pub mod motifs;
 pub mod passivation;
+pub mod selection;
 pub mod spatial;
 pub mod subbox;
 pub mod volume;
@@ -63,6 +64,13 @@ pub use motifs::{
 pub use passivation::{
     ConcavePolicy, Passivant, PassivationOptions, PassivationRegion, PassivationStats,
     infer_part_bonds, passivate_part, reconstruct_diamond_100_dimers,
+};
+pub use selection::{
+    AtomRolePredicate, CompareOp, DrcQueryKind, NamedSelectionSet, ScalarMetric,
+    SelectionCombineMode, SelectionContext, SelectionError, SelectionExpr, SelectionSummary,
+    combine_selections, evaluate_selection, evaluate_selection_query,
+    expand_selection_to_molecules, grow_selection_by_bonds, invert_selection,
+    sanitize_selection_name, summarize_selection,
 };
 pub use spatial::SpatialHash;
 pub use subbox::{

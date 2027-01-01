@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
-use eutactic_core::{Assembly, BuildBudget, DrcConfig, PassivationStats, run_drc};
+use eutactic_core::{
+    Assembly, BuildBudget, DrcConfig, NamedSelectionSet, PassivationStats, run_drc,
+};
 use eutactic_phys::{MachineSpec, MotifCache};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -279,6 +281,9 @@ pub struct ProjectEdits {
     /// Currently selected subassembly part ID.
     #[serde(default)]
     pub selected_part: Option<u16>,
+    /// Named atom selections bookmarked for `@name` composable queries.
+    #[serde(default)]
+    pub named_selections: Vec<NamedSelectionSet>,
     /// Active kinematic mate index.
     #[serde(default)]
     pub active_mate_idx: usize,
@@ -512,6 +517,11 @@ mod tests {
             edits: ProjectEdits {
                 caliper_atoms: vec![12, 48],
                 selected_part: Some(1),
+                named_selections: vec![NamedSelectionSet {
+                    name: "bore_rim".to_string(),
+                    query: Some("element:F and part:rotor".to_string()),
+                    atom_indices: vec![12, 48, 96],
+                }],
                 active_mate_idx: 0,
                 has_direct_overrides: false,
                 assembly_override: None,
@@ -569,6 +579,12 @@ mod tests {
         let parsed = ProjectBundle::from_json_str(&json).expect("parse");
         assert_eq!(parsed.name, bundle.name);
         assert_eq!(parsed.edits.caliper_atoms, vec![12, 48]);
+        assert_eq!(parsed.edits.named_selections.len(), 1);
+        assert_eq!(parsed.edits.named_selections[0].name, "bore_rim");
+        assert_eq!(
+            parsed.edits.named_selections[0].atom_indices,
+            vec![12, 48, 96]
+        );
         assert_eq!(parsed.view.workbench_mode, "simulate");
         assert_eq!(parsed.view.bookmarks.len(), 1);
         assert_eq!(parsed.view.camera_rail.keyframes.len(), 2);

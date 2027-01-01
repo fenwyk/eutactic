@@ -76,6 +76,8 @@ pub const TOOL_SHAPE_FILL: ActionId = ActionId("tool.shape_fill");
 pub const TOOL_COMMIT_SHAPE_FILL: ActionId = ActionId("tool.commit_shape_fill");
 /// Toggle 2D drag box / marquee atom selection mode (`Q`).
 pub const TOOL_BOX_SELECT: ActionId = ActionId("tool.box_select");
+/// Open and focus the Composable Atom Selection Query bar (`⇧Q`).
+pub const EDIT_SELECTION_QUERY: ActionId = ActionId("edit.selection_query");
 /// Toggle 3D Live FIRE Atomic Sculpt mode (`S`).
 pub const TOOL_SCULPT: ActionId = ActionId("tool.sculpt");
 /// Undo last edit (`⌘Z` / `Ctrl+Z`, alternate `Z`).
@@ -147,6 +149,7 @@ pub const ALL_ACTION_IDS: &[ActionId] = &[
     TOOL_SHAPE_FILL,
     TOOL_COMMIT_SHAPE_FILL,
     TOOL_BOX_SELECT,
+    EDIT_SELECTION_QUERY,
     TOOL_SCULPT,
     EDIT_UNDO,
     EDIT_REDO,
@@ -291,6 +294,9 @@ pub fn spec_for(id: ActionId) -> ActionSpec {
         "tool.box_select" => ActionSpec::new(TOOL_BOX_SELECT, "2D drag box / marquee select")
             .category(CAT_EDITING)
             .default_shortcut(Shortcut::key_only(Key::Q)),
+        "edit.selection_query" => ActionSpec::new(EDIT_SELECTION_QUERY, "Atom selection query bar")
+            .category(CAT_EDITING)
+            .default_shortcut(Shortcut::new(Modifier::Shift, Key::Q)),
         "tool.sculpt" => ActionSpec::new(TOOL_SCULPT, "Live FIRE atomic sculpt")
             .category(CAT_EDITING)
             .default_shortcut(Shortcut::key_only(Key::S)),

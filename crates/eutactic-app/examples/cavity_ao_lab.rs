@@ -1004,6 +1004,7 @@ fn run_gpu_bench(width: u32, height: u32) -> Result<(), String> {
         per_atom_force: &[],
         per_atom_drift_a: &[],
         per_atom_charge_e: &[],
+        selected_atoms: &[],
         geometry_rev: 1,
         reuse_cached_ao: false,
     };

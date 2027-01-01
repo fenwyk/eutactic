@@ -56,6 +56,16 @@ pub enum CommandId {
     ToggleShapeFillMode,
     /// Toggle 2D Drag Box / Marquee Selection mode (`Q`).
     ToggleBoxSelectMode,
+    /// Open and focus the Composable Atom Selection Query bar (`⇧Q`).
+    OpenSelectionQuery,
+    /// Expand the current atom selection by 1 covalent bond hop.
+    GrowSelectionByBond,
+    /// Expand the current atom selection to complete connected molecules.
+    ExpandSelectionToMolecules,
+    /// Invert the current atom selection across the entire assembly.
+    InvertAtomSelection,
+    /// Frame the 3D viewport camera around the currently selected atoms.
+    FrameAtomSelection,
     /// Start an empty 0-atom freehand sandbox canvas.
     StartEmptyFreehandCanvas,
     /// Toggle Simple (Beginner) Mode vs. Full Engineering Mode.
@@ -336,6 +346,41 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: "Play or stop a live 3D camera flythrough along your authored F9 keyframes",
         category: "View",
         keywords: "camera rail preview flythrough play spline animation f9 video",
+    },
+    PaletteCommand {
+        id: CommandId::OpenSelectionQuery,
+        title: "Atom Selection Query Bar (Composable Filter)",
+        subtitle: "Select atoms with composable expressions like element:F and within 4A of part:rotor",
+        category: "Edit",
+        keywords: "select query filter nsl expression element within strain drc clearance charge named set",
+    },
+    PaletteCommand {
+        id: CommandId::GrowSelectionByBond,
+        title: "Grow Atom Selection (+1 Bond Hop)",
+        subtitle: "Expand the current atom selection to directly bonded covalent neighbors",
+        category: "Edit",
+        keywords: "select grow expand bonds neighborhood covalent hop",
+    },
+    PaletteCommand {
+        id: CommandId::ExpandSelectionToMolecules,
+        title: "Expand Selection to Whole Molecules",
+        subtitle: "Select complete covalently connected molecules containing any selected atom",
+        category: "Edit",
+        keywords: "select molecule connected component expand cluster",
+    },
+    PaletteCommand {
+        id: CommandId::InvertAtomSelection,
+        title: "Invert Atom Selection",
+        subtitle: "Swap selected and unselected atoms across the active assembly",
+        category: "Edit",
+        keywords: "select invert complement flip not",
+    },
+    PaletteCommand {
+        id: CommandId::FrameAtomSelection,
+        title: "Frame Selected Atoms in Viewport",
+        subtitle: "Zoom the 3D camera smoothly onto the bounding sphere of the active selection",
+        category: "View",
+        keywords: "select frame zoom focus camera bounds",
     },
     PaletteCommand {
         id: CommandId::SettleLocalPatch,
@@ -742,6 +787,7 @@ pub fn command_action_id(id: CommandId) -> Option<ActionId> {
         CommandId::ToggleDrawMode => Some(keybindings::TOOL_DRAW),
         CommandId::ToggleShapeFillMode => Some(keybindings::TOOL_SHAPE_FILL),
         CommandId::ToggleBoxSelectMode => Some(keybindings::TOOL_BOX_SELECT),
+        CommandId::OpenSelectionQuery => Some(keybindings::EDIT_SELECTION_QUERY),
         CommandId::RelaxFire => Some(keybindings::PHYSICS_RELAX),
         CommandId::ThermalMd300K => Some(keybindings::PHYSICS_THERMAL_MD),
         CommandId::ToggleDrcDrawer => Some(keybindings::VIEW_DRAWER),
@@ -932,6 +978,50 @@ pub fn execute_palette_command(
                 }
                 ui.bump_scene();
                 ui.bump_hud();
+            }
+        }
+        CommandId::OpenSelectionQuery => {
+            ui.set_workbench_mode(WorkbenchMode::Design, state);
+            state
+                .borrow_mut()
+                .activate_transform_gizmo_mode(TransformGizmoMode::BoxSelect);
+            ui.selection_query_focus_rev
+                .set(ui.selection_query_focus_rev.get_untracked().wrapping_add(1));
+            ui.bump_scene();
+            ui.bump_hud();
+        }
+        CommandId::GrowSelectionByBond => {
+            let n = state.borrow_mut().grow_active_selection_bonds(1);
+            if n == 0 {
+                let _ = ui.toasts.info("Select at least one atom first.");
+            } else {
+                let _ = ui
+                    .toasts
+                    .info(format!("Expanded selection to {n} atom(s)."));
+                ui.bump_scene();
+            }
+        }
+        CommandId::ExpandSelectionToMolecules => {
+            let n = state.borrow_mut().expand_active_selection_molecules();
+            if n == 0 {
+                let _ = ui.toasts.info("Select at least one atom first.");
+            } else {
+                let _ = ui
+                    .toasts
+                    .info(format!("Selected connected molecule(s) ({n} atoms)."));
+                ui.bump_scene();
+            }
+        }
+        CommandId::InvertAtomSelection => {
+            let n = state.borrow_mut().invert_active_selection();
+            let _ = ui.toasts.info(format!("Inverted selection ({n} atoms)."));
+            ui.bump_scene();
+        }
+        CommandId::FrameAtomSelection => {
+            if state.borrow_mut().frame_active_selection() {
+                ui.bump_scene();
+            } else {
+                let _ = ui.toasts.info("Select at least one atom to frame.");
             }
         }
         CommandId::SettleLocalPatch => {

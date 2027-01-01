@@ -37,6 +37,7 @@ pub(crate) mod recipe_editor;
 pub(crate) mod recipe_inspector;
 pub mod renderer;
 pub(crate) mod roundtrip_dialog;
+pub(crate) mod selection_query;
 pub(crate) mod shortcuts_dialog;
 pub(crate) mod sim_worker;
 pub(crate) mod state;
@@ -581,6 +582,22 @@ pub fn run() {
                     .borrow_mut()
                     .set_transform_gizmo_mode(crate::renderer::TransformGizmoMode::BoxSelect);
                 ui.bump_scene();
+            }),
+        )
+        .action(
+            keybindings::spec_for(keybindings::EDIT_SELECTION_QUERY),
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                ui.set_workbench_mode(crate::state::WorkbenchMode::Design, &state);
+                state
+                    .borrow_mut()
+                    .activate_transform_gizmo_mode(crate::renderer::TransformGizmoMode::BoxSelect);
+                ui.selection_query_focus_rev
+                    .set(ui.selection_query_focus_rev.get_untracked().wrapping_add(1));
+                ui.bump_scene();
+                ui.bump_hud();
             }),
         )
         .action(

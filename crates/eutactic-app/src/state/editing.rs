@@ -6,7 +6,10 @@ use eutactic_cad::{
 };
 use eutactic_core::{
     AtomicEditOp, AtomicEditSummary, DrcConfig, Element, ImportOptions, ImportSummary,
-    PassivationStats, apply_atomic_edit, import_structure_str, run_drc,
+    NamedSelectionSet, PassivationStats, SelectionCombineMode, SelectionContext, SelectionError,
+    SelectionExpr, apply_atomic_edit, combine_selections, evaluate_selection,
+    expand_selection_to_molecules, grow_selection_by_bonds, import_structure_str, invert_selection,
+    run_drc, sanitize_selection_name, summarize_selection,
 };
 use eutactic_phys::{RelaxedComparisonReport, apply_relaxed_positions, compare_relaxed_structure};
 use glam::{DVec3, Vec3};
@@ -148,6 +151,200 @@ impl WorkbenchState {
         self.sync_caliper_to_view();
     }
 
+    /// Evaluates a composable atom selection query without mutating the current selection,
+    /// returning the matched atom count for live preview feedback.
+    pub fn preview_selection_query(&mut self, query: &str) -> Result<usize, SelectionError> {
+        let expr = SelectionExpr::parse(query)?;
+        if expr.needs_partial_charges() {
+            self.ensure_partial_charges();
+        }
+        let active = self.active_edit_atoms();
+        let drift_slice: &[f32] = self
+            .roundtrip_report
+            .as_ref()
+            .filter(|r| r.per_atom_disp_a.len() == self.assembly.atoms.len())
+            .map_or(&[], |r| r.per_atom_disp_a.as_slice());
+        let charge_slice: &[f32] = if self.cached_partial_charges.len() == self.assembly.atoms.len()
+        {
+            self.cached_partial_charges.as_slice()
+        } else {
+            &[]
+        };
+        let mut ctx = SelectionContext::new(&self.assembly, Some(&self.drc));
+        ctx.per_atom_strain_ev = &self.per_atom_strain_ev;
+        ctx.per_atom_force_ev_a = &self.per_atom_force_mag;
+        ctx.per_atom_charge_e = charge_slice;
+        ctx.per_atom_drift_a = drift_slice;
+        ctx.current_selection = &active;
+        ctx.named_sets = &self.named_selections;
+        evaluate_selection(&expr, &ctx).map(|ids| ids.len())
+    }
+
+    /// Evaluates a composable atom selection query and combines it into `batch_selected_atoms`
+    /// using `mode`, returning `(query_matches, new_total_selected)`.
+    pub fn apply_selection_query(
+        &mut self,
+        query: &str,
+        mode: SelectionCombineMode,
+    ) -> Result<(usize, usize), SelectionError> {
+        let expr = SelectionExpr::parse(query)?;
+        if expr.needs_partial_charges() {
+            self.ensure_partial_charges();
+        }
+        let active = self.active_edit_atoms();
+        let drift_slice: &[f32] = self
+            .roundtrip_report
+            .as_ref()
+            .filter(|r| r.per_atom_disp_a.len() == self.assembly.atoms.len())
+            .map_or(&[], |r| r.per_atom_disp_a.as_slice());
+        let charge_slice: &[f32] = if self.cached_partial_charges.len() == self.assembly.atoms.len()
+        {
+            self.cached_partial_charges.as_slice()
+        } else {
+            &[]
+        };
+        let mut ctx = SelectionContext::new(&self.assembly, Some(&self.drc));
+        ctx.per_atom_strain_ev = &self.per_atom_strain_ev;
+        ctx.per_atom_force_ev_a = &self.per_atom_force_mag;
+        ctx.per_atom_charge_e = charge_slice;
+        ctx.per_atom_drift_a = drift_slice;
+        ctx.current_selection = &active;
+        ctx.named_sets = &self.named_selections;
+
+        let matched = evaluate_selection(&expr, &ctx)?;
+        let query_hits = matched.len();
+        let combined = combine_selections(mode, &active, &matched, self.assembly.atoms.len());
+        self.caliper_atoms.clear();
+        self.batch_selected_atoms = combined;
+        self.view.caliper_atoms = [None; 4];
+        self.view.selected_atom = self.batch_selected_atoms.first().copied();
+        self.last_selection_query = query.trim().to_string();
+        self.gpu_dirty = true;
+        Ok((query_hits, self.batch_selected_atoms.len()))
+    }
+
+    /// Expands the active atom selection by `hops` covalent bond hops.
+    pub fn grow_active_selection_bonds(&mut self, hops: usize) -> usize {
+        let cur = self.active_edit_atoms();
+        if cur.is_empty() {
+            return 0;
+        }
+        let grown = grow_selection_by_bonds(&self.assembly, &cur, hops);
+        self.caliper_atoms.clear();
+        self.batch_selected_atoms = grown;
+        self.view.caliper_atoms = [None; 4];
+        self.view.selected_atom = self.batch_selected_atoms.first().copied();
+        self.gpu_dirty = true;
+        self.batch_selected_atoms.len()
+    }
+
+    /// Expands the active atom selection to all complete covalently connected molecules.
+    pub fn expand_active_selection_molecules(&mut self) -> usize {
+        let cur = self.active_edit_atoms();
+        if cur.is_empty() {
+            return 0;
+        }
+        let expanded = expand_selection_to_molecules(&self.assembly, &cur);
+        self.caliper_atoms.clear();
+        self.batch_selected_atoms = expanded;
+        self.view.caliper_atoms = [None; 4];
+        self.view.selected_atom = self.batch_selected_atoms.first().copied();
+        self.gpu_dirty = true;
+        self.batch_selected_atoms.len()
+    }
+
+    /// Inverts the active atom selection across all atoms in the assembly.
+    pub fn invert_active_selection(&mut self) -> usize {
+        let cur = self.active_edit_atoms();
+        let inverted = invert_selection(self.assembly.atoms.len(), &cur);
+        self.caliper_atoms.clear();
+        self.batch_selected_atoms = inverted;
+        self.view.caliper_atoms = [None; 4];
+        self.view.selected_atom = self.batch_selected_atoms.first().copied();
+        self.gpu_dirty = true;
+        self.batch_selected_atoms.len()
+    }
+
+    /// Smoothly frames the 3D viewport camera onto the bounding sphere of the active selection.
+    pub fn frame_active_selection(&mut self) -> bool {
+        let cur = self.active_edit_atoms();
+        if cur.is_empty() {
+            return false;
+        }
+        let summary = summarize_selection(&self.assembly, &cur, None);
+        if let Some(center) = summary.center_angstrom
+            && let Some(r) = self.renderer.as_mut()
+        {
+            let dist = ((summary.radius_angstrom as f32) * 2.8).clamp(14.0, 260.0);
+            r.camera.focus_point(center, dist);
+            self.gpu_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Saves the active atom selection under a sanitized `@name` bookmark.
+    pub fn save_named_selection(&mut self, raw_name: &str) -> Result<(String, usize), String> {
+        let cur = self.active_edit_atoms();
+        if cur.is_empty() {
+            return Err("Select at least one atom before saving a named set.".to_string());
+        }
+        let clean = sanitize_selection_name(raw_name);
+        let name = if clean.is_empty() {
+            format!("set_{}", self.named_selections.len() + 1)
+        } else {
+            clean
+        };
+        let query = (!self.last_selection_query.trim().is_empty())
+            .then(|| self.last_selection_query.clone());
+        let count = cur.len();
+        if let Some(existing) = self.named_selections.iter_mut().find(|s| s.name == name) {
+            existing.atom_indices = cur;
+            existing.query = query;
+        } else {
+            self.named_selections.push(NamedSelectionSet {
+                name: name.clone(),
+                query,
+                atom_indices: cur,
+            });
+        }
+        Ok((name, count))
+    }
+
+    /// Applies a saved `@name` selection set using `mode`, returning the new selection size.
+    pub fn apply_named_selection(
+        &mut self,
+        name: &str,
+        mode: SelectionCombineMode,
+    ) -> Result<usize, String> {
+        let clean = sanitize_selection_name(name);
+        let Some(indices) = self
+            .named_selections
+            .iter()
+            .find(|s| sanitize_selection_name(&s.name) == clean)
+            .map(|s| s.atom_indices.clone())
+        else {
+            return Err(format!("Saved selection '@{name}' was not found."));
+        };
+        let cur = self.active_edit_atoms();
+        let combined = combine_selections(mode, &cur, &indices, self.assembly.atoms.len());
+        self.caliper_atoms.clear();
+        self.batch_selected_atoms = combined;
+        self.view.caliper_atoms = [None; 4];
+        self.view.selected_atom = self.batch_selected_atoms.first().copied();
+        self.gpu_dirty = true;
+        Ok(self.batch_selected_atoms.len())
+    }
+
+    /// Removes a saved `@name` selection set.
+    pub fn delete_named_selection(&mut self, name: &str) -> bool {
+        let before = self.named_selections.len();
+        let clean = sanitize_selection_name(name);
+        self.named_selections
+            .retain(|s| sanitize_selection_name(&s.name) != clean);
+        self.named_selections.len() != before
+    }
+
     /// Imports an external atomic structure (`.xyz`, `.pdb`, `.mmp`, or LAMMPS `.data`) directly
     /// into the workbench, running Atomic DRC and force evaluation immediately.
     pub fn import_structure_text(
@@ -189,6 +386,7 @@ impl WorkbenchState {
         self.view.active_mate_idx = 0;
         self.caliper_atoms.clear();
         self.batch_selected_atoms.clear();
+        self.named_selections.clear();
         self.assembly = asm;
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.passivation = PassivationStats::default();
@@ -223,10 +421,14 @@ impl WorkbenchState {
         ) {
             self.caliper_atoms.clear();
             self.batch_selected_atoms.clear();
+            self.named_selections.clear();
         } else {
             let n = self.assembly.atoms.len();
             self.caliper_atoms.retain(|&idx| idx < n);
             self.batch_selected_atoms.retain(|&idx| idx < n);
+            for s in &mut self.named_selections {
+                s.atom_indices.retain(|&idx| idx < n);
+            }
         }
         self.is_relaxed = false;
         self.dfm = None;

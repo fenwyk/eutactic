@@ -483,9 +483,19 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 .key("simple-inspector-content");
         }
 
-        let is_shape_fill_active =
-            state.borrow().transform_gizmo_mode == crate::renderer::TransformGizmoMode::ShapeFill;
-        if ui.workbench_mode.get() == WorkbenchMode::Factory || is_shape_fill_active {
+        let (is_shape_fill_active, is_box_select_active, has_named_selections) = {
+            let st = state.borrow();
+            (
+                st.transform_gizmo_mode == crate::renderer::TransformGizmoMode::ShapeFill,
+                st.transform_gizmo_mode == crate::renderer::TransformGizmoMode::BoxSelect,
+                !st.named_selections.is_empty(),
+            )
+        };
+        if ui.workbench_mode.get() == WorkbenchMode::Factory
+            || is_shape_fill_active
+            || is_box_select_active
+            || has_named_selections
+        {
             let _ = ui.hud_rev.get();
         }
 
@@ -517,6 +527,12 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         let has_active_atom_selection = snap.selected_atom.is_some()
             || !snap.edit_context.edit_ids.is_empty()
             || !snap.caliper_ids.is_empty();
+        if is_box_select_active || has_active_atom_selection || has_named_selections {
+            sections.extend(
+                crate::selection_query::build_composable_selection_inspector_card(state, ui, false),
+            );
+            sections.push(divider().build());
+        }
         let has_history_only = !has_active_atom_selection
             && (snap.edit_context.undo_len > 0 || snap.edit_context.redo_len > 0);
         if has_active_atom_selection || has_history_only {

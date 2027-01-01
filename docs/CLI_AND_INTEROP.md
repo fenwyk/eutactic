@@ -31,6 +31,10 @@ eutactic drc --recipe ./my_bearing.eutactic.toml
 eutactic dfm --preset heteroatomic-bearing --tooltip dcb6ge --mode layer-z --compliance 12nm
 eutactic dfm --preset heteroatomic-bearing --tooltip dcb6ge --no-yield-risk  # geometry-only opt-out
 
+# Run composable atom selection queries (Boolean, spatial within/beyond, bonded/molecule, DRC, strain, charge, @sets)
+eutactic select --preset heteroatomic-bearing --query "element:F and within 4.5A of part:housing"
+eutactic select --project ./my_design.eutactic --query "@bore_rim and clearance < 0.34nm" --indices --json
+
 # Compile Atomic CAM with advisory chemical yield build-order ranking (or --no-yield-rank for raster order)
 eutactic cam --target stepped-anvil --compliance 12nm --out ./anvil.eutactic-build.json
 eutactic cam --target stepped-anvil --no-yield-rank --out ./anvil_raster.eutactic-build.json

@@ -951,6 +951,7 @@ impl WorkbenchState {
                             per_atom_force: &self.per_atom_force_mag,
                             per_atom_drift_a: drift_slice,
                             per_atom_charge_e: charge_slice,
+                            selected_atoms: &self.batch_selected_atoms,
                             geometry_rev: self.geometry_rev,
                             reuse_cached_ao: self.trajectory.is_some() || self.factory_playing,
                         },

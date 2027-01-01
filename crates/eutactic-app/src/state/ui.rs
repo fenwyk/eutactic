@@ -368,6 +368,14 @@ pub struct WorkbenchUiInner {
     pub new_machine_template: Signal<usize>,
     /// Optional custom machine name inside the New Machine wizard.
     pub new_machine_name: TextFieldState,
+    /// Persistent text input for the Composable Atom Selection query bar.
+    pub selection_query_input: TextFieldState,
+    /// Persistent text input for naming a bookmarked `@set` atom selection.
+    pub selection_set_name_input: TextFieldState,
+    /// Monotonic counter bumped to request one-shot keyboard focus on the selection query input.
+    pub selection_query_focus_rev: Signal<u64>,
+    /// Last focus revision already consumed by the selection query input.
+    pub selection_query_last_focus_rev: Rc<std::cell::Cell<u64>>,
     /// Scroll controller for the New Machine wizard modal.
     pub new_machine_scroll: ScrollController,
     /// Selected-part editable geometry dimension slots (`A..D`).
@@ -704,6 +712,10 @@ impl WorkbenchUi {
             new_machine_open: Signal::new(false),
             new_machine_template: Signal::new(1),
             new_machine_name: TextFieldState::new(""),
+            selection_query_input: TextFieldState::new(""),
+            selection_set_name_input: TextFieldState::new(""),
+            selection_query_focus_rev: Signal::new(0),
+            selection_query_last_focus_rev: Rc::new(std::cell::Cell::new(0)),
             new_machine_scroll: ScrollController::new(0.0, 0.0),
             part_dim_a: NumberInputState::new(prefs.length_unit.from_angstrom_f32(7.5)),
             part_dim_b: NumberInputState::new(prefs.length_unit.from_angstrom_f32(18.0)),
