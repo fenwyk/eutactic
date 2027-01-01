@@ -65,6 +65,7 @@ pub fn build_app_menu_bar(
         pathtrace_denoiser,
         cavity_ao_mode,
         polar_charge_mode,
+        chemical_yield_mode,
         has_selection,
         is_busy,
         has_mate,
@@ -92,6 +93,7 @@ pub fn build_app_menu_bar(
             st.view.pathtrace_denoiser == crate::pathtracer_denoiser::DenoiserMode::Neural,
             st.view.cavity_ao,
             st.polar_charge_mode,
+            st.dfm_config.yield_mode,
             has_sel,
             st.worker.is_busy(),
             st.clamped_mate_index().is_some(),
@@ -493,6 +495,28 @@ pub fn build_app_menu_bar(
                                 .into()
                         })
                         .collect(),
+                )
+                .into(),
+            menu_item("Chemical Yield & Risk (DFM/CAM)")
+                .submenu(
+                    [
+                        eutactic_core::ChemicalYieldMode::Neural,
+                        eutactic_core::ChemicalYieldMode::Off,
+                    ]
+                    .into_iter()
+                    .map(|mode| {
+                        menu_item(mode.display_name())
+                            .checked(chemical_yield_mode == mode)
+                            .action(clone!([state, ui], move || {
+                                state.borrow_mut().set_chemical_yield_mode(mode);
+                                ui.prefs_yield_mode_select
+                                    .selected_signal()
+                                    .set(Some(mode.index()));
+                                ui.bump_scene();
+                            }))
+                            .into()
+                    })
+                    .collect(),
                 )
                 .into(),
             menu_item("Physics Overlays")

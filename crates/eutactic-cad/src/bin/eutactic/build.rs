@@ -1,6 +1,6 @@
 //! Build, recipe validation, Atomic DRC/DFM, engineering report, preset audit, and project bundle subcommands.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use eutactic_cad::{
@@ -10,8 +10,9 @@ use eutactic_cad::{
     write_engineering_package,
 };
 use eutactic_core::{
-    BuildBudget, DfmBuildMode, DfmConfig, DrcConfig, ImportOptions, TooltipKind,
-    import_structure_str, run_atomic_dfm, run_drc,
+    BuildBudget, ChemicalYieldMode, ChemicalYieldPredictor, ComplianceClass, DfmBuildMode,
+    DfmConfig, DrcConfig, ImportOptions, TooltipKind, import_structure_str,
+    run_atomic_dfm_with_predictor, run_drc,
 };
 use eutactic_phys::MachineSpec;
 
@@ -288,6 +289,50 @@ pub(crate) fn run_dfm_cli(args: &[String]) -> ExitCode {
         eprintln!("Unknown mode '{mode_slug}'. Use final or layer-z.");
         return ExitCode::from(2);
     };
+    let compliance_slug = match cli.value("--compliance") {
+        Ok(v) => v.unwrap_or("12nm"),
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let compliance = match compliance_slug {
+        "12nm" | "stiff" => ComplianceClass::StiffHexapod12nm,
+        "20nm" | "full" => ComplianceClass::FullScale20nm,
+        "degraded" | "soft" => ComplianceClass::DegradedArm,
+        other => {
+            eprintln!("Unknown compliance '{other}'. Use 12nm, 20nm, or degraded.");
+            return ExitCode::from(2);
+        }
+    };
+    let no_yield_risk = cli.bool_flag("--no-yield-risk");
+    let yield_weights_opt = match cli.value("--yield-weights") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let yield_risk_slug = match cli.value("--yield-risk") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let yield_mode = if no_yield_risk {
+        ChemicalYieldMode::Off
+    } else if let Some(slug) = yield_risk_slug {
+        let Some(m) = ChemicalYieldMode::from_cli_slug(slug) else {
+            eprintln!("Unknown --yield-risk '{slug}'. Use neural or off.");
+            return ExitCode::from(2);
+        };
+        m
+    } else if yield_weights_opt.is_some() {
+        ChemicalYieldMode::Neural
+    } else {
+        ChemicalYieldMode::default_for_build()
+    };
     let source = match CliAssemblySource::parse(&mut cli) {
         Ok(s) => s,
         Err(err) => {
@@ -301,6 +346,22 @@ pub(crate) fn run_dfm_cli(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let custom_predictor = if yield_mode.is_enabled() {
+        if let Some(p) = yield_weights_opt {
+            match ChemicalYieldPredictor::from_file(Path::new(p)) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    eprintln!("Failed to load --yield-weights '{p}': {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            ChemicalYieldPredictor::bundled().ok().cloned()
+        }
+    } else {
+        None
+    };
+
     let out = match source.build() {
         Ok(o) => o,
         Err(err) => {
@@ -311,9 +372,11 @@ pub(crate) fn run_dfm_cli(args: &[String]) -> ExitCode {
     let cfg = DfmConfig {
         tooltip,
         mode,
+        compliance,
+        yield_mode,
         ..DfmConfig::default()
     };
-    let report = run_atomic_dfm(&out.assembly, &cfg);
+    let report = run_atomic_dfm_with_predictor(&out.assembly, &cfg, custom_predictor.as_ref());
 
     if as_json {
         let payload = serde_json::json!({
@@ -328,6 +391,8 @@ pub(crate) fn run_dfm_cli(args: &[String]) -> ExitCode {
             "manufacturability_pct": report.manufacturability_pct,
             "clear_pct": report.clear_pct,
             "findings": report.findings,
+            "chemical_risk": report.chemical_risk,
+            "chemical_findings": report.chemical_findings,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             println!("{text}");
@@ -344,8 +409,33 @@ pub(crate) fn run_dfm_cli(args: &[String]) -> ExitCode {
             report.blocked_count,
             report.surface_atom_count
         );
+        if let Some(ref chem) = report.chemical_risk {
+            println!(
+                "Yield Risk (Advisory · {} · {}): mean P(ok)={:.1}% · min={:.1}% · max P(side)={:.1}% · mean ΔE‡={:.2} eV · max F={:.1} nN ({} low · {} mod · {} elev · {} high/blk)",
+                chem.compliance.display_name(),
+                chem.model_version,
+                chem.mean_p_success * 100.0,
+                chem.min_p_success * 100.0,
+                chem.max_p_side_reaction * 100.0,
+                chem.mean_barrier_ev,
+                chem.max_peak_force_nn,
+                chem.low_risk_count,
+                chem.moderate_risk_count,
+                chem.elevated_risk_count,
+                chem.high_risk_count,
+            );
+        }
         for f in report.findings.iter().take(8) {
             println!("  [{}] {}", f.status.display_name(), f.summary);
+        }
+        if report.findings.is_empty() && !report.chemical_findings.is_empty() {
+            for f in report.chemical_findings.iter().take(6) {
+                let tag = f
+                    .chemical_prediction
+                    .as_ref()
+                    .map_or("Advisory", |p| p.risk_level.display_name());
+                println!("  [{tag}] {}", f.summary);
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 //! Reactive sub-box, mechanosynthesis stroke/dimer growth, Atomic CAM, and Factory execution subcommands.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use eutactic_cad::{
@@ -9,9 +9,10 @@ use eutactic_cad::{
     build_reactive_subbox_full,
 };
 use eutactic_core::{
-    AtomicCamPlan, BuildBudget, CamConfig, ComplianceClass, DrcConfig, MechanosyntheticOp,
-    SubboxConfig, SubboxShape, TooltipRack, carve_reactive_subbox, compile_atomic_cam,
-    find_diamond_100_epitaxial_pairs, resolve_dimer_partner, run_drc, suggested_subbox_center,
+    AtomicCamPlan, BuildBudget, CamConfig, ChemicalYieldMode, ChemicalYieldPredictor,
+    ComplianceClass, DrcConfig, MechanosyntheticOp, SubboxConfig, SubboxShape, TooltipRack,
+    carve_reactive_subbox, compile_atomic_cam_with_predictor, find_diamond_100_epitaxial_pairs,
+    resolve_dimer_partner, run_drc, suggested_subbox_center,
 };
 use eutactic_phys::{
     BoundarySpringCalibration, FactoryExecutionConfig, LammpsPotential, MechanosynthConfig,
@@ -923,6 +924,34 @@ pub(crate) fn run_cam_cli(args: &[String]) -> ExitCode {
         }
     };
     let check_dfm_reach = cli.bool_flag("--check-dfm");
+    let no_yield_rank = cli.bool_flag("--no-yield-rank");
+    let yield_risk_slug = match cli.value("--yield-risk") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let yield_weights_opt = match cli.value("--yield-weights") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let yield_mode = if let Some(slug) = yield_risk_slug {
+        let Some(m) = ChemicalYieldMode::from_cli_slug(slug) else {
+            eprintln!("Unknown --yield-risk '{slug}'. Use neural or off.");
+            return ExitCode::from(2);
+        };
+        m
+    } else if no_yield_rank {
+        ChemicalYieldMode::Off
+    } else if yield_weights_opt.is_some() {
+        ChemicalYieldMode::Neural
+    } else {
+        ChemicalYieldMode::default_for_build()
+    };
     let out_opt = match cli.value("--out") {
         Ok(v) => v,
         Err(err) => {
@@ -943,6 +972,22 @@ pub(crate) fn run_cam_cli(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let custom_predictor = if yield_mode.is_enabled() {
+        if let Some(p) = yield_weights_opt {
+            match ChemicalYieldPredictor::from_file(Path::new(p)) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    eprintln!("Failed to load --yield-weights '{p}': {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            ChemicalYieldPredictor::bundled().ok().cloned()
+        }
+    } else {
+        None
+    };
+
     let built = match build_cam_target_from_source(&source, target_opt) {
         Ok(b) => b,
         Err(msg) => {
@@ -953,11 +998,17 @@ pub(crate) fn run_cam_cli(args: &[String]) -> ExitCode {
     let cam_cfg = CamConfig {
         compliance,
         check_dfm_reach,
+        yield_mode,
+        rank_by_yield_risk: yield_mode.is_enabled() && !no_yield_rank,
         ..CamConfig::default()
     };
 
     let t0 = std::time::Instant::now();
-    let plan = match compile_atomic_cam(&built.assembly, &cam_cfg) {
+    let plan = match compile_atomic_cam_with_predictor(
+        &built.assembly,
+        &cam_cfg,
+        custom_predictor.as_ref(),
+    ) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("Atomic CAM compilation failed: {err}");
@@ -1011,6 +1062,10 @@ pub(crate) fn run_cam_cli(args: &[String]) -> ExitCode {
             "recharge_steps": recharge_steps,
             "unique_motifs": plan.unique_motif_count,
             "dfm_blocked_steps": plan.dfm_blocked_steps,
+            "yield_ranking_applied": plan.yield_ranking_applied,
+            "advisory_expected_yield": plan.advisory_expected_yield,
+            "advisory_raster_baseline_yield": plan.advisory_raster_baseline_yield,
+            "advisory_high_risk_steps": plan.advisory_high_risk_steps,
             "estimated_time_ns": estimated_time_ns,
             "compile_ms": elapsed_ms,
         });
@@ -1030,6 +1085,23 @@ pub(crate) fn run_cam_cli(args: &[String]) -> ExitCode {
             plan.unique_motif_count,
             estimated_time_ns
         );
+        if let Some(adv_y) = plan.advisory_expected_yield {
+            let baseline_note = plan
+                .advisory_raster_baseline_yield
+                .map(|b| format!(" vs raster {:.2}%", b * 100.0))
+                .unwrap_or_default();
+            println!(
+                "Yield Risk:   {:.2}% advisory est. yield{} · {} high-risk steps · order={}",
+                adv_y * 100.0,
+                baseline_note,
+                plan.advisory_high_risk_steps,
+                if plan.yield_ranking_applied {
+                    "risk-ranked"
+                } else {
+                    "raster"
+                }
+            );
+        }
         println!(
             "Validation:   seed DRC = {} errors · target DRC = {} errors · DFM blocked = {} · compiled in {:.1} ms",
             seed_drc.error_count, built.drc.error_count, plan.dfm_blocked_steps, elapsed_ms
@@ -1150,6 +1222,14 @@ pub(crate) fn run_factory_cli(args: &[String]) -> ExitCode {
         }
     };
     let enable_kmc_defects = cli.bool_flag("--kmc-defects");
+    let no_yield_rank = cli.bool_flag("--no-yield-rank");
+    let yield_weights_opt = match cli.value("--yield-weights") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
     let out_xyz_opt = match cli.value("--out") {
         Ok(v) => v,
         Err(e) => {
@@ -1207,11 +1287,40 @@ pub(crate) fn run_factory_cli(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        let yield_mode = if no_yield_rank {
+            ChemicalYieldMode::Off
+        } else if yield_weights_opt.is_some() {
+            ChemicalYieldMode::Neural
+        } else {
+            ChemicalYieldMode::default_for_build()
+        };
+        let custom_predictor = if yield_mode.is_enabled() {
+            if let Some(p) = yield_weights_opt {
+                match ChemicalYieldPredictor::from_file(Path::new(p)) {
+                    Ok(m) => Some(m),
+                    Err(err) => {
+                        eprintln!("Failed to load --yield-weights '{p}': {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                ChemicalYieldPredictor::bundled().ok().cloned()
+            }
+        } else {
+            None
+        };
         let cam_cfg = CamConfig {
+            compliance: ComplianceClass::from_stiffness_scale(stiffness_scale),
             check_dfm_reach: false,
+            yield_mode,
+            rank_by_yield_risk: yield_mode.is_enabled() && !no_yield_rank,
             ..CamConfig::default()
         };
-        match compile_atomic_cam(&built.assembly, &cam_cfg) {
+        match compile_atomic_cam_with_predictor(
+            &built.assembly,
+            &cam_cfg,
+            custom_predictor.as_ref(),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("Atomic CAM compilation failed: {e}");

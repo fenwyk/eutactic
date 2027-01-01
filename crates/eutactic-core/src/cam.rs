@@ -26,6 +26,10 @@ use crate::dfm::{
 };
 use crate::element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond};
 use crate::mechanosynthesis::TooltipRack;
+use crate::spatial::SpatialHash;
+use crate::yield_predictor::{
+    ChemicalRiskLevel, ChemicalYieldMode, ChemicalYieldPredictor, SiteYieldPrediction,
+};
 use glam::DQuat;
 
 /// Current `.eutactic-build.json` Atomic CAM schema version.
@@ -448,6 +452,7 @@ pub fn preflight_cam_target(assembly: &Assembly) -> CamPreflightReport {
                 approach_rays: 18,
                 layer_tolerance_angstrom: 0.9,
                 max_findings: 256,
+                ..DfmConfig::default()
             },
         );
         for (idx, status) in dfm.per_atom_status.iter().enumerate() {
@@ -625,6 +630,10 @@ pub fn auto_align_assembly_to_build_plate(assembly: &mut Assembly) -> bool {
     true
 }
 
+const fn default_rank_by_yield_risk() -> bool {
+    cfg!(feature = "bundled-yield-predictor")
+}
+
 /// Configuration for [`compile_atomic_cam`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CamConfig {
@@ -642,6 +651,13 @@ pub struct CamConfig {
     pub max_adjacent_radicals: usize,
     /// Whether to run 5-axis [`evaluate_site_approach`] DFM accessibility checks during planning.
     pub check_dfm_reach: bool,
+    /// Advisory chemical yield & side-reaction risk predictor mode (`Neural` or `Off`).
+    #[serde(default = "ChemicalYieldMode::default_for_build")]
+    pub yield_mode: ChemicalYieldMode,
+    /// When `true` and `yield_mode == Neural`, ranks per-layer deposition order greedily to
+    /// minimize predicted defect risk (with minimum slew distance as tie-breaker).
+    #[serde(default = "default_rank_by_yield_risk")]
+    pub rank_by_yield_risk: bool,
 }
 
 impl Default for CamConfig {
@@ -654,6 +670,8 @@ impl Default for CamConfig {
             slew_clearance_z_angstrom: 14.0,
             max_adjacent_radicals: 2,
             check_dfm_reach: true,
+            yield_mode: ChemicalYieldMode::default_for_build(),
+            rank_by_yield_risk: default_rank_by_yield_risk(),
         }
     }
 }
@@ -749,6 +767,9 @@ pub struct CamStep {
     pub geometry_delta: CamGeometryDelta,
     /// Estimated mechanical + reaction stroke duration in nanoseconds (`ns`).
     pub estimated_time_ns: f64,
+    /// Optional advisory neural chemical yield & risk prediction (never replaces live verification).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory_yield: Option<SiteYieldPrediction>,
 }
 
 /// Complete compiled Atomic CAM build plan (serializable as `.eutactic-build.json`).
@@ -776,6 +797,18 @@ pub struct AtomicCamPlan {
     pub unique_motif_count: usize,
     /// Number of reaction steps flagged `Blocked` by 5-axis Atomic DFM (`0` = fully manufacturable).
     pub dfm_blocked_steps: usize,
+    /// Whether per-layer deposition order was ranked using the advisory neural yield predictor.
+    #[serde(default)]
+    pub yield_ranking_applied: bool,
+    /// Advisory mean per-step deposition yield `mean P(success)` across planned `C₂` deposition steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory_expected_yield: Option<f64>,
+    /// Advisory mean per-step deposition yield under naive Y-X raster order (when ranking was applied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory_raster_baseline_yield: Option<f64>,
+    /// Number of planned reaction steps flagged `Elevated`, `High`, or `Blocked` by the advisory predictor.
+    #[serde(default)]
+    pub advisory_high_risk_steps: usize,
     /// Ordered sequence of reaction and tooltip-recharge steps.
     pub steps: Vec<CamStep>,
 }
@@ -799,6 +832,30 @@ pub fn compile_atomic_cam(
     target: &Assembly,
     config: &CamConfig,
 ) -> Result<AtomicCamPlan, CamError> {
+    let bundled = if config.yield_mode.is_enabled() {
+        ChemicalYieldPredictor::bundled().ok()
+    } else {
+        None
+    };
+    compile_atomic_cam_with_predictor(target, config, bundled)
+}
+
+/// Compiles a passivated diamondoid target [`Assembly`] into an [`AtomicCamPlan`] using an
+/// optional explicit [`ChemicalYieldPredictor`] for advisory step scoring and risk-ranked
+/// per-layer deposition ordering (never replacing live reactive verification).
+#[allow(clippy::too_many_lines)]
+pub fn compile_atomic_cam_with_predictor(
+    target: &Assembly,
+    config: &CamConfig,
+    predictor: Option<&ChemicalYieldPredictor>,
+) -> Result<AtomicCamPlan, CamError> {
+    let active_predictor = if config.yield_mode.is_enabled() {
+        predictor
+    } else {
+        None
+    };
+    let yield_ranking_applied = active_predictor.is_some() && config.rank_by_yield_risk;
+    let compliance_scale = config.compliance.stiffness_scale();
     if target.atoms.is_empty() {
         return Err(CamError::InvalidTarget(
             "Target assembly has zero atoms.".to_string(),
@@ -998,6 +1055,11 @@ pub fn compile_atomic_cam(
     let mut dfm_blocked_steps: usize = 0;
     let mut carbons_deposited: usize = 0;
     let mut deposition_strokes: usize = 0;
+    let mut advisory_high_risk_steps: usize = 0;
+    let mut raster_dep_p_success_sum: f64 = 0.0;
+    let mut raster_dep_scored_count: usize = 0;
+    let mut ranked_dep_p_success_sum: f64 = 0.0;
+    let mut ranked_dep_scored_count: usize = 0;
 
     let additive_layer_keys: Vec<i32> = layer_keys.into_iter().skip(seed_layer_count).collect();
     let additive_layer_count = additive_layer_keys.len();
@@ -1053,6 +1115,7 @@ pub fn compile_atomic_cam(
             slew_waypoints_a: waypoints,
             geometry_delta: CamGeometryDelta::default(),
             estimated_time_ns: 0.85,
+            advisory_yield: None,
         });
         *cur_pos = dock_p;
     };
@@ -1114,7 +1177,103 @@ pub fn compile_atomic_cam(
             }
         }
 
-        for group in groups {
+        // Order candidate dimer/cap groups within this layer:
+        // When the advisory neural yield predictor is active and `rank_by_yield_risk` is true,
+        // greedily select the next lowest-defect-risk group on the live growing crystal (breaking
+        // near-ties by shortest 3D slew distance). Otherwise keep deterministic Y-X raster order.
+        let remaining_groups = groups;
+        if let Some(pred) = active_predictor
+            && !remaining_groups.is_empty()
+        {
+            // Evaluate naive Y-X raster baseline deposition survival on the layer start geometry
+            // for transparent advisory A/B telemetry.
+            let pos0 = live_asm.posed_positions();
+            let mut grid0 = SpatialHash::with_capacity(5.5, pos0.len() / 4 + 1);
+            for (idx, &p) in pos0.iter().enumerate() {
+                grid0.insert(idx, p);
+            }
+            for grp in &remaining_groups {
+                let subs =
+                    live_substrate_indices_for_group(target, &live_asm, &present_target, grp);
+                if !subs.is_empty() {
+                    let y = pred.predict_site_with_grid(
+                        &live_asm,
+                        &pos0,
+                        &grid0,
+                        &subs,
+                        TooltipKind::Dcb6Ge,
+                        config.compliance,
+                        compliance_scale,
+                        0.45,
+                        Some(DVec3::Z),
+                    );
+                    raster_dep_p_success_sum += f64::from(y.p_success);
+                    raster_dep_scored_count += 1;
+                }
+            }
+        }
+
+        let mut layer_done = vec![false; remaining_groups.len()];
+        let n_layer_groups = remaining_groups.len();
+        for _g_step in 0..n_layer_groups {
+            let pick_idx = if let Some(pred) = active_predictor
+                && yield_ranking_applied
+            {
+                let pos_now = live_asm.posed_positions();
+                let mut grid_now = SpatialHash::with_capacity(5.5, pos_now.len() / 4 + 1);
+                for (idx, &p) in pos_now.iter().enumerate() {
+                    grid_now.insert(idx, p);
+                }
+                let tip_v = DVec3::from_array(current_tip_pos);
+                let mut best_i: Option<usize> = None;
+                let mut best_cost = f64::INFINITY;
+                for (cand_i, grp) in remaining_groups.iter().enumerate() {
+                    if layer_done.get(cand_i).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    let subs =
+                        live_substrate_indices_for_group(target, &live_asm, &present_target, grp);
+                    let risk_cost = if subs.is_empty() {
+                        0.0
+                    } else {
+                        let y = pred.predict_site_with_grid(
+                            &live_asm,
+                            &pos_now,
+                            &grid_now,
+                            &subs,
+                            TooltipKind::Dcb6Ge,
+                            config.compliance,
+                            compliance_scale,
+                            0.45,
+                            Some(DVec3::Z),
+                        );
+                        // Primary objective: minimize defect probability & risk; gentle tie-break on slew distance.
+                        let grp_pos = grp
+                            .first()
+                            .and_then(|&t| target.atoms.get(t))
+                            .map_or(tip_v, Atom::position);
+                        let slew_tie = tip_v.distance(grp_pos) * 1.0e-5;
+                        f64::from(y.risk_score) + y.per_step_error_prob + slew_tie
+                    };
+                    if risk_cost < best_cost {
+                        best_cost = risk_cost;
+                        best_i = Some(cand_i);
+                    }
+                }
+                best_i
+            } else {
+                layer_done.iter().position(|&d| !d)
+            };
+
+            let Some(chosen) = pick_idx else {
+                break;
+            };
+            if let Some(slot) = layer_done.get_mut(chosen) {
+                *slot = true;
+            }
+            let Some(group) = remaining_groups.get(chosen).cloned() else {
+                continue;
+            };
             // A. Abstract all temporary cap-H atoms blocking substrate bonds for this C₂ dimer / atom.
             let mut substrate_sids_for_group: Vec<u32> = Vec::new();
             for &t_new in &group {
@@ -1141,36 +1300,59 @@ pub fn compile_atomic_cam(
                             .atoms
                             .iter()
                             .position(|a| a.stable_id == temp_h_sid);
-                        let (h_pos, approach_dir, dfm_status, motif) = if let Some(hi) = h_live_idx
-                        {
-                            let pos = live_asm.atoms.get(hi).map_or([0.0; 3], |a| a.pos);
-                            let (st, dir) = eval_dfm_site(
-                                &live_asm,
-                                hi,
-                                TooltipKind::HAbstraction,
-                                config.check_dfm_reach,
-                            );
-                            let sig = compute_motif_signature(
-                                &live_asm,
-                                &[hi],
-                                TooltipKind::HAbstraction,
-                                config.compliance,
-                            );
-                            (pos, dir, st, sig)
-                        } else {
-                            let pos = new_src.pos;
-                            let sig = compute_motif_signature(
-                                &live_asm,
-                                &[],
-                                TooltipKind::HAbstraction,
-                                config.compliance,
-                            );
-                            (pos, [0.0, 0.0, 1.0], DfmSiteStatus::Clear, sig)
-                        };
+                        let (h_pos, approach_dir, dfm_status, dfm_acc, motif) =
+                            if let Some(hi) = h_live_idx {
+                                let pos = live_asm.atoms.get(hi).map_or([0.0; 3], |a| a.pos);
+                                let (st, dir, acc) = eval_dfm_site(
+                                    &live_asm,
+                                    hi,
+                                    TooltipKind::HAbstraction,
+                                    config.check_dfm_reach,
+                                );
+                                let sig = compute_motif_signature(
+                                    &live_asm,
+                                    &[hi],
+                                    TooltipKind::HAbstraction,
+                                    config.compliance,
+                                );
+                                (pos, dir, st, acc, sig)
+                            } else {
+                                let pos = new_src.pos;
+                                let sig = compute_motif_signature(
+                                    &live_asm,
+                                    &[],
+                                    TooltipKind::HAbstraction,
+                                    config.compliance,
+                                );
+                                (pos, [0.0, 0.0, 1.0], DfmSiteStatus::Clear, 0.45_f32, sig)
+                            };
                         if dfm_status == DfmSiteStatus::Blocked {
                             dfm_blocked_steps += 1;
                         }
                         unique_motifs.insert(motif.hash);
+                        let h_advisory = active_predictor.and_then(|pred| {
+                            h_live_idx.map(|hi| {
+                                pred.predict_site(
+                                    &live_asm,
+                                    &[hi],
+                                    TooltipKind::HAbstraction,
+                                    config.compliance,
+                                    compliance_scale,
+                                    dfm_acc,
+                                    Some(DVec3::from_array(approach_dir)),
+                                )
+                            })
+                        });
+                        if let Some(ref y) = h_advisory
+                            && matches!(
+                                y.risk_level,
+                                ChemicalRiskLevel::Elevated
+                                    | ChemicalRiskLevel::High
+                                    | ChemicalRiskLevel::Blocked
+                            )
+                        {
+                            advisory_high_risk_steps += 1;
+                        }
                         let delta = CamGeometryDelta {
                             removed_stable_ids: vec![temp_h_sid],
                             added_atoms: Vec::new(),
@@ -1187,6 +1369,7 @@ pub fn compile_atomic_cam(
                             slew_waypoints_a: make_waypoints(current_tip_pos, h_pos),
                             geometry_delta: delta,
                             estimated_time_ns: 0.45,
+                            advisory_yield: h_advisory,
                         };
                         apply_cam_step(&mut live_asm, &step)?;
                         rack.mark_spent(TooltipKind::HAbstraction);
@@ -1227,7 +1410,7 @@ pub fn compile_atomic_cam(
                     [0.0, 0.0, 0.0]
                 }
             };
-            let (dep_dfm, dep_dir) = if let Some(&first_sub) = sub_live_indices.first() {
+            let (dep_dfm, dep_dir, dep_acc) = if let Some(&first_sub) = sub_live_indices.first() {
                 eval_dfm_site(
                     &live_asm,
                     first_sub,
@@ -1235,7 +1418,7 @@ pub fn compile_atomic_cam(
                     config.check_dfm_reach,
                 )
             } else {
-                (DfmSiteStatus::Clear, [0.0, 0.0, 1.0])
+                (DfmSiteStatus::Clear, [0.0, 0.0, 1.0], 0.45_f32)
             };
             if dep_dfm == DfmSiteStatus::Blocked {
                 dfm_blocked_steps += 1;
@@ -1247,6 +1430,33 @@ pub fn compile_atomic_cam(
                 config.compliance,
             );
             unique_motifs.insert(dep_motif.hash);
+            let dep_advisory = active_predictor.and_then(|pred| {
+                if sub_live_indices.is_empty() {
+                    None
+                } else {
+                    Some(pred.predict_site(
+                        &live_asm,
+                        &sub_live_indices,
+                        TooltipKind::Dcb6Ge,
+                        config.compliance,
+                        compliance_scale,
+                        dep_acc,
+                        Some(DVec3::from_array(dep_dir)),
+                    ))
+                }
+            });
+            if let Some(ref y) = dep_advisory {
+                ranked_dep_p_success_sum += f64::from(y.p_success);
+                ranked_dep_scored_count += 1;
+                if matches!(
+                    y.risk_level,
+                    ChemicalRiskLevel::Elevated
+                        | ChemicalRiskLevel::High
+                        | ChemicalRiskLevel::Blocked
+                ) {
+                    advisory_high_risk_steps += 1;
+                }
+            }
 
             let mut added_carbons: Vec<CamAddedAtom> = Vec::with_capacity(group.len());
             for (g_i, &t_new) in group.iter().enumerate() {
@@ -1290,6 +1500,7 @@ pub fn compile_atomic_cam(
                     added_atoms: added_carbons,
                 },
                 estimated_time_ns: 0.65,
+                advisory_yield: dep_advisory,
             };
             apply_cam_step(&mut live_asm, &dep_step)?;
             rack.mark_spent(TooltipKind::Dcb6Ge);
@@ -1362,8 +1573,8 @@ pub fn compile_atomic_cam(
                         .atoms
                         .iter()
                         .position(|a| a.stable_id == src.stable_id);
-                    let (don_dfm, don_dir, don_motif) = if let Some(hi) = host_live_idx {
-                        let (st, dir) = eval_dfm_site(
+                    let (don_dfm, don_dir, don_acc, don_motif) = if let Some(hi) = host_live_idx {
+                        let (st, dir, acc) = eval_dfm_site(
                             &live_asm,
                             hi,
                             TooltipKind::HDonation,
@@ -1375,7 +1586,7 @@ pub fn compile_atomic_cam(
                             TooltipKind::HDonation,
                             config.compliance,
                         );
-                        (st, dir, sig)
+                        (st, dir, acc, sig)
                     } else {
                         let sig = compute_motif_signature(
                             &live_asm,
@@ -1383,12 +1594,35 @@ pub fn compile_atomic_cam(
                             TooltipKind::HDonation,
                             config.compliance,
                         );
-                        (DfmSiteStatus::Clear, [0.0, 0.0, 1.0], sig)
+                        (DfmSiteStatus::Clear, [0.0, 0.0, 1.0], 0.45_f32, sig)
                     };
                     if don_dfm == DfmSiteStatus::Blocked {
                         dfm_blocked_steps += 1;
                     }
                     unique_motifs.insert(don_motif.hash);
+                    let don_advisory = active_predictor.and_then(|pred| {
+                        host_live_idx.map(|hi| {
+                            pred.predict_site(
+                                &live_asm,
+                                &[hi],
+                                TooltipKind::HDonation,
+                                config.compliance,
+                                compliance_scale,
+                                don_acc,
+                                Some(DVec3::from_array(don_dir)),
+                            )
+                        })
+                    });
+                    if let Some(ref y) = don_advisory
+                        && matches!(
+                            y.risk_level,
+                            ChemicalRiskLevel::Elevated
+                                | ChemicalRiskLevel::High
+                                | ChemicalRiskLevel::Blocked
+                        )
+                    {
+                        advisory_high_risk_steps += 1;
+                    }
 
                     let h_pos = added_pass.pos;
                     let don_step = CamStep {
@@ -1406,6 +1640,7 @@ pub fn compile_atomic_cam(
                             added_atoms: vec![added_pass],
                         },
                         estimated_time_ns: 0.45,
+                        advisory_yield: don_advisory,
                     };
                     apply_cam_step(&mut live_asm, &don_step)?;
                     rack.mark_spent(TooltipKind::HDonation);
@@ -1422,6 +1657,18 @@ pub fn compile_atomic_cam(
 
     let seed_atom_count = seed_asm.atoms.len();
     let target_atom_count = live_asm.atoms.len();
+    let advisory_expected_yield = if active_predictor.is_some() && ranked_dep_scored_count > 0 {
+        let denom = f64::from(u32::try_from(ranked_dep_scored_count).unwrap_or(1));
+        Some((ranked_dep_p_success_sum / denom).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    let advisory_raster_baseline_yield = if yield_ranking_applied && raster_dep_scored_count > 0 {
+        let denom = f64::from(u32::try_from(raster_dep_scored_count).unwrap_or(1));
+        Some((raster_dep_p_success_sum / denom).clamp(0.0, 1.0))
+    } else {
+        None
+    };
 
     Ok(AtomicCamPlan {
         schema_version: CAM_SCHEMA_VERSION,
@@ -1435,6 +1682,10 @@ pub fn compile_atomic_cam(
         deposition_strokes,
         unique_motif_count: unique_motifs.len(),
         dfm_blocked_steps,
+        yield_ranking_applied,
+        advisory_expected_yield,
+        advisory_raster_baseline_yield,
+        advisory_high_risk_steps,
         steps,
     })
 }
@@ -1553,15 +1804,46 @@ pub fn apply_cam_step(assembly: &mut Assembly, step: &CamStep) -> Result<(), Cam
     Ok(())
 }
 
+/// Resolves live substrate heavy-atom indices in `live_asm` supporting a candidate `group`.
+fn live_substrate_indices_for_group(
+    target: &Assembly,
+    live_asm: &Assembly,
+    present_target: &[bool],
+    group: &[usize],
+) -> Vec<usize> {
+    let mut sub_live_indices: Vec<usize> = Vec::new();
+    for &t_new in group {
+        let Some(new_src) = target.atoms.get(t_new) else {
+            continue;
+        };
+        for bond in &new_src.bonds {
+            let t_sub = bond.target();
+            if !present_target.get(t_sub).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(sub_src) = target.atoms.get(t_sub)
+                && let Some(li) = live_asm
+                    .atoms
+                    .iter()
+                    .position(|a| a.stable_id == sub_src.stable_id)
+                && !sub_live_indices.contains(&li)
+            {
+                sub_live_indices.push(li);
+            }
+        }
+    }
+    sub_live_indices
+}
+
 /// Evaluates 5-axis tooltip reachability at `atom_idx` in `LayerByLayerZ` mode.
 fn eval_dfm_site(
     assembly: &Assembly,
     atom_idx: usize,
     tooltip: TooltipKind,
     enabled: bool,
-) -> (DfmSiteStatus, [f64; 3]) {
+) -> (DfmSiteStatus, [f64; 3], f32) {
     if !enabled {
-        return (DfmSiteStatus::Clear, [0.0, 0.0, 1.0]);
+        return (DfmSiteStatus::Clear, [0.0, 0.0, 1.0], 0.45);
     }
     let cfg = DfmConfig {
         tooltip,
@@ -1572,8 +1854,9 @@ fn eval_dfm_site(
         Some(cone) => (
             cone.status,
             cone.best_approach_dir.unwrap_or([0.0, 0.0, 1.0]),
+            cone.accessibility_fraction,
         ),
-        None => (DfmSiteStatus::Clear, [0.0, 0.0, 1.0]),
+        None => (DfmSiteStatus::Clear, [0.0, 0.0, 1.0], 0.45),
     }
 }
 

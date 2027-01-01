@@ -10,8 +10,13 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::assembly::Assembly;
+use crate::cam::ComplianceClass;
 use crate::element::{Atom, AtomFlags, Hybridization};
 use crate::spatial::SpatialHash;
+use crate::yield_predictor::{
+    ChemicalRiskLevel, ChemicalYieldMode, ChemicalYieldPredictor, SiteYieldPrediction,
+    resolve_dfm_yield_targets,
+};
 
 /// Library of standard mechanosynthetic tooltip envelopes for Atomic DFM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -169,6 +174,10 @@ impl DfmBuildMode {
     }
 }
 
+const fn default_dfm_compliance() -> ComplianceClass {
+    ComplianceClass::StiffHexapod12nm
+}
+
 /// Configuration for [`run_atomic_dfm`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DfmConfig {
@@ -182,6 +191,12 @@ pub struct DfmConfig {
     pub layer_tolerance_angstrom: f64,
     /// Maximum number of hotspot findings recorded in the report (default `64`).
     pub max_findings: usize,
+    /// Manipulator compliance regime used for advisory chemical yield & risk estimation.
+    #[serde(default = "default_dfm_compliance")]
+    pub compliance: ComplianceClass,
+    /// Advisory chemical yield & side-reaction risk predictor mode (`Neural` or `Off`).
+    #[serde(default = "ChemicalYieldMode::default_for_build")]
+    pub yield_mode: ChemicalYieldMode,
 }
 
 impl Default for DfmConfig {
@@ -192,6 +207,8 @@ impl Default for DfmConfig {
             approach_rays: 26,
             layer_tolerance_angstrom: 0.9,
             max_findings: 64,
+            compliance: ComplianceClass::StiffHexapod12nm,
+            yield_mode: ChemicalYieldMode::default_for_build(),
         }
     }
 }
@@ -222,10 +239,10 @@ impl DfmSiteStatus {
     }
 }
 
-/// Actionable Atomic DFM finding for a blocked or tight-access surface site.
+/// Actionable Atomic DFM finding for a blocked, tight-access, or chemically risky surface site.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DfmFinding {
-    /// Site accessibility classification (`Blocked` or `Tight`).
+    /// Site accessibility classification (`Blocked`, `Tight`, or `Clear` for chemical-only hotspots).
     pub status: DfmSiteStatus,
     /// Atom index in [`Assembly::atoms`].
     pub atom_index: usize,
@@ -239,6 +256,42 @@ pub struct DfmFinding {
     pub summary: String,
     /// Plain-language engineering remediation.
     pub remediation: String,
+    /// Optional advisory chemical yield & side-reaction risk prediction for this site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chemical_prediction: Option<SiteYieldPrediction>,
+}
+
+/// Aggregate advisory chemical yield & side-reaction risk summary attached to a [`DfmReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DfmChemicalRiskSummary {
+    /// Operating mode that generated this advisory summary.
+    pub mode: ChemicalYieldMode,
+    /// Manipulator compliance regime evaluated.
+    pub compliance: ComplianceClass,
+    /// Model version tag from the loaded `EYIELD01` weight pack.
+    pub model_version: String,
+    /// Number of exposed surface sites scored.
+    pub scored_site_count: usize,
+    /// Sites classified as `Low` risk (`P(success) >= 0.90`, `P(side) < 0.04`).
+    pub low_risk_count: usize,
+    /// Sites classified as `Moderate` chemical risk.
+    pub moderate_risk_count: usize,
+    /// Sites classified as `Elevated` chemical risk.
+    pub elevated_risk_count: usize,
+    /// Sites classified as `High` chemical risk or `Blocked`.
+    pub high_risk_count: usize,
+    /// Mean predicted single-step reaction yield across reachable surface sites (`0.0..=1.0`).
+    pub mean_p_success: f64,
+    /// Minimum predicted single-step reaction yield across reachable surface sites (`0.0..=1.0`).
+    pub min_p_success: f64,
+    /// Maximum predicted side-reaction / tip-damage probability across reachable sites (`0.0..=1.0`).
+    pub max_p_side_reaction: f64,
+    /// Mean predicted forward activation barrier `ΔE‡` (`eV`) across reachable sites.
+    pub mean_barrier_ev: f64,
+    /// Maximum predicted peak tool-tip force (`nN`) across reachable sites.
+    pub max_peak_force_nn: f64,
+    /// Always `true`: advisory only; exact 5-axis geometry still gates reachability.
+    pub is_advisory: bool,
 }
 
 /// Complete Atomic DFM manufacturability report for an [`Assembly`].
@@ -266,6 +319,18 @@ pub struct DfmReport {
     pub per_atom_accessibility: Vec<f32>,
     /// Top blocked and tight-access hotspots sorted by severity (`Blocked` first, then lowest access).
     pub findings: Vec<DfmFinding>,
+    /// Optional advisory chemical yield & side-reaction risk summary (present when `yield_mode == Neural`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chemical_risk: Option<DfmChemicalRiskSummary>,
+    /// Per-atom advisory composite chemical risk score (`0.0..=1.0`, `-1.0` for interior; empty when `Off`).
+    #[serde(default)]
+    pub per_atom_yield_risk: Vec<f32>,
+    /// Per-atom advisory reaction yield `P(success)` (`0.0..=1.0`, `1.0` for interior; empty when `Off`).
+    #[serde(default)]
+    pub per_atom_p_success: Vec<f32>,
+    /// Top advisory chemical-risk hotspots (`Elevated`, `High`, or `Blocked`, sorted by risk score).
+    #[serde(default)]
+    pub chemical_findings: Vec<DfmFinding>,
 }
 
 impl DfmReport {
@@ -276,9 +341,33 @@ impl DfmReport {
     }
 }
 
-/// Runs 5-axis mechanosynthetic tooltip reachability and steric occlusion DFM on `assembly`.
+/// Runs 5-axis mechanosynthetic tooltip reachability and steric occlusion DFM on `assembly`,
+/// attaching advisory chemical yield & side-reaction risk predictions when `config.yield_mode`
+/// is enabled and the bundled `EYIELD01` model is available.
 #[must_use]
 pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
+    let bundled = if config.yield_mode.is_enabled() {
+        ChemicalYieldPredictor::bundled().ok()
+    } else {
+        None
+    };
+    run_atomic_dfm_with_predictor(assembly, config, bundled)
+}
+
+/// Runs 5-axis mechanosynthetic tooltip reachability DFM on `assembly` with an optional explicit
+/// [`ChemicalYieldPredictor`] (pass `None` or set `config.yield_mode = ChemicalYieldMode::Off`
+/// for strictly geometry-only DFM).
+#[must_use]
+pub fn run_atomic_dfm_with_predictor(
+    assembly: &Assembly,
+    config: &DfmConfig,
+    predictor: Option<&ChemicalYieldPredictor>,
+) -> DfmReport {
+    let active_predictor = if config.yield_mode.is_enabled() {
+        predictor
+    } else {
+        None
+    };
     let n = assembly.atoms.len();
     let positions = assembly.posed_positions();
     let env = config.tooltip.envelope();
@@ -295,12 +384,35 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
 
     let mut per_atom_status = vec![DfmSiteStatus::Interior; n];
     let mut per_atom_accessibility = vec![1.0_f32; n];
+    let mut per_atom_yield_risk = if active_predictor.is_some() {
+        vec![-1.0_f32; n]
+    } else {
+        Vec::new()
+    };
+    let mut per_atom_p_success = if active_predictor.is_some() {
+        vec![1.0_f32; n]
+    } else {
+        Vec::new()
+    };
     let mut surface_atom_count = 0usize;
     let mut clear_count = 0usize;
     let mut tight_count = 0usize;
     let mut blocked_count = 0usize;
     let mut blocked_findings: Vec<DfmFinding> = Vec::new();
     let mut tight_findings: Vec<DfmFinding> = Vec::new();
+    let mut chemical_findings: Vec<DfmFinding> = Vec::new();
+
+    let mut low_risk_count = 0usize;
+    let mut moderate_risk_count = 0usize;
+    let mut elevated_risk_count = 0usize;
+    let mut high_risk_count = 0usize;
+    let mut reach_scored_count = 0usize;
+    let mut sum_p_success = 0.0_f64;
+    let mut min_p_success = 1.0_f64;
+    let mut max_p_side = 0.0_f64;
+    let mut sum_barrier = 0.0_f64;
+    let mut max_peak_force = 0.0_f64;
+    let compliance_scale = config.compliance.stiffness_scale();
 
     let gather_r = env.shank_length_angstrom + 2.5;
     let exposed_indices: Vec<usize> = assembly
@@ -327,12 +439,39 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
         })
         .collect();
 
-    let eval_site = |i: usize| -> (usize, DVec3, DfmSiteStatus, f32, u32, u32, Option<DVec3>) {
+    let eval_site = |i: usize| -> (
+        usize,
+        DVec3,
+        DfmSiteStatus,
+        f32,
+        u32,
+        u32,
+        Option<DVec3>,
+        Option<SiteYieldPrediction>,
+    ) {
         let Some(atom) = assembly.atoms.get(i) else {
-            return (i, DVec3::ZERO, DfmSiteStatus::Interior, 1.0, 0, 0, None);
+            return (
+                i,
+                DVec3::ZERO,
+                DfmSiteStatus::Interior,
+                1.0,
+                0,
+                0,
+                None,
+                None,
+            );
         };
         let Some(&pi) = positions.get(i) else {
-            return (i, DVec3::ZERO, DfmSiteStatus::Interior, 1.0, 0, 0, None);
+            return (
+                i,
+                DVec3::ZERO,
+                DfmSiteStatus::Interior,
+                1.0,
+                0,
+                0,
+                None,
+                None,
+            );
         };
         let mut normal_sum = DVec3::ZERO;
         for b in &atom.bonds {
@@ -451,7 +590,21 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
         } else {
             DfmSiteStatus::Clear
         };
-        (i, pi, status, frac, clear_rays, tested, best_dir)
+        let pred = active_predictor.map(|model| {
+            let targets = resolve_dfm_yield_targets(assembly, &positions, &grid, i, config.tooltip);
+            model.predict_site_with_grid(
+                assembly,
+                &positions,
+                &grid,
+                &targets,
+                config.tooltip,
+                config.compliance,
+                compliance_scale,
+                frac,
+                best_dir,
+            )
+        });
+        (i, pi, status, frac, clear_rays, tested, best_dir, pred)
     };
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -462,7 +615,7 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
     #[cfg(target_arch = "wasm32")]
     let site_results: Vec<_> = exposed_indices.iter().map(|&i| eval_site(i)).collect();
 
-    for (i, pi, status, frac, clear_rays, tested, best_dir) in site_results {
+    for (i, pi, status, frac, clear_rays, tested, best_dir, pred) in site_results {
         let Some(atom) = assembly.atoms.get(i) else {
             continue;
         };
@@ -479,6 +632,66 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
         }
         if let Some(slot) = per_atom_accessibility.get_mut(i) {
             *slot = frac;
+        }
+
+        if let Some(ref y_pred) = pred {
+            if let Some(slot) = per_atom_yield_risk.get_mut(i) {
+                *slot = y_pred.risk_score;
+            }
+            if let Some(slot) = per_atom_p_success.get_mut(i) {
+                *slot = y_pred.p_success;
+            }
+            match y_pred.risk_level {
+                ChemicalRiskLevel::Low => low_risk_count += 1,
+                ChemicalRiskLevel::Moderate => moderate_risk_count += 1,
+                ChemicalRiskLevel::Elevated => elevated_risk_count += 1,
+                ChemicalRiskLevel::High | ChemicalRiskLevel::Blocked => high_risk_count += 1,
+            }
+            if status != DfmSiteStatus::Blocked {
+                reach_scored_count += 1;
+                sum_p_success += f64::from(y_pred.p_success);
+                min_p_success = min_p_success.min(f64::from(y_pred.p_success));
+                max_p_side = max_p_side.max(f64::from(y_pred.p_side_reaction));
+                sum_barrier += f64::from(y_pred.barrier_ev);
+                max_peak_force = max_peak_force.max(f64::from(y_pred.peak_force_nn));
+            }
+            if matches!(
+                y_pred.risk_level,
+                ChemicalRiskLevel::Elevated | ChemicalRiskLevel::High | ChemicalRiskLevel::Blocked
+            ) && chemical_findings.len() < config.max_findings.saturating_mul(4).max(128)
+            {
+                let part_name = assembly.part_name(atom.part_id);
+                let chem_summary = format!(
+                    "{} site #{} in {} — {:.0}% est. yield · {:.0}% side-rxn · {:.2} eV barrier · {:.1} nN peak (Advisory)",
+                    atom.element.display_name(),
+                    i,
+                    part_name,
+                    f64::from(y_pred.p_success) * 100.0,
+                    f64::from(y_pred.p_side_reaction) * 100.0,
+                    f64::from(y_pred.barrier_ev),
+                    f64::from(y_pred.peak_force_nn),
+                );
+                let chem_remediation = if y_pred.risk_level == ChemicalRiskLevel::Blocked {
+                    "Site is sterically blocked; synthesize layer-by-layer (+Z) or open cavity clearance."
+                        .to_string()
+                } else if y_pred.p_side_reaction >= 0.12 {
+                    "High side-reaction risk: stiffen manipulator arm (12 nm hexapod), keep adjacent radicals passivated, or widen neighboring steric clearance."
+                        .to_string()
+                } else {
+                    "Elevated transfer failure risk: reduce thermal tip jitter (higher arm stiffness), relax surface strain, or adjust 5-axis approach angle."
+                        .to_string()
+                };
+                chemical_findings.push(DfmFinding {
+                    status,
+                    atom_index: i,
+                    focus_pos: [pi.x, pi.y, pi.z],
+                    accessibility_fraction: frac,
+                    best_approach_dir: best_dir.map(|d| [d.x, d.y, d.z]),
+                    summary: chem_summary,
+                    remediation: chem_remediation,
+                    chemical_prediction: Some(y_pred.clone()),
+                });
+            }
         }
 
         let collect = match status {
@@ -528,6 +741,7 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
                 best_approach_dir: best_dir.map(|d| [d.x, d.y, d.z]),
                 summary,
                 remediation,
+                chemical_prediction: pred,
             };
             if status == DfmSiteStatus::Blocked {
                 blocked_findings.push(finding);
@@ -556,6 +770,52 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
     });
     raw_findings.truncate(config.max_findings);
 
+    chemical_findings.sort_by(|a, b| {
+        let ra = a
+            .chemical_prediction
+            .as_ref()
+            .map_or(0.0_f32, |p| p.risk_score);
+        let rb = b
+            .chemical_prediction
+            .as_ref()
+            .map_or(0.0_f32, |p| p.risk_score);
+        rb.total_cmp(&ra)
+            .then_with(|| a.atom_index.cmp(&b.atom_index))
+    });
+    chemical_findings.truncate(config.max_findings);
+
+    let chemical_risk = active_predictor.map(|model| {
+        let denom = f64::from(u32::try_from(reach_scored_count).unwrap_or(u32::MAX)).max(1.0);
+        DfmChemicalRiskSummary {
+            mode: config.yield_mode,
+            compliance: config.compliance,
+            model_version: model.meta.version_tag.clone(),
+            scored_site_count: surface_atom_count,
+            low_risk_count,
+            moderate_risk_count,
+            elevated_risk_count,
+            high_risk_count,
+            mean_p_success: if reach_scored_count > 0 {
+                sum_p_success / denom
+            } else {
+                0.0
+            },
+            min_p_success: if reach_scored_count > 0 {
+                min_p_success
+            } else {
+                0.0
+            },
+            max_p_side_reaction: max_p_side,
+            mean_barrier_ev: if reach_scored_count > 0 {
+                sum_barrier / denom
+            } else {
+                0.0
+            },
+            max_peak_force_nn: max_peak_force,
+            is_advisory: true,
+        }
+    });
+
     let (manufacturability_pct, clear_pct) = if surface_atom_count > 0 {
         let denom = f64::from(u32::try_from(surface_atom_count).unwrap_or(u32::MAX));
         let reach = f64::from(u32::try_from(clear_count + tight_count).unwrap_or(u32::MAX));
@@ -577,6 +837,10 @@ pub fn run_atomic_dfm(assembly: &Assembly, config: &DfmConfig) -> DfmReport {
         per_atom_status,
         per_atom_accessibility,
         findings: raw_findings,
+        chemical_risk,
+        per_atom_yield_risk,
+        per_atom_p_success,
+        chemical_findings,
     }
 }
 

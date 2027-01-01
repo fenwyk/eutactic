@@ -67,6 +67,12 @@ NAV_GROUPS = [
                 "171.3 KB topology-free ZBL + 1-hop ACE-MLP (C, H, Ge) for offline & WebGPU DCB6Ge/GeH₃ strokes and M12 Factory verification.",
             ),
             (
+                "CHEMICAL_YIELD.md",
+                "chemical-yield",
+                "Chemical Yield & Side-Reaction Risk (DFM/CAM)",
+                "33.05 KB O(3)-invariant ORB-v3-trained advisory chemical yield predictor upgrading Atomic DFM heatmaps & CAM build-order ranking.",
+            ),
+            (
                 "DESIGN_SWEEP_SURROGATE.md",
                 "design-sweep-surrogate",
                 "Design-Sweep GP Surrogate & Bayes Opt",

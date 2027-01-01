@@ -16,17 +16,19 @@ pub mod passivation;
 pub mod spatial;
 pub mod subbox;
 pub mod volume;
+pub mod yield_predictor;
 
 pub use assembly::{Assembly, KinematicMate, MateCoupling, PartMeta};
 pub use cam::{
     AtomicCamPlan, CAM_SCHEMA_VERSION, CamAddedAtom, CamConfig, CamError, CamGeometryDelta,
     CamPreflightReport, CamStep, CamStepOp, ComplianceClass, MotifSignature, SurfaceMotifClass,
     apply_cam_step, auto_align_assembly_to_build_plate, compile_atomic_cam,
-    compute_motif_signature, preflight_cam_target,
+    compile_atomic_cam_with_predictor, compute_motif_signature, preflight_cam_target,
 };
 pub use dfm::{
-    DfmBuildMode, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus, SiteApproachCone,
-    TooltipEnvelope, TooltipKind, evaluate_site_approach, run_atomic_dfm,
+    DfmBuildMode, DfmChemicalRiskSummary, DfmConfig, DfmFinding, DfmReport, DfmSiteStatus,
+    SiteApproachCone, TooltipEnvelope, TooltipKind, evaluate_site_approach, run_atomic_dfm,
+    run_atomic_dfm_with_predictor,
 };
 pub use drc::{
     DrcConfig, DrcFinding, DrcReport, DrcRule, DrcSeverity, PartPairClearance, SweptDrcFinding,
@@ -69,3 +71,9 @@ pub use subbox::{
     infer_dynamic_bonds, suggested_subbox_center,
 };
 pub use volume::{Aabb, MaterializeError, VolumeExpr};
+pub use yield_predictor::{
+    ChemicalRiskLevel, ChemicalYieldMode, ChemicalYieldPredictor, EYIELD_MAGIC,
+    EYIELD_SCHEMA_VERSION, SiteYieldPrediction, YIELD_FEATURE_DIM, YIELD_OUTPUT_DIM,
+    YIELD_PREDICTOR_UI_EXPLANATION, YieldModelMetadata, YieldPredictorError, extract_site_features,
+    extract_site_features_with_grid, resolve_dfm_yield_targets,
+};

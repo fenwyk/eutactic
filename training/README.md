@@ -2,7 +2,7 @@
 
 This directory holds the reproducible Python training scripts, bundled weight packs, and local GPU MLIP HTTP server for `eutactic` (`MIT OR Apache-2.0`).
 
-For the full mathematical architecture, teacher license hygiene, `v1 → v2` physics design decisions, and verification gates, see **[`docs/NEURAL_SOLVERS.md`](../docs/NEURAL_SOLVERS.md)**, **[`docs/REACTIVE_MECHANOSYNTH.md`](../docs/REACTIVE_MECHANOSYNTH.md)**, **[`docs/FIRE_WARMSTART.md`](../docs/FIRE_WARMSTART.md)**, **[`docs/POLAR_CHARGES.md`](../docs/POLAR_CHARGES.md)**, **[`docs/DENOISER.md`](../docs/DENOISER.md)**, **[`docs/CAVITY_AO.md`](../docs/CAVITY_AO.md)**, and **[`docs/MLIP_ADAPTER.md`](../docs/MLIP_ADAPTER.md)**.
+For the full mathematical architecture, teacher license hygiene, `v1 → v2` physics design decisions, and verification gates, see **[`docs/NEURAL_SOLVERS.md`](../docs/NEURAL_SOLVERS.md)**, **[`docs/REACTIVE_MECHANOSYNTH.md`](../docs/REACTIVE_MECHANOSYNTH.md)**, **[`docs/CHEMICAL_YIELD.md`](../docs/CHEMICAL_YIELD.md)**, **[`docs/FIRE_WARMSTART.md`](../docs/FIRE_WARMSTART.md)**, **[`docs/POLAR_CHARGES.md`](../docs/POLAR_CHARGES.md)**, **[`docs/DENOISER.md`](../docs/DENOISER.md)**, **[`docs/CAVITY_AO.md`](../docs/CAVITY_AO.md)**, and **[`docs/MLIP_ADAPTER.md`](../docs/MLIP_ADAPTER.md)**.
 
 ## Contents
 
@@ -12,6 +12,8 @@ For the full mathematical architecture, teacher license hygiene, `v1 → v2` phy
 | `models/twoscale_orb3_d3_hetero9_v2.edelta` | Bundled 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) `ORB-v3 + PBE-D3(BJ) − UFF` `v2` pack (`278.2 KB` mixed `f16`/`f32`, `r_cut = 6.5 Å` single-well `inter_pair`, `4.54e-6 eV/Å` WGSL parity) |
 | `models/reactive_mechanosynth_chge_v1.ereact` | Bundled offline `{C, H, Ge}` topology-free `ZBL + 1-hop ACE-MLP` reactive mechanosynthesis specialist (`171.31 KB` mixed `f16`/`f32` `EREACT01`, `83,538` params, `59.8 meV/Å` unseen val MAE, `1.31 ms/eval` pure Rust, live offline & `wasm32` `DCB6Ge`/`GeH₃`/`H-Abs` & M12 Factory; see [`docs/REACTIVE_MECHANOSYNTH.md`](../docs/REACTIVE_MECHANOSYNTH.md)) |
 | `train_reactive_mechanosynth_cuda.py` | CUDA `f16` QAT + DAgger trainer & `EREACT01` packer for `ReactiveAcePotential` (paired with `crates/eutactic-cad/examples/reactive_mechanosynth_lab.rs`) |
+| `models/chemical_yield_v1.eyield` | Bundled advisory $O(3)$-invariant Chemical Yield & Side-Reaction Risk DFM/CAM predictor (`33.05 KB` mixed `f16`/`f32` `EYIELD01`, `16,262` params, `MIT OR Apache-2.0`, `76.9%` unseen val Acc / `0.886` `AUROC(ok)` / `6.69 nN` `r = 0.948` force MAE, `6.8–10.2 µs/site`, `0.00e0` $O(3)$ parity; see [`docs/CHEMICAL_YIELD.md`](../docs/CHEMICAL_YIELD.md)) |
+| `train_chemical_yield_cuda.py` | CUDA `f16` QAT multi-task trainer & `EYIELD01` packer with validation temperature scaling (paired with `crates/eutactic-cad/examples/yield_dataset_lab.rs`) |
 | `models/pathtrace_denoiser_v1.edenoise` | Bundled WebGPU Core 3-scale U-Net path-tracer denoiser (`79.7 KB` `f16` `EDNS0001`, `39,123` params, `35.90 dB` / SSIM `0.9906` at `4 spp` on strictly held-out scenes, `1/255` PyTorch↔WGSL parity; see [`docs/DENOISER.md`](../docs/DENOISER.md)) |
 | `train_pathtrace_denoiser_cuda.py` | CUDA QAT trainer & `EDNS0001` packer for the compact WebGPU studio path-tracer denoiser (paired with `crates/eutactic-app/examples/denoise_dataset_lab.rs`) |
 | `models/cavity_ao_v1.ecao` | Bundled WebGPU Core multi-bounce cavity AO MLP (`2.58 KB` `f16` `ECAO0001`, `1,089` params, `3.75×` lower MAE / `r = 0.924` on unseen presets vs. classic CPU AO, `0/255` Metal GPU parity; see [`docs/CAVITY_AO.md`](../docs/CAVITY_AO.md)) |
@@ -61,7 +63,7 @@ cargo run --release -p eutactic-cad --example dft_delta_lab -- \
   training/models/twoscale_orb3_d3_hetero9_v2.edelta
 ```
 
-Generated datasets under `training/data/`, `training/data_dft/`, and `training/data_denoise/` are gitignored and never committed.
+Generated datasets under `training/data/`, `training/data_dft/`, `training/data_denoise/`, and `training/data_yield/` are gitignored and never committed.
 
 ## Quick Start: Retrain the WGSL Path-Tracer Denoiser (CUDA)
 

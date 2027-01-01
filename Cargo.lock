@@ -1173,6 +1173,7 @@ dependencies = [
  "rayon",
  "rustc-hash 2.1.5",
  "serde",
+ "serde_json",
  "smallvec",
  "thiserror 2.0.24",
 ]

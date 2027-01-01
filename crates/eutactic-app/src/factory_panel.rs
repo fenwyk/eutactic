@@ -64,6 +64,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         active_record,
         recent_records,
         report_summary,
+        cam_yield_info,
     ) = {
         let mut st = state.borrow_mut();
         if st.factory_preflight.is_none() {
@@ -121,6 +122,14 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 r.wall_ms,
             )
         });
+        let cam_yield_info = st.factory_plan.as_ref().map(|p| {
+            (
+                p.yield_ranking_applied,
+                p.advisory_expected_yield,
+                p.advisory_raster_baseline_yield,
+                p.advisory_high_risk_steps,
+            )
+        });
         (
             st.worker.is_busy(),
             st.factory_playing,
@@ -138,6 +147,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             active_record,
             recent_records,
             summary,
+            cam_yield_info,
         )
     };
 
@@ -720,6 +730,20 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         )
     };
 
+    let cam_order_line = match cam_yield_info {
+        Some((true, Some(adv_y), Some(base_y), hi_n)) => format!(
+            "CAM order: Risk-ranked · advisory {:.1}% vs raster {:.1}% ({hi_n} elevated steps)",
+            adv_y * 100.0,
+            base_y * 100.0
+        ),
+        Some((false, Some(adv_y), _, hi_n)) => format!(
+            "CAM order: Raster · advisory est. {:.1}% ({hi_n} elevated steps)",
+            adv_y * 100.0
+        ),
+        Some((false, None, _, _)) => "CAM order: Raster (advisory yield predictor off)".to_string(),
+        _ => "Live reactive verification governs all motif provenance.".to_string(),
+    };
+
     let reliability_card = vstack([
         hstack([
             label("Motif Cache & Reliability")
@@ -749,6 +773,12 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .tabular_nums()
             .build(),
         label(defect_line)
+            .caption()
+            .secondary()
+            .monospace()
+            .tabular_nums()
+            .build(),
+        label(cam_order_line)
             .caption()
             .secondary()
             .monospace()

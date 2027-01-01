@@ -21,10 +21,15 @@ cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 cast_precision_loss = "warn"
 
+[features]
+default = ["bundled-yield-predictor"]
+bundled-yield-predictor = []
+
 [dependencies]
 glam.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 

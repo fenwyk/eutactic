@@ -114,6 +114,8 @@ pub enum CommandId {
     CycleCavityAoMode,
     /// Cycle partial atomic charge model (`Neural DFT` / `Gasteiger` / `Off`).
     CyclePolarChargeMode,
+    /// Toggle advisory Chemical Yield & Side-Reaction Risk DFM/CAM predictor (`Neural` / `Off`).
+    ToggleChemicalYieldPredictor,
     /// Open Studio Still (`F9`) & Deterministic Turntable / Simulation Capture modal.
     OpenStudioCapture,
     /// Render a progressive WGSL path-traced studio still immediately (`.png`).
@@ -496,6 +498,13 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: "Switch between 15 KB PBE/def2-SVP DFT neural partial charges, Classic Gasteiger, or nonpolar Off",
         category: "Physics",
         keywords: "polar charge electrostatic dipole gasteiger dft wolf surface opt-out",
+    },
+    PaletteCommand {
+        id: CommandId::ToggleChemicalYieldPredictor,
+        title: "Toggle Chemical Yield & Side-Reaction Risk Predictor (DFM/CAM)",
+        subtitle: "Toggle 33 KB ORB-v3 advisory yield heatmap and CAM risk ranking on or off (geometry only)",
+        category: "Physics",
+        keywords: "yield risk side reaction dfm cam neural orb3 advisory opt-out",
     },
     PaletteCommand {
         id: CommandId::OpenStudioCapture,
@@ -1126,6 +1135,25 @@ pub fn execute_palette_command(
             let _ = ui
                 .toasts
                 .info(format!("Polar surface charges: {}", next.display_name()));
+            ui.bump_scene();
+        }
+        CommandId::ToggleChemicalYieldPredictor => {
+            let next = {
+                let mut st = state.borrow_mut();
+                let cand = if st.dfm_config.yield_mode.is_enabled() {
+                    eutactic_core::ChemicalYieldMode::Off
+                } else {
+                    eutactic_core::ChemicalYieldMode::Neural
+                };
+                st.set_chemical_yield_mode(cand);
+                cand
+            };
+            ui.prefs_yield_mode_select
+                .selected_signal()
+                .set(Some(next.index()));
+            let _ = ui
+                .toasts
+                .info(format!("Chemical yield predictor: {}", next.display_name()));
             ui.bump_scene();
         }
         CommandId::OpenStudioCapture => ui.open_studio_capture_dialog(state),

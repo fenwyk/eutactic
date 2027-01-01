@@ -276,6 +276,8 @@ pub enum WorkerJob {
         backend: ReactiveBackendKind,
         /// Localhost MLIP HTTP URL.
         mlip_url: String,
+        /// Advisory chemical yield & side-reaction risk predictor mode for CAM ranking.
+        yield_mode: eutactic_core::ChemicalYieldMode,
         /// Persistent motif cache carried across runs.
         cache: MotifCache,
     },
@@ -981,6 +983,7 @@ pub fn execute_worker_job(
             stiffness_scale,
             backend,
             mlip_url,
+            yield_mode,
             mut cache,
         } => {
             #[cfg(target_arch = "wasm32")]
@@ -1009,6 +1012,8 @@ pub fn execute_worker_job(
             let cam_cfg = CamConfig {
                 compliance: ComplianceClass::from_stiffness_scale(stiffness_scale),
                 check_dfm_reach: false,
+                yield_mode,
+                rank_by_yield_risk: yield_mode.is_enabled(),
                 ..CamConfig::default()
             };
             let exec_cfg = FactoryExecutionConfig {
@@ -1817,6 +1822,7 @@ impl BuildWorker {
 
     /// Submits a background M12 Atomic CAM compilation + live reactive motif-cache verification
     /// (Offline Neural, `lmp_serial`, or localhost MLIP) + 6-DOF Stewart workstation assembly build.
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_factory_build(
         &mut self,
         active_target: Option<Assembly>,
@@ -1824,6 +1830,7 @@ impl BuildWorker {
         stiffness_scale: f64,
         backend: ReactiveBackendKind,
         mlip_url: String,
+        yield_mode: eutactic_core::ChemicalYieldMode,
         cache: MotifCache,
     ) -> u64 {
         let label = match backend {
@@ -1839,6 +1846,7 @@ impl BuildWorker {
                 stiffness_scale,
                 backend,
                 mlip_url,
+                yield_mode,
                 cache,
             },
             None,

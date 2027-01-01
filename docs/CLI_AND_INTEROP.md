@@ -26,9 +26,14 @@ Nearly every `eutactic` subcommand accepts any of four geometry sources:
 eutactic list-presets
 eutactic audit-presets
 
-# Run Atomic DRC (exits non-zero on hard errors) and 5-axis Atomic DFM reachability
+# Run Atomic DRC (exits non-zero on hard errors) and 5-axis Atomic DFM + advisory chemical yield risk
 eutactic drc --recipe ./my_bearing.eutactic.toml
-eutactic dfm --preset heteroatomic-bearing --tooltip dcb6ge --mode layer-z
+eutactic dfm --preset heteroatomic-bearing --tooltip dcb6ge --mode layer-z --compliance 12nm
+eutactic dfm --preset heteroatomic-bearing --tooltip dcb6ge --no-yield-risk  # geometry-only opt-out
+
+# Compile Atomic CAM with advisory chemical yield build-order ranking (or --no-yield-rank for raster order)
+eutactic cam --target stepped-anvil --compliance 12nm --out ./anvil.eutactic-build.json
+eutactic cam --target stepped-anvil --no-yield-rank --out ./anvil_raster.eutactic-build.json
 
 # Generate a starter recipe, validate parameter overrides, or run 1D/2D Bayesian design sweeps
 eutactic init-recipe --template bearing --out ./my_bearing.eutactic.toml

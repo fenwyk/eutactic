@@ -403,9 +403,19 @@ pub fn build_viewport_lens_legend_hud(
         clone!([state, ui], move || {
             let _scene = ui.scene_rev.get();
             let _dark = ui.dark_mode.get();
-            let (lens, unit, has_drift) = {
+            let (lens, unit, has_drift, dfm_has_chem_heatmap) = {
                 let st = state.borrow();
-                (st.view.lens, st.length_unit, st.roundtrip_report.is_some())
+                let chem = st.view.dfm_chemical_heatmap
+                    && st
+                        .dfm
+                        .as_ref()
+                        .is_some_and(|r| !r.per_atom_yield_risk.is_empty());
+                (
+                    st.view.lens,
+                    st.length_unit,
+                    st.roundtrip_report.is_some(),
+                    chem,
+                )
             };
             if lens == ViewportLens::ElementCpk {
                 return View::new().key("viewport-lens-legend-hidden");
@@ -457,12 +467,23 @@ pub fn build_viewport_lens_legend_hud(
                     (tc.warning, "1.5 eV/Å".to_string()),
                     (tc.error, "≥ 3.0 eV/Å".to_string()),
                 ],
-                ViewportLens::AtomicDfm => vec![
-                    (tc.success, "Clear".to_string()),
-                    (tc.warning, "Tight".to_string()),
-                    (tc.error, "Blocked".to_string()),
-                    (tc.text_secondary, "Interior".to_string()),
-                ],
+                ViewportLens::AtomicDfm => {
+                    if dfm_has_chem_heatmap {
+                        vec![
+                            (tc.success, "Low Risk".to_string()),
+                            (tc.warning, "Moderate Risk".to_string()),
+                            (tc.error, "High Risk / Blocked".to_string()),
+                            (tc.text_secondary, "Interior".to_string()),
+                        ]
+                    } else {
+                        vec![
+                            (tc.success, "Clear".to_string()),
+                            (tc.warning, "Tight".to_string()),
+                            (tc.error, "Blocked".to_string()),
+                            (tc.text_secondary, "Interior".to_string()),
+                        ]
+                    }
+                }
                 ViewportLens::SubboxCoupling => vec![
                     (tc.error, "Active Site".to_string()),
                     (tc.warning, "Spring Arm".to_string()),

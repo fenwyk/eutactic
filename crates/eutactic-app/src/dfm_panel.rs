@@ -1,9 +1,13 @@
-//! Atomic DFM (5-axis mechanosynthetic tooltip reachability & steric occlusion) drawer tab.
+//! Atomic DFM (5-axis mechanosynthetic tooltip reachability, steric occlusion, and advisory
+//! neural chemical yield & side-reaction risk) drawer tab.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eutactic_core::{DfmBuildMode, DfmSiteStatus, TooltipKind};
+use eutactic_core::{
+    ChemicalRiskLevel, ChemicalYieldMode, ComplianceClass, DfmBuildMode, DfmSiteStatus,
+    TooltipKind, YIELD_PREDICTOR_UI_EXPLANATION,
+};
 use lumina::{AlignItems, Overflow, Role, Space, View, clone};
 use lumina_ui::layout::{hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
@@ -23,12 +27,26 @@ const TOOLTIP_OPTIONS: &[&str] = &[
     TooltipKind::HDonation.display_name(),
 ];
 
+const COMPLIANCE_OPTIONS: &[&str] = &[
+    ComplianceClass::StiffHexapod12nm.display_name(),
+    ComplianceClass::FullScale20nm.display_name(),
+    ComplianceClass::DegradedArm.display_name(),
+];
+
+fn compliance_from_index(idx: usize) -> ComplianceClass {
+    match idx {
+        1 => ComplianceClass::FullScale20nm,
+        2 => ComplianceClass::DegradedArm,
+        _ => ComplianceClass::StiffHexapod12nm,
+    }
+}
+
 /// Builds the **Atomic DFM** tab body inside the bottom analysis drawer.
 pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (report, busy_label, is_dfm_lens, mode_idx) = {
+    let (report, busy_label, is_dfm_lens, mode_idx, yield_enabled, chem_heatmap) = {
         let st = state.borrow();
         (
             st.dfm.clone(),
@@ -38,10 +56,14 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 DfmBuildMode::FinalState => 0,
                 DfmBuildMode::LayerByLayerZ => 1,
             },
+            st.dfm_config.yield_mode.is_enabled(),
+            st.view.dfm_chemical_heatmap,
         )
     };
     let is_busy = busy_label.is_some();
-    let filter_idx = ui.dfm_filter.get().min(2);
+    let has_chem = report.as_ref().is_some_and(|r| r.chemical_risk.is_some());
+    let max_filter = if has_chem { 3 } else { 2 };
+    let filter_idx = ui.dfm_filter.get().min(max_filter);
 
     let controls = with_control_size(ControlSize::Small, || {
         let tooltip_picker = Tooltip::new(
@@ -85,6 +107,51 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .build()
         .no_shrink();
 
+        let compliance_picker = Tooltip::new(
+            "Manipulator arm stiffness class used for advisory chemical yield and thermal-jitter risk estimation.",
+        )
+        .trigger(
+            select_with_state(COMPLIANCE_OPTIONS, &ui.dfm_compliance_select)
+                .in_toolbar()
+                .on_change(clone!([state, ui], move |idx, _| {
+                    let mut st = state.borrow_mut();
+                    st.dfm_config.compliance = compliance_from_index(idx);
+                    st.request_dfm();
+                    drop(st);
+                    ui.bump_scene();
+                }))
+                .build(),
+        )
+        .build()
+        .no_shrink();
+
+        let yield_toggle_btn = Tooltip::new(YIELD_PREDICTOR_UI_EXPLANATION)
+            .trigger(
+                button(if yield_enabled {
+                    "Yield Risk: Neural"
+                } else {
+                    "Yield Risk: Off"
+                })
+                .variant(ButtonVariant::Ghost)
+                .active(yield_enabled)
+                .on_click(clone!([state, ui], move || {
+                    let next = if yield_enabled {
+                        ChemicalYieldMode::Off
+                    } else {
+                        ChemicalYieldMode::Neural
+                    };
+                    state.borrow_mut().set_chemical_yield_mode(next);
+                    ui.prefs_yield_mode_select
+                        .selected_signal()
+                        .set(Some(next.index()));
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("dfm-yield-mode-toggle"),
+            )
+            .build()
+            .no_shrink();
+
         let run_btn = Tooltip::new(
             "Run 5-axis tooltip collision and reachability audit across all surface sites",
         )
@@ -109,7 +176,7 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         let lens_btn = Tooltip::new(if is_dfm_lens {
             "Return to Element (CPK) viewport coloring"
         } else {
-            "Color surface atoms in 3D by 5-axis tooltip reachability (green = clear, amber = tight, red = blocked)"
+            "Color surface atoms in 3D by 5-axis tooltip reachability or advisory chemical yield risk"
         })
         .trigger(
             button(if is_dfm_lens {
@@ -133,15 +200,97 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .build()
         .no_shrink();
 
-        let mut items: Vec<View> = vec![tooltip_picker, mode_picker, run_btn, lens_btn];
+        let mut row1_items: Vec<View> = vec![
+            tooltip_picker,
+            mode_picker,
+            compliance_picker,
+            yield_toggle_btn,
+            run_btn,
+            lens_btn,
+        ];
+
+        if has_chem && is_dfm_lens {
+            let color_mode_seg = segmented_control_controlled(
+                &["Chem Risk", "Geometry"],
+                Some(if chem_heatmap { 0 } else { 1 }),
+                clone!([state, ui], move |idx| {
+                    let mut st = state.borrow_mut();
+                    st.view.dfm_chemical_heatmap = idx == 0;
+                    st.gpu_dirty = true;
+                    drop(st);
+                    ui.bump_scene();
+                }),
+            )
+            .key("dfm-heatmap-mode-segmented")
+            .label("DFM 3D lens coloring mode")
+            .build()
+            .no_shrink();
+            row1_items.push(color_mode_seg);
+        }
+
+        row1_items.push(spacer().build());
 
         if let Some(ref rep) = report {
-            let filter_seg = segmented_control_controlled(
-                &[
+            let reach_variant = if rep.blocked_count == 0 {
+                BadgeVariant::Success
+            } else if rep.manufacturability_pct >= 80.0 {
+                BadgeVariant::Warning
+            } else {
+                BadgeVariant::Error
+            };
+            row1_items.push(
+                badge(format!("{:.1}% Reachable", rep.manufacturability_pct))
+                    .variant(reach_variant)
+                    .build()
+                    .no_shrink(),
+            );
+            if let Some(ref chem) = rep.chemical_risk {
+                let yield_pct = chem.mean_p_success * 100.0;
+                let chem_var = if chem.high_risk_count == 0 && chem.elevated_risk_count == 0 {
+                    BadgeVariant::Success
+                } else if yield_pct >= 75.0 {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Error
+                };
+                row1_items.push(
+                    Tooltip::new(YIELD_PREDICTOR_UI_EXPLANATION)
+                        .trigger(
+                            badge(format!("{yield_pct:.1}% Est. Yield (Advisory)"))
+                                .variant(chem_var)
+                                .build(),
+                        )
+                        .build()
+                        .no_shrink(),
+                );
+            }
+        }
+
+        let row1 = hstack(row1_items)
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+            .build()
+            .fill_width()
+            .no_shrink();
+
+        if let Some(ref rep) = report {
+            let filter_labels: Vec<String> = if rep.chemical_risk.is_some() {
+                vec![
                     format!("All ({})", rep.blocked_count + rep.tight_count),
                     format!("Blocked ({})", rep.blocked_count),
                     format!("Tight ({})", rep.tight_count),
-                ],
+                    format!("Chem Risk ({})", rep.chemical_findings.len()),
+                ]
+            } else {
+                vec![
+                    format!("All ({})", rep.blocked_count + rep.tight_count),
+                    format!("Blocked ({})", rep.blocked_count),
+                    format!("Tight ({})", rep.tight_count),
+                ]
+            };
+            let filter_seg = segmented_control_controlled(
+                &filter_labels,
                 Some(filter_idx),
                 clone!([ui], move |idx| {
                     ui.dfm_filter.set(idx);
@@ -151,35 +300,153 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .label("Filter DFM findings")
             .build()
             .no_shrink();
-            items.push(filter_seg);
-            items.push(spacer().build());
-            let reach_variant = if rep.blocked_count == 0 {
-                BadgeVariant::Success
-            } else if rep.manufacturability_pct >= 80.0 {
-                BadgeVariant::Warning
-            } else {
-                BadgeVariant::Error
-            };
-            items.push(
-                badge(format!("{:.1}% Reachable", rep.manufacturability_pct))
-                    .variant(reach_variant)
-                    .build()
-                    .no_shrink(),
-            );
-        } else {
-            items.push(spacer().build());
-        }
 
-        hstack(items)
-            .gap(Space::Sm)
-            .align(AlignItems::Center)
-            .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
-            .build()
-            .no_shrink()
+            let mut row2_items: Vec<View> = vec![filter_seg];
+            if let Some(ref chem) = rep.chemical_risk {
+                row2_items.push(
+                    label(format!(
+                        "Advisory yield: min {:.0}% · max side-rxn {:.0}% · mean barrier {:.2} eV · max tip force {:.1} nN (geometry gates DFM; live physics verifies Factory)",
+                        chem.min_p_success * 100.0,
+                        chem.max_p_side_reaction * 100.0,
+                        chem.mean_barrier_ev,
+                        chem.max_peak_force_nn,
+                    ))
+                    .caption()
+                    .secondary()
+                    .monospace()
+                    .tabular_nums()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                );
+            } else {
+                row2_items.push(
+                    label("Advisory neural yield predictor is off — showing exact 5-axis geometric reachability only.")
+                        .caption()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                );
+            }
+            let row2 = hstack(row2_items)
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Px(0.0), Space::Md, Space::Xs, Space::Md)
+                .build()
+                .fill_width()
+                .no_shrink();
+
+            vstack([row1, row2])
+                .gap(Space::Px(2.0))
+                .build()
+                .fill_width()
+                .no_shrink()
+        } else {
+            row1
+        }
     });
 
     let list_view = if let Some(rep) = report {
-        let rows: Vec<View> = if rep.findings.is_empty() {
+        let rows: Vec<View> = if filter_idx == 3 && rep.chemical_risk.is_some() {
+            if rep.chemical_findings.is_empty() {
+                vec![
+                    hstack([
+                        lumina_ui::widgets::icon(icons::CHECK_CIRCLE)
+                            .size(crate::theme::scaled_px(16.0))
+                            .color(tc.success)
+                            .build(),
+                        label(format!(
+                            "All {} scored surface sites are Low or Moderate advisory chemical risk for {}.",
+                            rep.surface_atom_count,
+                            rep.tooltip.display_name()
+                        ))
+                        .body()
+                        .secondary()
+                        .build(),
+                    ])
+                    .gap(Space::Sm)
+                    .align(AlignItems::Center)
+                    .padding(Space::Md)
+                    .build(),
+                ]
+            } else {
+                rep.chemical_findings
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row_idx, finding)| {
+                        let risk_level = finding
+                            .chemical_prediction
+                            .as_ref()
+                            .map_or(ChemicalRiskLevel::Elevated, |p| p.risk_level);
+                        let is_severe = matches!(
+                            risk_level,
+                            ChemicalRiskLevel::High | ChemicalRiskLevel::Blocked
+                        );
+                        let sev_color = if is_severe { tc.error } else { tc.warning };
+                        let sev_icon = if is_severe {
+                            icons::ALERT_OCTAGON
+                        } else {
+                            icons::ALERT_TRIANGLE
+                        };
+                        let focus_pos = finding.focus_pos;
+                        let atom_idx = finding.atom_index;
+                        let spoken = format!(
+                            "{}: {}. {}",
+                            risk_level.display_name(),
+                            finding.summary,
+                            finding.remediation
+                        );
+
+                        let row_inner = hstack([
+                            lumina_ui::widgets::icon(sev_icon)
+                                .size(crate::theme::scaled_px(15.0))
+                                .color(sev_color)
+                                .build()
+                                .no_shrink(),
+                            label(risk_level.display_name())
+                                .caption()
+                                .build()
+                                .with_style(|s| s.width(92.0).flex_shrink(0.0)),
+                            label(&finding.summary)
+                                .caption()
+                                .wrap()
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                            Tooltip::new(&finding.remediation)
+                                .trigger(
+                                    label(&finding.remediation)
+                                        .caption()
+                                        .secondary()
+                                        .wrap()
+                                        .build()
+                                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                                )
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0).max_width(320.0)),
+                        ])
+                        .gap(Space::Sm)
+                        .align(AlignItems::Center)
+                        .padding_edges(Space::Sm, Space::Md, Space::Sm, Space::Md)
+                        .build()
+                        .fill_width();
+
+                        interactive_surface(row_inner)
+                            .key(format!("dfm-chem-row-{row_idx}"))
+                            .role(Role::Button)
+                            .label(spoken)
+                            .on_click(clone!([state, ui], move || {
+                                let mut st = state.borrow_mut();
+                                st.select_atom_for_caliper(Some(atom_idx), false);
+                                if let Some(r) = st.renderer.as_mut() {
+                                    r.camera.focus_point(focus_pos, 18.0);
+                                }
+                                drop(st);
+                                ui.bump_scene();
+                            }))
+                            .build()
+                    })
+                    .collect()
+            }
+        } else if rep.findings.is_empty() {
             vec![
                 hstack([
                     lumina_ui::widgets::icon(icons::CHECK_CIRCLE)
@@ -232,10 +499,20 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                         };
                         let focus_pos = finding.focus_pos;
                         let atom_idx = finding.atom_index;
+                        let summary_line = if let Some(ref pred) = finding.chemical_prediction {
+                            format!(
+                                "{} · Est. {:.0}% yield / {:.0}% side-rxn",
+                                finding.summary,
+                                f64::from(pred.p_success) * 100.0,
+                                f64::from(pred.p_side_reaction) * 100.0,
+                            )
+                        } else {
+                            finding.summary.clone()
+                        };
                         let spoken = format!(
                             "{}: {}. {}",
                             finding.status.display_name(),
-                            finding.summary,
+                            summary_line,
                             finding.remediation
                         );
 
@@ -249,7 +526,7 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                                 .caption()
                                 .build()
                                 .with_style(|s| s.width(76.0).flex_shrink(0.0)),
-                            label(&finding.summary)
+                            label(summary_line)
                                 .caption()
                                 .wrap()
                                 .build()
@@ -304,7 +581,7 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     .padding(Space::Md)
             })
             .child(
-                label("Click Run DFM Audit to check 5-axis mechanosynthetic tooltip accessibility across all exposed surface sites.")
+                label("Click Run DFM Audit to check 5-axis mechanosynthetic tooltip accessibility and advisory chemical yield risk across all exposed surface sites.")
                     .body()
                     .secondary()
                     .build(),

@@ -385,6 +385,12 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .get()
             .unwrap_or(0)
             == eutactic_phys::PartialChargeMode::Neural.index();
+        let yield_is_neural = ui
+            .prefs_yield_mode_select
+            .selected_signal()
+            .get()
+            .unwrap_or(0)
+            == eutactic_core::ChemicalYieldMode::Neural.index();
         let reactive_is_neural = ui
             .prefs_reactive_select
             .selected_signal()
@@ -402,6 +408,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         let active_neural_count = usize::from(force_is_neural)
             + usize::from(fire_is_neural)
             + usize::from(polar_is_neural)
+            + usize::from(yield_is_neural)
             + usize::from(reactive_is_neural)
             + usize::from(cavity_ao_is_neural)
             + usize::from(denoise_is_neural)
@@ -427,7 +434,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
 
         let neural_summary_rows = vstack([
             hstack([
-                label(format!("{active_neural_count} of 7 local neural & surrogate models enabled"))
+                label(format!("{active_neural_count} of 8 local neural & surrogate models enabled"))
                     .body()
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
@@ -477,6 +484,17 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 "prefs-polar-charge-select",
             ),
             label(eutactic_phys::POLAR_CHARGES_UI_EXPLANATION)
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
+            select_row(
+                "Chemical yield & risk (DFM/CAM)",
+                eutactic_core::ChemicalYieldMode::LABELS,
+                &ui.prefs_yield_mode_select,
+                "prefs-yield-mode-select",
+            ),
+            label(eutactic_core::YIELD_PREDICTOR_UI_EXPLANATION)
                 .caption()
                 .secondary()
                 .wrap()

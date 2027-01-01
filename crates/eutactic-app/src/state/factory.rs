@@ -354,6 +354,7 @@ impl WorkbenchState {
             self.factory_stiffness_scale(),
             self.mechanosynth_backend,
             self.mlip_endpoint_url.clone(),
+            self.preferences.chemical_yield_mode,
             self.factory_cache.clone(),
         );
     }

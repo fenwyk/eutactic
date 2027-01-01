@@ -492,7 +492,10 @@ impl WorkbenchState {
             assembly: initial.assembly,
             drc: initial.drc,
             swept_drc: None,
-            dfm_config: DfmConfig::default(),
+            dfm_config: DfmConfig {
+                yield_mode: prefs.chemical_yield_mode,
+                ..DfmConfig::default()
+            },
             dfm: None,
             active_subbox: None,
             subbox_calibration: None,
@@ -940,6 +943,10 @@ impl WorkbenchState {
             .polar_charge_mode
             .effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some());
         self.cached_charges_key = None;
+        if self.dfm_config.yield_mode != prefs.chemical_yield_mode {
+            self.dfm_config.yield_mode = prefs.chemical_yield_mode;
+            self.dfm = None;
+        }
         if self.preferences.default_reactive_backend != prefs.default_reactive_backend {
             self.reactive_backend = prefs.default_reactive_backend;
             self.mechanosynth_backend = prefs.default_reactive_backend;
@@ -984,6 +991,18 @@ impl WorkbenchState {
         self.cached_charges_key = None;
         if self.view.lens == ViewportLens::SurfaceCharge || self.view.selected_atom.is_some() {
             self.ensure_partial_charges();
+        }
+        self.save_preferences_if_enabled();
+        self.gpu_dirty = true;
+    }
+
+    /// Switches the advisory chemical yield & side-reaction risk predictor mode (`Neural` / `Off`),
+    /// persists it to [`UserPreferences`], refreshes DFM if currently populated, and marks GPU dirty.
+    pub fn set_chemical_yield_mode(&mut self, mode: eutactic_core::ChemicalYieldMode) {
+        self.dfm_config.yield_mode = mode;
+        self.preferences.chemical_yield_mode = mode;
+        if self.dfm.is_some() {
+            self.request_dfm();
         }
         self.save_preferences_if_enabled();
         self.gpu_dirty = true;

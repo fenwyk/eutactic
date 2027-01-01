@@ -138,6 +138,8 @@ pub struct WorkbenchUiInner {
     pub prefs_polar_charge_select: SelectState,
     /// Preferences dialog toggle for the on-the-fly Design-Sweep GP surrogate & Bayesian optimizer.
     pub prefs_design_surrogate_toggle: Signal<bool>,
+    /// Preferences dialog advisory chemical yield & risk predictor selector.
+    pub prefs_yield_mode_select: SelectState,
     /// Inspector Energetics polar surface-charge model selector.
     pub inspector_polar_charge_select: SelectState,
     /// Preferences dialog workspace complexity profile (`Full` engineering vs. `Simple` beginner).
@@ -194,6 +196,8 @@ pub struct WorkbenchUiInner {
     pub dfm_tooltip_select: SelectState,
     /// Atomic DFM drawer build mode dropdown state.
     pub dfm_mode_select: SelectState,
+    /// Atomic DFM drawer manipulator compliance selector (`12 nm` / `20 nm` / `Degraded`).
+    pub dfm_compliance_select: SelectState,
     /// Reactive Sub-Box drawer scenario selector (`0` = C2 Deposition, `1` = H-Abstraction, `2` = Carved M4 Tip, `3` = Carve Active Assembly).
     pub reactive_scenario_select: SelectState,
     /// Reactive Sub-Box drawer M4 arm stiffness selector (`0` = Interactive 12 nm, `1` = Full 20 nm).
@@ -556,6 +560,7 @@ impl WorkbenchUi {
             prefs_cavity_ao_select: SelectState::new(Some(prefs.cavity_ao_mode.index())),
             prefs_polar_charge_select: SelectState::new(Some(prefs.polar_charge_mode.index())),
             prefs_design_surrogate_toggle: Signal::new(prefs.use_design_sweep_surrogate),
+            prefs_yield_mode_select: SelectState::new(Some(prefs.chemical_yield_mode.index())),
             inspector_polar_charge_select: SelectState::new(Some(prefs.polar_charge_mode.index())),
             prefs_profile_select: SelectState::new(Some(prefs.workspace_profile.index())),
             workspace_profile: Signal::new(prefs.workspace_profile),
@@ -583,6 +588,7 @@ impl WorkbenchUi {
             lens_select: SelectState::new(Some(0)),
             dfm_tooltip_select: SelectState::new(Some(0)),
             dfm_mode_select: SelectState::new(Some(0)),
+            dfm_compliance_select: SelectState::new(Some(0)),
             reactive_scenario_select: SelectState::new(Some(0)),
             reactive_arm_select: SelectState::new(Some(0)),
             reactive_backend_select: SelectState::new(Some(prefs.default_reactive_backend.index())),
@@ -1094,6 +1100,9 @@ impl WorkbenchUi {
             .set(Some(prefs.polar_charge_mode.index()));
         self.prefs_design_surrogate_toggle
             .set(prefs.use_design_sweep_surrogate);
+        self.prefs_yield_mode_select
+            .selected_signal()
+            .set(Some(prefs.chemical_yield_mode.index()));
         self.inspector_polar_charge_select
             .selected_signal()
             .set(Some(prefs.polar_charge_mode.index()));
@@ -1174,6 +1183,12 @@ impl WorkbenchUi {
                 .get_untracked()
                 .unwrap_or(0),
         );
+        let chemical_yield_mode = eutactic_core::ChemicalYieldMode::from_index(
+            self.prefs_yield_mode_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+        );
         let reactive_backend = ReactiveBackendKind::from_live_index(
             self.prefs_reactive_select
                 .selected_signal()
@@ -1200,6 +1215,7 @@ impl WorkbenchUi {
             cavity_ao_mode,
             polar_charge_mode,
             use_design_sweep_surrogate: self.prefs_design_surrogate_toggle.get_untracked(),
+            chemical_yield_mode,
         }
         .sanitized()
     }
@@ -1315,8 +1331,8 @@ impl WorkbenchUi {
         self.preview_preferences_draft(state);
     }
 
-    /// Switches all six local neural-model draft controls in Preferences to their classical/off
-    /// fallbacks without modifying theme or viewport settings (reversible with Cancel).
+    /// Switches all eight local neural & surrogate draft controls in Preferences to their
+    /// classical/off fallbacks without modifying theme or viewport settings (reversible with Cancel).
     pub fn disable_all_neural_preferences_draft(&self) {
         self.prefs_force_select
             .selected_signal()
@@ -1325,6 +1341,9 @@ impl WorkbenchUi {
         self.prefs_polar_charge_select
             .selected_signal()
             .set(Some(eutactic_phys::PartialChargeMode::Gasteiger.index()));
+        self.prefs_yield_mode_select
+            .selected_signal()
+            .set(Some(eutactic_core::ChemicalYieldMode::Off.index()));
         self.prefs_reactive_select.selected_signal().set(Some(
             eutactic_phys::ReactiveBackendKind::LammpsAirebo.live_index(),
         ));
@@ -1335,7 +1354,7 @@ impl WorkbenchUi {
         self.prefs_design_surrogate_toggle.set(false);
     }
 
-    /// Restores all seven local neural & surrogate draft controls in Preferences to their
+    /// Restores all eight local neural & surrogate draft controls in Preferences to their
     /// recommended factory defaults without modifying theme or viewport settings.
     pub fn restore_neural_preferences_draft(&self) {
         let def = UserPreferences::default();
@@ -1347,6 +1366,9 @@ impl WorkbenchUi {
         self.prefs_polar_charge_select
             .selected_signal()
             .set(Some(def.polar_charge_mode.index()));
+        self.prefs_yield_mode_select
+            .selected_signal()
+            .set(Some(def.chemical_yield_mode.index()));
         self.prefs_reactive_select
             .selected_signal()
             .set(Some(def.default_reactive_backend.live_index()));

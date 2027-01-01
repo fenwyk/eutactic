@@ -242,6 +242,10 @@ pub struct ViewportSettings {
     /// Ambient-occlusion shading mode (`Neural` = live GPU 64³ multi-scale cavity AO,
     /// `ClassicCpu` = legacy static CPU bake, `Off` = flat unoccluded).
     pub cavity_ao: crate::cavity_ao::CavityAoMode,
+    /// When `true` and [`ViewportLens::AtomicDfm`] is active with advisory chemical risk scores,
+    /// colors exposed sites by advisory chemical risk (`green -> amber -> red`) instead of pure
+    /// geometric 5-axis cone status (`Clear / Tight / Blocked`).
+    pub dfm_chemical_heatmap: bool,
 }
 
 impl Default for ViewportSettings {
@@ -279,6 +283,7 @@ impl Default for ViewportSettings {
             } else {
                 crate::cavity_ao::CavityAoMode::ClassicCpu
             },
+            dfm_chemical_heatmap: true,
         }
     }
 }

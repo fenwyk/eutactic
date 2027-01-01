@@ -216,12 +216,43 @@ impl AtomicRenderer {
                 },
                 ViewportLens::StrainEnergy => heat_ramp((strain_ev / 0.45).clamp(0.0, 1.0)),
                 ViewportLens::ResidualForce => heat_ramp((force_mag / 3.0).clamp(0.0, 1.0)),
-                ViewportLens::AtomicDfm => match dfm_status {
-                    DfmSiteStatus::Clear => [0.18, 0.78, 0.46],
-                    DfmSiteStatus::Tight => [0.95, 0.68, 0.15],
-                    DfmSiteStatus::Blocked => [0.92, 0.22, 0.18],
-                    DfmSiteStatus::Interior => [0.32, 0.34, 0.37],
-                },
+                ViewportLens::AtomicDfm => {
+                    let chem_risk = if settings.dfm_chemical_heatmap {
+                        dfm.and_then(|rep| rep.per_atom_yield_risk.get(idx).copied())
+                            .filter(|&r| r >= 0.0)
+                    } else {
+                        None
+                    };
+                    if let Some(r) = chem_risk {
+                        if dfm_status == DfmSiteStatus::Blocked {
+                            [0.92, 0.18, 0.18]
+                        } else {
+                            let t = r.clamp(0.0, 1.0);
+                            if t < 0.5 {
+                                let u = t * 2.0;
+                                [
+                                    0.18 + (0.95 - 0.18) * u,
+                                    0.78 + (0.68 - 0.78) * u,
+                                    0.46 + (0.15 - 0.46) * u,
+                                ]
+                            } else {
+                                let u = (t - 0.5) * 2.0;
+                                [
+                                    0.95 + (0.92 - 0.95) * u,
+                                    0.68 + (0.22 - 0.68) * u,
+                                    0.15 + (0.18 - 0.15) * u,
+                                ]
+                            }
+                        }
+                    } else {
+                        match dfm_status {
+                            DfmSiteStatus::Clear => [0.18, 0.78, 0.46],
+                            DfmSiteStatus::Tight => [0.95, 0.68, 0.15],
+                            DfmSiteStatus::Blocked => [0.92, 0.22, 0.18],
+                            DfmSiteStatus::Interior => [0.32, 0.34, 0.37],
+                        }
+                    }
+                }
                 ViewportLens::SubboxCoupling => {
                     if atom.flags.contains(AtomFlags::ACTIVE_SITE) {
                         [0.94, 0.24, 0.22]

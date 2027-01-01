@@ -542,6 +542,9 @@ pub struct UserPreferences {
     /// Enable the runtime pure-Rust Gaussian Process surrogate & Bayesian optimizer in Design
     /// Sweep (`0 KB` bundled weights; set `false` for uniform grid sweeps only).
     pub use_design_sweep_surrogate: bool,
+    /// Advisory chemical yield & side-reaction risk predictor for Atomic DFM heatmaps and CAM
+    /// build-order ranking (`Neural` = `ORB-v3`-trained `EYIELD01`, `Off` = geometry-only DFM & raster CAM).
+    pub chemical_yield_mode: eutactic_core::ChemicalYieldMode,
 }
 
 impl Default for UserPreferences {
@@ -570,6 +573,7 @@ impl Default for UserPreferences {
             },
             polar_charge_mode: eutactic_phys::PartialChargeMode::default(),
             use_design_sweep_surrogate: true,
+            chemical_yield_mode: eutactic_core::ChemicalYieldMode::default_for_build(),
         }
     }
 }
@@ -752,6 +756,7 @@ mod tests {
             cavity_ao_mode: crate::cavity_ao::CavityAoMode::ClassicCpu,
             polar_charge_mode: eutactic_phys::PartialChargeMode::Gasteiger,
             use_design_sweep_surrogate: false,
+            chemical_yield_mode: eutactic_core::ChemicalYieldMode::Off,
         };
         let json = prefs.to_json_pretty().expect("serialize");
         let parsed = UserPreferences::from_json_str(&json);
@@ -782,6 +787,10 @@ mod tests {
             eutactic_phys::PartialChargeMode::Gasteiger
         );
         assert!(!parsed.use_design_sweep_surrogate);
+        assert_eq!(
+            parsed.chemical_yield_mode,
+            eutactic_core::ChemicalYieldMode::Off
+        );
     }
 
     #[test]

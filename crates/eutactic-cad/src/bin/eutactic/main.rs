@@ -97,7 +97,7 @@ fn print_usage() {
         "  drc                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--json]"
     );
     println!(
-        "  dfm                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--json]"
+        "  dfm                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--tooltip dcb6ge|h-abstraction|h-donation] [--mode final|layer-z] [--compliance 12nm|20nm|degraded] [--yield-risk neural|off] [--no-yield-risk] [--yield-weights <path.eyield>] [--json]"
     );
     println!(
         "  relax              (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--warmstart <bundled|off|weights.efire>] [--no-warmstart] [--out <relaxed.xyz>] [--json]"
@@ -129,10 +129,10 @@ fn print_usage() {
         "  machine            [--preset planetary-reducer|stewart-workstation|<slug> | --recipe <file> | --project <path> | --input <file> [--revolute-part <id>]] [--full-scale] [--set key=val ...] [--steps <n>] [--dt-fs <fs>] [--temp <K>] [--drive-scale <f>] [--charges <neural|gasteiger|off|weights.epolr>] [--no-polar-charges] [--check-envelope] [--envelope-samples <n>] [--json]"
     );
     println!(
-        "  cam                [--target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--compliance 12nm|20nm|degraded] [--check-dfm] [--out <plan.eutactic-build.json>] [--json]"
+        "  cam                [--target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file> | --input <file>] [--set key=val ...] [--compliance 12nm|20nm|degraded] [--check-dfm] [--yield-risk neural|off] [--no-yield-rank] [--yield-weights <path.eyield>] [--out <plan.eutactic-build.json>] [--json]"
     );
     println!(
-        "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend neural|lammps|mlip] [--no-reactive-nn] [--reactive-weights <path.ereact>] [--ge-tips | --no-ge-tips] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
+        "  factory            [--plan <plan.eutactic-build.json> | --target diamond-rod|stepped-anvil | --preset <slug> | --recipe <file>] [--backend neural|lammps|mlip] [--no-reactive-nn] [--reactive-weights <path.ereact>] [--no-yield-rank] [--yield-weights <path.eyield>] [--ge-tips | --no-ge-tips] [--stiffness-scale <f>] [--temp <K>] [--potential-dir <dir>] [--mlip-url <url>] [--work-dir <dir>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--out <grown.xyz>] [--report <reliability.json>] [--kmc-defects] [--json]"
     );
     println!(
         "  report             (--preset <slug> | --recipe <file> | --project <path> | --input <file>) --out <dir> [--set key=val ...] [--skip-dfm] [--swept-samples <n>] [--json]"
