@@ -1743,3 +1743,84 @@ fn e2e_interactive_custom_keybindings_capture_swap_and_reset() -> Result<(), Tes
 
     Ok(())
 }
+
+/// Real pointer-click E2E regression test for Design Sweep:
+/// Fork as Recipe -> Run GP Optimize -> +1 Bayes Step -> Apply Optimal -> GP Surrogate opt-out.
+#[test]
+fn e2e_design_sweep_fork_run_bayes_step_apply_and_opt_out() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1440, 900)?;
+
+    // Start from a fast built-in preset (Sleeve Bearing) with no active recipe yet.
+    {
+        let mut st = state.borrow_mut();
+        st.params = PresetParams::default_for(PresetKind::SleeveBearing);
+        st.request_rebuild(false);
+    }
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    ui.drawer_open.set(true);
+    ui.drawer_tab.set(6);
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    // 1. Click "Fork as Recipe" via real pointer event (guards against RefCell double-borrow).
+    assert!(state.borrow().active_recipe.is_none());
+    harness.click(&by_key("sweep-fork-recipe-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(
+        state.borrow().active_recipe.is_some(),
+        "Fork as Recipe must create an editable recipe without panicking"
+    );
+
+    // 2. Configure a fast 3-init + 1-EI sweep (no PMF/jitter for rapid E2E) and click Run GP Optimize.
+    ui.sweep_steps_input.sync(3.0);
+    ui.sweep_bo_steps_input.sync(1.0);
+    ui.sweep_include_pmf_toggle.set(false);
+    ui.sweep_include_jitter_toggle.set(false);
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    harness.click(&by_key("sweep-run-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(30));
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    {
+        let st = state.borrow();
+        let rep = st
+            .design_sweep
+            .as_ref()
+            .expect("Design Sweep report must complete after clicking Run GP Optimize");
+        assert_eq!(rep.points.len(), 4);
+        assert!(rep.surrogate.is_some(), "GP surrogate must be fitted");
+    }
+    let _preview = harness.find(&by_key("recipe-surrogate-preview-card"))?;
+
+    // 3. Click "+1 Bayes Step" via real pointer event and verify incremental refit (4 -> 5 points).
+    harness.click(&by_key("sweep-bayes-step-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(30));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        state.borrow().design_sweep.as_ref().map(|r| r.points.len()),
+        Some(5)
+    );
+
+    // 4. Click "Apply Optimal" via real pointer event.
+    harness.click(&by_key("sweep-apply-best-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+
+    // 5. Click "GP Surrogate" toggle to opt out and verify live GP preview disappears cleanly.
+    harness.click(&by_key("sweep-surrogate-toggle"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!state.borrow().use_design_sweep_surrogate);
+    assert!(
+        harness
+            .find(&by_key("recipe-surrogate-preview-card"))
+            .is_err()
+    );
+
+    Ok(())
+}

@@ -484,20 +484,30 @@ fn build_empty_sweep_state(
                 .variant(ButtonVariant::Primary)
                 .disabled(is_busy)
                 .on_click(clone!([state, ui], move || {
-                    if let Ok((name, toml)) = state.borrow_mut().fork_preset_as_editable_recipe() {
-                        ui.preset_select.selected_signal().set(None);
-                        ui.sync_recipe_editor_text(&toml);
-                        if let Some(ref rec) = state.borrow().active_recipe {
-                            ui.sync_recipe_param_inputs(rec);
+                    let fork_res = state.borrow_mut().fork_preset_as_editable_recipe();
+                    match fork_res {
+                        Ok((name, toml)) => {
+                            ui.preset_select.selected_signal().set(None);
+                            ui.sync_recipe_editor_text(&toml);
+                            {
+                                let st = state.borrow();
+                                if let Some(ref rec) = st.active_recipe {
+                                    ui.sync_recipe_param_inputs(rec);
+                                }
+                                ui.sync_selected_part_inputs(&st);
+                            }
+                            let _ = ui
+                                .toasts
+                                .success(format!("Forked '{name}' for Design Sweep"));
+                            ui.bump_scene();
                         }
-                        ui.sync_selected_part_inputs(&state.borrow());
-                        let _ = ui
-                            .toasts
-                            .success(format!("Forked '{name}' for Design Sweep"));
-                        ui.bump_scene();
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
                     }
                 }))
                 .build()
+                .key("sweep-fork-recipe-btn")
                 .no_shrink()
         } else {
             button("Open Surface Chemistry")
@@ -699,12 +709,14 @@ pub(super) fn apply_sweep_coords(
     if let Some(toml) = toml_opt {
         ui.sync_recipe_editor_text(&toml);
     }
-    if let Some(ref rec) = state.borrow().active_recipe {
-        ui.sync_recipe_param_inputs(rec);
-    }
-    ui.sync_selected_part_inputs(&state.borrow());
-    let unit = state.borrow().length_unit;
-    let summary = format_coords_short(axes, coords, unit);
+    let summary = {
+        let st = state.borrow();
+        if let Some(ref rec) = st.active_recipe {
+            ui.sync_recipe_param_inputs(rec);
+        }
+        ui.sync_selected_part_inputs(&st);
+        format_coords_short(axes, coords, st.length_unit)
+    };
     let _ = ui.toasts.success(format!("Applied {summary}"));
     ui.bump_scene();
 }
