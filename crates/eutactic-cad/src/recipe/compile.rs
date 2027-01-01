@@ -1364,6 +1364,52 @@ fn build_motif(
             Ok((m, "3C silicon carbide".to_string()))
         }
         RecipeMotif::Lonsdaleite => Ok((Motif::lonsdaleite(), "Lonsdaleite".to_string())),
+        RecipeMotif::Germanium { a } => {
+            let mut m = Motif::germanium();
+            if let Some(e) = a {
+                m.cell = UnitCell::cubic(e.eval(params)?);
+            }
+            Ok((m, "Cubic germanium".to_string()))
+        }
+        RecipeMotif::HexagonalBn => Ok((
+            Motif::hexagonal_bn(),
+            "Hexagonal boron nitride (h-BN)".to_string(),
+        )),
+        RecipeMotif::Graphite => Ok((Motif::graphite(), "Graphite (sp2 carbon)".to_string())),
+        RecipeMotif::Sic2h => Ok((
+            Motif::sic_2h(),
+            "Wurtzite silicon carbide (2H-SiC)".to_string(),
+        )),
+        RecipeMotif::AlphaQuartz => Ok((Motif::alpha_quartz(), "Alpha-quartz (SiO2)".to_string())),
+        RecipeMotif::BlackPhosphorus => Ok((
+            Motif::black_phosphorus(),
+            "Black phosphorus (orthorhombic)".to_string(),
+        )),
+        RecipeMotif::Cif { path, name } => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    RecipeError::Validation(format!("Failed to read CIF motif '{path}': {e}"))
+                })?;
+                let fallback = std::path::Path::new(path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "CIF Crystal".to_string());
+                let title = name.as_deref().unwrap_or(&fallback);
+                let info = eutactic_core::import_cif_motif(title, &text)
+                    .map_err(|e| RecipeError::Validation(e.to_string()))?;
+                let lbl = info.motif.name.clone();
+                Ok((info.motif, lbl))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (path, name);
+                Err(RecipeError::Validation(
+                    "File-path CIF motifs are desktop-only; embed them as kind = \"custom\" for browser WebGPU."
+                        .to_string(),
+                ))
+            }
+        }
         RecipeMotif::Custom {
             name,
             abc,
@@ -1388,21 +1434,20 @@ fn build_motif(
                     hybridization: s.hybridization.unwrap_or(Hybridization::Sp3),
                 });
             }
-            Ok((
-                Motif {
-                    name: name.clone(),
-                    cell: UnitCell {
-                        a: lens.x,
-                        b: lens.y,
-                        c: lens.z,
-                        alpha_deg: ang.x,
-                        beta_deg: ang.y,
-                        gamma_deg: ang.z,
-                    },
-                    sites: out_sites,
+            let motif = Motif {
+                name: name.clone(),
+                cell: UnitCell {
+                    a: lens.x,
+                    b: lens.y,
+                    c: lens.z,
+                    alpha_deg: ang.x,
+                    beta_deg: ang.y,
+                    gamma_deg: ang.z,
                 },
-                name.clone(),
-            ))
+                sites: out_sites,
+            };
+            motif.validate().map_err(RecipeError::Validation)?;
+            Ok((motif, name.clone()))
         }
     }
 }

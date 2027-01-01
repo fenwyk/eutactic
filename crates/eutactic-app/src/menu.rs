@@ -162,6 +162,11 @@ pub fn build_app_menu_bar(
                     ui.import_structure_via_dialog(&state);
                 }))
                 .into(),
+            menu_item("Custom Crystal / Import CIF…")
+                .action(clone!([state, ui], move || {
+                    ui.open_unit_cell_dialog(&state);
+                }))
+                .into(),
             menu_item("Load Trajectory…")
                 .shortcut_opt(sc(keybindings::FILE_LOAD_TRAJECTORY))
                 .action(clone!([state, ui], move || {

@@ -30,6 +30,7 @@ mod sdf;
 mod xyz;
 
 use cif::parse_cif;
+pub use cif::{CifMotifInfo, import_cif_motif};
 use gro::parse_gro;
 use lammps::parse_lammps_data;
 use mmp::parse_mmp;

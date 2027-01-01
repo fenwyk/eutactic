@@ -286,6 +286,8 @@ pub struct WorkbenchState {
     pub selection_combine_mode: eutactic_core::SelectionCombineMode,
     /// User-bookmarked named atom selections persisted inside `.eutactic` project bundles (`@name`).
     pub named_selections: Vec<eutactic_core::NamedSelectionSet>,
+    /// User-imported or authored custom periodic crystal motifs persisted inside `.eutactic` bundles.
+    pub custom_motifs: Vec<eutactic_core::Motif>,
     /// Last applied composable atom selection query expression.
     pub last_selection_query: String,
     /// Bounded undo stack of pre-edit assembly snapshots for direct atomic & visual CAD editing.
@@ -618,6 +620,7 @@ impl WorkbenchState {
             batch_selected_atoms: Vec::new(),
             selection_combine_mode: eutactic_core::SelectionCombineMode::Replace,
             named_selections: Vec::new(),
+            custom_motifs: Vec::new(),
             last_selection_query: String::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -767,6 +770,7 @@ impl WorkbenchState {
                 caliper_atoms: self.caliper_atoms.clone(),
                 selected_part: self.selected_part,
                 named_selections: self.named_selections.clone(),
+                custom_motifs: self.custom_motifs.clone(),
                 active_mate_idx: self.active_mate_idx,
                 has_direct_overrides,
                 assembly_override,
@@ -864,6 +868,7 @@ impl WorkbenchState {
                 s
             })
             .collect();
+        self.custom_motifs = bundle.edits.custom_motifs;
         self.active_mate_idx = bundle
             .edits
             .active_mate_idx

@@ -261,12 +261,11 @@ impl ShapeFillSpec {
         } else {
             outer_vol
         };
-        let density = match self.motif {
-            RecipeMotif::CubicDiamond { .. } | RecipeMotif::Lonsdaleite => 0.1765,
-            RecipeMotif::Silicon { .. } => 0.0500,
-            RecipeMotif::Sic3c { .. } => 0.0965,
-            RecipeMotif::Custom { .. } => 0.10,
-        };
+        let density = self
+            .motif
+            .to_static_motif()
+            .map(|(m, _)| m.atom_density_per_nm3() / 1_000.0)
+            .unwrap_or(0.10);
         let pass_factor = if matches!(self.passivant, RecipePassivantKind::Bare) {
             0.0
         } else if self.mode == ShapeFillMode::HollowShell {

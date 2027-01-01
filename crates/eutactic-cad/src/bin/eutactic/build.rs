@@ -12,8 +12,8 @@ use eutactic_cad::{
 use eutactic_core::{
     BuildBudget, ChemicalYieldMode, ChemicalYieldPredictor, ComplianceClass, DfmBuildMode,
     DfmConfig, DrcConfig, ImportOptions, NamedSelectionSet, SelectionContext, SelectionExpr,
-    TooltipKind, evaluate_selection, import_structure_str, run_atomic_dfm_with_predictor, run_drc,
-    summarize_selection,
+    StructureFormat, TooltipKind, evaluate_selection, import_cif_motif, import_structure_str,
+    run_atomic_dfm_with_predictor, run_drc, summarize_selection,
 };
 use eutactic_phys::{
     ForceFieldTopology, MachineSpec, PartialChargeMode, compute_partial_charges, evaluate_forces,
@@ -62,9 +62,14 @@ pub(crate) fn run_import_info(args: &[String]) -> ExitCode {
         };
     let drc = run_drc(&asm, &DrcConfig::default());
     let bounds = asm.posed_bounds();
+    let cif_info = if summary.format == StructureFormat::Cif {
+        import_cif_motif(&stem, &text).ok()
+    } else {
+        None
+    };
 
     if as_json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "name": asm.name,
             "format": summary.format.display_name(),
             "atoms": summary.atom_count,
@@ -81,6 +86,28 @@ pub(crate) fn run_import_info(args: &[String]) -> ExitCode {
                 })
             }),
         });
+        if let Some(ref ci) = cif_info
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "unit_cell".to_string(),
+                serde_json::json!({
+                    "a": ci.motif.cell.a,
+                    "b": ci.motif.cell.b,
+                    "c": ci.motif.cell.c,
+                    "alpha_deg": ci.motif.cell.alpha_deg,
+                    "beta_deg": ci.motif.cell.beta_deg,
+                    "gamma_deg": ci.motif.cell.gamma_deg,
+                    "volume_a3": ci.motif.cell.volume(),
+                    "space_group": ci.space_group,
+                    "asymmetric_sites": ci.asymmetric_sites,
+                    "symops": ci.symop_count,
+                    "expanded_sites": ci.motif.sites.len(),
+                    "formula": ci.motif.formula(),
+                    "density_atoms_per_nm3": ci.motif.atom_density_per_nm3(),
+                }),
+            );
+        }
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
             println!("{json}");
         }
@@ -98,6 +125,31 @@ pub(crate) fn run_import_info(args: &[String]) -> ExitCode {
             },
             summary.part_count
         );
+        if let Some(ref ci) = cif_info {
+            let c = ci.motif.cell;
+            println!(
+                "Unit Cell: a={:.3} b={:.3} c={:.3} Å · α={:.1}° β={:.1}° γ={:.1}° ({:.1} Å³)",
+                c.a,
+                c.b,
+                c.c,
+                c.alpha_deg,
+                c.beta_deg,
+                c.gamma_deg,
+                c.volume()
+            );
+            println!(
+                "Motif:     {} · {} asym -> {} cell sites ({} symops{}) · {:.1} atoms/nm³",
+                ci.motif.formula(),
+                ci.asymmetric_sites,
+                ci.motif.sites.len(),
+                ci.symop_count,
+                ci.space_group
+                    .as_deref()
+                    .map(|sg| format!(", {sg}"))
+                    .unwrap_or_default(),
+                ci.motif.atom_density_per_nm3()
+            );
+        }
         if summary.skipped_bondpoints > 0 {
             println!(
                 "Skipped:   {} open bondpoints (Z=0)",

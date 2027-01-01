@@ -168,22 +168,10 @@ pub fn materialize_shape_fill_standalone(
     part_name: &str,
     budget: &eutactic_core::BuildBudget,
 ) -> Result<Assembly, eutactic_core::MaterializeError> {
-    let (motif, mat_label) = match &spec.motif {
-        RecipeMotif::CubicDiamond { a } => {
-            let a_val = a
-                .as_ref()
-                .and_then(|e| match e {
-                    ScalarExpr::Literal(v) => Some(*v),
-                    _ => None,
-                })
-                .unwrap_or(3.567);
-            (eutactic_core::Motif::cubic_diamond(a_val), "Diamond")
-        }
-        RecipeMotif::Silicon { .. } => (eutactic_core::Motif::silicon(), "Silicon"),
-        RecipeMotif::Sic3c { .. } => (eutactic_core::Motif::sic_3c(), "3C-SiC"),
-        RecipeMotif::Lonsdaleite => (eutactic_core::Motif::lonsdaleite(), "Lonsdaleite"),
-        RecipeMotif::Custom { .. } => (eutactic_core::Motif::cubic_diamond(3.567), "Diamond"),
-    };
+    let (motif, mat_label) = spec
+        .motif
+        .to_static_motif()
+        .map_err(eutactic_core::MaterializeError::InvalidParameters)?;
     let mut frame = eutactic_core::CrystalFrame::new(motif);
     frame.transform.translation = DVec3::from_array(spec.center_a);
     let vol = spec.to_volume_expr();

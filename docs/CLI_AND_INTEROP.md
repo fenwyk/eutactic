@@ -35,6 +35,9 @@ eutactic dfm --preset heteroatomic-bearing --tooltip dcb6ge --no-yield-risk  # g
 eutactic select --preset heteroatomic-bearing --query "element:F and within 4.5A of part:housing"
 eutactic select --project ./my_design.eutactic --query "@bore_rim and clearance < 0.34nm" --indices --json
 
+# Inspect a symmetry-expanded .cif crystal unit cell (space group, volume, expanded sites, density)
+eutactic import-info --input ./hexagonal_bn.cif --json
+
 # Compile Atomic CAM with advisory chemical yield build-order ranking (or --no-yield-rank for raster order)
 eutactic cam --target stepped-anvil --compliance 12nm --out ./anvil.eutactic-build.json
 eutactic cam --target stepped-anvil --no-yield-rank --out ./anvil_raster.eutactic-build.json

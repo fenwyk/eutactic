@@ -2185,3 +2185,112 @@ fn composable_atom_selection_query_bar_and_sets_e2e() -> Result<(), TestError> {
 
     Ok(())
 }
+
+#[test]
+fn custom_unit_cell_and_cif_motif_editor_e2e() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1360, 840)?;
+
+    // 1. Activate Box Fill (B) and click `Custom / CIF…` inside the Shape Fill Inspector card.
+    state
+        .borrow_mut()
+        .activate_transform_gizmo_mode(crate::renderer::TransformGizmoMode::ShapeFill);
+    ui.bump_scene();
+    ui.bump_hud();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    harness.click(&by_key("shape-custom-motif-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.unit_cell_open.get_untracked());
+
+    let shell = harness.find(&by_key("unit-cell-dialog-shell"))?;
+    let sites_box = harness.find(&by_key("unit-cell-sites-container"))?;
+    let density = harness.find(&by_key("unit-cell-density-badge"))?;
+    let left_inset = sites_box.bounds.x - shell.bounds.x;
+    let right_inset =
+        (shell.bounds.x + shell.bounds.width) - (sites_box.bounds.x + sites_box.bounds.width);
+    assert!(
+        shell.bounds.width >= 500.0
+            && sites_box.bounds.height >= 140.0
+            && density.bounds.width >= 50.0
+            && left_inset >= 12.0
+            && right_inset >= 12.0,
+        "Unit-Cell Editor modal must lay out cleanly with horizontal body padding: shell={:?} sites={:?} density={:?} inset=({left_inset:.1}, {right_inset:.1})",
+        shell.bounds,
+        sites_box.bounds,
+        density.bounds
+    );
+
+    // 2. Import a symmetry-expanded hexagonal BN CIF into the editor draft.
+    let hbn_cif = r#"
+data_hBN
+_symmetry_space_group_name_H-M 'P 63/m m c'
+_cell_length_a 2.504
+_cell_length_b 2.504
+_cell_length_c 6.661
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 120
+loop_
+_symmetry_equiv_pos_as_xyz
+'x, y, z'
+'-y, x-y, z'
+'-x+y, -x, z'
+'-x, -y, z+1/2'
+'y, -x+y, z+1/2'
+'x-y, x, z+1/2'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+B1 B 0.333333 0.666667 0.25
+N1 N 0.666667 0.333333 0.25
+"#;
+    let unit = state.borrow().length_unit;
+    crate::unit_cell_dialog::import_cif_text_into_editor(&ui, unit, "hex_bn.cif", hbn_cif)
+        .expect("import h-BN CIF");
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let _prov = harness.find(&by_key("unit-cell-cif-provenance"))?;
+    assert_eq!(ui.unit_cell_draft.borrow().rows.len(), 4);
+
+    // 3. Save Motif via live confirm button click -> closes modal, persists in custom_motifs & selects in Box Fill.
+    harness.click(&by_role_and_label(Role::Button, "Save Motif"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!ui.unit_cell_open.get_untracked());
+    assert_eq!(state.borrow().custom_motifs.len(), 1);
+    assert_eq!(state.borrow().custom_motifs[0].formula(), "B2 N2");
+    assert!(matches!(
+        state.borrow().authoring.shape_spec.motif,
+        eutactic_cad::RecipeMotif::Custom { .. }
+    ));
+
+    // 4. Verify standalone materialization of the custom CIF motif in Box Fill works with real B/N atoms.
+    let spec = state.borrow().authoring.shape_spec.clone();
+    let built = eutactic_cad::materialize_shape_fill_standalone(
+        &spec,
+        0,
+        "h-BN Slab",
+        &eutactic_core::BuildBudget::default(),
+    )
+    .expect("materialize custom CIF motif");
+    assert!(
+        built
+            .atoms
+            .iter()
+            .any(|a| a.element == eutactic_core::Element::B)
+            && built
+                .atoms
+                .iter()
+                .any(|a| a.element == eutactic_core::Element::N),
+        "custom h-BN Box Fill must contain real B and N atoms"
+    );
+
+    // 5. Project bundle preserves custom_motifs cleanly.
+    let bundle = state
+        .borrow()
+        .export_project_bundle(ui.workbench_mode.get_untracked());
+    assert_eq!(bundle.edits.custom_motifs.len(), 1);
+
+    Ok(())
+}

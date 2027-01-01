@@ -45,6 +45,7 @@ pub(crate) mod studio_dialog;
 pub(crate) mod sweep_panel;
 pub(crate) mod theme;
 pub(crate) mod traj_panel;
+pub(crate) mod unit_cell_dialog;
 pub(crate) mod video_encoder;
 pub(crate) mod viewport_hud;
 pub mod wasm_worker;
@@ -662,6 +663,10 @@ pub fn run() {
                 }
                 if ui.new_machine_open.get_untracked() {
                     ui.new_machine_open.set(false);
+                    return;
+                }
+                if ui.unit_cell_open.get_untracked() {
+                    ui.unit_cell_open.set(false);
                     return;
                 }
                 if ui.export_open.get_untracked() {

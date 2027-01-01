@@ -673,6 +673,39 @@ pub fn open_structure_file(on_result: impl FnOnce(Result<(String, String), Strin
     });
 }
 
+/// Opens a Crystallographic Information File (`.cif` / `.mcif`) on desktop, delivering `(filename, contents)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_cif_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Import CIF Crystal Motif (.cif, .mcif)")
+        .filter(lumina::FileFilter::new(
+            "CIF Crystal Files",
+            &["cif", "mcif", "mmcif"],
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "crystal.cif".to_string());
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let clean = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+                on_result(Ok((name, clean)));
+            }
+            Err(err) => on_result(Err(format!("Could not read CIF file '{name}': {err}"))),
+        }
+    });
+}
+
+/// Opens a `.cif` crystal file via browser file picker on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn open_cif_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
+    pick_browser_file_text(".cif,.mcif,.mmcif,text/plain", on_result);
+}
+
 /// Saves a unified `.eutactic` project bundle to disk on desktop, or downloads it on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_project_file(

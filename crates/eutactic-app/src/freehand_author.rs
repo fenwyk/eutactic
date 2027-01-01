@@ -5,8 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{
-    NewMachineTemplate, RecipeMotif, RecipePassivantKind, ShapeFillKind, ShapeFillMode,
-    ShapeFillSpec,
+    NewMachineTemplate, RecipePassivantKind, ShapeFillKind, ShapeFillMode, ShapeFillSpec,
 };
 use eutactic_core::{Assembly, BondOrder, Element, GhostValenceSite, NanomechMotif};
 use glam::Vec3;
@@ -38,13 +37,6 @@ pub const DRAW_ELEMENT_PALETTE: &[(Element, &str)] = &[
     (Element::S, "S"),
     (Element::F, "F"),
     (Element::Cl, "Cl"),
-];
-
-const SHAPE_MOTIF_LABELS: &[&str] = &[
-    "Cubic Diamond",
-    "Silicon",
-    "3C Silicon Carbide",
-    "Lonsdaleite",
 ];
 
 const SHAPE_PASSIVANT_LABELS: &[&str] = &[
@@ -292,28 +284,6 @@ impl FreehandAuthorState {
         let w = (self.marquee_cur_px[0] - self.marquee_start_px[0]).abs();
         let h = (self.marquee_cur_px[1] - self.marquee_start_px[1]).abs();
         (w >= 3.0 || h >= 3.0).then_some((x0, y0, w.max(2.0), h.max(2.0)))
-    }
-}
-
-/// Converts a `ShapeFill` motif dropdown index into a [`RecipeMotif`].
-#[must_use]
-pub fn shape_motif_from_index(idx: usize) -> RecipeMotif {
-    match idx {
-        1 => RecipeMotif::Silicon { a: None },
-        2 => RecipeMotif::Sic3c { a: None },
-        3 => RecipeMotif::Lonsdaleite,
-        _ => RecipeMotif::CubicDiamond { a: None },
-    }
-}
-
-/// Converts a [`RecipeMotif`] into its dropdown index.
-#[must_use]
-pub const fn shape_motif_to_index(motif: &RecipeMotif) -> usize {
-    match motif {
-        RecipeMotif::Silicon { .. } => 1,
-        RecipeMotif::Sic3c { .. } => 2,
-        RecipeMotif::Lonsdaleite => 3,
-        RecipeMotif::CubicDiamond { .. } | RecipeMotif::Custom { .. } => 0,
     }
 }
 
@@ -1074,16 +1044,49 @@ pub fn build_shape_fill_inspector_card(
     .fill_width();
     sections.push(shape_mode_row);
 
+    let motif_labels_owned =
+        crate::unit_cell_dialog::crystal_motif_labels(&state.borrow().custom_motifs);
+    let motif_label_refs: Vec<&str> = motif_labels_owned.iter().map(String::as_str).collect();
     sections.push(
         hstack([
-            select_with_state(SHAPE_MOTIF_LABELS, &ui.shape_motif_select)
+            select_with_state(&motif_label_refs, &ui.shape_motif_select)
                 .label("Shape crystal motif")
                 .on_change(clone!([state, ui], move |idx, _| {
-                    state.borrow_mut().authoring.shape_spec.motif = shape_motif_from_index(idx);
+                    let mut st = state.borrow_mut();
+                    st.authoring.shape_spec.motif =
+                        crate::unit_cell_dialog::crystal_recipe_motif_at(idx, &st.custom_motifs);
+                    drop(st);
                     ui.bump_hud();
                 }))
                 .build()
+                .key("shape-motif-select")
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+            Tooltip::new("Import a .cif crystal or author a custom (a, b, c, α, β, γ) unit cell")
+                .trigger(
+                    button("Custom / CIF…")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::PLUS)
+                        .on_click(clone!([state, ui], move || {
+                            ui.open_unit_cell_dialog(&state);
+                        }))
+                        .build()
+                        .key("shape-custom-motif-btn")
+                        .no_shrink(),
+                )
+                .build(),
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build()
+        .fill_width(),
+    );
+    sections.push(
+        hstack([
+            label("Surface cap")
+                .caption()
+                .secondary()
+                .build()
+                .no_shrink(),
             select_with_state(SHAPE_PASSIVANT_LABELS, &ui.shape_passivant_select)
                 .label("Shape surface passivant")
                 .on_change(clone!([state, ui], move |idx, _| {
@@ -1094,7 +1097,8 @@ pub fn build_shape_fill_inspector_card(
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
         ])
-        .gap(Space::Xs)
+        .gap(Space::Sm)
+        .align(AlignItems::Center)
         .build()
         .fill_width(),
     );

@@ -416,6 +416,30 @@ pub enum RecipeMotif {
     },
     /// Hexagonal diamond / lonsdaleite (`P6_3/mmc`).
     Lonsdaleite,
+    /// Diamond-cubic germanium (`Fd-3m`, default `a = 5.658 Å`).
+    Germanium {
+        /// Optional lattice constant override (`Å`).
+        #[serde(default)]
+        a: Option<ScalarExpr>,
+    },
+    /// Hexagonal boron nitride (`h-BN`, `P6_3/mmc`, `sp2` layered).
+    HexagonalBn,
+    /// Bernal AB-stacked graphite (`P6_3/mmc`, `sp2` layered carbon).
+    Graphite,
+    /// Wurtzite hexagonal silicon carbide (`2H-SiC`, `P6_3mc`).
+    Sic2h,
+    /// Trigonal α-Quartz (`SiO₂`, `P3_1 2 1`).
+    AlphaQuartz,
+    /// Orthorhombic black phosphorus (`Cmce`, puckered 2D P).
+    BlackPhosphorus,
+    /// Periodic crystal motif loaded directly from a Crystallographic Information File (`.cif`).
+    Cif {
+        /// Path to the `.cif` file on disk.
+        path: String,
+        /// Optional display name override.
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Custom triclinic/hexagonal/cubic unit cell with fractional motif sites.
     Custom {
         /// Display name of the crystal motif.
@@ -428,6 +452,170 @@ pub enum RecipeMotif {
         /// Fractional atomic sites inside the unit cell.
         sites: Vec<RecipeMotifSite>,
     },
+}
+
+impl RecipeMotif {
+    /// Converts any materialized [`eutactic_core::Motif`] (e.g. from CIF import or the visual
+    /// Unit-Cell Editor) into a portable, self-contained [`RecipeMotif::Custom`].
+    #[must_use]
+    pub fn from_motif(motif: &eutactic_core::Motif) -> Self {
+        let c = motif.cell;
+        let is_ortho = (c.alpha_deg - 90.0).abs() < 1e-6
+            && (c.beta_deg - 90.0).abs() < 1e-6
+            && (c.gamma_deg - 90.0).abs() < 1e-6;
+        Self::Custom {
+            name: motif.name.clone(),
+            abc: [
+                ScalarExpr::Literal(c.a),
+                ScalarExpr::Literal(c.b),
+                ScalarExpr::Literal(c.c),
+            ],
+            angles_deg: (!is_ortho).then_some([
+                ScalarExpr::Literal(c.alpha_deg),
+                ScalarExpr::Literal(c.beta_deg),
+                ScalarExpr::Literal(c.gamma_deg),
+            ]),
+            sites: motif
+                .sites
+                .iter()
+                .map(|s| RecipeMotifSite {
+                    element: s.element,
+                    frac: [
+                        ScalarExpr::Literal(s.frac.x),
+                        ScalarExpr::Literal(s.frac.y),
+                        ScalarExpr::Literal(s.frac.z),
+                    ],
+                    hybridization: Some(s.hybridization),
+                })
+                .collect(),
+        }
+    }
+
+    /// Resolves this motif using literal parameters (for standalone Shape Fill and atom estimates).
+    pub fn to_static_motif(&self) -> Result<(eutactic_core::Motif, String), String> {
+        let lit_or = |e: &Option<ScalarExpr>, default: f64| -> f64 {
+            e.as_ref()
+                .and_then(|s| match s {
+                    ScalarExpr::Literal(v) => Some(*v),
+                    _ => None,
+                })
+                .unwrap_or(default)
+        };
+        let lit_vec3 = |v: &Vec3Expr| -> glam::DVec3 {
+            let x = match v[0] {
+                ScalarExpr::Literal(f) => f,
+                _ => 0.0,
+            };
+            let y = match v[1] {
+                ScalarExpr::Literal(f) => f,
+                _ => 0.0,
+            };
+            let z = match v[2] {
+                ScalarExpr::Literal(f) => f,
+                _ => 0.0,
+            };
+            glam::DVec3::new(x, y, z)
+        };
+        match self {
+            Self::CubicDiamond { a } => Ok((
+                eutactic_core::Motif::cubic_diamond(lit_or(a, 3.567)),
+                "Cubic Diamond".to_string(),
+            )),
+            Self::Silicon { a } => {
+                let mut m = eutactic_core::Motif::silicon();
+                if a.is_some() {
+                    m.cell = eutactic_core::UnitCell::cubic(lit_or(a, 5.431));
+                }
+                Ok((m, "Silicon".to_string()))
+            }
+            Self::Sic3c { a } => {
+                let mut m = eutactic_core::Motif::sic_3c();
+                if a.is_some() {
+                    m.cell = eutactic_core::UnitCell::cubic(lit_or(a, 4.3596));
+                }
+                Ok((m, "3C-SiC".to_string()))
+            }
+            Self::Lonsdaleite => Ok((
+                eutactic_core::Motif::lonsdaleite(),
+                "Lonsdaleite".to_string(),
+            )),
+            Self::Germanium { a } => {
+                let mut m = eutactic_core::Motif::germanium();
+                if a.is_some() {
+                    m.cell = eutactic_core::UnitCell::cubic(lit_or(a, 5.658));
+                }
+                Ok((m, "Germanium (Ge)".to_string()))
+            }
+            Self::HexagonalBn => Ok((
+                eutactic_core::Motif::hexagonal_bn(),
+                "Hexagonal BN (h-BN)".to_string(),
+            )),
+            Self::Graphite => Ok((eutactic_core::Motif::graphite(), "Graphite".to_string())),
+            Self::Sic2h => Ok((eutactic_core::Motif::sic_2h(), "2H-SiC".to_string())),
+            Self::AlphaQuartz => Ok((
+                eutactic_core::Motif::alpha_quartz(),
+                "Alpha-Quartz (SiO2)".to_string(),
+            )),
+            Self::BlackPhosphorus => Ok((
+                eutactic_core::Motif::black_phosphorus(),
+                "Black Phosphorus".to_string(),
+            )),
+            Self::Cif { path, name } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let text = std::fs::read_to_string(path)
+                        .map_err(|e| format!("Failed to read CIF motif '{path}': {e}"))?;
+                    let fallback = std::path::Path::new(path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "CIF Crystal".to_string());
+                    let title = name.as_deref().unwrap_or(&fallback);
+                    let info =
+                        eutactic_core::import_cif_motif(title, &text).map_err(|e| e.to_string())?;
+                    let label = info.motif.name.clone();
+                    Ok((info.motif, label))
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (path, name);
+                    Err("File-path CIF motifs are desktop-only; import the .cif in the Unit-Cell Editor to embed it portably.".to_string())
+                }
+            }
+            Self::Custom {
+                name,
+                abc,
+                angles_deg,
+                sites,
+            } => {
+                let lens = lit_vec3(abc);
+                let ang = angles_deg
+                    .as_ref()
+                    .map(lit_vec3)
+                    .unwrap_or(glam::DVec3::splat(90.0));
+                let motif = eutactic_core::Motif {
+                    name: name.clone(),
+                    cell: eutactic_core::UnitCell {
+                        a: lens.x,
+                        b: lens.y,
+                        c: lens.z,
+                        alpha_deg: ang.x,
+                        beta_deg: ang.y,
+                        gamma_deg: ang.z,
+                    },
+                    sites: sites
+                        .iter()
+                        .map(|s| eutactic_core::MotifSite {
+                            element: s.element,
+                            frac: lit_vec3(&s.frac),
+                            hybridization: s.hybridization.unwrap_or(Hybridization::Sp3),
+                        })
+                        .collect(),
+                };
+                motif.validate()?;
+                Ok((motif, name.clone()))
+            }
+        }
+    }
 }
 
 /// One fractional atomic site inside [`RecipeMotif::Custom`].

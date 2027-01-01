@@ -66,6 +66,8 @@ pub enum CommandId {
     InvertAtomSelection,
     /// Frame the 3D viewport camera around the currently selected atoms.
     FrameAtomSelection,
+    /// Open the Custom Crystal & Unit-Cell Editor modal (import .cif or author arbitrary unit cells).
+    OpenUnitCellEditor,
     /// Start an empty 0-atom freehand sandbox canvas.
     StartEmptyFreehandCanvas,
     /// Toggle Simple (Beginner) Mode vs. Full Engineering Mode.
@@ -381,6 +383,13 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: "Zoom the 3D camera smoothly onto the bounding sphere of the active selection",
         category: "View",
         keywords: "select frame zoom focus camera bounds",
+    },
+    PaletteCommand {
+        id: CommandId::OpenUnitCellEditor,
+        title: "Custom Crystal & Unit-Cell Editor (Import CIF…)",
+        subtitle: "Import symmetry-expanded .cif crystals or author arbitrary (a, b, c, α, β, γ) tiling motifs",
+        category: "Build",
+        keywords: "crystal unit cell cif motif lattice hexagonal quartz graphite bn custom box fill",
     },
     PaletteCommand {
         id: CommandId::SettleLocalPatch,
@@ -1023,6 +1032,9 @@ pub fn execute_palette_command(
             } else {
                 let _ = ui.toasts.info("Select at least one atom to frame.");
             }
+        }
+        CommandId::OpenUnitCellEditor => {
+            ui.open_unit_cell_dialog(state);
         }
         CommandId::SettleLocalPatch => {
             let atoms = {

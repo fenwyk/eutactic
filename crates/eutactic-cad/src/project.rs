@@ -284,6 +284,9 @@ pub struct ProjectEdits {
     /// Named atom selections bookmarked for `@name` composable queries.
     #[serde(default)]
     pub named_selections: Vec<NamedSelectionSet>,
+    /// User-imported or authored custom periodic crystal motifs (`UnitCell` + fractional basis sites).
+    #[serde(default)]
+    pub custom_motifs: Vec<eutactic_core::Motif>,
     /// Active kinematic mate index.
     #[serde(default)]
     pub active_mate_idx: usize,
@@ -522,6 +525,7 @@ mod tests {
                     query: Some("element:F and part:rotor".to_string()),
                     atom_indices: vec![12, 48, 96],
                 }],
+                custom_motifs: vec![eutactic_core::Motif::hexagonal_bn()],
                 active_mate_idx: 0,
                 has_direct_overrides: false,
                 assembly_override: None,
@@ -585,6 +589,8 @@ mod tests {
             parsed.edits.named_selections[0].atom_indices,
             vec![12, 48, 96]
         );
+        assert_eq!(parsed.edits.custom_motifs.len(), 1);
+        assert_eq!(parsed.edits.custom_motifs[0].formula(), "B2 N2");
         assert_eq!(parsed.view.workbench_mode, "simulate");
         assert_eq!(parsed.view.bookmarks.len(), 1);
         assert_eq!(parsed.view.camera_rail.keyframes.len(), 2);

@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{
-    RecipeMate, RecipeMotif, RecipePassivantKind, VisualBooleanOp, VisualMateKind,
-    VisualMateOptions, VisualPartTemplate,
+    RecipeMate, RecipePassivantKind, VisualBooleanOp, VisualMateKind, VisualMateOptions,
+    VisualPartTemplate,
 };
 use lumina::{AlignItems, JustifyContent, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, vstack};
@@ -32,13 +32,6 @@ const PART_TEMPLATE_OPTIONS: &[&str] = &[
     "Auto-Fit CNT Sleeve (0.34 nm)",
     "Compliant Flexure Blade",
     "Linear Guide Rail",
-];
-
-const MOTIF_OPTIONS: &[&str] = &[
-    "Cubic Diamond",
-    "Silicon",
-    "3C Silicon Carbide",
-    "Lonsdaleite",
 ];
 
 const PART_PASSIVANT_OPTIONS: &[&str] = &[
@@ -457,9 +450,12 @@ pub fn build_visual_cad_and_mate_sections(
     }
 
     if selected_part_opt.is_some() {
-        // Row 3: Selected part Material & Passivation + Freeze / Delete.
+        // Row 3: Selected part Material & Passivation + Custom / CIF Unit-Cell Editor.
+        let motif_labels_owned =
+            crate::unit_cell_dialog::crystal_motif_labels(&state.borrow().custom_motifs);
+        let motif_label_refs: Vec<&str> = motif_labels_owned.iter().map(String::as_str).collect();
         let mat_row = hstack([
-        select_with_state(MOTIF_OPTIONS, &ui.cad_motif_select)
+        select_with_state(&motif_label_refs, &ui.cad_motif_select)
             .label("Part crystal motif")
             .build()
             .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
@@ -485,11 +481,9 @@ pub fn build_visual_cad_and_mate_sections(
                         .selected_signal()
                         .get_untracked()
                         .unwrap_or(0);
-                    let motif = match m_idx {
-                        1 => RecipeMotif::Silicon { a: None },
-                        2 => RecipeMotif::Sic3c { a: None },
-                        3 => RecipeMotif::Lonsdaleite,
-                        _ => RecipeMotif::CubicDiamond { a: None },
+                    let motif = {
+                        let st = state.borrow();
+                        crate::unit_cell_dialog::crystal_recipe_motif_at(m_idx, &st.custom_motifs)
                     };
                     let pass = match p_idx {
                         1 => RecipePassivantKind::Fluorine,
@@ -527,6 +521,25 @@ pub fn build_visual_cad_and_mate_sections(
     .build()
     .fill_width();
         sections.push(mat_row);
+        sections.push(
+            Tooltip::new(
+                "Import a symmetry-expanded .cif crystal or author an arbitrary (a, b, c, α, β, γ) unit cell for Part Authoring and Box Fill",
+            )
+            .trigger(
+                button("Custom Crystal / Import CIF…")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::PLUS)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        ui.open_unit_cell_dialog(&state);
+                    }))
+                    .build()
+                    .key("cad-custom-motif-btn")
+                    .fill_width(),
+            )
+            .build()
+            .fill_width(),
+        );
 
         let part_ops_row = hstack([
         Tooltip::new(

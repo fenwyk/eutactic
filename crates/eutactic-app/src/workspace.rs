@@ -42,6 +42,7 @@ use crate::roundtrip_dialog::build_roundtrip_modal;
 use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::state::{LengthUnit, WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 use crate::studio_dialog::build_studio_capture_modal;
+use crate::unit_cell_dialog::build_unit_cell_modal;
 use crate::viewport_hud::{
     build_part_context_menu_anchor, build_viewport_lens_legend_hud, build_viewport_sim_clock_hud,
     build_viewport_simulate_gizmo_chip,
@@ -228,6 +229,7 @@ pub fn build_workbench_shell(
     let part_ctx_anchor = build_part_context_menu_anchor(state, ui);
     let modal = build_command_palette_modal(state, ui)
         .or_else(|| build_new_machine_modal(state, ui))
+        .or_else(|| build_unit_cell_modal(state, ui))
         .or_else(|| build_roundtrip_modal(state, ui))
         .or_else(|| build_studio_capture_modal(state, ui))
         .or_else(|| build_export_modal(state, ui))

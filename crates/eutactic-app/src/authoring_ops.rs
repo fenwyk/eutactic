@@ -17,7 +17,7 @@ use eutactic_core::{
 use eutactic_phys::settle_local_patch_with_warmstart;
 use glam::{DVec3, Vec3};
 
-use crate::freehand_author::{shape_motif_to_index, shape_passivant_to_index};
+use crate::freehand_author::shape_passivant_to_index;
 use crate::preferences::WorkspaceProfile;
 use crate::recipe_editor::RecipeCompileStatus;
 use crate::renderer::{
@@ -1267,9 +1267,14 @@ impl WorkbenchUi {
         self.shape_center_z.sync((spec.center_a[2] * scale) as f32);
         self.shape_wall_thickness
             .sync((spec.wall_thickness_a * scale) as f32);
-        self.shape_motif_select
-            .selected_signal()
-            .set(Some(shape_motif_to_index(&spec.motif)));
+        if !matches!(
+            spec.motif,
+            eutactic_cad::RecipeMotif::Custom { .. } | eutactic_cad::RecipeMotif::Cif { .. }
+        ) {
+            self.shape_motif_select.selected_signal().set(Some(
+                crate::unit_cell_dialog::crystal_motif_index_for(&spec.motif, &[]),
+            ));
+        }
         self.shape_passivant_select
             .selected_signal()
             .set(Some(shape_passivant_to_index(spec.passivant)));

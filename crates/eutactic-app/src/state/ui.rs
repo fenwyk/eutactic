@@ -364,6 +364,32 @@ pub struct WorkbenchUiInner {
     pub cad_bool_param: NumberInputState,
     /// New Nanomechanical Machine starter wizard modal visibility.
     pub new_machine_open: Signal<bool>,
+    /// Custom Crystal & Unit-Cell Editor modal visibility.
+    pub unit_cell_open: Signal<bool>,
+    /// Revision counter bumped when fractional basis site rows or CIF provenance change.
+    pub unit_cell_rev: Signal<u64>,
+    /// Custom Crystal motif name draft input.
+    pub unit_cell_name: TextFieldState,
+    /// Custom Crystal unit-cell length `a` in active display length unit.
+    pub unit_cell_a: NumberInputState,
+    /// Custom Crystal unit-cell length `b` in active display length unit.
+    pub unit_cell_b: NumberInputState,
+    /// Custom Crystal unit-cell length `c` in active display length unit.
+    pub unit_cell_c: NumberInputState,
+    /// Custom Crystal inter-axial angle `α` (°).
+    pub unit_cell_alpha: NumberInputState,
+    /// Custom Crystal inter-axial angle `β` (°).
+    pub unit_cell_beta: NumberInputState,
+    /// Custom Crystal inter-axial angle `γ` (°).
+    pub unit_cell_gamma: NumberInputState,
+    /// Starter crystal preset selector inside the Unit-Cell Editor modal.
+    pub unit_cell_template_select: SelectState,
+    /// Editable fractional basis site rows & CIF provenance draft.
+    pub unit_cell_draft: Rc<RefCell<crate::unit_cell_dialog::UnitCellEditorDraft>>,
+    /// Scroll controller for the fractional basis site table inside the Unit-Cell Editor.
+    pub unit_cell_sites_scroll: ScrollController,
+    /// Scroll controller for the Unit-Cell Editor modal body.
+    pub unit_cell_body_scroll: ScrollController,
     /// Selected starter index inside the New Machine wizard.
     pub new_machine_template: Signal<usize>,
     /// Optional custom machine name inside the New Machine wizard.
@@ -710,6 +736,21 @@ impl WorkbenchUi {
             mate_param_input: NumberInputState::new(-1.0),
             cad_bool_param: NumberInputState::new(prefs.length_unit.from_angstrom_f32(4.5)),
             new_machine_open: Signal::new(false),
+            unit_cell_open: Signal::new(false),
+            unit_cell_rev: Signal::new(0),
+            unit_cell_name: TextFieldState::new("Hexagonal Boron Nitride (h-BN)"),
+            unit_cell_a: NumberInputState::new(prefs.length_unit.from_angstrom_f32(2.504)),
+            unit_cell_b: NumberInputState::new(prefs.length_unit.from_angstrom_f32(2.504)),
+            unit_cell_c: NumberInputState::new(prefs.length_unit.from_angstrom_f32(6.661)),
+            unit_cell_alpha: NumberInputState::new(90.0),
+            unit_cell_beta: NumberInputState::new(90.0),
+            unit_cell_gamma: NumberInputState::new(120.0),
+            unit_cell_template_select: SelectState::new(Some(5)),
+            unit_cell_draft: Rc::new(RefCell::new(
+                crate::unit_cell_dialog::UnitCellEditorDraft::default(),
+            )),
+            unit_cell_sites_scroll: ScrollController::new(0.0, 0.0),
+            unit_cell_body_scroll: ScrollController::new(0.0, 0.0),
             new_machine_template: Signal::new(1),
             new_machine_name: TextFieldState::new(""),
             selection_query_input: TextFieldState::new(""),
@@ -869,8 +910,38 @@ impl WorkbenchUi {
             || self.prefs_open.get_untracked()
             || self.shortcuts_open.get_untracked()
             || self.new_machine_open.get_untracked()
+            || self.unit_cell_open.get_untracked()
             || self.roundtrip_open.get_untracked()
             || self.cmd_palette_open.get_untracked()
+    }
+
+    /// Opens the Custom Crystal & Unit-Cell Editor modal, preloaded with the active Box Fill motif
+    /// (or Hexagonal BN by default).
+    pub fn open_unit_cell_dialog(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if self.export_open.get_untracked() {
+            self.cancel_export_dialog(state);
+        }
+        if self.prefs_open.get_untracked() {
+            self.cancel_preferences_dialog(state);
+        }
+        self.studio_open.set(false);
+        self.shortcuts_open.set(false);
+        self.new_machine_open.set(false);
+        self.roundtrip_open.set(false);
+        self.cmd_palette_open.set(false);
+        let (unit, initial_motif) = {
+            let st = state.borrow();
+            let m = st
+                .authoring
+                .shape_spec
+                .motif
+                .to_static_motif()
+                .map(|(m, _)| m)
+                .unwrap_or_else(|_| eutactic_core::Motif::hexagonal_bn());
+            (st.length_unit, m)
+        };
+        crate::unit_cell_dialog::load_motif_into_editor(self, &initial_motif, unit, None);
+        self.unit_cell_open.set(true);
     }
 
     /// Prompts for an external LAMMPS/SAMSON relaxed structure and opens the verification modal.

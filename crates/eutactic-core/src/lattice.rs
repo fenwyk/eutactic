@@ -136,6 +136,19 @@ impl UnitCell {
         self.basis_matrix().determinant().abs()
     }
 
+    /// Returns `true` when all lengths are finite/positive, angles are inside `(10°, 170°)`,
+    /// and the parallelepiped volume is non-degenerate (`> 1e-3 Å³`).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let lens_ok = [self.a, self.b, self.c]
+            .into_iter()
+            .all(|v| v.is_finite() && v > 0.1 && v <= 500.0);
+        let angs_ok = [self.alpha_deg, self.beta_deg, self.gamma_deg]
+            .into_iter()
+            .all(|v| v.is_finite() && v > 10.0 && v < 170.0);
+        lens_ok && angs_ok && self.volume() > 1e-3
+    }
+
     /// Exact outward unit normal and interplanar spacing `d_hkl` (in Ångströms) for `(h, k, l)`.
     #[must_use]
     pub fn miller_plane_normal_and_d_spacing(&self, plane: MillerPlane) -> Option<(DVec3, f64)> {
@@ -268,6 +281,232 @@ impl Motif {
             cell: UnitCell::hexagonal(2.522, 4.119),
             sites,
         }
+    }
+
+    /// Diamond-cubic germanium (`Fd-3m`, 8 Ge atoms per conventional cell, `a = 5.658 Å`).
+    #[must_use]
+    pub fn germanium() -> Self {
+        let mut m = Self::cubic_diamond(5.658);
+        m.name = "Cubic Germanium (Ge)".to_string();
+        for s in &mut m.sites {
+            s.element = Element::Ge;
+        }
+        m
+    }
+
+    /// Hexagonal boron nitride (`h-BN`, `P6_3/mmc`, `a = 2.504 Å`, `c = 6.661 Å`, 2 B + 2 N `sp2`).
+    #[must_use]
+    pub fn hexagonal_bn() -> Self {
+        let sites = [
+            (Element::B, DVec3::new(1.0 / 3.0, 2.0 / 3.0, 0.25)),
+            (Element::B, DVec3::new(2.0 / 3.0, 1.0 / 3.0, 0.75)),
+            (Element::N, DVec3::new(2.0 / 3.0, 1.0 / 3.0, 0.25)),
+            (Element::N, DVec3::new(1.0 / 3.0, 2.0 / 3.0, 0.75)),
+        ]
+        .into_iter()
+        .map(|(element, frac)| MotifSite {
+            element,
+            frac,
+            hybridization: Hybridization::Sp2,
+        })
+        .collect();
+        Self {
+            name: "Hexagonal Boron Nitride (h-BN)".to_string(),
+            cell: UnitCell::hexagonal(2.504, 6.661),
+            sites,
+        }
+    }
+
+    /// Bernal AB-stacked graphite (`P6_3/mmc`, `a = 2.461 Å`, `c = 6.708 Å`, 4 `sp2` C atoms).
+    #[must_use]
+    pub fn graphite() -> Self {
+        let sites = [
+            DVec3::new(0.0, 0.0, 0.25),
+            DVec3::new(0.0, 0.0, 0.75),
+            DVec3::new(1.0 / 3.0, 2.0 / 3.0, 0.25),
+            DVec3::new(2.0 / 3.0, 1.0 / 3.0, 0.75),
+        ]
+        .into_iter()
+        .map(|frac| MotifSite {
+            element: Element::C,
+            frac,
+            hybridization: Hybridization::Sp2,
+        })
+        .collect();
+        Self {
+            name: "Graphite (AB Stacked)".to_string(),
+            cell: UnitCell::hexagonal(2.461, 6.708),
+            sites,
+        }
+    }
+
+    /// Wurtzite hexagonal silicon carbide `2H-SiC` (`P6_3mc`, `a = 3.076 Å`, `c = 5.048 Å`, 2 Si + 2 C).
+    #[must_use]
+    pub fn sic_2h() -> Self {
+        let sites = [
+            (Element::Si, DVec3::new(1.0 / 3.0, 2.0 / 3.0, 0.0)),
+            (Element::Si, DVec3::new(2.0 / 3.0, 1.0 / 3.0, 0.5)),
+            (Element::C, DVec3::new(1.0 / 3.0, 2.0 / 3.0, 0.375)),
+            (Element::C, DVec3::new(2.0 / 3.0, 1.0 / 3.0, 0.875)),
+        ]
+        .into_iter()
+        .map(|(element, frac)| MotifSite {
+            element,
+            frac,
+            hybridization: Hybridization::Sp3,
+        })
+        .collect();
+        Self {
+            name: "Wurtzite Silicon Carbide (2H-SiC)".to_string(),
+            cell: UnitCell::hexagonal(3.076, 5.048),
+            sites,
+        }
+    }
+
+    /// Trigonal α-Quartz (`SiO₂`, `P3_1 2 1`, `a = 4.916 Å`, `c = 5.405 Å`, 3 Si + 6 O).
+    #[must_use]
+    pub fn alpha_quartz() -> Self {
+        // Right-handed room-temperature α-quartz (P3_1 2 1, Levien et al. 1980, 3a at (u, 0, 0)):
+        // Symops: (x,y,z), (-y,x-y,z+1/3), (-x+y,-x,z+2/3),
+        //         (x-y,-y,-z), (-x,-x+y,-z+2/3), (y,x,-z+1/3)
+        // Yields exact experimental Si-O bond lengths: 1.605 Å and 1.614 Å.
+        let u = 0.4697_f64;
+        let (ox, oy, oz) = (0.4135_f64, 0.2669_f64, -0.1191_f64);
+        let si_coords = [
+            DVec3::new(u, 0.0, 0.0),
+            DVec3::new(0.0, u, 1.0 / 3.0),
+            DVec3::new(1.0 - u, 1.0 - u, 2.0 / 3.0),
+        ];
+        let o_coords = [
+            DVec3::new(ox, oy, oz.rem_euclid(1.0)),
+            DVec3::new(
+                (-oy).rem_euclid(1.0),
+                (ox - oy).rem_euclid(1.0),
+                (oz + 1.0 / 3.0).rem_euclid(1.0),
+            ),
+            DVec3::new(
+                (oy - ox).rem_euclid(1.0),
+                (-ox).rem_euclid(1.0),
+                (oz + 2.0 / 3.0).rem_euclid(1.0),
+            ),
+            DVec3::new(
+                (ox - oy).rem_euclid(1.0),
+                (-oy).rem_euclid(1.0),
+                (-oz).rem_euclid(1.0),
+            ),
+            DVec3::new(
+                (-ox).rem_euclid(1.0),
+                (oy - ox).rem_euclid(1.0),
+                (2.0 / 3.0 - oz).rem_euclid(1.0),
+            ),
+            DVec3::new(oy, ox, (1.0 / 3.0 - oz).rem_euclid(1.0)),
+        ];
+        let mut sites = Vec::with_capacity(9);
+        for frac in si_coords {
+            sites.push(MotifSite {
+                element: Element::Si,
+                frac,
+                hybridization: Hybridization::Sp3,
+            });
+        }
+        for frac in o_coords {
+            sites.push(MotifSite {
+                element: Element::O,
+                frac,
+                hybridization: Hybridization::Sp3,
+            });
+        }
+        Self {
+            name: "Alpha-Quartz (SiO2)".to_string(),
+            cell: UnitCell::hexagonal(4.916, 5.405),
+            sites,
+        }
+    }
+
+    /// Orthorhombic black phosphorus (`Cmce`, `a = 3.314 Å`, `b = 10.478 Å`, `c = 4.376 Å`, 8 P atoms).
+    #[must_use]
+    pub fn black_phosphorus() -> Self {
+        let (y, z) = (0.1017_f64, 0.0806_f64);
+        let raw: [(f64, f64, f64); 8] = [
+            (0.0, y, z),
+            (0.0, -y, -z),
+            (0.5, 0.5 - y, z),
+            (0.5, 0.5 + y, -z),
+            (0.5, y, 0.5 - z),
+            (0.5, -y, 0.5 + z),
+            (0.0, 0.5 - y, 0.5 - z),
+            (0.0, 0.5 + y, 0.5 + z),
+        ];
+        let sites = raw
+            .into_iter()
+            .map(|(u, v, w)| MotifSite {
+                element: Element::P,
+                frac: DVec3::new(u.rem_euclid(1.0), v.rem_euclid(1.0), w.rem_euclid(1.0)),
+                hybridization: Hybridization::Sp3,
+            })
+            .collect();
+        Self {
+            name: "Black Phosphorus (Orthorhombic)".to_string(),
+            cell: UnitCell {
+                a: 3.314,
+                b: 10.478,
+                c: 4.376,
+                alpha_deg: 90.0,
+                beta_deg: 90.0,
+                gamma_deg: 90.0,
+            },
+            sites,
+        }
+    }
+
+    /// Validates that this motif has a non-degenerate unit cell and at least one finite site.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.cell.is_valid() {
+            return Err(
+                "Unit cell parameters must have positive lengths (0.1–500 Å), valid angles (10°–170°), and non-zero volume."
+                    .to_string(),
+            );
+        }
+        if self.sites.is_empty() {
+            return Err("Crystal motif must contain at least one atomic basis site.".to_string());
+        }
+        for (i, s) in self.sites.iter().enumerate() {
+            if !s.frac.is_finite() {
+                return Err(format!("Basis site #{} has non-finite coordinates.", i + 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Expected bulk atomic number density in atoms per cubic nanometer (`atoms/nm³`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn atom_density_per_nm3(&self) -> f64 {
+        let vol_a3 = self.cell.volume();
+        if vol_a3 <= 1e-9 {
+            return 0.0;
+        }
+        (self.sites.len() as f64) * 1_000.0 / vol_a3
+    }
+
+    /// Conventional unit-cell stoichiometric formula (e.g. `"C8"`, `"B2 N2"`, `"Si3 O6"`).
+    #[must_use]
+    pub fn formula(&self) -> String {
+        let mut counts = std::collections::BTreeMap::<&'static str, usize>::new();
+        for s in &self.sites {
+            *counts.entry(s.element.symbol()).or_insert(0) += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(sym, n)| {
+                if n == 1 {
+                    sym.to_string()
+                } else {
+                    format!("{sym}{n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -673,5 +912,81 @@ mod tests {
             .unwrap();
         assert!((d - 3.567 / 3.0_f64.sqrt()).abs() < 1e-9);
         assert!((n - DVec3::splat(1.0 / 3.0_f64.sqrt())).length() < 1e-9);
+    }
+
+    #[test]
+    fn extended_crystal_motifs_validate_and_materialize_cleanly() {
+        let presets: &[(Motif, usize)] = &[
+            (Motif::germanium(), 4),
+            (Motif::hexagonal_bn(), 3),
+            (Motif::graphite(), 3),
+            (Motif::sic_2h(), 4),
+            (Motif::black_phosphorus(), 3),
+        ];
+        let big = VolumeExpr::aabb(DVec3::splat(-10.0), DVec3::splat(10.0));
+        for (motif, expected_coord) in presets {
+            motif.validate().expect("valid preset motif");
+            assert!(motif.atom_density_per_nm3() > 20.0);
+            let frame = CrystalFrame::new(motif.clone());
+            let mut atoms =
+                materialize_crystal(&frame, &big, 0, 1, &BuildBudget::default()).unwrap();
+            assert!(atoms.len() >= 100, "expected bulk fill for {}", motif.name);
+            crate::passivation::infer_part_bonds(&mut atoms, 0);
+            let interior: Vec<_> = atoms
+                .iter()
+                .filter(|a| a.position().length() < 4.5)
+                .collect();
+            assert!(
+                !interior.is_empty(),
+                "expected interior atoms for {}",
+                motif.name
+            );
+            for a in interior {
+                assert_eq!(
+                    a.bond_count(),
+                    *expected_coord,
+                    "interior atom in {} must have {expected_coord} covalent bonds, got {}",
+                    motif.name,
+                    a.bond_count()
+                );
+            }
+        }
+
+        // Verify exact alpha-quartz tetrahedral Si-O bond length (~1.61 Å) and 4/2 coordination
+        let quartz = Motif::alpha_quartz();
+        quartz.validate().expect("valid quartz motif");
+        let q_frame = CrystalFrame::new(quartz);
+        let mut q_atoms =
+            materialize_crystal(&q_frame, &big, 0, 1, &BuildBudget::default()).unwrap();
+        crate::passivation::infer_part_bonds(&mut q_atoms, 0);
+        let interior_si: Vec<_> = q_atoms
+            .iter()
+            .filter(|a| a.element == Element::Si && a.position().length() < 4.5)
+            .collect();
+        assert!(!interior_si.is_empty());
+        for si in interior_si {
+            assert_eq!(
+                si.bond_count(),
+                4,
+                "interior quartz Si must be 4-coordinated"
+            );
+            for b in &si.bonds {
+                let o = &q_atoms[b.target()];
+                assert_eq!(o.element, Element::O);
+                let dist = si.position().distance(o.position());
+                assert!(
+                    (1.55..=1.67).contains(&dist),
+                    "quartz Si-O bond must be ~1.61 Å, got {dist:.3} Å"
+                );
+            }
+        }
+        let interior_o: Vec<_> = q_atoms
+            .iter()
+            .filter(|a| a.element == Element::O && a.position().length() < 4.5)
+            .collect();
+        assert!(!interior_o.is_empty());
+        for o in interior_o {
+            assert_eq!(o.bond_count(), 2, "interior quartz O must be 2-coordinated");
+        }
     }
 }

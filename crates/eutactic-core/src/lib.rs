@@ -43,8 +43,8 @@ pub use edit::{
 };
 pub use element::{Atom, AtomFlags, BondOrder, Element, Hybridization, InlineBond, MAX_ATOM_INDEX};
 pub use import::{
-    ImportError, ImportOptions, ImportSummary, StructureFormat, format_pdb_hybrid36,
-    import_structure_str,
+    CifMotifInfo, ImportError, ImportOptions, ImportSummary, StructureFormat, format_pdb_hybrid36,
+    import_cif_motif, import_structure_str,
 };
 pub use lattice::{
     BuildBudget, CntSpec, CrystalFrame, MillerPlane, Motif, MotifSite, RigidTransform, UnitCell,
