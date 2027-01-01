@@ -936,9 +936,55 @@ fn e2e_modals_command_palette_and_shortcuts_responsive_layout() -> Result<(), Te
     harness.click(&by_key("toolbar-prefs-btn"))?;
     harness.run_until_idle(Duration::from_secs(1))?;
     assert!(ui.prefs_open.get());
+    assert_bounds_inside_viewport(
+        &harness,
+        "prefs-element-palette-select",
+        1440.0,
+        900.0,
+        "Preferences element palette selector",
+    )?;
+    assert_bounds_inside_viewport(
+        &harness,
+        "prefs-element-palette-preview",
+        1440.0,
+        900.0,
+        "Preferences element palette swatch preview",
+    )?;
+    // Verify live preview of Element Palette inside Preferences and clean revert on Cancel.
+    ui.prefs_element_palette_select.selected_signal().set(Some(
+        eutactic_core::ElementPalette::MsepHighContrast.index(),
+    ));
+    ui.preview_preferences_draft(&state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        state.borrow().view.element_palette,
+        eutactic_core::ElementPalette::MsepHighContrast
+    );
     harness.click(&by_role_and_label(Role::Button, "Cancel"))?;
     harness.run_until_idle(Duration::from_secs(1))?;
     assert!(!ui.prefs_open.get());
+    assert_eq!(
+        state.borrow().view.element_palette,
+        eutactic_core::ElementPalette::EutacticStudio,
+        "Canceling Preferences must revert live-previewed element palette"
+    );
+
+    // Verify Command Palette search surfaces element palette presets and applies them.
+    let cb_hits = crate::command_palette::filter_palette_commands("colorblind");
+    assert!(
+        cb_hits.iter().any(|c| {
+            c.id == crate::command_palette::CommandId::SetElementPalette(
+                eutactic_core::ElementPalette::ColorblindSafe,
+            )
+        }),
+        "Command Palette search for 'colorblind' should surface Colorblind-Safe element palette"
+    );
+    ui.set_element_palette(eutactic_core::ElementPalette::ColorblindSafe, &state);
+    assert_eq!(
+        state.borrow().view.element_palette,
+        eutactic_core::ElementPalette::ColorblindSafe
+    );
+    ui.set_element_palette(eutactic_core::ElementPalette::EutacticStudio, &state);
 
     Ok(())
 }

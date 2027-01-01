@@ -77,6 +77,22 @@ struct CavityAoRenderUniforms {
 @group(1) @binding(4) var ao_sampler: sampler;
 @group(1) @binding(5) var<uniform> ao_u: CavityAoRenderUniforms;
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x * (1.0 / 12.92);
+    let hi = pow((x + vec3<f32>(0.055)) * (1.0 / 1.055), vec3<f32>(2.4));
+    return select(hi, lo, x <= vec3<f32>(0.04045));
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn sample_studio_shadow(world_pos: vec3<f32>, n_world: vec3<f32>) -> f32 {
     if (u.studio_params.x < 0.5) {
         return 1.0;
@@ -289,61 +305,93 @@ fn fs_atom(in: AtomVsOut) -> FragOut {
         ao = dot(n2, ao_sel);
     }
 
-    // Matte-satin studio ceramic shading in Space-Filling mode (crisp readable facets & cavities),
-    // brighter specular bead shading in Ball-and-Stick mode.
-    let spec_pow = select(44.0, 26.0, is_space_fill);
-    let spec_str = select(0.32, 0.16, is_space_fill) * mix(0.20, 1.0, ao);
-    let spec = pow(max(dot(n_view, half_v), 0.0), spec_pow) * spec_str;
-    let rim = pow(1.0 - max(dot(n_view, view_dir), 0.0), 2.2);
+    let is_dark = u.params.y > 0.5;
+    let n_world_z = select(
+        u.inv_view[0][2] * n_view.x + u.inv_view[1][2] * n_view.y + u.inv_view[2][2] * n_view.z,
+        n_world.z,
+        need_n_world,
+    );
+    let hemi_t = clamp(n_world_z * 0.5 + 0.5, 0.0, 1.0);
 
-    let base_amb = select(0.34, 0.24, u.params.y > 0.5);
+    // Linear-light studio shading calibrated directly to `pathtracer.wgsl` (sRGB -> linear albedo,
+    // dielectric Fresnel, warm key + cool fill softboxes, studio dome indirect + multi-bounce AO
+    // tint, and ACES Filmic tonemapping before hardware `Rgba8UnormSrgb` output).
+    let albedo = srgb_to_linear(in.base_color);
+    let ndv = max(dot(n_view, view_dir), 0.001);
+    let fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    let rim = pow(1.0 - ndv, 2.2);
+
+    let spec_pow = select(56.0, 32.0, is_space_fill);
+    let spec_str = select(0.28, 0.15, is_space_fill) * (0.45 + fresnel * 1.35) * mix(0.15, 1.0, ao);
+    let spec = pow(max(dot(n_view, half_v), 0.0), spec_pow) * spec_str;
+
+    let env_col = select(
+        mix(vec3<f32>(0.22, 0.24, 0.27), vec3<f32>(0.42, 0.46, 0.52), hemi_t),
+        mix(vec3<f32>(0.07, 0.085, 0.115), vec3<f32>(0.22, 0.27, 0.35), hemi_t),
+        is_dark,
+    );
+    // Multi-bounce colored AO approximation: crevices preserve chromatic bounce saturation.
+    let ao_mb = mix(vec3<f32>(ao) * (vec3<f32>(0.55) + 0.45 * albedo), vec3<f32>(ao), ao);
+    let diff_albedo = albedo * (1.0 - fresnel * 0.45);
+    let key_col = vec3<f32>(1.04, 1.00, 0.94);
+    let rim_col = vec3<f32>(0.74, 0.87, 1.08);
+    let env_refl = env_col * (fresnel * 0.42 * mix(0.25, 1.0, ao));
+
     var col: vec3<f32>;
     if (u.studio_params.x > 0.5) {
         let shadow_vis = sample_studio_shadow(world_hit, n_world);
-        let hemi_t = clamp(n_world.z * 0.5 + 0.5, 0.0, 1.0);
-        let sky_tint = select(vec3<f32>(0.96, 0.98, 1.02), vec3<f32>(0.88, 0.95, 1.06), u.params.y > 0.5);
-        let bench_tint = select(vec3<f32>(0.78, 0.75, 0.72), vec3<f32>(0.40, 0.36, 0.34), u.params.y > 0.5);
-        let hemi = mix(bench_tint, sky_tint, hemi_t);
-        let key_term = 0.76 * ndl_key * mix(0.22, 1.0, shadow_vis);
-        let fill_term = 0.22 * ndl_fill;
-        let studio_light = (base_amb * 0.95 * ao * hemi)
-            + (key_term + fill_term) * mix(0.36, 1.0, ao) * vec3<f32>(1.02, 1.00, 0.97);
-        let studio_spec = spec * mix(0.20, 1.25, shadow_vis);
-        col = in.base_color * studio_light + vec3<f32>(studio_spec);
+        let key_term = key_col * (0.82 * ndl_key * mix(0.18, 1.0, shadow_vis));
+        let fill_term = rim_col * (0.24 * ndl_fill);
+        let direct_occ = mix(0.32, 1.0, ao);
+        let studio_spec = spec * mix(0.16, 1.20, shadow_vis);
+        col = diff_albedo * (env_col * ao_mb + (key_term + fill_term) * direct_occ)
+            + key_col * studio_spec
+            + env_refl;
     } else {
-        let shade = base_amb * ao + (0.64 * ndl_key + 0.24 * ndl_fill) * mix(0.34, 1.0, ao);
-        col = in.base_color * shade + vec3<f32>(spec);
+        let key_term = key_col * (0.76 * ndl_key);
+        let fill_term = rim_col * (0.24 * ndl_fill);
+        let direct_occ = mix(0.30, 1.0, ao);
+        col = diff_albedo * (env_col * ao_mb + (key_term + fill_term) * direct_occ)
+            + key_col * spec
+            + env_refl;
     }
 
+    let has_overlay_rim = (in.state > 0.5) || (in.part_hi > 0.5);
+    if (!has_overlay_rim) {
+        // Crisp Goodsell / ChimeraX silhouette contour for sculptural clarity on dense vdW assemblies.
+        let contour = select(0.18, 0.28, is_space_fill);
+        col *= mix(1.0, 1.0 - contour, rim);
+    }
+
+    // ACES Filmic tonemapping matching `pathtracer.rs` (`1.05` studio exposure); hardware
+    // `Rgba8UnormSrgb` performs the single linear -> sRGB encode.
+    col = aces_filmic(col * 1.05);
+
     // Unified Lattice Optical Teal selection rim, DRC alert glow, bearing clearance glow,
-    // or live reactive bond event marker.
+    // or live reactive bond event marker (converted to linear so UI tokens match without ACES shift).
     if (in.state > 0.5 && in.state < 1.5) {
-        col = mix(col, u.selection_accent.rgb, clamp(rim * 0.9 + 0.16, 0.0, 1.0));
+        col = mix(col, srgb_to_linear(u.selection_accent.rgb), clamp(rim * 0.9 + 0.16, 0.0, 1.0));
     } else if (in.state >= 1.5 && in.state < 2.5) {
-        col = mix(col, vec3<f32>(0.96, 0.24, 0.18), clamp(rim * 0.85 + 0.20, 0.0, 1.0));
+        col = mix(col, srgb_to_linear(vec3<f32>(0.96, 0.24, 0.18)), clamp(rim * 0.85 + 0.20, 0.0, 1.0));
     } else if (in.state >= 2.5 && in.state < 3.5) {
-        col = mix(col, vec3<f32>(0.95, 0.70, 0.15), clamp(rim * 0.75 + 0.15, 0.0, 1.0));
+        col = mix(col, srgb_to_linear(vec3<f32>(0.95, 0.70, 0.15)), clamp(rim * 0.75 + 0.15, 0.0, 1.0));
     } else if (in.state >= 3.5 && in.state < 4.5) {
         // Bearing clearance ideal vdW band (3.2–3.8 Å): crisp emerald interface glow.
-        col = mix(col, vec3<f32>(0.18, 0.86, 0.54), clamp(rim * 0.82 + 0.22, 0.0, 1.0));
+        col = mix(col, srgb_to_linear(vec3<f32>(0.18, 0.86, 0.54)), clamp(rim * 0.82 + 0.22, 0.0, 1.0));
     } else if (in.state >= 4.5 && in.state < 5.5) {
         // Bearing clearance tight band (2.6–3.2 Å): amber warning interface glow.
-        col = mix(col, vec3<f32>(0.96, 0.68, 0.14), clamp(rim * 0.85 + 0.26, 0.0, 1.0));
+        col = mix(col, srgb_to_linear(vec3<f32>(0.96, 0.68, 0.14)), clamp(rim * 0.85 + 0.26, 0.0, 1.0));
     } else if (in.state >= 5.5 && in.state < 6.5) {
         // Bearing clearance hard clash (< 2.6 Å): crimson interface alert glow.
-        col = mix(col, vec3<f32>(0.98, 0.20, 0.18), clamp(rim * 0.90 + 0.30, 0.0, 1.0));
+        col = mix(col, srgb_to_linear(vec3<f32>(0.98, 0.20, 0.18)), clamp(rim * 0.90 + 0.30, 0.0, 1.0));
     } else if (in.state >= 6.5) {
         // Reactive covalent bond event marker (Place / Factory active transfer glow).
-        col = mix(col, vec3<f32>(0.16, 0.94, 0.68), clamp(rim * 0.88 + 0.28, 0.0, 1.0));
+        col = mix(col, srgb_to_linear(vec3<f32>(0.16, 0.94, 0.68)), clamp(rim * 0.88 + 0.28, 0.0, 1.0));
     } else if (in.part_hi > 0.5) {
         // Subtle edge-only Optical Teal Fresnel silhouette rim for selected / context-clicked parts
         // (keeps CPK atom cores pure while clearly distinguishing the targeted subassembly).
-        let part_rim = pow(1.0 - max(dot(n_view, view_dir), 0.0), 1.75);
-        col = mix(col, u.selection_accent.rgb, clamp(part_rim * 0.84 + 0.06, 0.0, 0.92));
-    } else {
-        // Crisp Goodsell / ChimeraX silhouette contour for sculptural clarity on dense vdW assemblies.
-        let contour = select(0.22, 0.34, is_space_fill);
-        col *= mix(1.0, 1.0 - contour, rim);
+        let part_rim = pow(1.0 - ndv, 1.75);
+        col = mix(col, srgb_to_linear(u.selection_accent.rgb), clamp(part_rim * 0.84 + 0.06, 0.0, 0.92));
     }
 
     var out: FragOut;
@@ -364,19 +412,19 @@ struct BondVsOut {
     @location(6) @interpolate(flat) shape_kind: f32,
 }
 
-fn shade_machined_gizmo(base_color: vec3<f32>, n_in: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+fn shade_machined_gizmo(base_lin: vec3<f32>, n_in: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
     let n = select(n_in, -n_in, dot(n_in, view_dir) < 0.0);
     let key_l = normalize(u.light_dir.xyz);
     let fill_l = normalize(vec3<f32>(-0.58, -0.32, 0.75));
     let ndl_key = max(dot(n, key_l), 0.0);
     let ndl_fill = max(dot(n, fill_l), 0.0);
     let half_v = normalize(key_l + view_dir);
-    let spec = pow(max(dot(n, half_v), 0.0), 56.0) * 0.42;
+    let spec = pow(max(dot(n, half_v), 0.0), 56.0) * 0.32;
     let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 2.4);
-    let shade = 0.34 + 0.58 * ndl_key + 0.24 * ndl_fill;
-    var col = base_color * shade + vec3<f32>(spec);
-    col *= mix(1.0, 0.74, rim);
-    return col;
+    let shade = 0.20 + 0.74 * ndl_key + 0.24 * ndl_fill;
+    var col = base_lin * shade + vec3<f32>(spec);
+    col *= mix(1.0, 0.76, rim);
+    return aces_filmic(col * 1.05);
 }
 
 @vertex
@@ -442,7 +490,7 @@ fn vs_bond(
         let occ = clamp(1.0 - 0.52 * v.y - 0.48 * v.z, 0.18, 1.0);
         bond_ao_scale *= mix(0.35, 1.0, occ);
     }
-    out.base_color = b.color.xyz * bond_ao_scale;
+    out.base_color = srgb_to_linear(b.color.xyz) * bond_ao_scale;
 
     if (shape_u == 1u || shape_u == 2u) {
         let near_z = max(u.clip_max.w, 0.05);
@@ -673,12 +721,13 @@ fn fs_bond(in: BondVsOut) -> FragOut {
     }
 
     let shade = sqrt(max(0.15, 1.0 - in.normal_u * in.normal_u));
-    var col = in.base_color * (0.38 + 0.62 * shade);
+    var col = in.base_color * (0.22 + 0.78 * shade);
     if (u.studio_params.x > 0.5) {
         let world_hit = (u.inv_view * vec4<f32>(in.view_ray, 1.0)).xyz;
         let vis = sample_studio_shadow(world_hit, vec3<f32>(0.0, 0.0, 1.0));
-        col *= mix(0.42, 1.05, vis);
+        col *= mix(0.32, 1.05, vis);
     }
+    col = aces_filmic(col * 1.05);
     let clip_p = u.proj * vec4<f32>(in.view_ray, 1.0);
     out.color = vec4<f32>(col, 1.0);
     out.depth = clamp(clip_p.z / clip_p.w, 0.0, 1.0);
@@ -870,7 +919,7 @@ fn fs_gizmo_arc(in: GizmoArcVsOut) -> FragOut {
     let n_local = normalize(hit_l - cp);
     let n_view = normalize(u_v * n_local.x + v_v * n_local.y + ax_v * n_local.z);
     let hit_view = rd_v * t;
-    let col = shade_machined_gizmo(in.color.rgb, n_view, -rd_v);
+    let col = shade_machined_gizmo(srgb_to_linear(in.color.rgb), n_view, -rd_v);
     let ndc_z = (u.proj[2][2] * hit_view.z + u.proj[3][2]) / max(-hit_view.z, 1e-4);
 
     var out: FragOut;

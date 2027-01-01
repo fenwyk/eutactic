@@ -53,6 +53,7 @@ pub fn build_app_menu_bar(
         unit,
         style,
         lens,
+        element_palette,
         mate_gizmo_pinned,
         show_cut_frame,
         hide_h,
@@ -81,6 +82,7 @@ pub fn build_app_menu_bar(
             st.length_unit,
             st.view.render_style,
             st.view.lens,
+            st.view.element_palette,
             st.preferences.mate_gizmo_mode == MateGizmoMode::Always,
             st.view.show_cutaway_frame,
             st.view.hide_hydrogens,
@@ -325,6 +327,19 @@ pub fn build_app_menu_bar(
         })
         .collect();
 
+    let element_palette_entries: Vec<MenuEntry> = eutactic_core::ElementPalette::ALL
+        .iter()
+        .copied()
+        .map(|cand| {
+            menu_item(cand.display_name())
+                .checked(element_palette == cand)
+                .action(clone!([state, ui], move || {
+                    ui.set_element_palette(cand, &state);
+                }))
+                .into()
+        })
+        .collect();
+
     let mut bookmark_entries: Vec<MenuEntry> = vec![
         menu_item("Save Current Camera View")
             .action(clone!([state, ui], move || {
@@ -446,6 +461,9 @@ pub fn build_app_menu_bar(
             menu_separator(),
             menu_item("Render Style").submenu(style_entries).into(),
             menu_item("Color Lens").submenu(lens_entries).into(),
+            menu_item("Element Palette")
+                .submenu(element_palette_entries)
+                .into(),
             menu_item("Studio Shadows (PCF)")
                 .checked(studio_shadows)
                 .action(clone!([state, ui], move || {

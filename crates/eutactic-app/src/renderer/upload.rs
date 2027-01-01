@@ -218,7 +218,7 @@ impl AtomicRenderer {
 
             let [sem_ok, sem_warn, sem_err] = settings.semantic_colors;
             let rgb = match settings.lens {
-                ViewportLens::ElementCpk => atom.element.cpk_rgb(),
+                ViewportLens::ElementCpk => atom.element.palette_rgb(settings.element_palette),
                 ViewportLens::Subassembly => part_palette(atom.part_id),
                 ViewportLens::ClearanceMap => clearance_color(clearance, settings.semantic_colors),
                 ViewportLens::AtomicDrc => match drc_lvl {
@@ -273,7 +273,9 @@ impl AtomicRenderer {
                             Some(SubboxRole::SpringCoupled) => sem_warn,
                             Some(SubboxRole::BoundaryFixed) => [0.36, 0.42, 0.54],
                             Some(SubboxRole::CapHydrogen) => settings.selection_accent,
-                            Some(SubboxRole::Active) | None => atom.element.cpk_rgb(),
+                            Some(SubboxRole::Active) | None => {
+                                atom.element.palette_rgb(settings.element_palette)
+                            }
                         }
                     }
                 }
@@ -375,7 +377,7 @@ impl AtomicRenderer {
                 } else {
                     (pos, 0.34)
                 };
-                let cpk = elem.cpk_rgb();
+                let cpk = elem.palette_rgb(settings.element_palette);
                 let rgb = if is_primary {
                     [
                         cpk[0] * 0.45 + 0.14,
@@ -1229,7 +1231,7 @@ impl AtomicRenderer {
 
             let rgb = match settings.lens {
                 ViewportLens::Subassembly => part_palette(atom.part_id),
-                _ => atom.element.cpk_rgb(),
+                _ => atom.element.palette_rgb(settings.element_palette),
             };
             let is_tip_active = atom.flags.contains(AtomFlags::ACTIVE_SITE);
             let state = u32::from(is_tip_active);
@@ -1641,7 +1643,7 @@ fn build_factory_workpiece_gpu_atoms(
         } else {
             match settings.lens {
                 ViewportLens::Subassembly => part_palette(workpiece_part_id),
-                _ => atom.element.cpk_rgb(),
+                _ => atom.element.palette_rgb(settings.element_palette),
             }
         };
         let state = if is_highlighted {

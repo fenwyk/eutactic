@@ -192,6 +192,8 @@ pub struct SceneDiagnostics<'a> {
 pub struct ViewportSettings {
     /// Active diagnostic color lens.
     pub lens: ViewportLens,
+    /// Active chemical element color palette for CPK atom rendering (impostors + path tracer).
+    pub element_palette: eutactic_core::ElementPalette,
     /// Active atomic geometry representation style.
     pub render_style: RenderStyle,
     /// Currently selected atom index for highlight halo.
@@ -257,6 +259,7 @@ impl Default for ViewportSettings {
     fn default() -> Self {
         Self {
             lens: ViewportLens::ElementCpk,
+            element_palette: eutactic_core::ElementPalette::default(),
             render_style: RenderStyle::SpaceFilling,
             selected_atom: None,
             caliper_atoms: [None; 4],
@@ -412,7 +415,8 @@ impl RenderStateKey {
             | (u32::from(
                 settings.pathtrace_denoiser == crate::pathtracer_denoiser::DenoiserMode::Neural,
             ) << 5)
-            | ((settings.cavity_ao.index() as u32) << 6);
+            | ((settings.cavity_ao.index() as u32) << 6)
+            | ((settings.element_palette.index() as u32) << 8);
         Self {
             width,
             height,

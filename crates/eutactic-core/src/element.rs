@@ -6,6 +6,126 @@ use smallvec::SmallVec;
 /// Maximum addressable atom index inside a packed [`InlineBond`] (28 bits: 268,435,455 atoms).
 pub const MAX_ATOM_INDEX: u32 = (1 << 28) - 1;
 
+/// Curated chemical element color palette for the 3D atomic viewport and studio renders.
+///
+/// Every palette stores sRGB `[0, 1]` display values; both the analytical ray-impostor shader
+/// (`impostors.wgsl`) and the progressive studio path tracer (`pathtracer.wgsl`) convert these
+/// values to linear light before shading and ACES Filmic tonemapping so interactive and
+/// path-traced views share identical hue and saturation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementPalette {
+    /// Studio-tuned CPK palette calibrated for Eutactic's Lattice dark/light optical bench.
+    #[default]
+    EutacticStudio,
+    /// Classic Jmol CPK palette familiar to Avogadro, PyMOL, ChimeraX, and VMD users.
+    JmolCpk,
+    /// High-contrast diamondoid palette inspired by MSEP.one (deep indigo C, warm gold H).
+    MsepHighContrast,
+    /// PubChem 3D viewer palette (dark charcoal C, crisp white H, bold primary heteroatoms).
+    PubChem,
+    /// Okabe-Ito colorblind-safe palette eliminating red-green O/F/Cl/Si ambiguity.
+    ColorblindSafe,
+}
+
+impl ElementPalette {
+    /// All built-in palettes in UI selector order.
+    pub const ALL: [Self; 5] = [
+        Self::EutacticStudio,
+        Self::JmolCpk,
+        Self::MsepHighContrast,
+        Self::PubChem,
+        Self::ColorblindSafe,
+    ];
+
+    /// Dropdown labels matching [`Self::ALL`] index order.
+    pub const LABELS: &'static [&'static str] = &[
+        "Eutactic Studio (Default)",
+        "Jmol / Classic CPK",
+        "High-Contrast (MSEP)",
+        "PubChem",
+        "Colorblind-Safe (Okabe-Ito)",
+    ];
+
+    /// Dropdown / menu index corresponding to this palette.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::EutacticStudio => 0,
+            Self::JmolCpk => 1,
+            Self::MsepHighContrast => 2,
+            Self::PubChem => 3,
+            Self::ColorblindSafe => 4,
+        }
+    }
+
+    /// Reconstructs an [`ElementPalette`] from a UI dropdown index.
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::JmolCpk,
+            2 => Self::MsepHighContrast,
+            3 => Self::PubChem,
+            4 => Self::ColorblindSafe,
+            _ => Self::EutacticStudio,
+        }
+    }
+
+    /// Advances to the next palette in UI order, wrapping back to [`Self::EutacticStudio`].
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::EutacticStudio => Self::JmolCpk,
+            Self::JmolCpk => Self::MsepHighContrast,
+            Self::MsepHighContrast => Self::PubChem,
+            Self::PubChem => Self::ColorblindSafe,
+            Self::ColorblindSafe => Self::EutacticStudio,
+        }
+    }
+
+    /// Plain-language display label for menus, command palette, and toasts.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::EutacticStudio => "Eutactic Studio",
+            Self::JmolCpk => "Jmol / Classic CPK",
+            Self::MsepHighContrast => "High-Contrast (MSEP)",
+            Self::PubChem => "PubChem",
+            Self::ColorblindSafe => "Colorblind-Safe (Okabe-Ito)",
+        }
+    }
+
+    /// Short CLI slug accepted by `--palette`.
+    #[must_use]
+    pub const fn cli_slug(self) -> &'static str {
+        match self {
+            Self::EutacticStudio => "studio",
+            Self::JmolCpk => "jmol",
+            Self::MsepHighContrast => "msep",
+            Self::PubChem => "pubchem",
+            Self::ColorblindSafe => "colorblind",
+        }
+    }
+
+    /// Parses a CLI `--palette` slug (case-insensitive).
+    #[must_use]
+    pub fn from_cli_slug(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "studio" | "eutactic" | "eutactic_studio" | "default" => Some(Self::EutacticStudio),
+            "jmol" | "cpk" | "classic" | "jmol_cpk" => Some(Self::JmolCpk),
+            "msep" | "msep_one" | "high_contrast" | "msep_high_contrast" => {
+                Some(Self::MsepHighContrast)
+            }
+            "pubchem" | "pub_chem" => Some(Self::PubChem),
+            "colorblind" | "colorblind_safe" | "okabe_ito" | "okabe" | "cb" => {
+                Some(Self::ColorblindSafe)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Chemical element palette tailored for diamondoid nanomechanics and APM.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -233,22 +353,86 @@ impl Element {
         }
     }
 
-    /// Studio-tuned CPK display color (`[r, g, b]` in linear-ish sRGB `[0, 1]`).
+    /// Studio-tuned default CPK display color (`[r, g, b]` in sRGB `[0, 1]`).
     #[must_use]
     pub const fn cpk_rgb(self) -> [f32; 3] {
-        match self {
-            Self::C => [0.27, 0.29, 0.32],
-            Self::H => [0.92, 0.91, 0.89],
-            Self::Si => [0.80, 0.64, 0.48],
-            Self::Ge => [0.40, 0.56, 0.56],
-            Self::N => [0.22, 0.42, 0.86],
-            Self::O => [0.84, 0.24, 0.22],
-            Self::F => [0.32, 0.78, 0.46],
-            Self::S => [0.88, 0.76, 0.24],
-            Self::P => [0.92, 0.52, 0.16],
-            Self::Al => [0.68, 0.66, 0.70],
-            Self::B => [0.92, 0.64, 0.64],
-            Self::Cl => [0.16, 0.80, 0.24],
+        self.palette_rgb(ElementPalette::EutacticStudio)
+    }
+
+    /// Display color (`[r, g, b]` in sRGB `[0, 1]`) for this element under `palette`.
+    #[must_use]
+    pub const fn palette_rgb(self, palette: ElementPalette) -> [f32; 3] {
+        match palette {
+            ElementPalette::EutacticStudio => match self {
+                Self::C => [0.27, 0.29, 0.32],
+                Self::H => [0.92, 0.91, 0.89],
+                Self::Si => [0.80, 0.64, 0.48],
+                Self::Ge => [0.40, 0.56, 0.56],
+                Self::N => [0.22, 0.42, 0.86],
+                Self::O => [0.84, 0.24, 0.22],
+                Self::F => [0.32, 0.78, 0.46],
+                Self::S => [0.88, 0.76, 0.24],
+                Self::P => [0.92, 0.52, 0.16],
+                Self::Al => [0.68, 0.66, 0.70],
+                Self::B => [0.92, 0.64, 0.64],
+                Self::Cl => [0.16, 0.80, 0.24],
+            },
+            ElementPalette::JmolCpk => match self {
+                Self::C => [0.565, 0.565, 0.565],
+                Self::H => [0.980, 0.980, 0.980],
+                Self::Si => [0.941, 0.784, 0.627],
+                Self::Ge => [0.400, 0.561, 0.561],
+                Self::N => [0.188, 0.314, 0.973],
+                Self::O => [0.960, 0.080, 0.080],
+                Self::F => [0.565, 0.878, 0.314],
+                Self::S => [0.960, 0.940, 0.188],
+                Self::P => [0.980, 0.502, 0.040],
+                Self::Al => [0.749, 0.651, 0.651],
+                Self::B => [0.980, 0.710, 0.710],
+                Self::Cl => [0.122, 0.920, 0.122],
+            },
+            ElementPalette::MsepHighContrast => match self {
+                Self::C => [0.16, 0.09, 0.28],
+                Self::H => [0.74, 0.64, 0.14],
+                Self::Si => [0.64, 0.71, 0.72],
+                Self::Ge => [0.38, 0.58, 0.62],
+                Self::N => [0.12, 0.24, 0.84],
+                Self::O => [0.76, 0.10, 0.08],
+                Self::F => [0.84, 0.90, 0.34],
+                Self::S => [0.95, 0.92, 0.12],
+                Self::P => [0.95, 0.58, 0.06],
+                Self::Al => [0.84, 0.74, 0.74],
+                Self::B => [0.96, 0.76, 0.76],
+                Self::Cl => [0.46, 0.88, 0.48],
+            },
+            ElementPalette::PubChem => match self {
+                Self::C => [0.22, 0.22, 0.22],
+                Self::H => [0.95, 0.95, 0.95],
+                Self::Si => [0.85, 0.65, 0.45],
+                Self::Ge => [0.40, 0.56, 0.56],
+                Self::N => [0.20, 0.48, 0.92],
+                Self::O => [0.92, 0.14, 0.14],
+                Self::F => [0.48, 0.86, 0.28],
+                Self::S => [0.92, 0.82, 0.18],
+                Self::P => [0.96, 0.50, 0.10],
+                Self::Al => [0.70, 0.68, 0.72],
+                Self::B => [0.94, 0.66, 0.62],
+                Self::Cl => [0.16, 0.84, 0.20],
+            },
+            ElementPalette::ColorblindSafe => match self {
+                Self::C => [0.26, 0.28, 0.32],
+                Self::H => [0.93, 0.93, 0.91],
+                Self::Si => [0.90, 0.62, 0.00],
+                Self::Ge => [0.80, 0.47, 0.65],
+                Self::N => [0.00, 0.45, 0.70],
+                Self::O => [0.84, 0.37, 0.00],
+                Self::F => [0.34, 0.71, 0.91],
+                Self::S => [0.94, 0.89, 0.26],
+                Self::P => [0.65, 0.34, 0.16],
+                Self::Al => [0.66, 0.69, 0.74],
+                Self::B => [0.88, 0.66, 0.78],
+                Self::Cl => [0.00, 0.62, 0.45],
+            },
         }
     }
 
@@ -518,5 +702,27 @@ mod tests {
         assert_eq!(bond.target(), 12_345_678);
         assert_eq!(bond.order(), BondOrder::Reconstructed);
         assert!(InlineBond::new(MAX_ATOM_INDEX + 1, BondOrder::Single).is_none());
+    }
+
+    #[test]
+    fn element_palettes_round_trip_and_stay_in_unit_srgb() {
+        assert_eq!(ElementPalette::ALL.len(), ElementPalette::LABELS.len());
+        for (idx, &pal) in ElementPalette::ALL.iter().enumerate() {
+            assert_eq!(pal.index(), idx);
+            assert_eq!(ElementPalette::from_index(idx), pal);
+            assert_eq!(ElementPalette::from_cli_slug(pal.cli_slug()), Some(pal));
+            for el in Element::ALL {
+                let rgb = el.palette_rgb(pal);
+                assert!(rgb.iter().all(|&c| (0.0..=1.0).contains(&c)));
+            }
+        }
+        assert_eq!(
+            Element::O.cpk_rgb(),
+            Element::O.palette_rgb(ElementPalette::EutacticStudio)
+        );
+        // Colorblind-Safe separates O (vermilion) and F (sky blue) cleanly along the blue channel.
+        let o_cb = Element::O.palette_rgb(ElementPalette::ColorblindSafe);
+        let f_cb = Element::F.palette_rgb(ElementPalette::ColorblindSafe);
+        assert!((f_cb[2] - o_cb[2]).abs() > 0.7);
     }
 }

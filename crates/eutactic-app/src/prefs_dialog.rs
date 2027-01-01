@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lumina::{AlignItems, Color, Space, View, clone};
+use eutactic_core::{Element, ElementPalette};
+use lumina::{AlignItems, Color, Radius, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::{Modal, Tooltip};
 use lumina_ui::theme::ThemeContext;
@@ -320,7 +321,45 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
         let appearance_rows = vstack(theme_items).gap(Space::Sm).build().fill_width();
 
         let style_sel = ui.prefs_style_select.selected_signal().get().unwrap_or(0);
+        let palette_sel = ElementPalette::from_index(
+            ui.prefs_element_palette_select
+                .selected_signal()
+                .get()
+                .unwrap_or(0),
+        );
         let gizmo_sel = ui.prefs_gizmo_select.selected_signal().get().unwrap_or(1);
+        let preview_elements = [
+            Element::C,
+            Element::H,
+            Element::O,
+            Element::N,
+            Element::F,
+            Element::Si,
+            Element::S,
+            Element::Cl,
+        ];
+        let palette_swatches: Vec<View> = preview_elements
+            .into_iter()
+            .map(|el| {
+                let [r, g, b] = el.palette_rgb(palette_sel);
+                let dot = View::new().with_style(move |s| {
+                    s.width(scaled_px(12.0))
+                        .height(scaled_px(12.0))
+                        .background(Color::srgba(r, g, b, 1.0))
+                        .border(1.0, tc.border)
+                        .corner_radius(Radius::Full)
+                        .flex_shrink(0.0)
+                });
+                Tooltip::new(format!("{} ({})", el.display_name(), el.symbol()))
+                    .trigger(
+                        hstack([dot, label(el.symbol()).caption().secondary().build()])
+                            .gap(Space::Xs)
+                            .align(AlignItems::Center)
+                            .build(),
+                    )
+                    .build()
+            })
+            .collect();
         let viewport_rows = vstack([
             section_heading("VIEWPORT & GIZMOS"),
             hstack([
@@ -344,6 +383,30 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .align(AlignItems::Center)
             .build()
             .fill_width(),
+            hstack([
+                label("Element color palette")
+                    .body()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                select_with_state(ElementPalette::LABELS, &ui.prefs_element_palette_select)
+                    .label("Element color palette")
+                    .on_change(clone!([state, ui], move |_, _| {
+                        ui.preview_preferences_draft(&state);
+                    }))
+                    .build()
+                    .with_style(|s| s.width(scaled_px(230.0)))
+                    .key("prefs-element-palette-select"),
+            ])
+            .gap(Space::Sm)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+            hstack(palette_swatches)
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width()
+                .key("prefs-element-palette-preview"),
             hstack([
                 label("Mate axis gizmo")
                     .body()

@@ -126,6 +126,8 @@ pub struct WorkbenchUiInner {
     pub prefs_unit_select: SelectState,
     /// Preferences dialog default render style dropdown state.
     pub prefs_style_select: SelectState,
+    /// Preferences dialog chemical element color palette dropdown state.
+    pub prefs_element_palette_select: SelectState,
     /// Preferences dialog default force model dropdown state.
     pub prefs_force_select: SelectState,
     /// Preferences draft toggle for the neural FIRE warm-starter & preconditioner.
@@ -602,6 +604,7 @@ impl WorkbenchUi {
             prefs_accent_swatch: ColorSwatchState::new(seed_accent),
             prefs_unit_select: SelectState::new(Some(unit_idx)),
             prefs_style_select: SelectState::new(Some(prefs.default_render_style as usize)),
+            prefs_element_palette_select: SelectState::new(Some(prefs.element_palette.index())),
             prefs_force_select: SelectState::new(Some(prefs.default_force_model.index())),
             prefs_fire_warmstart_toggle: Signal::new(prefs.use_neural_fire_warmstart),
             prefs_reactive_select: SelectState::new(Some(
@@ -1129,7 +1132,27 @@ impl WorkbenchUi {
         st.view.clear_color = applied.clear_color;
         st.view.selection_accent = applied.selection_accent;
         st.view.semantic_colors = applied.semantic_colors;
+        st.view.element_palette = prefs.element_palette;
         st.gpu_dirty = true;
+    }
+
+    /// Switches the active 3D chemical element color palette immediately and persists it.
+    pub fn set_element_palette(
+        &self,
+        palette: eutactic_core::ElementPalette,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        {
+            let mut st = state.borrow_mut();
+            st.view.element_palette = palette;
+            st.preferences.element_palette = palette;
+            st.save_preferences_if_enabled();
+            st.gpu_dirty = true;
+        }
+        self.prefs_element_palette_select
+            .selected_signal()
+            .set(Some(palette.index()));
+        self.bump_scene();
     }
 
     /// Syncs all workbench UI controls from a [`UserPreferences`] snapshot.
@@ -1213,6 +1236,9 @@ impl WorkbenchUi {
         self.prefs_style_select
             .selected_signal()
             .set(Some(prefs.default_render_style as usize));
+        self.prefs_element_palette_select
+            .selected_signal()
+            .set(Some(prefs.element_palette.index()));
         self.prefs_force_select
             .selected_signal()
             .set(Some(prefs.default_force_model.index()));
@@ -1281,6 +1307,12 @@ impl WorkbenchUi {
                 .get_untracked()
                 .unwrap_or(0),
         );
+        let element_palette = eutactic_core::ElementPalette::from_index(
+            self.prefs_element_palette_select
+                .selected_signal()
+                .get_untracked()
+                .unwrap_or(0),
+        );
         let force_model = ForceModelKind::from_index(
             self.prefs_force_select
                 .selected_signal()
@@ -1342,6 +1374,7 @@ impl WorkbenchUi {
             ui_size,
             length_unit: unit,
             default_render_style: render_style,
+            element_palette,
             default_force_model: force_model,
             use_neural_fire_warmstart: self.prefs_fire_warmstart_toggle.get_untracked(),
             default_reactive_backend: reactive_backend,
@@ -1360,10 +1393,11 @@ impl WorkbenchUi {
         .sanitized()
     }
 
-    /// Live-previews the current Preferences modal theme/accent draft without persisting.
+    /// Live-previews the current Preferences modal theme/accent/palette draft without persisting.
     pub fn preview_preferences_draft(&self, state: &Rc<RefCell<WorkbenchState>>) {
         let draft = self.draft_preferences();
         self.apply_theme_preferences(&draft, state);
+        self.bump_scene();
         self.bump_hud();
     }
 

@@ -130,6 +130,10 @@ pub enum CommandId {
     TogglePathTraceDenoiser,
     /// Cycle viewport cavity ambient-occlusion shading (`Live GPU Neural` -> `Classic CPU` -> `Off`).
     CycleCavityAoMode,
+    /// Cycle the 3D chemical element color palette (`Eutactic Studio` -> `Jmol` -> `MSEP` -> `PubChem` -> `Colorblind-Safe`).
+    CycleElementPalette,
+    /// Switch directly to a specific chemical element color palette.
+    SetElementPalette(eutactic_core::ElementPalette),
     /// Cycle partial atomic charge model (`Neural DFT` / `Gasteiger` / `Off`).
     CyclePolarChargeMode,
     /// Toggle advisory Chemical Yield & Side-Reaction Risk DFM/CAM predictor (`Neural` / `Off`).
@@ -572,6 +576,48 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: "Switch between live 2.6 KB GPU multi-bounce cavity AO, static CPU AO, or flat unoccluded shading",
         category: "View",
         keywords: "ao ambient occlusion cavity shadow gpu neural shading opt-out",
+    },
+    PaletteCommand {
+        id: CommandId::CycleElementPalette,
+        title: "Cycle Element Color Palette (Studio / Jmol / MSEP / PubChem / Colorblind)",
+        subtitle: "Switch chemical element CPK colors across both interactive impostors and studio path tracing",
+        category: "View",
+        keywords: "palette color atom element cpk jmol msep pubchem colorblind okabe theme",
+    },
+    PaletteCommand {
+        id: CommandId::SetElementPalette(eutactic_core::ElementPalette::EutacticStudio),
+        title: "Element Palette: Eutactic Studio (Default)",
+        subtitle: "Studio-tuned CPK colors calibrated for Lattice dark and light optical-bench backdrops",
+        category: "View",
+        keywords: "palette color atom element cpk studio default eutactic",
+    },
+    PaletteCommand {
+        id: CommandId::SetElementPalette(eutactic_core::ElementPalette::JmolCpk),
+        title: "Element Palette: Jmol / Classic CPK",
+        subtitle: "Classic Jmol CPK element colors familiar to Avogadro, PyMOL, and ChimeraX users",
+        category: "View",
+        keywords: "palette color atom element cpk jmol classic avogadro pymol chimerax",
+    },
+    PaletteCommand {
+        id: CommandId::SetElementPalette(eutactic_core::ElementPalette::MsepHighContrast),
+        title: "Element Palette: High-Contrast (MSEP)",
+        subtitle: "Deep indigo carbon and warm gold hydrogen palette inspired by MSEP.one",
+        category: "View",
+        keywords: "palette color atom element msep high contrast drexler indigo gold",
+    },
+    PaletteCommand {
+        id: CommandId::SetElementPalette(eutactic_core::ElementPalette::PubChem),
+        title: "Element Palette: PubChem",
+        subtitle: "PubChem 3D viewer palette with dark charcoal carbon and crisp primary heteroatoms",
+        category: "View",
+        keywords: "palette color atom element pubchem cpk charcoal",
+    },
+    PaletteCommand {
+        id: CommandId::SetElementPalette(eutactic_core::ElementPalette::ColorblindSafe),
+        title: "Element Palette: Colorblind-Safe (Okabe-Ito)",
+        subtitle: "Deuteranopia- and protanopia-safe element palette separating O, F, Cl, Si, and N cleanly",
+        category: "View",
+        keywords: "palette color atom element colorblind accessibility okabe ito deuteranopia protanopia",
     },
     PaletteCommand {
         id: CommandId::CyclePolarChargeMode,
@@ -1264,6 +1310,19 @@ pub fn execute_palette_command(
                 .toasts
                 .info(format!("Cavity shading: {}", next.display_name()));
             ui.bump_scene();
+        }
+        CommandId::CycleElementPalette => {
+            let next = state.borrow().view.element_palette.cycle();
+            ui.set_element_palette(next, state);
+            let _ = ui
+                .toasts
+                .info(format!("Element palette: {}", next.display_name()));
+        }
+        CommandId::SetElementPalette(pal) => {
+            ui.set_element_palette(pal, state);
+            let _ = ui
+                .toasts
+                .info(format!("Element palette: {}", pal.display_name()));
         }
         CommandId::CyclePolarChargeMode => {
             let next = {

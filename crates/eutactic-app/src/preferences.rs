@@ -510,6 +510,8 @@ pub struct UserPreferences {
     pub length_unit: LengthUnit,
     /// Default 3D molecular representation style.
     pub default_render_style: RenderStyle,
+    /// Active 3D chemical element color palette (`Eutactic Studio`, `Jmol`, `MSEP`, `PubChem`, `Colorblind-Safe`).
+    pub element_palette: eutactic_core::ElementPalette,
     /// Default interatomic force model (`CustomDelta` is never persisted as a default).
     pub default_force_model: ForceModelKind,
     /// Enable the compact equivariant neural FIRE warm-starter & preconditioner for relaxation
@@ -556,6 +558,7 @@ impl Default for UserPreferences {
             ui_size: SizePreset::Compact,
             length_unit: LengthUnit::Nanometers,
             default_render_style: RenderStyle::SpaceFilling,
+            element_palette: eutactic_core::ElementPalette::default(),
             default_force_model: ForceModelKind::UffBaseline,
             use_neural_fire_warmstart: true,
             default_reactive_backend: eutactic_phys::ReactiveBackendKind::default_for_build(),
@@ -743,6 +746,7 @@ mod tests {
             ui_size: SizePreset::Large,
             length_unit: LengthUnit::Angstroms,
             default_render_style: RenderStyle::BallAndStick,
+            element_palette: eutactic_core::ElementPalette::ColorblindSafe,
             default_force_model: ForceModelKind::CustomDelta,
             use_neural_fire_warmstart: false,
             default_reactive_backend: eutactic_phys::ReactiveBackendKind::LammpsAirebo,
@@ -766,6 +770,10 @@ mod tests {
         assert_eq!(parsed.ui_size, SizePreset::Large);
         assert_eq!(parsed.length_unit, LengthUnit::Angstroms);
         assert_eq!(parsed.default_render_style, RenderStyle::BallAndStick);
+        assert_eq!(
+            parsed.element_palette,
+            eutactic_core::ElementPalette::ColorblindSafe
+        );
         assert_eq!(parsed.default_force_model, ForceModelKind::UffBaseline);
         assert!(!parsed.use_neural_fire_warmstart);
         assert_eq!(

@@ -61,6 +61,7 @@ struct HeadlessCaptureCli {
     cavity_ao_weights: Option<PathBuf>,
     charge_mode: eutactic_phys::PartialChargeMode,
     lens: crate::renderer::ViewportLens,
+    element_palette: eutactic_core::ElementPalette,
 }
 
 /// Checks `std::env::args()` for `--render-still`, `--render-turntable`, or `--render-simulation`.
@@ -110,6 +111,7 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
     let mut cavity_ao_weights = None;
     let mut charge_mode = eutactic_phys::PartialChargeMode::default();
     let mut lens = crate::renderer::ViewportLens::ElementCpk;
+    let mut element_palette = eutactic_core::ElementPalette::default();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -280,6 +282,14 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
                     i += 1;
                 }
             }
+            "--palette" => {
+                if let Some(val) = args.get(i + 1) {
+                    if let Some(p) = eutactic_core::ElementPalette::from_cli_slug(val) {
+                        element_palette = p;
+                    }
+                    i += 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -322,6 +332,7 @@ fn parse_cli() -> Option<HeadlessCaptureCli> {
         cavity_ao_weights,
         charge_mode,
         lens,
+        element_palette,
     })
 }
 
@@ -414,6 +425,7 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
     };
     let settings = ViewportSettings {
         lens: cli.lens,
+        element_palette: cli.element_palette,
         is_dark: !cli.light_mode,
         render_style: if cli.ball_and_stick {
             RenderStyle::BallAndStick

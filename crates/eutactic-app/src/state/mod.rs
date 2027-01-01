@@ -484,6 +484,7 @@ impl WorkbenchState {
         let view = ViewportSettings {
             is_dark: prefs.dark_mode,
             render_style: prefs.default_render_style,
+            element_palette: prefs.element_palette,
             cut_housing_only: prefs.cut_housing_only,
             hide_hydrogens: prefs.hide_hydrogens,
             show_mate_gizmo: prefs.mate_gizmo_mode == MateGizmoMode::Always,
@@ -1135,6 +1136,7 @@ impl WorkbenchState {
         let limit_changed = self.preferences.frame_rate_limit != prefs.frame_rate_limit;
         self.length_unit = prefs.length_unit;
         self.view.render_style = prefs.default_render_style;
+        self.view.element_palette = prefs.element_palette;
         self.view.cut_housing_only = prefs.cut_housing_only;
         self.view.hide_hydrogens = prefs.hide_hydrogens;
         self.view.show_cutaway_frame = prefs.show_cutaway_frame;
