@@ -524,6 +524,13 @@ pub enum EditablePartGeometry {
         /// Source file path.
         path: String,
     },
+    /// Parametric subassembly part from a built-in preset (`kind = "preset_part"`).
+    PresetPart {
+        /// Plain-language display title of the source preset.
+        preset_display_name: String,
+        /// Zero-based part index inside the source preset.
+        part_index: usize,
+    },
     /// General compound CSG volume (still supports transform, Miller alignment, and feature stack).
     CompoundCrystal,
 }

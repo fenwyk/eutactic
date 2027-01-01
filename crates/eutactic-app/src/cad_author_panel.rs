@@ -185,7 +185,7 @@ pub fn build_visual_cad_and_mate_sections(
     ];
     if !has_recipe {
         action_btns.push(
-            Tooltip::new("Convert this built-in preset into an editable TOML recipe")
+            Tooltip::new("Convert the current assembly into an editable recipe")
                 .trigger(
                     button("Fork")
                         .variant(ButtonVariant::Secondary)

@@ -1285,6 +1285,8 @@ impl WorkbenchState {
             self.redo_stack.clear();
             self.recipe_undo_stack.clear();
             self.recipe_redo_stack.clear();
+            self.mechanosynth_history.clear();
+            self.authoring.has_freehand_edits = false;
             self.active_mate_idx = 0;
             self.view.active_mate_idx = 0;
         }

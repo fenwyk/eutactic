@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::presets::{PresetKind, PresetParams, build_preset, default_machine_spec_for_preset};
 use crate::recipe::AssemblyRecipe;
-use crate::recipe_builder::preset_to_editable_recipe;
+use crate::recipe_builder::preset_to_editable_recipe_with_assembly;
 
 /// Configuration for [`generate_engineering_report`] and [`write_engineering_package`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -622,9 +622,10 @@ pub fn audit_all_builtin_presets(include_million_benchmark: bool) -> Vec<PresetA
             (0, built.drc.min_inter_part_clearance_angstrom)
         };
 
-        let forked = preset_to_editable_recipe(&params);
-        let forks_cleanly =
-            crate::recipe::build_recipe(&forked, &budget).is_ok_and(|out| out.drc.error_count == 0);
+        let forked = preset_to_editable_recipe_with_assembly(&params, Some(&built.assembly));
+        let forks_cleanly = crate::recipe::build_recipe(&forked, &budget).is_ok_and(|out| {
+            out.drc.error_count == 0 && out.assembly.parts.len() == built.assembly.parts.len()
+        });
 
         let pf = preflight_cam_target(&built.assembly);
         // Every preset works in Design + Place; add Simulate if movable mates exist, Factory if compilable.
@@ -674,6 +675,7 @@ pub fn audit_all_builtin_presets(include_million_benchmark: bool) -> Vec<PresetA
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::recipe_builder::preset_to_editable_recipe;
 
     #[test]
     fn engineering_package_exports_all_review_artifacts_and_passes_gates() {

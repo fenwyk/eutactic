@@ -946,5 +946,40 @@ pub fn recipe_inspect_part(
                 substitutions,
             })
         }
+        RecipeGeometry::PresetPart {
+            preset,
+            part_index,
+            rotation_deg,
+            translation,
+            ..
+        } => {
+            let t_vec = translation
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let r_vec = rotation_deg
+                .as_ref()
+                .and_then(|v| eval_vec3(v, &env).ok())
+                .unwrap_or(DVec3::ZERO);
+            let display_name = crate::presets::PresetKind::from_cli_slug(preset)
+                .map_or_else(|| preset.clone(), |k| k.display_name().to_string());
+            Some(PartInspectorSnapshot {
+                part_idx,
+                id: part.id.clone(),
+                name: part.name.clone(),
+                frozen: part.frozen,
+                translation_a: t_vec.to_array(),
+                rotation_deg: r_vec.to_array(),
+                align_miller_to_z: None,
+                polar_repeat_count,
+                geometry: EditablePartGeometry::PresetPart {
+                    preset_display_name: display_name,
+                    part_index: *part_index,
+                },
+                csg_features: Vec::new(),
+                passivation_regions,
+                substitutions,
+            })
+        }
     }
 }

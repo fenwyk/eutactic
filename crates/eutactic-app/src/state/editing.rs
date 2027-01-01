@@ -1,8 +1,8 @@
 //! Atom selection, 3D calipers, structure import, direct atomic edits, undo/redo, and DRC auto-fix.
 
 use eutactic_cad::{
-    AssemblyRecipe, NewMachineTemplate, build_new_machine_recipe, preset_has_exact_recipe,
-    preset_to_editable_recipe,
+    AssemblyRecipe, NewMachineTemplate, assembly_to_editable_recipe, build_new_machine_recipe,
+    preset_has_exact_recipe, preset_to_editable_recipe_with_assembly,
 };
 use eutactic_core::{
     AtomicEditOp, AtomicEditSummary, DrcConfig, Element, ImportOptions, ImportSummary,
@@ -359,19 +359,47 @@ impl WorkbenchState {
         true
     }
 
-    /// Converts the active built-in preset into an editable `.eutactic.toml` recipe AST,
-    /// returning `(recipe_name, formatted_toml)`.
+    /// Returns `true` when the active assembly still matches an unmodified built-in preset
+    /// (no direct atomic/part edits, relaxation, mechanosynthesis, or external import).
+    #[must_use]
+    pub fn can_fork_from_unmodified_preset(&self) -> bool {
+        matches!(self.document_source_kind(), DocumentSourceKind::Preset(_))
+            && self.undo_stack.is_empty()
+            && !self.is_relaxed
+            && self.mechanosynth_history.is_empty()
+            && !self.authoring.has_freehand_edits
+            && !self.assembly.atoms.is_empty()
+    }
+
+    /// Converts the active assembly (unmodified built-in preset, directly edited preset,
+    /// freehand/Box-Fill creation, or imported structure) into an editable `.eutactic.toml`
+    /// recipe AST while preserving the current assembly geometry, parts, and mates.
+    ///
+    /// Returns `(recipe_name, formatted_toml)`.
     pub fn fork_preset_as_editable_recipe(&mut self) -> Result<(String, String), String> {
-        self.push_undo_snapshot();
-        let rec = preset_to_editable_recipe(&self.params);
+        if self.factory_scene_mounted {
+            self.unmount_factory_scene_restore_design();
+        }
+        if let Some(ref rec) = self.active_recipe {
+            let name = rec.name.clone();
+            let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+            return Ok((name, toml));
+        }
+        let rec = if self.can_fork_from_unmodified_preset() {
+            preset_to_editable_recipe_with_assembly(&self.params, Some(&self.assembly))
+        } else {
+            assembly_to_editable_recipe(&self.assembly, self.selected_part)?
+        };
         let name = rec.name.clone();
         let toml = rec.to_toml_string().map_err(|e| e.to_string())?;
+        self.push_undo_snapshot();
         self.active_recipe = Some(rec);
         self.active_recipe_path = None;
         self.recipe_error = None;
         self.last_import_summary = None;
         self.last_import_filename = None;
         self.is_standalone_assembly = false;
+        self.authoring.has_freehand_edits = false;
         self.request_rebuild_preserving_undo(false);
         Ok((name, toml))
     }
@@ -400,7 +428,7 @@ impl WorkbenchState {
     ) -> Result<&mut AssemblyRecipe, String> {
         self.check_editable_recipe_allowed(action_label)?;
         if self.active_recipe.is_none() {
-            let rec = preset_to_editable_recipe(&self.params);
+            let rec = preset_to_editable_recipe_with_assembly(&self.params, Some(&self.assembly));
             self.active_recipe = Some(rec);
             self.active_recipe_path = None;
             self.recipe_error = None;

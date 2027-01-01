@@ -67,7 +67,9 @@ pub fn build_selected_part_properties_section(
     let part_idx = snap.part_idx;
     let is_crystal = !matches!(
         snap.geometry,
-        EditablePartGeometry::Cnt { .. } | EditablePartGeometry::Imported { .. }
+        EditablePartGeometry::Cnt { .. }
+            | EditablePartGeometry::Imported { .. }
+            | EditablePartGeometry::PresetPart { .. }
     );
 
     let is_open = ui.sec_part_props_open.get();
@@ -360,6 +362,20 @@ pub fn build_selected_part_properties_section(
                     .build(),
             );
         }
+        EditablePartGeometry::PresetPart {
+            preset_display_name,
+            ..
+        } => {
+            card_rows.push(
+                label(format!(
+                    "Parametric part from {preset_display_name}. Adjust shared parameters in Recipe Parameters or Design Sweep, or transform below."
+                ))
+                .caption()
+                .tertiary()
+                .wrap()
+                .build(),
+            );
+        }
         EditablePartGeometry::CompoundCrystal => {
             card_rows.push(
                 label("Compound crystal volume (edit boolean layers below or in Recipe Editor).")
@@ -373,7 +389,9 @@ pub fn build_selected_part_properties_section(
 
     let can_apply_dims = !matches!(
         snap.geometry,
-        EditablePartGeometry::Imported { .. } | EditablePartGeometry::CompoundCrystal
+        EditablePartGeometry::Imported { .. }
+            | EditablePartGeometry::PresetPart { .. }
+            | EditablePartGeometry::CompoundCrystal
     );
     if can_apply_dims {
         let apply_dims_btn = button("Apply Dimensions")

@@ -941,7 +941,9 @@ impl WorkbenchUi {
                 }
                 self.part_dim_c.sync(unit.from_angstrom_f32(*length_a));
             }
-            EditablePartGeometry::Imported { .. } | EditablePartGeometry::CompoundCrystal => {}
+            EditablePartGeometry::Imported { .. }
+            | EditablePartGeometry::PresetPart { .. }
+            | EditablePartGeometry::CompoundCrystal => {}
         }
         self.part_tx
             .sync(unit.from_angstrom_f32(snap.translation_a[0]));

@@ -1824,3 +1824,137 @@ fn e2e_design_sweep_fork_run_bayes_step_apply_and_opt_out() -> Result<(), TestEr
 
     Ok(())
 }
+
+/// Real pointer-click E2E regression test proving "Fork as Recipe" in Design Sweep
+/// preserves the active assembly across:
+/// 1. Default procedural preset (`HeteroatomicBearing`, preserving S/O/N/F/Si chemistry),
+/// 2. Multi-part showcase preset (`OrthogonalGears`, preserving all 4 parts instead of SleeveBearing),
+/// 3. Imported standalone assembly (preserving imported atoms instead of switching to `self.params`),
+/// 4. Directly edited preset (preserving added parts instead of resetting to the unmodified preset).
+#[test]
+fn e2e_design_sweep_fork_preserves_current_assembly_across_sources() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1440, 900)?;
+    ui.drawer_open.set(true);
+    ui.drawer_tab.set(6);
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    // 1. Default HeteroatomicBearing: clicking "Fork as Recipe" preserves heteroatoms & atom count.
+    let (hetero_atoms, hetero_parts) = {
+        let st = state.borrow();
+        assert_eq!(st.params.kind(), PresetKind::HeteroatomicBearing);
+        assert!(st.active_recipe.is_none());
+        (st.assembly.atoms.len(), st.assembly.parts.len())
+    };
+    harness.click(&by_key("sweep-fork-recipe-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    {
+        let st = state.borrow();
+        assert!(st.active_recipe.is_some());
+        assert_eq!(st.assembly.parts.len(), hetero_parts);
+        assert_eq!(st.assembly.atoms.len(), hetero_atoms);
+        assert!(
+            st.assembly
+                .atoms
+                .iter()
+                .any(|a| a.element == eutactic_core::Element::S),
+            "Forking HeteroatomicBearing must preserve sulfur atoms"
+        );
+    }
+    let _run_btn = harness.find(&by_key("sweep-run-btn"))?;
+
+    // 2. Multi-part showcase preset (OrthogonalGears): preserves all 4 parts & atom count.
+    ui.select_preset_without_mode_override(PresetKind::OrthogonalGears, &state);
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let (og_atoms, og_parts) = {
+        let st = state.borrow();
+        assert_eq!(st.params.kind(), PresetKind::OrthogonalGears);
+        assert!(st.active_recipe.is_none());
+        assert!(st.assembly.parts.len() >= 4);
+        (st.assembly.atoms.len(), st.assembly.parts.len())
+    };
+    harness.click(&by_key("sweep-fork-recipe-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(25));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    {
+        let st = state.borrow();
+        assert!(st.active_recipe.is_some());
+        assert_eq!(
+            st.assembly.parts.len(),
+            og_parts,
+            "Forking OrthogonalGears must preserve all parts, never fall back to SleeveBearing"
+        );
+        assert_eq!(st.assembly.atoms.len(), og_atoms);
+        assert!(
+            st.active_recipe
+                .as_ref()
+                .is_some_and(|r| r.params.contains_key("face_width"))
+        );
+    }
+    let _run_btn = harness.find(&by_key("sweep-run-btn"))?;
+
+    // 3. Imported standalone multi-part assembly (with stale `self.params = OrthogonalGears`):
+    //    clicking "Fork as Recipe" must preserve the imported assembly, NOT switch to OrthogonalGears!
+    let pdb = build_synthetic_heteroatomic_bearing_pdb([5.0, -3.0, 2.0]);
+    let (imp_atoms, imp_parts) = {
+        let mut st = state.borrow_mut();
+        st.import_structure_text("custom_mechanism.pdb", &pdb)
+            .expect("import custom mechanism");
+        assert!(st.active_recipe.is_none());
+        (st.assembly.atoms.len(), st.assembly.parts.len())
+    };
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("sweep-fork-recipe-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    {
+        let st = state.borrow();
+        assert!(st.active_recipe.is_some());
+        assert_eq!(
+            st.assembly.atoms.len(),
+            imp_atoms,
+            "Forking an imported assembly must preserve its exact atoms instead of switching to self.params"
+        );
+        assert_eq!(st.assembly.parts.len(), imp_parts);
+    }
+    let _run_btn = harness.find(&by_key("sweep-run-btn"))?;
+
+    // 4. Directly edited preset (HeteroatomicBearing + added DiamondBox part):
+    //    clicking "Fork as Recipe" must preserve all 3 parts and edited atom count!
+    ui.select_preset_without_mode_override(PresetKind::HeteroatomicBearing, &state);
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    let (edited_atoms, edited_parts) = {
+        let mut st = state.borrow_mut();
+        let _ = st
+            .visual_add_part(VisualPartTemplate::DiamondBox)
+            .expect("add part directly to procedural preset");
+        assert!(st.active_recipe.is_none());
+        assert_eq!(st.assembly.parts.len(), 3);
+        (st.assembly.atoms.len(), st.assembly.parts.len())
+    };
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("sweep-fork-recipe-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    {
+        let st = state.borrow();
+        assert!(st.active_recipe.is_some());
+        assert_eq!(
+            st.assembly.parts.len(),
+            edited_parts,
+            "Forking a directly edited preset must preserve the added 3rd part"
+        );
+        assert_eq!(st.assembly.atoms.len(), edited_atoms);
+    }
+    let _run_btn = harness.find(&by_key("sweep-run-btn"))?;
+
+    Ok(())
+}

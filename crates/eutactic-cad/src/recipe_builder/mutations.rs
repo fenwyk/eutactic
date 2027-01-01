@@ -381,6 +381,11 @@ pub fn recipe_set_part_transform(
             ref mut translation,
             ref mut rotation_deg,
             ..
+        }
+        | RecipeGeometry::PresetPart {
+            ref mut translation,
+            ref mut rotation_deg,
+            ..
         } => {
             *translation = t_opt;
             *rotation_deg = r_opt;
@@ -433,7 +438,8 @@ fn part_world_center(part: &RecipePart, env: &BTreeMap<String, f64>) -> DVec3 {
         RecipeGeometry::Crystal { translation, .. }
         | RecipeGeometry::Cnt { translation, .. }
         | RecipeGeometry::Import { translation, .. }
-        | RecipeGeometry::SpokedRingGear { translation, .. } => translation
+        | RecipeGeometry::SpokedRingGear { translation, .. }
+        | RecipeGeometry::PresetPart { translation, .. } => translation
             .as_ref()
             .and_then(|v| eval_vec3(v, env).ok())
             .unwrap_or(DVec3::ZERO),
@@ -915,7 +921,9 @@ pub fn recipe_link_concentric_clearance(
             };
             replace_base_volume_mut(target, &env, linked_shaft);
         }
-        RecipeGeometry::Import { .. } | RecipeGeometry::SpokedRingGear { .. } => {
+        RecipeGeometry::Import { .. }
+        | RecipeGeometry::SpokedRingGear { .. }
+        | RecipeGeometry::PresetPart { .. } => {
             return Err(format!(
                 "Cannot parametrically resize '{r_name}' via concentric tube linking."
             ));
@@ -1080,7 +1088,8 @@ pub fn recipe_scale_assembly(
                 }
             }
             RecipeGeometry::Import { translation, .. }
-            | RecipeGeometry::SpokedRingGear { translation, .. } => {
+            | RecipeGeometry::SpokedRingGear { translation, .. }
+            | RecipeGeometry::PresetPart { translation, .. } => {
                 if let Some(t) = translation {
                     scale_vec3_literal(t, s);
                 }
@@ -1362,6 +1371,10 @@ pub fn recipe_translate_part(
         | RecipeGeometry::SpokedRingGear {
             ref mut translation,
             ..
+        }
+        | RecipeGeometry::PresetPart {
+            ref mut translation,
+            ..
         } => {
             let cur = translation
                 .as_ref()
@@ -1437,6 +1450,10 @@ pub fn recipe_rotate_part(
             ..
         }
         | RecipeGeometry::SpokedRingGear {
+            ref mut rotation_deg,
+            ..
+        }
+        | RecipeGeometry::PresetPart {
             ref mut rotation_deg,
             ..
         } => {

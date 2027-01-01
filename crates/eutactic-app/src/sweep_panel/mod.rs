@@ -484,9 +484,9 @@ fn build_empty_sweep_state(
 ) -> View {
     with_control_size(ControlSize::Small, || {
         let msg = if !has_recipe {
-            "Fork the active preset as a Recipe (or use File → New Machine…) to sweep 1D/2D parametric dimensions with the on-the-fly GP surrogate & Bayesian optimizer."
+            "Fork the current assembly as an editable Recipe (or use File → New Machine…) to sweep 1D/2D parametric dimensions with the on-the-fly GP surrogate & Bayesian optimizer."
         } else {
-            "This recipe has no sweepable parameters yet. Use Link Gap in Surface Chemistry, Weld & Scale to create shared parameters ready for sweeping."
+            "This recipe has no sweepable parameters yet. Add a second part, use Link Gap in Surface Chemistry, or define parameters in the Recipe Editor."
         };
         let action_btn = if !has_recipe {
             button("Fork as Recipe")

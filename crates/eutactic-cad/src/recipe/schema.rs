@@ -369,6 +369,27 @@ pub enum RecipeGeometry {
         #[serde(default)]
         translation: Option<Vec3Expr>,
     },
+    /// One subassembly part extracted from a built-in parametric preset builder, enabling
+    /// compact, git-diffable recipes for complex heteroatomic or multi-part showcase presets
+    /// with live sweepable `[params]` and per-part rigid transforms.
+    PresetPart {
+        /// Built-in preset CLI slug (e.g. `"heteroatomic-bearing"`, `"orthogonal-gears"`).
+        preset: String,
+        /// Zero-based part index inside the built-in preset assembly.
+        part_index: usize,
+        /// Optional scalar parameter overrides evaluated from `[params]` / `[locals]`.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        preset_params: BTreeMap<String, ScalarExpr>,
+        /// Optional discrete option overrides (e.g. `passivant = "hydrogen"`, `oxygen_stripes = "true"`).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        preset_options: BTreeMap<String, String>,
+        /// Optional intrinsic XYZ Euler rotation in degrees applied on top of the preset part.
+        #[serde(default)]
+        rotation_deg: Option<Vec3Expr>,
+        /// Optional world translation in Ångströms applied on top of the preset part.
+        #[serde(default)]
+        translation: Option<Vec3Expr>,
+    },
 }
 
 /// Declarative crystallographic motif selector.
@@ -1158,6 +1179,14 @@ impl AssemblyRecipe {
             }
         }
         for part in &self.parts {
+            if let RecipeGeometry::PresetPart { preset, .. } = &part.geometry
+                && crate::presets::PresetKind::from_cli_slug(preset).is_none()
+            {
+                return Err(RecipeError::Validation(format!(
+                    "Part '{}' references unknown built-in preset '{}'.",
+                    part.id, preset
+                )));
+            }
             if let Some(ref target_id) = part.weld_to {
                 if target_id == &part.id {
                     return Err(RecipeError::Validation(format!(

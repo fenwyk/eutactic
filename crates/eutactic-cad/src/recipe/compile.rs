@@ -13,7 +13,10 @@ use eutactic_core::{
 use glam::{DQuat, DVec3, EulerRot};
 
 use crate::orthogonal_gears::{SpokedRingGearSpec, build_spoked_ring_gear_local};
-use crate::presets::{BuildOutput, prune_undercoordinated_stubs};
+use crate::presets::{
+    BuildOutput, PresetKind, PresetParams, build_preset, prune_undercoordinated_stubs,
+};
+use crate::reactive_subbox::{ReactiveArmScale, ReactiveScenario};
 use crate::recipe_expr::eval_vec3;
 
 use super::schema::{
@@ -166,6 +169,8 @@ pub fn build_recipe(
     let mut part_id_lookup: HashMap<String, u16> = HashMap::new();
     let mut combined_stats = eutactic_core::PassivationStats::default();
     let mut next_pid_u16: u16 = 0;
+    type PresetCacheKey = (PresetKind, Vec<(String, u64)>, Vec<(String, String)>);
+    let mut preset_cache: HashMap<PresetCacheKey, BuildOutput> = HashMap::new();
 
     // Collect parts that covalently weld onto a host part so both are combined before passivation.
     let mut welded_children: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -617,6 +622,120 @@ pub fn build_recipe(
                     true, // Already symmetrically passivated & FIRE-relaxed.
                 )
             }
+            RecipeGeometry::PresetPart {
+                preset,
+                part_index,
+                preset_params,
+                preset_options,
+                rotation_deg,
+                translation,
+            } => {
+                let kind = PresetKind::from_cli_slug(preset).ok_or_else(|| {
+                    RecipeError::Validation(format!(
+                        "Part '{}': unknown built-in preset '{}'.",
+                        part.id, preset
+                    ))
+                })?;
+                let mut eval_scalars: BTreeMap<String, f64> = BTreeMap::new();
+                for (k, expr) in preset_params {
+                    eval_scalars.insert(k.clone(), expr.eval(&params)?);
+                }
+                let cache_key = (
+                    kind,
+                    eval_scalars
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.to_bits()))
+                        .collect::<Vec<_>>(),
+                    preset_options
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                if !preset_cache.contains_key(&cache_key) {
+                    let resolved_params =
+                        resolve_preset_params(kind, &eval_scalars, preset_options);
+                    let built = build_preset(&resolved_params, &budget)?;
+                    preset_cache.insert(cache_key.clone(), built);
+                }
+                let built = preset_cache.get(&cache_key).ok_or_else(|| {
+                    RecipeError::Validation(format!(
+                        "Part '{}': failed to cache preset '{}'.",
+                        part.id, preset
+                    ))
+                })?;
+                let Some(src_part) = built.assembly.parts.get(*part_index) else {
+                    return Err(RecipeError::Validation(format!(
+                        "Part '{}': preset '{}' has only {} parts (requested part_index {}).",
+                        part.id,
+                        preset,
+                        built.assembly.parts.len(),
+                        part_index
+                    )));
+                };
+                let src_pid = src_part.id;
+                let mut old_to_new: Vec<Option<u32>> = vec![None; built.assembly.atoms.len()];
+                let mut atoms: Vec<Atom> = Vec::new();
+                for (old_idx, a) in built.assembly.atoms.iter().enumerate() {
+                    if a.part_id == src_pid {
+                        let new_idx = u32::try_from(atoms.len()).map_err(|_| {
+                            RecipeError::Validation(
+                                "Part exceeded maximum addressable atom index.".to_string(),
+                            )
+                        })?;
+                        old_to_new[old_idx] = Some(new_idx);
+                        atoms.push(a.clone());
+                    }
+                }
+                let rot = match rotation_deg {
+                    Some(r_expr) => {
+                        let r_deg = eval_vec3(r_expr, &params)?;
+                        DQuat::from_euler(
+                            EulerRot::XYZ,
+                            r_deg.x.to_radians(),
+                            r_deg.y.to_radians(),
+                            r_deg.z.to_radians(),
+                        )
+                    }
+                    None => DQuat::IDENTITY,
+                };
+                let trans = match translation {
+                    Some(t) => eval_vec3(t, &params)?,
+                    None => DVec3::ZERO,
+                };
+                if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                    part_local_xform = Some((trans, rot));
+                }
+                for a in &mut atoms {
+                    a.part_id = pid;
+                    a.stable_id = asm.next_stable_id;
+                    asm.next_stable_id = asm.next_stable_id.wrapping_add(1);
+                    if rot != DQuat::IDENTITY || trans != DVec3::ZERO {
+                        let p = rot * a.position() + trans;
+                        a.pos = [p.x, p.y, p.z];
+                    }
+                    let remapped: Vec<InlineBond> = a
+                        .bonds
+                        .iter()
+                        .filter_map(|b| {
+                            old_to_new
+                                .get(b.target())
+                                .copied()
+                                .flatten()
+                                .and_then(|nt| InlineBond::new(nt, b.order()))
+                        })
+                        .collect();
+                    a.bonds.clear();
+                    for b in remapped {
+                        a.bonds.push(b);
+                    }
+                }
+                (
+                    atoms,
+                    src_part.material_summary.clone(),
+                    false,
+                    part.passivation.is_none(),
+                )
+            }
         };
 
         // Covalently graft any child parts declaring `weld_to = "<part.id>"` into this part
@@ -799,7 +918,9 @@ pub fn build_recipe(
                         }
                         (atoms, mat_label)
                     }
-                    RecipeGeometry::Import { .. } | RecipeGeometry::SpokedRingGear { .. } => {
+                    RecipeGeometry::Import { .. }
+                    | RecipeGeometry::SpokedRingGear { .. }
+                    | RecipeGeometry::PresetPart { .. } => {
                         return Err(RecipeError::Validation(format!(
                             "Part '{}': weld_to currently supports 'cnt' and 'crystal' parts.",
                             child.id
@@ -1567,4 +1688,268 @@ fn append_atoms_with_offset(dest: &mut Vec<Atom>, mut src: Vec<Atom>) {
         }
     }
     dest.extend(src);
+}
+
+fn parse_passivant_option(val: &str) -> Option<Passivant> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "hydrogen" | "h" => Some(Passivant::Hydrogen),
+        "fluorine" | "f" => Some(Passivant::Fluorine),
+        "chlorine" | "cl" => Some(Passivant::Chlorine),
+        "bare" | "none" | "active_site" => Some(Passivant::BareActiveSite),
+        _ => None,
+    }
+}
+
+fn parse_bool_option(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn resolve_preset_params(
+    kind: PresetKind,
+    scalars: &BTreeMap<String, f64>,
+    options: &BTreeMap<String, String>,
+) -> PresetParams {
+    let mut params = PresetParams::default_for(kind);
+    let pass_opt = options
+        .get("passivant")
+        .and_then(|s| parse_passivant_option(s));
+
+    match &mut params {
+        PresetParams::HeteroatomicBearing(p) => {
+            if let Some(&v) = scalars.get("outer_radius") {
+                p.outer_radius_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("bore_radius") {
+                p.bore_radius_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("housing_length") {
+                p.housing_length_angstrom = v;
+            }
+            if let Some(b) = options
+                .get("oxygen_stripes")
+                .and_then(|s| parse_bool_option(s))
+            {
+                p.oxygen_stripes = b;
+            }
+            if let Some(b) = options
+                .get("silicon_shell")
+                .and_then(|s| parse_bool_option(s))
+            {
+                p.silicon_shell = b;
+            }
+        }
+        PresetParams::SleeveBearing(p) => {
+            if let Some(&v) = scalars.get("outer_radius") {
+                p.outer_radius_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("bore_radius") {
+                p.bore_radius_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("housing_length") {
+                p.housing_length_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("shaft_overhang") {
+                p.shaft_overhang_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("shaft_cnt_n") {
+                p.shaft_cnt_n = v.round().clamp(4.0, 40.0) as u32;
+            }
+            if let Some(b) = options
+                .get("reconstruct_100_dimers")
+                .and_then(|s| parse_bool_option(s))
+            {
+                p.reconstruct_100_dimers = b;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::TelescopingStrut(p) => {
+            if let Some(&v) = scalars.get("outer_cnt_n") {
+                p.outer_cnt_n = v.round().clamp(6.0, 32.0) as u32;
+            }
+            if let Some(&v) = scalars.get("inner_cnt_n") {
+                p.inner_cnt_n = v.round().clamp(3.0, 24.0) as u32;
+            }
+            if let Some(&v) = scalars.get("sleeve_length") {
+                p.sleeve_length_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("piston_length") {
+                p.piston_length_angstrom = v;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::StewartArm(p) => {
+            if let Some(&v) = scalars.get("base_radius") {
+                p.base_radius_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("platform_radius") {
+                p.platform_radius_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("arm_height") {
+                p.arm_height_angstrom = v;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::ReactiveSubbox(p) => {
+            if let Some(&v) = scalars.get("patch_radius") {
+                p.patch_radius_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("approach_gap") {
+                p.approach_gap_angstrom = v;
+            }
+            if let Some(sc) = options
+                .get("scenario")
+                .and_then(|s| ReactiveScenario::from_cli_slug(s))
+            {
+                p.scenario = sc;
+            }
+            if let Some(arm) = options.get("arm_scale") {
+                p.arm_scale = match arm.as_str() {
+                    "full-20nm" => ReactiveArmScale::Full20nm,
+                    _ => ReactiveArmScale::Interactive12nm,
+                };
+            }
+        }
+        PresetParams::Diamond100Seed(p) => {
+            if let Some(&v) = scalars.get("width") {
+                p.width_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("thickness") {
+                p.thickness_angstrom = v;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::PlanetaryReducer(p) => {
+            if let Some(&v) = scalars.get("sun_teeth") {
+                p.sun_teeth = v.round().clamp(9.0, 15.0) as u32;
+            }
+            if let Some(b) = options.get("full_scale").and_then(|s| parse_bool_option(s)) {
+                p.full_scale_100k = b;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::StewartWorkstation(p) => {
+            if let Some(&v) = scalars.get("carousel_pockets") {
+                p.carousel_pockets = v.round().clamp(4.0, 8.0) as u32;
+            }
+            if let Some(b) = options.get("full_scale").and_then(|s| parse_bool_option(s)) {
+                p.full_scale_20nm = b;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::Pdk0Interlock(p) => {
+            if let Some(&v) = scalars.get("rod_width") {
+                p.rod_width_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("rod_length") {
+                p.rod_length_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("initial_gap") {
+                p.initial_gap_angstrom = v;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::Pdk1Rotary(p) => {
+            if let Some(&v) = scalars.get("arm_length") {
+                p.arm_length_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("pivot_cnt_n") {
+                p.pivot_cnt_n = v.round().clamp(5.0, 8.0) as u32;
+            }
+            if let Some(&v) = scalars.get("bore_radius") {
+                p.bore_radius_angstrom = v;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::FlexureHinge(p) => {
+            if let Some(&v) = scalars.get("blade_length") {
+                p.blade_length_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("blade_thickness") {
+                p.blade_thickness_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("depth") {
+                p.depth_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("tip_deflection") {
+                p.tip_deflection_angstrom = v;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::InvoluteGear(p) => {
+            if let Some(&v) = scalars.get("pitch_radius") {
+                p.pitch_radius_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("tooth_count") {
+                p.tooth_count = v.round().clamp(6.0, 12.0) as u32;
+            }
+            if let Some(&v) = scalars.get("face_width") {
+                p.face_width_angstrom = v;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::OrthogonalGears(p) => {
+            if let Some(&v) = scalars.get("tooth_count") {
+                p.tooth_count = v.round().clamp(6.0, 10.0) as u32;
+            }
+            if let Some(&v) = scalars.get("face_width") {
+                p.face_width_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("bearing_cnt_n") {
+                p.bearing_cnt_n = v.round().clamp(10.0, 16.0) as u32;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::ConcaveChannel(p) => {
+            if let Some(&v) = scalars.get("span") {
+                p.span_angstrom = v;
+            }
+            if let Some(&v) = scalars.get("depth") {
+                p.depth_angstrom = v;
+            }
+            if let Some(b) = options
+                .get("reconstruct_100_dimers")
+                .and_then(|s| parse_bool_option(s))
+            {
+                p.reconstruct_100_dimers = b;
+            }
+            if let Some(b) = options
+                .get("bridge_concave_corners")
+                .and_then(|s| parse_bool_option(s))
+            {
+                p.bridge_concave_corners = b;
+            }
+            if let Some(pass) = pass_opt {
+                p.passivant = pass;
+            }
+        }
+        PresetParams::MillionAtomBenchmark => {}
+    }
+
+    params
 }

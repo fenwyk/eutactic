@@ -28,7 +28,10 @@ pub use parts::{
     recipe_add_shape_fill_part, recipe_carve_shape_from_part, recipe_duplicate_part,
     recipe_inspect_part, recipe_set_part_polar_array,
 };
-pub use presets::{build_new_machine_recipe, preset_has_exact_recipe, preset_to_editable_recipe};
+pub use presets::{
+    assembly_to_editable_recipe, build_new_machine_recipe, preset_has_exact_recipe,
+    preset_to_editable_recipe, preset_to_editable_recipe_with_assembly,
+};
 pub use types::{
     CoaxialAlignResult, CsgFeatureItem, EditablePartGeometry, NewMachineTemplate,
     PartInspectorSnapshot, ShapeFillKind, ShapeFillMode, ShapeFillSpec, SurfaceRuleItem,
@@ -401,5 +404,161 @@ mod tests {
             drc.error_count, 0,
             "standalone shape fill must be DRC-clean"
         );
+    }
+
+    #[test]
+    fn all_builtin_presets_fork_faithfully_without_sleeve_bearing_fallback() {
+        let budget = BuildBudget::default();
+        for kind in PresetKind::ALL {
+            let params = PresetParams::default_for(kind);
+            if kind == PresetKind::MillionAtomBenchmark {
+                let rec = preset_to_editable_recipe(&params);
+                assert!(
+                    !rec.params.is_empty(),
+                    "{kind:?} should expose sweepable params"
+                );
+                let toml = rec.to_toml_string().expect("serialize million-atom recipe");
+                let parsed = AssemblyRecipe::parse_str(&toml, Some(RecipeFormat::Toml))
+                    .expect("parse million-atom recipe");
+                assert_eq!(parsed.parts.len(), 1);
+                continue;
+            }
+            let built = crate::presets::build_preset(&params, &budget)
+                .unwrap_or_else(|e| panic!("{kind:?} build failed: {e}"));
+            let rec = preset_to_editable_recipe_with_assembly(&params, Some(&built.assembly));
+            assert!(
+                !rec.params.is_empty(),
+                "{kind:?} forked recipe must expose sweepable [params]"
+            );
+            let toml = rec
+                .to_toml_string()
+                .unwrap_or_else(|e| panic!("{kind:?} TOML serialize failed: {e}"));
+            let parsed = AssemblyRecipe::parse_str(&toml, Some(RecipeFormat::Toml))
+                .unwrap_or_else(|e| panic!("{kind:?} TOML parse failed: {e}"));
+            let out = build_recipe(&parsed, &budget)
+                .unwrap_or_else(|e| panic!("{kind:?} forked recipe build failed: {e}"));
+            assert_eq!(
+                out.drc.error_count, 0,
+                "{kind:?} forked recipe must be DRC-clean"
+            );
+            assert_eq!(
+                out.assembly.parts.len(),
+                built.assembly.parts.len(),
+                "{kind:?} forked recipe must preserve exact part count"
+            );
+            if !preset_has_exact_recipe(kind) {
+                assert_eq!(
+                    out.assembly.atoms.len(),
+                    built.assembly.atoms.len(),
+                    "{kind:?} procedural preset fork must preserve exact atom count"
+                );
+            }
+            if kind == PresetKind::HeteroatomicBearing {
+                assert!(
+                    out.assembly.atoms.iter().any(|a| a.element == Element::S),
+                    "HeteroatomicBearing fork must preserve sulfur collar atoms"
+                );
+                assert!(
+                    out.assembly.atoms.iter().any(|a| a.element == Element::F),
+                    "HeteroatomicBearing fork must preserve fluorine rim atoms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assembly_to_editable_recipe_preserves_custom_multipart_assembly_and_sweeps() {
+        let mut asm = eutactic_core::Assembly::new("Custom Two-Part Mechanism");
+        let mut a0 = eutactic_core::Atom::new(
+            [0.0, 0.0, 0.0],
+            Element::C,
+            eutactic_core::Hybridization::Sp3,
+            0,
+            1,
+        );
+        let mut a1 = eutactic_core::Atom::new(
+            [1.54, 0.0, 0.0],
+            Element::Si,
+            eutactic_core::Hybridization::Sp3,
+            0,
+            2,
+        );
+        let _ = a0.add_bond(1, eutactic_core::BondOrder::Single);
+        let _ = a1.add_bond(0, eutactic_core::BondOrder::Single);
+
+        let mut b0 = eutactic_core::Atom::new(
+            [0.0, 0.0, 6.0],
+            Element::N,
+            eutactic_core::Hybridization::Sp3,
+            1,
+            3,
+        );
+        let mut b1 = eutactic_core::Atom::new(
+            [0.0, 1.45, 6.0],
+            Element::O,
+            eutactic_core::Hybridization::Sp3,
+            1,
+            4,
+        );
+        let _ = b0.add_bond(3, eutactic_core::BondOrder::Single);
+        let _ = b1.add_bond(2, eutactic_core::BondOrder::Single);
+
+        asm.atoms = vec![a0, a1, b0, b1];
+        asm.parts = vec![
+            eutactic_core::PartMeta {
+                id: 0,
+                name: "Base Anchor".to_string(),
+                material_summary: "Custom C-Si".to_string(),
+                visible: true,
+                frozen: true,
+            },
+            eutactic_core::PartMeta {
+                id: 1,
+                name: "Probe Head".to_string(),
+                material_summary: "Custom N-O".to_string(),
+                visible: true,
+                frozen: false,
+            },
+        ];
+        asm.mates.push(eutactic_core::KinematicMate::Prismatic {
+            name: "Approach stroke".to_string(),
+            part_id: 1,
+            axis_dir: glam::DVec3::Z,
+            offset_angstrom: 0.5,
+            min_angstrom: -3.0,
+            max_angstrom: 3.0,
+        });
+
+        let rec = assembly_to_editable_recipe(&asm, Some(1)).expect("fork custom assembly");
+        assert_eq!(rec.parts.len(), 2);
+        assert_eq!(rec.mates.len(), 1);
+        assert!(rec.params.contains_key("part_shift_x"));
+        assert!(rec.params.contains_key("mate_stroke"));
+
+        let toml = rec.to_toml_string().expect("serialize custom recipe");
+        let mut parsed = AssemblyRecipe::parse_str(&toml, Some(RecipeFormat::Toml))
+            .expect("parse custom recipe");
+        let out = build_recipe(&parsed, &BuildBudget::default()).expect("compile custom recipe");
+        assert_eq!(out.assembly.parts.len(), 2);
+        assert_eq!(out.assembly.atoms.len(), 4);
+        assert_eq!(out.assembly.mates.len(), 1);
+        assert_eq!(out.assembly.atoms[1].element, Element::Si);
+        assert_eq!(out.assembly.atoms[2].element, Element::N);
+        assert_eq!(out.assembly.atoms[3].element, Element::O);
+        assert!((out.assembly.atoms[2].pos[2] - 6.0).abs() < 1e-3);
+
+        // Mutating part_shift_x must move Part 1 while keeping Part 0 fixed.
+        parsed
+            .params
+            .get_mut("part_shift_x")
+            .expect("shift_x")
+            .value = 2.5;
+        let shifted = build_recipe(&parsed, &BuildBudget::default()).expect("compile shifted");
+        assert!((shifted.assembly.atoms[0].pos[0] - 0.0).abs() < 1e-3);
+        assert!((shifted.assembly.atoms[2].pos[0] - 2.5).abs() < 1e-3);
+
+        // Empty assembly must return an error rather than fabricating a preset.
+        let empty = eutactic_core::Assembly::new("Empty");
+        assert!(assembly_to_editable_recipe(&empty, None).is_err());
     }
 }
