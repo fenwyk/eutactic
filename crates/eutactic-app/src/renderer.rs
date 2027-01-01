@@ -596,6 +596,11 @@ struct GpuGizmoArc {
     color: [f32; 4],
 }
 
+const _: () = assert!(std::mem::size_of::<Uniforms>() == 560);
+const _: () = assert!(std::mem::size_of::<GpuAtom>() == 48);
+const _: () = assert!(std::mem::size_of::<GpuBond>() == 64);
+const _: () = assert!(std::mem::size_of::<GpuGizmoArc>() == 64);
+
 const WORLD_OVERLAY_PART: u32 = u32::MAX;
 const BOND_SHAPE_CONE: u32 = 1;
 const BOND_SHAPE_CAPSULE: u32 = 2;

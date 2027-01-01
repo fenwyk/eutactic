@@ -140,20 +140,10 @@ impl PathTraceDenoiserWeights {
 
     /// Parses and validates an `EDNS0001` binary weight pack from raw bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 12 {
-            return Err("Denoiser weight file is too small to contain an EDNS0001 header.".into());
-        }
-        if &bytes[..8] != EDENOISE_MAGIC {
-            return Err("Invalid denoiser weight file magic (expected EDNS0001).".into());
-        }
-        let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let header_end = 12usize
-            .checked_add(header_len)
-            .ok_or_else(|| "Denoiser header length overflow.".to_string())?;
-        if header_end > bytes.len() {
-            return Err("Truncated denoiser JSON header.".into());
-        }
-        let header: DenoiserHeader = serde_json::from_slice(&bytes[12..header_end])
+        let (header_bytes, mut reader) =
+            eutactic_core::binary_codec::split_envelope(bytes, EDENOISE_MAGIC)
+                .map_err(|e| format!("Invalid denoiser weight pack: {e}"))?;
+        let header: DenoiserHeader = serde_json::from_slice(header_bytes)
             .map_err(|e| format!("Invalid denoiser JSON header: {e}"))?;
 
         if header.schema_version != 1 {
@@ -214,29 +204,28 @@ impl PathTraceDenoiserWeights {
             }
         }
 
-        let w_bytes = (header.total_weights_f16 as usize) * 2;
-        let b_bytes = (header.total_biases_f32 as usize) * 4;
-        let w_end = header_end
-            .checked_add(w_bytes)
-            .ok_or_else(|| "Denoiser weight payload size overflow.".to_string())?;
-        let b_end = w_end
-            .checked_add(b_bytes)
-            .ok_or_else(|| "Denoiser bias payload size overflow.".to_string())?;
-        if b_end != bytes.len() {
+        let w_u32_count = (header.total_weights_f16 as usize) / 2;
+        let b_f32_count = header.total_biases_f32 as usize;
+        let expected_payload = w_u32_count
+            .checked_mul(4)
+            .and_then(|w| b_f32_count.checked_mul(4).and_then(|b| w.checked_add(b)))
+            .ok_or_else(|| "Denoiser payload size overflow.".to_string())?;
+        if reader.remaining() != expected_payload {
             return Err(format!(
-                "Denoiser payload size mismatch: expected {b_end} bytes, got {}.",
-                bytes.len()
+                "Denoiser payload size mismatch: expected {expected_payload} bytes, got {}.",
+                reader.remaining()
             ));
         }
 
-        let mut weights_u32 = Vec::with_capacity(w_bytes / 4);
-        for &chunk in bytes[header_end..w_end].as_chunks::<4>().0 {
-            weights_u32.push(u32::from_le_bytes(chunk));
-        }
-        let mut biases_f32 = Vec::with_capacity(b_bytes / 4);
-        for &chunk in bytes[w_end..b_end].as_chunks::<4>().0 {
-            biases_f32.push(f32::from_le_bytes(chunk));
-        }
+        let weights_u32 = reader
+            .read_u32_vec(w_u32_count)
+            .map_err(|e| format!("Failed reading denoiser weights: {e}"))?;
+        let biases_f32 = reader
+            .read_f32_vec(b_f32_count)
+            .map_err(|e| format!("Failed reading denoiser biases: {e}"))?;
+        reader
+            .ensure_exhausted()
+            .map_err(|e| format!("Denoiser payload mismatch: {e}"))?;
 
         Ok(Self {
             header,

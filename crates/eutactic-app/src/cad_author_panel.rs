@@ -1,6 +1,6 @@
 //! Bi-Directional Visual Part Builder, Parameterized Booleans, and Editable Click-to-Mate Sections.
 //!
-//! Mutates the active [`AssemblyRecipe`] (`.eutactic.toml`) as the single deterministic source of
+//! Mutates the active [`eutactic_cad::AssemblyRecipe`] (`.eutactic.toml`) as the single deterministic source of
 //! truth while keeping the Live Recipe Editor buffer synchronized on every visual CAD edit.
 
 use std::cell::RefCell;

@@ -1226,7 +1226,7 @@ impl WorkbenchUi {
         {
             let mut st = state.borrow_mut();
             st.preferences.workspace_profile = profile;
-            let _ = st.preferences.save();
+            st.save_preferences_if_enabled();
             if profile.is_simple() && st.transform_gizmo_mode == TransformGizmoMode::Off {
                 st.activate_transform_gizmo_mode(TransformGizmoMode::Draw);
             }

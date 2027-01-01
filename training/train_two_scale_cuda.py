@@ -4,17 +4,16 @@ Train a 9-element (`C, H, Si, Ge, N, O, F, S, Cl`) Two-Scale Conservative Δ-Pot
 (`TwoScaleDeltaPotential`, schema_version = 1) on NVIDIA CUDA (RTX 5090).
 
 Architecture (WGSL-compatible with `eutactic-phys/src/delta_compute.wgsl`):
-  - Stage A (`inter_pair`): Exact ridge + D²-smoothness C² radial pair residual
-    (`r_cut = 10.5 Å`, 24 knots × 36 species pairs = 864 params = 3.4 KB f32),
+  - Stage A (`inter_pair`): Physically constrained single-well C² radial pair residual
+    (`r_cut = 6.5 Å`, 12 knots × 45 species pairs = 540 params = 2.2 KB f32),
     fitted strictly to isolated inter-part residuals (ΔE_int, ΔF_int).
   - Stage B (`intra`): Strictly local E(3)-equivariant Cartesian L=0,1,2 ACE-MLP
-    (`r_cut = 4.2 Å`, b0=8, b1=4, b2=4, D=352, H=64, 214,536 params = 838 KB f32),
+    (`r_cut = 4.2 Å`, b0=8, b1=2, b2=2, D=252 <= 384 WGSL cap, S*b1=18 <= 48, H=48),
     evaluated strictly on intra-part neighbors (`part_id[j] == part_id[i]`),
     trained with Huber force loss + energy loss + explicit elastic-curvature (force-difference) loss.
-  - Stage C (`inter_manybody`): Zero-anchored (`MLP(G) - MLP(0)`) inter-part ACE-MLP
-    (`r_cut = 5.0 Å`, b0=6, b1=2, b2=2, D=192, H=32, 58,120 params = 227 KB f32),
-    fitted to the post-Stage-A inter-part residual to capture DFT many-body dispersion
-    and heteroatomic surface dipoles (`C–F`, `C–O–H`, `C–S–H`, `C–O–C`).
+  - Stage C (`inter_manybody`, optional via `--no-inter-manybody`): Zero-anchored
+    (`MLP(G) - MLP(0)`) inter-part ACE-MLP (`r_cut = 5.0 Å`, b0=6, b1=2, b2=2)
+    capturing DFT many-body dispersion and heteroatomic surface dipoles.
 
 Uses exact two-stage adjoint contraction (38× lower VRAM than dense edge Jacobians),
 matching `eutactic-phys/src/delta_mlp.rs` and `delta_compute.wgsl` to < 1e-6 eV/Å.

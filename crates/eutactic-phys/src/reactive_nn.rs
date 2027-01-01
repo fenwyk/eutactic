@@ -1764,63 +1764,44 @@ impl ReactiveAcePotential {
             },
         };
         let hdr_json = serde_json::to_vec(&header)?;
-        let hdr_len = u32::try_from(hdr_json.len()).map_err(|_| {
-            ReactivePotentialError::InvalidModel("EREACT01 header exceeds 4 GiB".to_owned())
-        })?;
-
         let mut out = Vec::with_capacity(12 + hdr_json.len() + self.parameter_count() * 2 + 4096);
-        out.extend_from_slice(EREACT_MAGIC);
-        out.extend_from_slice(&hdr_len.to_le_bytes());
-        out.extend_from_slice(&hdr_json);
+        eutactic_core::binary_codec::write_envelope_header(&mut out, EREACT_MAGIC, &hdr_json)
+            .map_err(|e| ReactivePotentialError::InvalidModel(e.to_string()))?;
 
-        let push_f32 = |buf: &mut Vec<u8>, vals: &[f64]| {
-            for &v in vals {
-                buf.extend_from_slice(&(v as f32).to_le_bytes());
-            }
+        use eutactic_core::binary_codec::{
+            append_f32_from_f64_slice, append_weights_from_f64_slice,
         };
-        let push_w = |buf: &mut Vec<u8>, vals: &[f64]| {
-            if mixed_f16 {
-                for &v in vals {
-                    buf.extend_from_slice(&f64_to_f16_bits(v).to_le_bytes());
-                }
-            } else {
-                for &v in vals {
-                    buf.extend_from_slice(&(v as f32).to_le_bytes());
-                }
-            }
-        };
-
-        push_f32(&mut out, &self.atomic_e0);
-        push_f32(&mut out, &self.pair_weights);
+        append_f32_from_f64_slice(&mut out, &self.atomic_e0);
+        append_f32_from_f64_slice(&mut out, &self.pair_weights);
 
         for m in &self.env_mlps {
-            push_f32(&mut out, &m.feat_mean);
-            push_f32(&mut out, &m.feat_inv_std);
-            push_f32(&mut out, &m.b1);
-            push_f32(&mut out, &m.b2);
-            push_w(&mut out, &m.w1);
-            push_w(&mut out, &m.w2);
+            append_f32_from_f64_slice(&mut out, &m.feat_mean);
+            append_f32_from_f64_slice(&mut out, &m.feat_inv_std);
+            append_f32_from_f64_slice(&mut out, &m.b1);
+            append_f32_from_f64_slice(&mut out, &m.b2);
+            append_weights_from_f64_slice(&mut out, &m.w1, mixed_f16, true);
+            append_weights_from_f64_slice(&mut out, &m.w2, mixed_f16, true);
         }
 
         for wr in &self.w_rad {
-            push_w(&mut out, wr);
+            append_weights_from_f64_slice(&mut out, wr, mixed_f16, true);
         }
         for wm in &self.w_msg {
-            push_w(&mut out, wm);
+            append_weights_from_f64_slice(&mut out, wm, mixed_f16, true);
         }
         for bm in &self.b_msg {
-            push_f32(&mut out, bm);
+            append_f32_from_f64_slice(&mut out, bm);
         }
 
         for m in &self.energy_mlps {
-            push_f32(&mut out, &m.feat_mean);
-            push_f32(&mut out, &m.feat_inv_std);
-            push_f32(&mut out, &m.b1);
-            push_f32(&mut out, &m.b2);
-            out.extend_from_slice(&(m.b_out as f32).to_le_bytes());
-            push_w(&mut out, &m.w1);
-            push_w(&mut out, &m.w2);
-            push_w(&mut out, &m.w_out);
+            append_f32_from_f64_slice(&mut out, &m.feat_mean);
+            append_f32_from_f64_slice(&mut out, &m.feat_inv_std);
+            append_f32_from_f64_slice(&mut out, &m.b1);
+            append_f32_from_f64_slice(&mut out, &m.b2);
+            append_f32_from_f64_slice(&mut out, &[m.b_out]);
+            append_weights_from_f64_slice(&mut out, &m.w1, mixed_f16, true);
+            append_weights_from_f64_slice(&mut out, &m.w2, mixed_f16, true);
+            append_weights_from_f64_slice(&mut out, &m.w_out, mixed_f16, true);
         }
 
         Ok(out)
@@ -1828,19 +1809,11 @@ impl ReactiveAcePotential {
 
     /// Decodes and validates a compact `EREACT01` binary weight pack.
     pub fn from_ereact_bytes(bytes: &[u8]) -> Result<Self, ReactivePotentialError> {
-        if bytes.len() < 12 || !bytes.starts_with(EREACT_MAGIC) {
-            return Err(ReactivePotentialError::InvalidModel(
-                "missing EREACT01 binary header".to_owned(),
-            ));
-        }
-        let len_arr = [bytes[8], bytes[9], bytes[10], bytes[11]];
-        let hdr_len = u32::from_le_bytes(len_arr) as usize;
-        let hdr_end = 12usize.checked_add(hdr_len).ok_or_else(|| {
-            ReactivePotentialError::InvalidModel("header length overflow".to_owned())
-        })?;
-        let hdr_slice = bytes.get(12..hdr_end).ok_or_else(|| {
-            ReactivePotentialError::InvalidModel("truncated EREACT01 header".to_owned())
-        })?;
+        let map_codec = |e: eutactic_core::binary_codec::BinaryCodecError| {
+            ReactivePotentialError::InvalidModel(e.to_string())
+        };
+        let (hdr_slice, mut reader) =
+            eutactic_core::binary_codec::split_envelope(bytes, EREACT_MAGIC).map_err(map_codec)?;
         let hdr: BinaryReactiveHeader = serde_json::from_slice(hdr_slice)?;
         let use_f16 = match hdr.weight_dtype.as_str() {
             "f16" => true,
@@ -1865,26 +1838,23 @@ impl ReactiveAcePotential {
         let d2 = hdr.k0 + hdr.k1 * (hdr.k1 + 1) / 2 + hdr.k2 * (hdr.k2 + 1) / 2 + k_cross + c_msg;
         let h2 = hdr.hidden_dim;
 
-        let mut cursor = hdr_end;
-        let read_w = |bytes: &[u8], cursor: &mut usize, count: usize| {
-            if use_f16 {
-                read_f16_vec(bytes, cursor, count)
-            } else {
-                read_f32_vec(bytes, cursor, count)
-            }
-        };
-
-        let atomic_e0 = read_f32_vec(bytes, &mut cursor, s)?;
-        let pair_weights = read_f32_vec(bytes, &mut cursor, p * hdr.pair_rbf_centers.len())?;
+        let atomic_e0 = reader.read_f32_as_f64_vec(s).map_err(map_codec)?;
+        let pair_weights = reader
+            .read_f32_as_f64_vec(p * hdr.pair_rbf_centers.len())
+            .map_err(map_codec)?;
 
         let mut env_mlps = Vec::with_capacity(s);
         for _ in 0..s {
-            let feat_mean = read_f32_vec(bytes, &mut cursor, d_env)?;
-            let feat_inv_std = read_f32_vec(bytes, &mut cursor, d_env)?;
-            let b1 = read_f32_vec(bytes, &mut cursor, h_env)?;
-            let b2_vec = read_f32_vec(bytes, &mut cursor, c_msg)?;
-            let w1 = read_w(bytes, &mut cursor, h_env * d_env)?;
-            let w2 = read_w(bytes, &mut cursor, c_msg * h_env)?;
+            let feat_mean = reader.read_f32_as_f64_vec(d_env).map_err(map_codec)?;
+            let feat_inv_std = reader.read_f32_as_f64_vec(d_env).map_err(map_codec)?;
+            let b1 = reader.read_f32_as_f64_vec(h_env).map_err(map_codec)?;
+            let b2_vec = reader.read_f32_as_f64_vec(c_msg).map_err(map_codec)?;
+            let w1 = reader
+                .read_weights_f64(h_env * d_env, use_f16)
+                .map_err(map_codec)?;
+            let w2 = reader
+                .read_weights_f64(c_msg * h_env, use_f16)
+                .map_err(map_codec)?;
             env_mlps.push(EnvEncoderMlp {
                 feat_mean,
                 feat_inv_std,
@@ -1897,28 +1867,40 @@ impl ReactiveAcePotential {
 
         let mut w_rad = Vec::with_capacity(s);
         for _ in 0..s {
-            w_rad.push(read_w(bytes, &mut cursor, k_tot * b2)?);
+            w_rad.push(
+                reader
+                    .read_weights_f64(k_tot * b2, use_f16)
+                    .map_err(map_codec)?,
+            );
         }
         let mut w_msg = Vec::with_capacity(s);
         for _ in 0..s {
-            w_msg.push(read_w(bytes, &mut cursor, k_tot * c_msg)?);
+            w_msg.push(
+                reader
+                    .read_weights_f64(k_tot * c_msg, use_f16)
+                    .map_err(map_codec)?,
+            );
         }
         let mut b_msg = Vec::with_capacity(s);
         for _ in 0..s {
-            b_msg.push(read_f32_vec(bytes, &mut cursor, k_tot)?);
+            b_msg.push(reader.read_f32_as_f64_vec(k_tot).map_err(map_codec)?);
         }
 
         let mut energy_mlps = Vec::with_capacity(s);
         for _ in 0..s {
-            let feat_mean = read_f32_vec(bytes, &mut cursor, d2)?;
-            let feat_inv_std = read_f32_vec(bytes, &mut cursor, d2)?;
-            let b1 = read_f32_vec(bytes, &mut cursor, h2)?;
-            let b2_vec = read_f32_vec(bytes, &mut cursor, h2)?;
-            let b_out_vec = read_f32_vec(bytes, &mut cursor, 1)?;
+            let feat_mean = reader.read_f32_as_f64_vec(d2).map_err(map_codec)?;
+            let feat_inv_std = reader.read_f32_as_f64_vec(d2).map_err(map_codec)?;
+            let b1 = reader.read_f32_as_f64_vec(h2).map_err(map_codec)?;
+            let b2_vec = reader.read_f32_as_f64_vec(h2).map_err(map_codec)?;
+            let b_out_vec = reader.read_f32_as_f64_vec(1).map_err(map_codec)?;
             let b_out = b_out_vec.first().copied().unwrap_or(0.0);
-            let w1 = read_w(bytes, &mut cursor, h2 * d2)?;
-            let w2 = read_w(bytes, &mut cursor, h2 * h2)?;
-            let w_out = read_w(bytes, &mut cursor, h2)?;
+            let w1 = reader
+                .read_weights_f64(h2 * d2, use_f16)
+                .map_err(map_codec)?;
+            let w2 = reader
+                .read_weights_f64(h2 * h2, use_f16)
+                .map_err(map_codec)?;
+            let w_out = reader.read_weights_f64(h2, use_f16).map_err(map_codec)?;
             energy_mlps.push(ReactiveEnergyMlp {
                 feat_mean,
                 feat_inv_std,
@@ -1931,12 +1913,7 @@ impl ReactiveAcePotential {
             });
         }
 
-        if cursor != bytes.len() {
-            return Err(ReactivePotentialError::InvalidModel(format!(
-                "trailing bytes in EREACT01 payload ({} unread bytes)",
-                bytes.len().saturating_sub(cursor)
-            )));
-        }
+        reader.ensure_exhausted().map_err(map_codec)?;
 
         let pot = Self {
             metadata: hdr.metadata,
@@ -2057,126 +2034,6 @@ struct BinaryReactiveHeader {
     k2: usize,
     hidden_dim: usize,
     weight_dtype: String,
-}
-
-fn read_f32_vec(
-    bytes: &[u8],
-    cursor: &mut usize,
-    count: usize,
-) -> Result<Vec<f64>, ReactivePotentialError> {
-    let byte_len = count
-        .checked_mul(4)
-        .ok_or_else(|| ReactivePotentialError::InvalidModel("tensor size overflow".to_owned()))?;
-    let end = cursor
-        .checked_add(byte_len)
-        .ok_or_else(|| ReactivePotentialError::InvalidModel("cursor overflow".to_owned()))?;
-    let slice = bytes.get(*cursor..end).ok_or_else(|| {
-        ReactivePotentialError::InvalidModel("truncated EREACT01 f32 payload".to_owned())
-    })?;
-    *cursor = end;
-    let mut out = Vec::with_capacity(count);
-    for &arr in slice.as_chunks::<4>().0 {
-        out.push(f64::from(f32::from_le_bytes(arr)));
-    }
-    Ok(out)
-}
-
-fn read_f16_vec(
-    bytes: &[u8],
-    cursor: &mut usize,
-    count: usize,
-) -> Result<Vec<f64>, ReactivePotentialError> {
-    let byte_len = count
-        .checked_mul(2)
-        .ok_or_else(|| ReactivePotentialError::InvalidModel("tensor size overflow".to_owned()))?;
-    let end = cursor
-        .checked_add(byte_len)
-        .ok_or_else(|| ReactivePotentialError::InvalidModel("cursor overflow".to_owned()))?;
-    let slice = bytes.get(*cursor..end).ok_or_else(|| {
-        ReactivePotentialError::InvalidModel("truncated EREACT01 f16 payload".to_owned())
-    })?;
-    *cursor = end;
-    let mut out = Vec::with_capacity(count);
-    for &arr in slice.as_chunks::<2>().0 {
-        out.push(f16_bits_to_f64(u16::from_le_bytes(arr)));
-    }
-    Ok(out)
-}
-
-/// Pure-safe IEEE-754 binary16 encoder (round-to-nearest-even, clamps overflow to ±65504).
-fn f64_to_f16_bits(val: f64) -> u16 {
-    let f = val as f32;
-    let bits = f.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        return if mant != 0 {
-            sign | 0x7E00
-        } else {
-            sign | 0x7C00
-        };
-    }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | 0x7BFF;
-    }
-    if unbiased < -24 {
-        return sign;
-    }
-    if unbiased < -14 {
-        let shift = (-14 - unbiased) as u32;
-        let full_mant = 0x0080_0000 | mant;
-        let sub = full_mant >> (shift + 13);
-        let rem = full_mant & ((1u32 << (shift + 13)) - 1);
-        let half = 1u32 << (shift + 12);
-        let rounded = if rem > half || (rem == half && (sub & 1) != 0) {
-            sub + 1
-        } else {
-            sub
-        };
-        return sign | (rounded as u16);
-    }
-
-    let half_exp = ((unbiased + 15) as u16) << 10;
-    let mant_hi = (mant >> 13) as u16;
-    let rem = mant & 0x1FFF;
-    let rounded = if rem > 0x1000 || (rem == 0x1000 && (mant_hi & 1) != 0) {
-        (half_exp | mant_hi).wrapping_add(1)
-    } else {
-        half_exp | mant_hi
-    };
-    sign | rounded
-}
-
-/// Pure-safe IEEE-754 binary16 decoder.
-fn f16_bits_to_f64(bits: u16) -> f64 {
-    let sign = if (bits & 0x8000) != 0 {
-        -1.0_f64
-    } else {
-        1.0_f64
-    };
-    let exp = (bits >> 10) & 0x1F;
-    let mant = bits & 0x03FF;
-    match exp {
-        0 => {
-            if mant == 0 {
-                sign * 0.0
-            } else {
-                sign * f64::from(mant) * 2.0_f64.powi(-24)
-            }
-        }
-        0x1F => {
-            if mant == 0 {
-                sign * f64::INFINITY
-            } else {
-                f64::NAN
-            }
-        }
-        _ => sign * (1.0 + f64::from(mant) / 1024.0) * 2.0_f64.powi(i32::from(exp) - 15),
-    }
 }
 
 #[cfg(test)]

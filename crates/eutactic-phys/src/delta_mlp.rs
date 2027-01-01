@@ -1094,121 +1094,10 @@ struct BinaryDeltaHeader {
     inter_manybody: Option<BinaryAceHeader>,
 }
 
-/// Pure-safe IEEE-754 binary16 (`f16`) to `f64` decoder (no `unsafe`, no external crates).
-fn f16_bits_to_f64(bits: u16) -> f64 {
-    let sign = if (bits & 0x8000) != 0 {
-        -1.0_f64
-    } else {
-        1.0_f64
-    };
-    let exp = ((bits >> 10) & 0x1F) as i32;
-    let frac = (bits & 0x03FF) as u32;
-    if exp == 0 {
-        if frac == 0 {
-            sign * 0.0
-        } else {
-            // Subnormal: (-1)^s * 2^-14 * (frac / 1024)
-            sign * f64::from(frac) * 2.0_f64.powi(-24)
-        }
-    } else if exp == 31 {
-        if frac == 0 {
-            sign * f64::INFINITY
-        } else {
-            f64::NAN
-        }
-    } else {
-        sign * (1.0 + f64::from(frac) * (1.0 / 1024.0)) * 2.0_f64.powi(exp - 15)
-    }
-}
-
-/// Pure-safe IEEE-754 `f64` to binary16 (`f16`) round-to-nearest-even encoder.
-fn f64_to_f16_bits(val: f64) -> u16 {
-    let f = val as f32;
-    let bits = f.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        return sign | 0x7C00 | u16::from(mant != 0);
-    }
-    let half_exp = exp - 127 + 15;
-    if half_exp >= 31 {
-        return sign | 0x7C00;
-    }
-    if half_exp <= 0 {
-        if half_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (14 - half_exp);
-        return sign | (m as u16);
-    }
-    let round_bit = (mant >> 12) & 1;
-    let sticky = u32::from((mant & 0x0FFF) != 0);
-    let lsb = (mant >> 13) & 1;
-    let rounded = (mant >> 13) + u32::from(round_bit != 0 && (sticky != 0 || lsb != 0));
-    if rounded == 0x0400 {
-        let next_exp = half_exp + 1;
-        if next_exp >= 31 {
-            sign | 0x7C00
-        } else {
-            sign | ((next_exp as u16) << 10)
-        }
-    } else {
-        sign | ((half_exp as u16) << 10) | (rounded as u16)
-    }
-}
-
-fn read_f32_vec(
-    bytes: &[u8],
-    cursor: &mut usize,
-    count: usize,
-) -> Result<Vec<f64>, DeltaPotentialError> {
-    let byte_len = count
-        .checked_mul(4)
-        .ok_or_else(|| DeltaPotentialError::InvalidModel("tensor size overflow".to_owned()))?;
-    let end = cursor
-        .checked_add(byte_len)
-        .ok_or_else(|| DeltaPotentialError::InvalidModel("cursor overflow".to_owned()))?;
-    let slice = bytes.get(*cursor..end).ok_or_else(|| {
-        DeltaPotentialError::InvalidModel("truncated .edelta f32 payload".to_owned())
-    })?;
-    *cursor = end;
-    let mut out = Vec::with_capacity(count);
-    for &arr in slice.as_chunks::<4>().0 {
-        out.push(f64::from(f32::from_le_bytes(arr)));
-    }
-    Ok(out)
-}
-
-fn read_f16_vec(
-    bytes: &[u8],
-    cursor: &mut usize,
-    count: usize,
-) -> Result<Vec<f64>, DeltaPotentialError> {
-    let byte_len = count
-        .checked_mul(2)
-        .ok_or_else(|| DeltaPotentialError::InvalidModel("tensor size overflow".to_owned()))?;
-    let end = cursor
-        .checked_add(byte_len)
-        .ok_or_else(|| DeltaPotentialError::InvalidModel("cursor overflow".to_owned()))?;
-    let slice = bytes.get(*cursor..end).ok_or_else(|| {
-        DeltaPotentialError::InvalidModel("truncated .edelta f16 payload".to_owned())
-    })?;
-    *cursor = end;
-    let mut out = Vec::with_capacity(count);
-    for &arr in slice.as_chunks::<2>().0 {
-        let bits = u16::from_le_bytes(arr);
-        out.push(f16_bits_to_f64(bits));
-    }
-    Ok(out)
-}
-
 fn decode_binary_ace(
     meta: &DeltaPotentialMetadata,
     hdr: BinaryAceHeader,
-    bytes: &[u8],
-    cursor: &mut usize,
+    reader: &mut eutactic_core::binary_codec::BinaryReader<'_>,
 ) -> Result<DeltaAceMlpPotential, DeltaPotentialError> {
     let s = hdr.species.len();
     let p = s * (s + 1) / 2;
@@ -1223,28 +1112,21 @@ fn decode_binary_ace(
             )));
         }
     };
+    let map_codec = |e: eutactic_core::binary_codec::BinaryCodecError| {
+        DeltaPotentialError::InvalidModel(e.to_string())
+    };
 
     let mut species_mlps = Vec::with_capacity(s);
     for _ in 0..s {
-        let feat_mean = read_f32_vec(bytes, cursor, d)?;
-        let feat_inv_std = read_f32_vec(bytes, cursor, d)?;
-        let b1 = read_f32_vec(bytes, cursor, h)?;
-        let b2 = read_f32_vec(bytes, cursor, h)?;
-        let b_out_vec = read_f32_vec(bytes, cursor, 1)?;
+        let feat_mean = reader.read_f32_as_f64_vec(d).map_err(map_codec)?;
+        let feat_inv_std = reader.read_f32_as_f64_vec(d).map_err(map_codec)?;
+        let b1 = reader.read_f32_as_f64_vec(h).map_err(map_codec)?;
+        let b2 = reader.read_f32_as_f64_vec(h).map_err(map_codec)?;
+        let b_out_vec = reader.read_f32_as_f64_vec(1).map_err(map_codec)?;
         let b_out = b_out_vec.first().copied().unwrap_or(0.0);
-        let (w1, w2, w_out) = if use_f16 {
-            (
-                read_f16_vec(bytes, cursor, h * d)?,
-                read_f16_vec(bytes, cursor, h * h)?,
-                read_f16_vec(bytes, cursor, h)?,
-            )
-        } else {
-            (
-                read_f32_vec(bytes, cursor, h * d)?,
-                read_f32_vec(bytes, cursor, h * h)?,
-                read_f32_vec(bytes, cursor, h)?,
-            )
-        };
+        let w1 = reader.read_weights_f64(h * d, use_f16).map_err(map_codec)?;
+        let w2 = reader.read_weights_f64(h * h, use_f16).map_err(map_codec)?;
+        let w_out = reader.read_weights_f64(h, use_f16).map_err(map_codec)?;
         species_mlps.push(SpeciesMlp {
             feat_mean,
             feat_inv_std,
@@ -1292,31 +1174,16 @@ fn encode_binary_ace_header(ace: &DeltaAceMlpPotential, mixed_f16: bool) -> Bina
 }
 
 fn append_binary_ace_tensors(out: &mut Vec<u8>, ace: &DeltaAceMlpPotential, mixed_f16: bool) {
-    let push_f32 = |buf: &mut Vec<u8>, vals: &[f64]| {
-        for &v in vals {
-            buf.extend_from_slice(&(v as f32).to_le_bytes());
-        }
-    };
-    let push_w = |buf: &mut Vec<u8>, vals: &[f64]| {
-        if mixed_f16 {
-            for &v in vals {
-                buf.extend_from_slice(&f64_to_f16_bits(v).to_le_bytes());
-            }
-        } else {
-            for &v in vals {
-                buf.extend_from_slice(&(v as f32).to_le_bytes());
-            }
-        }
-    };
+    use eutactic_core::binary_codec::{append_f32_from_f64_slice, append_weights_from_f64_slice};
     for mlp in &ace.species_mlps {
-        push_f32(out, &mlp.feat_mean);
-        push_f32(out, &mlp.feat_inv_std);
-        push_f32(out, &mlp.b1);
-        push_f32(out, &mlp.b2);
-        out.extend_from_slice(&(mlp.b_out as f32).to_le_bytes());
-        push_w(out, &mlp.w1);
-        push_w(out, &mlp.w2);
-        push_w(out, &mlp.w_out);
+        append_f32_from_f64_slice(out, &mlp.feat_mean);
+        append_f32_from_f64_slice(out, &mlp.feat_inv_std);
+        append_f32_from_f64_slice(out, &mlp.b1);
+        append_f32_from_f64_slice(out, &mlp.b2);
+        append_f32_from_f64_slice(out, &[mlp.b_out]);
+        append_weights_from_f64_slice(out, &mlp.w1, mixed_f16, false);
+        append_weights_from_f64_slice(out, &mlp.w2, mixed_f16, false);
+        append_weights_from_f64_slice(out, &mlp.w_out, mixed_f16, false);
     }
 }
 
@@ -1367,27 +1234,19 @@ impl TwoScaleDeltaPotential {
 
     /// Parses and validates a compact `EDELTA01` binary weight pack.
     pub fn from_edelta_bytes(bytes: &[u8]) -> Result<Self, DeltaPotentialError> {
-        if bytes.len() < 12 || !bytes.starts_with(EDELTA_MAGIC) {
-            return Err(DeltaPotentialError::InvalidModel(
-                "missing EDELTA01 magic header".to_owned(),
-            ));
-        }
-        let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let header_end = 12usize.checked_add(header_len).ok_or_else(|| {
-            DeltaPotentialError::InvalidModel("header length overflow".to_owned())
-        })?;
-        let header_slice = bytes.get(12..header_end).ok_or_else(|| {
-            DeltaPotentialError::InvalidModel("truncated .edelta header".to_owned())
-        })?;
+        let (header_slice, mut reader) =
+            eutactic_core::binary_codec::split_envelope(bytes, EDELTA_MAGIC)
+                .map_err(|e| DeltaPotentialError::InvalidModel(e.to_string()))?;
         let header: BinaryDeltaHeader = serde_json::from_slice(header_slice)?;
 
-        let mut cursor = header_end;
-        let intra = decode_binary_ace(&header.metadata, header.intra, bytes, &mut cursor)?;
+        let intra = decode_binary_ace(&header.metadata, header.intra, &mut reader)?;
 
         let s_ip = header.inter_pair.species.len();
         let p_ip = s_ip * (s_ip + 1) / 2;
         let k_ip = header.inter_pair.rbf_centers.len();
-        let ip_weights = read_f32_vec(bytes, &mut cursor, p_ip * k_ip)?;
+        let ip_weights = reader
+            .read_f32_as_f64_vec(p_ip * k_ip)
+            .map_err(|e| DeltaPotentialError::InvalidModel(e.to_string()))?;
         let inter_pair = InterPartPairPotential {
             species: header.inter_pair.species,
             r_cut: header.inter_pair.r_cut,
@@ -1397,12 +1256,7 @@ impl TwoScaleDeltaPotential {
         };
 
         let inter_manybody = match header.inter_manybody {
-            Some(mb_hdr) => Some(decode_binary_ace(
-                &header.metadata,
-                mb_hdr,
-                bytes,
-                &mut cursor,
-            )?),
+            Some(mb_hdr) => Some(decode_binary_ace(&header.metadata, mb_hdr, &mut reader)?),
             None => None,
         };
 
@@ -1439,16 +1293,11 @@ impl TwoScaleDeltaPotential {
                 .map(|mb| encode_binary_ace_header(mb, mixed_f16)),
         };
         let header_bytes = serde_json::to_vec(&header)?;
-        let header_len = u32::try_from(header_bytes.len())
-            .map_err(|_| DeltaPotentialError::InvalidModel("header exceeds 4 GiB".to_owned()))?;
         let mut out = Vec::with_capacity(12 + header_bytes.len() + self.parameter_count() * 4);
-        out.extend_from_slice(EDELTA_MAGIC);
-        out.extend_from_slice(&header_len.to_le_bytes());
-        out.extend_from_slice(&header_bytes);
+        eutactic_core::binary_codec::write_envelope_header(&mut out, EDELTA_MAGIC, &header_bytes)
+            .map_err(|e| DeltaPotentialError::InvalidModel(e.to_string()))?;
         append_binary_ace_tensors(&mut out, &self.intra, mixed_f16);
-        for &w in &self.inter_pair.weights {
-            out.extend_from_slice(&(w as f32).to_le_bytes());
-        }
+        eutactic_core::binary_codec::append_f32_from_f64_slice(&mut out, &self.inter_pair.weights);
         if let Some(mb) = &self.inter_manybody {
             append_binary_ace_tensors(&mut out, mb, mixed_f16);
         }

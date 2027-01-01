@@ -2,6 +2,7 @@
 //! kinematic subassemblies, and Atomic DRC for `eutactic`.
 
 pub mod assembly;
+pub mod binary_codec;
 pub mod cam;
 pub mod dfm;
 pub mod drc;

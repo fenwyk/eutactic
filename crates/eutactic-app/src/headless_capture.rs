@@ -461,7 +461,7 @@ fn run_capture(cli: HeadlessCaptureCli) -> Result<(), String> {
             stamp_simulation_clock_rgba(&mut rgba, fw, fh, t_fs, settings.is_dark);
         }
         let png = encode_rgba8_png(fw, fh, &rgba)?;
-        ensure_parent_dir(still_path);
+        ensure_parent_dir(still_path)?;
         std::fs::write(still_path, png)
             .map_err(|e| format!("Failed writing '{}': {e}", still_path.display()))?;
         eprintln!(
@@ -629,7 +629,7 @@ where
                     .map_err(|e| format!("Failed creating '{}': {e}", out_path.display()))?;
                 out_path.join(format!("{stem}.mp4"))
             } else {
-                ensure_parent_dir(out_path);
+                ensure_parent_dir(out_path)?;
                 out_path.to_path_buf()
             };
             std::fs::write(&final_path, mp4)
@@ -651,7 +651,7 @@ where
                     .map_err(|e| format!("Failed creating '{}': {e}", out_path.display()))?;
                 out_path.join(format!("{stem}.apng"))
             } else {
-                ensure_parent_dir(out_path);
+                ensure_parent_dir(out_path)?;
                 out_path.to_path_buf()
             };
             std::fs::write(&final_path, apng)
@@ -681,10 +681,12 @@ where
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn ensure_parent_dir(path: &std::path::Path) {
+fn ensure_parent_dir(path: &std::path::Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating '{}': {e}", parent.display()))?;
     }
+    Ok(())
 }

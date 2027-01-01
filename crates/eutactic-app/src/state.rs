@@ -293,6 +293,17 @@ impl ForceModelKind {
             Self::CustomDelta => "Custom Δ-NN Weights",
         }
     }
+
+    /// Stable internal cache-key tag for non-custom force models.
+    #[must_use]
+    pub const fn cache_key(self) -> &'static str {
+        match self {
+            Self::UffBaseline => "uff_baseline",
+            Self::BundledAireboDelta => "bundled_airebo_delta",
+            Self::BundledDftHeteroDelta => "bundled_dft_hetero_delta",
+            Self::CustomDelta => "custom_delta",
+        }
+    }
 }
 
 /// Snapshot stored on Export dialog open so Cancel / Escape cleanly reverts previewed edits.
@@ -977,10 +988,13 @@ impl WorkbenchState {
         st
     }
 
-    /// Persists active [`UserPreferences`] when disk persistence is enabled.
-    pub fn save_preferences_if_enabled(&self) {
-        if self.persist_preferences {
-            let _ = self.preferences.save();
+    /// Persists active [`UserPreferences`] when disk persistence is enabled, queuing a toast
+    /// notice if writing fails.
+    pub fn save_preferences_if_enabled(&mut self) {
+        if self.persist_preferences
+            && let Err(err) = self.preferences.save()
+        {
+            self.pending_toast = Some((true, format!("Could not save preferences: {err}")));
         }
     }
 
@@ -7389,7 +7403,7 @@ impl WorkbenchState {
                 .custom_delta_label
                 .clone()
                 .unwrap_or_else(|| "custom_delta".to_string()),
-            other => format!("{other:?}"),
+            other => other.cache_key().to_string(),
         }
     }
 
@@ -10539,7 +10553,7 @@ impl WorkbenchUi {
                 .set(Some(WorkspaceProfile::Full.index()));
             let mut st = state.borrow_mut();
             st.preferences.workspace_profile = WorkspaceProfile::Full;
-            let _ = st.preferences.save();
+            st.save_preferences_if_enabled();
             drop(st);
             let _ = self
                 .toasts

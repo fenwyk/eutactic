@@ -88,7 +88,7 @@ pub enum AtomicContactPotentialKind {
     UffWolf,
     /// Bundled `AIREBO C/H` two-scale Δ-NN inter-part pair residual + UFF + Wolf/DSF.
     AireboChDelta,
-    /// Bundled `ORB-v3 + PBE-D3` Hetero-8 two-scale Δ-NN inter-part pair residual + UFF + Wolf/DSF.
+    /// Bundled `ORB-v3 + PBE-D3` Hetero-9 (`C, H, Si, Ge, N, O, F, S, Cl`) two-scale Δ-NN inter-part pair residual + UFF + Wolf/DSF.
     Orb3D3HeteroDelta,
     /// Caller-supplied custom `.edelta` / JSON two-scale Δ-NN inter-part pair residual + Wolf/DSF.
     CustomDelta,
@@ -1233,7 +1233,7 @@ pub struct AtomicContactEngine {
 
 impl AtomicContactEngine {
     /// Builds a real-time surface-atom contact engine from `assembly` using `AutoDelta`
-    /// (`AIREBO C/H` or `ORB3-D3 Hetero-8` bundled Δ-NN + Wolf/DSF polar electrostatics).
+    /// (`AIREBO C/H` or `ORB3-D3 Hetero-9` bundled Δ-NN + Wolf/DSF polar electrostatics).
     #[must_use]
     pub fn from_assembly(
         assembly: &Assembly,

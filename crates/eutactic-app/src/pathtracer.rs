@@ -183,6 +183,11 @@ struct TonemapUniforms {
     dims: [u32; 4],
 }
 
+const _: () = assert!(std::mem::size_of::<RtSphere>() == 32);
+const _: () = assert!(std::mem::size_of::<RtBond>() == 48);
+const _: () = assert!(std::mem::size_of::<PtUniforms>() == 160);
+const _: () = assert!(std::mem::size_of::<TonemapUniforms>() == 16);
+
 /// Raw averaged linear HDR radiance and analytical G-buffer readback from a path-traced pass
 /// (used for offline denoiser dataset generation and GPU parity verification).
 #[cfg(not(target_arch = "wasm32"))]

@@ -75,6 +75,11 @@ struct GpuCsrAngle {
     _pad1: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<DeltaUniforms>() == 192);
+const _: () = assert!(std::mem::size_of::<SimUniforms>() == 96);
+const _: () = assert!(std::mem::size_of::<GpuCsrBond>() == 16);
+const _: () = assert!(std::mem::size_of::<GpuCsrAngle>() == 32);
+
 /// Shared-device WGSL compute force, two-scale Δ-NN, & FIRE solver (`wgpu 31`).
 pub struct GpuFireSolver {
     device: Arc<wgpu::Device>,
@@ -3223,6 +3228,22 @@ mod tests {
         validator
             .validate(&module)
             .expect("delta_compute.wgsl failed naga validation");
+    }
+
+    #[test]
+    fn wgsl_delta_compute_constants_match_rust() {
+        for (name, expected) in [
+            ("MAX_SB1", MAX_WGSL_SB1),
+            ("MAX_SB2", MAX_WGSL_SB2),
+            ("MAX_DESC", MAX_WGSL_DESC),
+            ("MAX_HIDDEN", MAX_WGSL_HIDDEN),
+        ] {
+            let needle = format!("const {name}: u32 = {expected}u;");
+            assert!(
+                DELTA_COMPUTE_WGSL.contains(&needle),
+                "delta_compute.wgsl missing expected constant declaration '{needle}'"
+            );
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

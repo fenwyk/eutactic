@@ -30,6 +30,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy (strict, workspace + GPU compute)
         run: cargo clippy --workspace --all-targets --features eutactic-phys/gpu -- -D warnings
+      - name: Verify rustdoc builds cleanly (zero warnings / broken links)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --features eutactic-phys/gpu
       - name: Check WebGPU wasm32 build (zero warnings)
         env:
           RUSTFLAGS: -D warnings

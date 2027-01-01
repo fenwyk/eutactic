@@ -262,7 +262,10 @@ impl Av1Mp4Encoder {
                     frame.planes[2].copy_from_raw_u8(&self.v_scratch, (self.width as usize) / 2, 1);
                 }
                 Err(status) => {
-                    return Err(format!("AV1 encoder failed accepting frame: {status:?}"));
+                    return Err(format!(
+                        "AV1 encoder rejected frame ({}).",
+                        describe_rav1e_status(status)
+                    ));
                 }
             }
         }
@@ -282,7 +285,10 @@ impl Av1Mp4Encoder {
                 Err(rav1e::prelude::EncoderStatus::LimitReached) => break,
                 Err(rav1e::prelude::EncoderStatus::NeedMoreData) => break,
                 Err(status) => {
-                    return Err(format!("AV1 encoder flush failed: {status:?}"));
+                    return Err(format!(
+                        "AV1 encoder flush failed ({}).",
+                        describe_rav1e_status(status)
+                    ));
                 }
             }
         }
@@ -302,11 +308,26 @@ impl Av1Mp4Encoder {
                     | rav1e::prelude::EncoderStatus::LimitReached,
                 ) => break,
                 Err(status) => {
-                    return Err(format!("AV1 encoder packet error: {status:?}"));
+                    return Err(format!(
+                        "AV1 encoder packet error ({}).",
+                        describe_rav1e_status(status)
+                    ));
                 }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn describe_rav1e_status(status: rav1e::prelude::EncoderStatus) -> &'static str {
+    match status {
+        rav1e::prelude::EncoderStatus::NeedMoreData => "more input frames needed",
+        rav1e::prelude::EncoderStatus::EnoughData => "encoder input buffer full",
+        rav1e::prelude::EncoderStatus::LimitReached => "frame limit reached",
+        rav1e::prelude::EncoderStatus::Encoded => "frame encoded without packet",
+        rav1e::prelude::EncoderStatus::Failure => "internal encoder failure",
+        rav1e::prelude::EncoderStatus::NotReady => "encoder not ready",
     }
 }
 

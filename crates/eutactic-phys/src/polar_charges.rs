@@ -594,21 +594,12 @@ impl PolarChargeModel {
             transfer_cap_e: f64,
         }
 
-        if bytes.len() < 12 || &bytes[..8] != EPOLR_MAGIC {
-            return Err(PolarChargeError::InvalidModel(
-                "invalid EPOLR001 magic header".to_owned(),
-            ));
-        }
-        let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let payload_start = 12usize
-            .checked_add(header_len)
-            .ok_or_else(|| PolarChargeError::InvalidModel("header length overflow".to_owned()))?;
-        if payload_start > bytes.len() {
-            return Err(PolarChargeError::InvalidModel(
-                "truncated EPOLR001 header".to_owned(),
-            ));
-        }
-        let hdr: BinaryHeader = serde_json::from_slice(&bytes[12..payload_start])?;
+        let map_codec = |e: eutactic_core::binary_codec::BinaryCodecError| {
+            PolarChargeError::InvalidModel(e.to_string())
+        };
+        let (header_bytes, mut reader) =
+            eutactic_core::binary_codec::split_envelope(bytes, EPOLR_MAGIC).map_err(map_codec)?;
+        let hdr: BinaryHeader = serde_json::from_slice(header_bytes)?;
         let use_f16 = match hdr.weight_dtype.as_str() {
             "f16" => true,
             "f32" => false,
@@ -619,72 +610,33 @@ impl PolarChargeModel {
             }
         };
 
-        let payload = &bytes[payload_start..];
-        let mut cursor = 0usize;
-        let read_f32s = |len: usize, cur: &mut usize| -> Result<Vec<f64>, PolarChargeError> {
-            let need = len.checked_mul(4).ok_or_else(|| {
-                PolarChargeError::InvalidModel("f32 slice size overflow".to_owned())
-            })?;
-            if cur.saturating_add(need) > payload.len() {
-                return Err(PolarChargeError::InvalidModel(
-                    "truncated EPOLR001 f32 payload".to_owned(),
-                ));
-            }
-            let mut out = Vec::with_capacity(len);
-            for _ in 0..len {
-                let v = f32::from_le_bytes([
-                    payload[*cur],
-                    payload[*cur + 1],
-                    payload[*cur + 2],
-                    payload[*cur + 3],
-                ]);
-                *cur += 4;
-                out.push(f64::from(v));
-            }
-            Ok(out)
-        };
-        let read_mats = |len: usize, cur: &mut usize| -> Result<Vec<f64>, PolarChargeError> {
-            if !use_f16 {
-                return read_f32s(len, cur);
-            }
-            let need = len.checked_mul(2).ok_or_else(|| {
-                PolarChargeError::InvalidModel("f16 slice size overflow".to_owned())
-            })?;
-            if cur.saturating_add(need) > payload.len() {
-                return Err(PolarChargeError::InvalidModel(
-                    "truncated EPOLR001 f16 payload".to_owned(),
-                ));
-            }
-            let mut out = Vec::with_capacity(len);
-            for _ in 0..len {
-                let bits = u16::from_le_bytes([payload[*cur], payload[*cur + 1]]);
-                *cur += 2;
-                out.push(f64::from(f16_to_f32(bits)));
-            }
-            Ok(out)
-        };
-
         let h = POLAR_HIDDEN_DIM;
         let e = POLAR_EDGE_DIM;
         let hh = POLAR_HEAD_HIDDEN_DIM;
 
-        let node_mean = read_f32s(POLAR_NODE_DIM, &mut cursor)?;
-        let node_inv_std = read_f32s(POLAR_NODE_DIM, &mut cursor)?;
-        let edge_mean = read_f32s(e, &mut cursor)?;
-        let edge_inv_std = read_f32s(e, &mut cursor)?;
+        let node_mean = reader
+            .read_f32_as_f64_vec(POLAR_NODE_DIM)
+            .map_err(map_codec)?;
+        let node_inv_std = reader
+            .read_f32_as_f64_vec(POLAR_NODE_DIM)
+            .map_err(map_codec)?;
+        let edge_mean = reader.read_f32_as_f64_vec(e).map_err(map_codec)?;
+        let edge_inv_std = reader.read_f32_as_f64_vec(e).map_err(map_codec)?;
 
-        let enc_w = read_mats(h * POLAR_NODE_DIM, &mut cursor)?;
-        let enc_b = read_f32s(h, &mut cursor)?;
+        let enc_w = reader
+            .read_weights_f64(h * POLAR_NODE_DIM, use_f16)
+            .map_err(map_codec)?;
+        let enc_b = reader.read_f32_as_f64_vec(h).map_err(map_codec)?;
 
         let mut mp_layers = Vec::with_capacity(POLAR_MP_ROUNDS);
         for _ in 0..POLAR_MP_ROUNDS {
-            let w_msg_src = read_mats(h * h, &mut cursor)?;
-            let w_msg_dst = read_mats(h * h, &mut cursor)?;
-            let w_msg_edge = read_mats(h * e, &mut cursor)?;
-            let b_msg = read_f32s(h, &mut cursor)?;
-            let w_upd_self = read_mats(h * h, &mut cursor)?;
-            let w_upd_agg = read_mats(h * h, &mut cursor)?;
-            let b_upd = read_f32s(h, &mut cursor)?;
+            let w_msg_src = reader.read_weights_f64(h * h, use_f16).map_err(map_codec)?;
+            let w_msg_dst = reader.read_weights_f64(h * h, use_f16).map_err(map_codec)?;
+            let w_msg_edge = reader.read_weights_f64(h * e, use_f16).map_err(map_codec)?;
+            let b_msg = reader.read_f32_as_f64_vec(h).map_err(map_codec)?;
+            let w_upd_self = reader.read_weights_f64(h * h, use_f16).map_err(map_codec)?;
+            let w_upd_agg = reader.read_weights_f64(h * h, use_f16).map_err(map_codec)?;
+            let b_upd = reader.read_f32_as_f64_vec(h).map_err(map_codec)?;
             mp_layers.push(PolarMpLayer {
                 w_msg_src,
                 w_msg_dst,
@@ -696,16 +648,13 @@ impl PolarChargeModel {
             });
         }
 
-        let head_w1 = read_mats(hh * (2 * h + e), &mut cursor)?;
-        let head_b1 = read_f32s(hh, &mut cursor)?;
-        let head_w2 = read_mats(hh, &mut cursor)?;
-        let head_b2_v = read_f32s(1, &mut cursor)?;
-        if cursor != payload.len() {
-            return Err(PolarChargeError::InvalidModel(format!(
-                "EPOLR001 trailing bytes: consumed {cursor} of {}",
-                payload.len()
-            )));
-        }
+        let head_w1 = reader
+            .read_weights_f64(hh * (2 * h + e), use_f16)
+            .map_err(map_codec)?;
+        let head_b1 = reader.read_f32_as_f64_vec(hh).map_err(map_codec)?;
+        let head_w2 = reader.read_weights_f64(hh, use_f16).map_err(map_codec)?;
+        let head_b2_v = reader.read_f32_as_f64_vec(1).map_err(map_codec)?;
+        reader.ensure_exhausted().map_err(map_codec)?;
 
         let model = Self {
             metadata: hdr.metadata,
@@ -729,6 +678,9 @@ impl PolarChargeModel {
     /// Encodes the validated model into a compact `EPOLR001` binary buffer (`~16 KB` when
     /// `use_f16` is `true`, keeping standardization stats & biases in `f32`).
     pub fn to_epolr_bytes(&self, use_f16: bool) -> Result<Vec<u8>, PolarChargeError> {
+        use eutactic_core::binary_codec::{
+            append_f32_from_f64_slice, append_weights_from_f64_slice, write_envelope_header,
+        };
         self.validate()?;
         #[derive(Serialize)]
         struct BinaryHeader<'a> {
@@ -741,47 +693,29 @@ impl PolarChargeModel {
             weight_dtype: if use_f16 { "f16" } else { "f32" },
             transfer_cap_e: self.transfer_cap_e,
         })?;
-        let header_len = u32::try_from(header_json.len())
-            .map_err(|_| PolarChargeError::InvalidModel("header exceeds u32".to_owned()))?;
         let mut out = Vec::with_capacity(12 + header_json.len() + self.parameter_count() * 2 + 512);
-        out.extend_from_slice(EPOLR_MAGIC);
-        out.extend_from_slice(&header_len.to_le_bytes());
-        out.extend_from_slice(&header_json);
+        write_envelope_header(&mut out, EPOLR_MAGIC, &header_json)
+            .map_err(|e| PolarChargeError::InvalidModel(e.to_string()))?;
 
-        let write_f32s = |slice: &[f64], buf: &mut Vec<u8>| {
-            for &v in slice {
-                buf.extend_from_slice(&(v as f32).to_le_bytes());
-            }
-        };
-        let write_mats = |slice: &[f64], buf: &mut Vec<u8>| {
-            if use_f16 {
-                for &v in slice {
-                    buf.extend_from_slice(&f32_to_f16(v as f32).to_le_bytes());
-                }
-            } else {
-                write_f32s(slice, buf);
-            }
-        };
-
-        write_f32s(&self.node_mean, &mut out);
-        write_f32s(&self.node_inv_std, &mut out);
-        write_f32s(&self.edge_mean, &mut out);
-        write_f32s(&self.edge_inv_std, &mut out);
-        write_mats(&self.enc_w, &mut out);
-        write_f32s(&self.enc_b, &mut out);
+        append_f32_from_f64_slice(&mut out, &self.node_mean);
+        append_f32_from_f64_slice(&mut out, &self.node_inv_std);
+        append_f32_from_f64_slice(&mut out, &self.edge_mean);
+        append_f32_from_f64_slice(&mut out, &self.edge_inv_std);
+        append_weights_from_f64_slice(&mut out, &self.enc_w, use_f16, false);
+        append_f32_from_f64_slice(&mut out, &self.enc_b);
         for l in &self.mp_layers {
-            write_mats(&l.w_msg_src, &mut out);
-            write_mats(&l.w_msg_dst, &mut out);
-            write_mats(&l.w_msg_edge, &mut out);
-            write_f32s(&l.b_msg, &mut out);
-            write_mats(&l.w_upd_self, &mut out);
-            write_mats(&l.w_upd_agg, &mut out);
-            write_f32s(&l.b_upd, &mut out);
+            append_weights_from_f64_slice(&mut out, &l.w_msg_src, use_f16, false);
+            append_weights_from_f64_slice(&mut out, &l.w_msg_dst, use_f16, false);
+            append_weights_from_f64_slice(&mut out, &l.w_msg_edge, use_f16, false);
+            append_f32_from_f64_slice(&mut out, &l.b_msg);
+            append_weights_from_f64_slice(&mut out, &l.w_upd_self, use_f16, false);
+            append_weights_from_f64_slice(&mut out, &l.w_upd_agg, use_f16, false);
+            append_f32_from_f64_slice(&mut out, &l.b_upd);
         }
-        write_mats(&self.head_w1, &mut out);
-        write_f32s(&self.head_b1, &mut out);
-        write_mats(&self.head_w2, &mut out);
-        write_f32s(&[self.head_b2], &mut out);
+        append_weights_from_f64_slice(&mut out, &self.head_w1, use_f16, false);
+        append_f32_from_f64_slice(&mut out, &self.head_b1);
+        append_weights_from_f64_slice(&mut out, &self.head_w2, use_f16, false);
+        append_f32_from_f64_slice(&mut out, &[self.head_b2]);
         Ok(out)
     }
 
@@ -965,68 +899,6 @@ pub fn compute_partial_charges(
             }
         }
     }
-}
-
-/// Pure-safe IEEE-754 `f32 -> f16` round-to-nearest-even encoder (zero `unsafe`).
-#[must_use]
-fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let frac = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7C00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let mant = frac | 0x0080_0000;
-        let shift = (14 - new_exp) as u32;
-        let half = (mant >> shift) as u16;
-        let rem = mant & ((1u32 << shift) - 1);
-        let halfway = 1u32 << (shift - 1);
-        let round = u16::from(rem > halfway || (rem == halfway && (half & 1) != 0));
-        return sign | (half + round);
-    }
-    let half_mant = (frac >> 13) as u16;
-    let rem = frac & 0x1FFF;
-    let round = u16::from(rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0));
-    let combined = ((new_exp as u16) << 10) + half_mant + round;
-    sign | combined
-}
-
-/// Pure-safe IEEE-754 `f16 -> f32` decoder (zero `unsafe`).
-#[must_use]
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let frac = u32::from(bits & 0x03FF);
-    if exp == 0 {
-        if frac == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e = -14i32;
-        let mut m = frac;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03FF;
-        let f_exp = ((e + 127) as u32) << 23;
-        return f32::from_bits(sign | f_exp | (m << 13));
-    }
-    if exp == 31 {
-        let f_frac = if frac != 0 { 0x0040_0000 } else { 0 };
-        return f32::from_bits(sign | 0x7F80_0000 | f_frac);
-    }
-    let f_exp = (exp + (127 - 15)) << 23;
-    f32::from_bits(sign | f_exp | (frac << 13))
 }
 
 #[cfg(test)]

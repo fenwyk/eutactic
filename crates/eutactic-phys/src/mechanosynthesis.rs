@@ -131,7 +131,7 @@ impl MechanosynthConfig {
 }
 
 /// Prepared reactive sub-box, 5-axis approach cone, and thermal jitter state prior to execution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MechanosynthStepPlan {
     /// Canonicalized target operation and resolved surface geometry.
     pub resolved: ResolvedSiteTarget,
@@ -154,7 +154,7 @@ pub struct MechanosynthStepPlan {
 }
 
 /// Complete output of a live reactive mechanosynthetic stroke (before or after parent commit).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MechanosynthStrokeReport {
     /// Canonicalized operation that was executed.
     pub op: MechanosyntheticOp,
@@ -169,7 +169,7 @@ pub struct MechanosynthStrokeReport {
 }
 
 impl MechanosynthStrokeReport {
-    /// Commits a [`MechanosyntheticVerdict::TransferSucceeded`] stroke transactionally into
+    /// Commits a [`eutactic_core::MechanosyntheticVerdict::TransferSucceeded`] stroke transactionally into
     /// `parent`, updates `rack` (`Loaded` → `Spent`), and returns the post-commit DRC report.
     pub fn commit_to_assembly(
         &self,

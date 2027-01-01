@@ -195,17 +195,10 @@ impl CavityAoWeights {
 
     /// Parses and validates an `ECAO0001` binary weight pack.
     pub fn from_ecao_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 12 || &bytes[0..8] != ECAO_MAGIC {
-            return Err("invalid ECAO0001 magic header".to_owned());
-        }
-        let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let payload_start = 12usize
-            .checked_add(header_len)
-            .ok_or_else(|| "ECAO header length overflow".to_owned())?;
-        if payload_start > bytes.len() {
-            return Err("truncated ECAO0001 JSON header".to_owned());
-        }
-        let header: CavityAoHeader = serde_json::from_slice(&bytes[12..payload_start])
+        let (header_bytes, mut reader) =
+            eutactic_core::binary_codec::split_envelope(bytes, ECAO_MAGIC)
+                .map_err(|e| e.to_string())?;
+        let header: CavityAoHeader = serde_json::from_slice(header_bytes)
             .map_err(|e| format!("invalid ECAO0001 JSON header: {e}"))?;
         if header.schema_version != 1 {
             return Err(format!(
@@ -242,71 +235,30 @@ impl CavityAoWeights {
         let w3_len = AO_H2_DIM;
         let mat_count = w1_len + w2_len + w3_len;
         let bias_count = AO_H1_DIM + AO_H2_DIM + 1;
-        let mat_bytes = mat_count * if use_f16 { 2 } else { 4 };
-        let bias_bytes = bias_count * 4;
-        let payload = &bytes[payload_start..];
-        if payload.len() != mat_bytes + bias_bytes {
+        let expected_bytes = mat_count * if use_f16 { 2 } else { 4 } + bias_count * 4;
+        if reader.remaining() != expected_bytes {
             return Err(format!(
-                "ECAO payload size mismatch: got {} bytes, expected {}",
-                payload.len(),
-                mat_bytes + bias_bytes
+                "ECAO payload size mismatch: got {} bytes, expected {expected_bytes}",
+                reader.remaining()
             ));
         }
 
-        let mut cursor = 0usize;
-        let read_mats = |len: usize, cur: &mut usize| -> Result<Vec<f32>, String> {
-            let mut out = Vec::with_capacity(len);
-            if use_f16 {
-                for _ in 0..len {
-                    let bits = u16::from_le_bytes([payload[*cur], payload[*cur + 1]]);
-                    *cur += 2;
-                    let v = f16_to_f32(bits);
-                    if !v.is_finite() {
-                        return Err("non-finite f16 weight in ECAO payload".to_owned());
-                    }
-                    out.push(v);
-                }
-            } else {
-                for _ in 0..len {
-                    let v = f32::from_le_bytes([
-                        payload[*cur],
-                        payload[*cur + 1],
-                        payload[*cur + 2],
-                        payload[*cur + 3],
-                    ]);
-                    *cur += 4;
-                    if !v.is_finite() {
-                        return Err("non-finite f32 weight in ECAO payload".to_owned());
-                    }
-                    out.push(v);
-                }
-            }
-            Ok(out)
-        };
-        let read_f32s = |len: usize, cur: &mut usize| -> Result<Vec<f32>, String> {
-            let mut out = Vec::with_capacity(len);
-            for _ in 0..len {
-                let v = f32::from_le_bytes([
-                    payload[*cur],
-                    payload[*cur + 1],
-                    payload[*cur + 2],
-                    payload[*cur + 3],
-                ]);
-                *cur += 4;
-                if !v.is_finite() {
-                    return Err("non-finite f32 bias in ECAO payload".to_owned());
-                }
-                out.push(v);
-            }
-            Ok(out)
-        };
-
-        let w1 = read_mats(w1_len, &mut cursor)?;
-        let w2 = read_mats(w2_len, &mut cursor)?;
-        let w3 = read_mats(w3_len, &mut cursor)?;
-        let b1 = read_f32s(AO_H1_DIM, &mut cursor)?;
-        let b2 = read_f32s(AO_H2_DIM, &mut cursor)?;
-        let b3_vec = read_f32s(1, &mut cursor)?;
+        let w1 = reader
+            .read_weights_f32_finite(w1_len, use_f16)
+            .map_err(|e| e.to_string())?;
+        let w2 = reader
+            .read_weights_f32_finite(w2_len, use_f16)
+            .map_err(|e| e.to_string())?;
+        let w3 = reader
+            .read_weights_f32_finite(w3_len, use_f16)
+            .map_err(|e| e.to_string())?;
+        let b1 = reader
+            .read_f32_vec_finite(AO_H1_DIM)
+            .map_err(|e| e.to_string())?;
+        let b2 = reader
+            .read_f32_vec_finite(AO_H2_DIM)
+            .map_err(|e| e.to_string())?;
+        let b3_vec = reader.read_f32_vec_finite(1).map_err(|e| e.to_string())?;
         let b3 = b3_vec[0];
 
         Ok(Self {
@@ -323,37 +275,21 @@ impl CavityAoWeights {
     /// Encodes the validated weights into an `ECAO0001` binary buffer (`f16` matrices + `f32` biases
     /// when `use_f16` is true, `~2.7 KB`).
     pub fn to_ecao_bytes(&self, use_f16: bool) -> Result<Vec<u8>, String> {
+        use eutactic_core::binary_codec::{
+            append_f32_slice, append_weights_from_f32_slice, write_envelope_header,
+        };
         let mut header = self.header.clone();
         header.weight_dtype = if use_f16 { "f16" } else { "f32" }.to_owned();
         let header_json = serde_json::to_vec(&header)
             .map_err(|e| format!("failed to serialize ECAO header: {e}"))?;
-        let header_len =
-            u32::try_from(header_json.len()).map_err(|_| "ECAO header exceeds u32".to_owned())?;
         let mut out = Vec::with_capacity(12 + header_json.len() + AO_TOTAL_PARAMS * 4);
-        out.extend_from_slice(ECAO_MAGIC);
-        out.extend_from_slice(&header_len.to_le_bytes());
-        out.extend_from_slice(&header_json);
-        let write_mats = |slice: &[f32], buf: &mut Vec<u8>| {
-            if use_f16 {
-                for &v in slice {
-                    buf.extend_from_slice(&f32_to_f16(v).to_le_bytes());
-                }
-            } else {
-                for &v in slice {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        };
-        write_mats(&self.w1, &mut out);
-        write_mats(&self.w2, &mut out);
-        write_mats(&self.w3, &mut out);
-        for &v in &self.b1 {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &self.b2 {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.extend_from_slice(&self.b3.to_le_bytes());
+        write_envelope_header(&mut out, ECAO_MAGIC, &header_json).map_err(|e| e.to_string())?;
+        append_weights_from_f32_slice(&mut out, &self.w1, use_f16, false);
+        append_weights_from_f32_slice(&mut out, &self.w2, use_f16, false);
+        append_weights_from_f32_slice(&mut out, &self.w3, use_f16, false);
+        append_f32_slice(&mut out, &self.b1);
+        append_f32_slice(&mut out, &self.b2);
+        append_f32_slice(&mut out, &[self.b3]);
         Ok(out)
     }
 
@@ -748,7 +684,7 @@ pub struct CavityAoRenderUniforms {
 
 /// GPU-resident `64³` multi-scale occupancy compute pipeline + per-atom 6-pole Ambient Cube
 /// buffer (`vec4<u32>` = `6 × f16` per atom) + 3D volume texture owned by
-/// [`crate::renderer::AtomRenderer`].
+/// [`crate::renderer::AtomicRenderer`].
 pub struct CavityAoGpu {
     grid_uniform_buf: wgpu::Buffer,
     occ_atomic_buf: wgpu::Buffer,
@@ -1647,67 +1583,7 @@ pub fn transform_point_mat4(m: [[f32; 4]; 4], p: Vec3) -> Vec3 {
     Mat4::from_cols_array_2d(&m).transform_point3(p)
 }
 
-/// Pure-safe IEEE-754 `f32 -> f16` round-to-nearest-even converter (zero `unsafe`).
-#[must_use]
-pub fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let frac = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7C00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let mant = frac | 0x0080_0000;
-        let shift = (14 - new_exp) as u32;
-        let half = (mant >> shift) as u16;
-        let rem = mant & ((1u32 << shift) - 1);
-        let halfway = 1u32 << (shift - 1);
-        let round = u16::from(rem > halfway || (rem == halfway && (half & 1) != 0));
-        return sign | (half + round);
-    }
-    let half_mant = (frac >> 13) as u16;
-    let rem = frac & 0x1FFF;
-    let round = u16::from(rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0));
-    let combined = ((new_exp as u16) << 10) + half_mant + round;
-    sign | combined
-}
-
-/// Pure-safe IEEE-754 `f16 -> f32` decoder (zero `unsafe`).
-#[must_use]
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let frac = u32::from(bits & 0x03FF);
-    if exp == 0 {
-        if frac == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e = -14i32;
-        let mut m = frac;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03FF;
-        let f_exp = ((e + 127) as u32) << 23;
-        return f32::from_bits(sign | f_exp | (m << 13));
-    }
-    if exp == 31 {
-        let f_frac = if frac != 0 { 0x0040_0000 } else { 0 };
-        return f32::from_bits(sign | 0x7F80_0000 | f_frac);
-    }
-    let f_exp = (exp + (127 - 15)) << 23;
-    f32::from_bits(sign | f_exp | (frac << 13))
-}
+pub use eutactic_core::binary_codec::{f16_to_f32, f32_to_f16};
 
 #[cfg(test)]
 mod tests {

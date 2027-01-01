@@ -476,7 +476,7 @@ pub enum ComplianceCalibrationSource {
     CalibratedUff,
     /// Auto-calibrated directly from real atomic coordinates via constrained FIRE probe (`Two-Scale Δ-NN`).
     CalibratedDeltaNn {
-        /// Human-readable Δ-NN model name (e.g. `"AIREBO C/H"` or `"ORB3-D3 Hetero-8"`).
+        /// Human-readable Δ-NN model name (e.g. `"AIREBO C/H"` or `"ORB3-D3 Hetero-9"`).
         model_label: String,
     },
 }

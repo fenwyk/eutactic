@@ -528,36 +528,24 @@ impl FireWarmStartModel {
 
     /// Parses and validates a compact `EFIRE001` binary weight pack.
     pub fn from_efire_bytes(bytes: &[u8]) -> Result<Self, FireWarmStartError> {
-        if bytes.len() < 12 || !bytes.starts_with(EFIRE_MAGIC) {
-            return Err(FireWarmStartError::InvalidModel(
-                "missing EFIRE001 magic header".to_owned(),
-            ));
-        }
-        let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let header_end = 12usize
-            .checked_add(header_len)
-            .ok_or_else(|| FireWarmStartError::InvalidModel("header length overflow".to_owned()))?;
-        let header_slice = bytes.get(12..header_end).ok_or_else(|| {
-            FireWarmStartError::InvalidModel("truncated .efire header".to_owned())
-        })?;
+        let (header_slice, mut reader) =
+            eutactic_core::binary_codec::split_envelope(bytes, EFIRE_MAGIC)
+                .map_err(|e| FireWarmStartError::InvalidModel(e.to_string()))?;
         let header: BinaryFireHeader = serde_json::from_slice(header_slice)?;
 
-        let mut cursor = header_end;
         let node_mlp = decode_mlp(
             NODE_FEATURE_DIM,
             header.node_hidden_dim,
             NODE_OUTPUT_DIM,
             header.mixed_f16,
-            bytes,
-            &mut cursor,
+            &mut reader,
         )?;
         let edge_mlp = decode_mlp(
             EDGE_FEATURE_DIM,
             header.edge_hidden_dim,
             EDGE_OUTPUT_DIM,
             header.mixed_f16,
-            bytes,
-            &mut cursor,
+            &mut reader,
         )?;
 
         let model = Self {
@@ -590,12 +578,9 @@ impl FireWarmStartModel {
             pfire_dt_max: self.pfire_dt_max,
         };
         let header_bytes = serde_json::to_vec(&header)?;
-        let header_len = u32::try_from(header_bytes.len())
-            .map_err(|_| FireWarmStartError::InvalidModel("header exceeds 4 GiB".to_owned()))?;
         let mut out = Vec::with_capacity(12 + header_bytes.len() + self.parameter_count() * 4);
-        out.extend_from_slice(EFIRE_MAGIC);
-        out.extend_from_slice(&header_len.to_le_bytes());
-        out.extend_from_slice(&header_bytes);
+        eutactic_core::binary_codec::write_envelope_header(&mut out, EFIRE_MAGIC, &header_bytes)
+            .map_err(|e| FireWarmStartError::InvalidModel(e.to_string()))?;
         encode_mlp(&mut out, &self.node_mlp, mixed_f16);
         encode_mlp(&mut out, &self.edge_mlp, mixed_f16);
         Ok(out)
@@ -1960,26 +1945,15 @@ struct BinaryFireHeader {
 }
 
 fn encode_mlp(out: &mut Vec<u8>, mlp: &Mlp2Layer, mixed_f16: bool) {
-    append_f32_slice(out, &mlp.feat_mean);
-    append_f32_slice(out, &mlp.feat_inv_std);
-    if mixed_f16 {
-        append_f16_slice(out, &mlp.w1);
-    } else {
-        append_f32_slice(out, &mlp.w1);
-    }
-    append_f32_slice(out, &mlp.b1);
-    if mixed_f16 {
-        append_f16_slice(out, &mlp.w2);
-    } else {
-        append_f32_slice(out, &mlp.w2);
-    }
-    append_f32_slice(out, &mlp.b2);
-    if mixed_f16 {
-        append_f16_slice(out, &mlp.w_out);
-    } else {
-        append_f32_slice(out, &mlp.w_out);
-    }
-    append_f32_slice(out, &mlp.b_out);
+    use eutactic_core::binary_codec::{append_f32_from_f64_slice, append_weights_from_f64_slice};
+    append_f32_from_f64_slice(out, &mlp.feat_mean);
+    append_f32_from_f64_slice(out, &mlp.feat_inv_std);
+    append_weights_from_f64_slice(out, &mlp.w1, mixed_f16, true);
+    append_f32_from_f64_slice(out, &mlp.b1);
+    append_weights_from_f64_slice(out, &mlp.w2, mixed_f16, true);
+    append_f32_from_f64_slice(out, &mlp.b2);
+    append_weights_from_f64_slice(out, &mlp.w_out, mixed_f16, true);
+    append_f32_from_f64_slice(out, &mlp.b_out);
 }
 
 fn decode_mlp(
@@ -1987,29 +1961,25 @@ fn decode_mlp(
     hidden_dim: usize,
     out_dim: usize,
     mixed_f16: bool,
-    bytes: &[u8],
-    cursor: &mut usize,
+    reader: &mut eutactic_core::binary_codec::BinaryReader<'_>,
 ) -> Result<Mlp2Layer, FireWarmStartError> {
-    let feat_mean = read_f32_vec(bytes, cursor, in_dim)?;
-    let feat_inv_std = read_f32_vec(bytes, cursor, in_dim)?;
-    let w1 = if mixed_f16 {
-        read_f16_vec(bytes, cursor, hidden_dim * in_dim)?
-    } else {
-        read_f32_vec(bytes, cursor, hidden_dim * in_dim)?
+    let map_codec = |e: eutactic_core::binary_codec::BinaryCodecError| {
+        FireWarmStartError::InvalidModel(e.to_string())
     };
-    let b1 = read_f32_vec(bytes, cursor, hidden_dim)?;
-    let w2 = if mixed_f16 {
-        read_f16_vec(bytes, cursor, hidden_dim * hidden_dim)?
-    } else {
-        read_f32_vec(bytes, cursor, hidden_dim * hidden_dim)?
-    };
-    let b2 = read_f32_vec(bytes, cursor, hidden_dim)?;
-    let w_out = if mixed_f16 {
-        read_f16_vec(bytes, cursor, out_dim * hidden_dim)?
-    } else {
-        read_f32_vec(bytes, cursor, out_dim * hidden_dim)?
-    };
-    let b_out = read_f32_vec(bytes, cursor, out_dim)?;
+    let feat_mean = reader.read_f32_as_f64_vec(in_dim).map_err(map_codec)?;
+    let feat_inv_std = reader.read_f32_as_f64_vec(in_dim).map_err(map_codec)?;
+    let w1 = reader
+        .read_weights_f64(hidden_dim * in_dim, mixed_f16)
+        .map_err(map_codec)?;
+    let b1 = reader.read_f32_as_f64_vec(hidden_dim).map_err(map_codec)?;
+    let w2 = reader
+        .read_weights_f64(hidden_dim * hidden_dim, mixed_f16)
+        .map_err(map_codec)?;
+    let b2 = reader.read_f32_as_f64_vec(hidden_dim).map_err(map_codec)?;
+    let w_out = reader
+        .read_weights_f64(out_dim * hidden_dim, mixed_f16)
+        .map_err(map_codec)?;
+    let b_out = reader.read_f32_as_f64_vec(out_dim).map_err(map_codec)?;
     Ok(Mlp2Layer {
         in_dim,
         hidden_dim,
@@ -2023,127 +1993,6 @@ fn decode_mlp(
         w_out,
         b_out,
     })
-}
-
-fn append_f32_slice(out: &mut Vec<u8>, vals: &[f64]) {
-    for &v in vals {
-        out.extend_from_slice(&(v as f32).to_le_bytes());
-    }
-}
-
-fn append_f16_slice(out: &mut Vec<u8>, vals: &[f64]) {
-    for &v in vals {
-        out.extend_from_slice(&f32_to_f16_bits(v as f32).to_le_bytes());
-    }
-}
-
-fn read_f32_vec(
-    bytes: &[u8],
-    cursor: &mut usize,
-    count: usize,
-) -> Result<Vec<f64>, FireWarmStartError> {
-    let nbytes = count
-        .checked_mul(4)
-        .ok_or_else(|| FireWarmStartError::InvalidModel("tensor byte count overflow".to_owned()))?;
-    let end = cursor
-        .checked_add(nbytes)
-        .ok_or_else(|| FireWarmStartError::InvalidModel("cursor overflow".to_owned()))?;
-    let slice = bytes
-        .get(*cursor..end)
-        .ok_or_else(|| FireWarmStartError::InvalidModel("truncated f32 tensor".to_owned()))?;
-    *cursor = end;
-    let mut out = Vec::with_capacity(count);
-    for &chunk in slice.as_chunks::<4>().0 {
-        let f = f32::from_le_bytes(chunk);
-        out.push(f64::from(f));
-    }
-    Ok(out)
-}
-
-fn read_f16_vec(
-    bytes: &[u8],
-    cursor: &mut usize,
-    count: usize,
-) -> Result<Vec<f64>, FireWarmStartError> {
-    let nbytes = count
-        .checked_mul(2)
-        .ok_or_else(|| FireWarmStartError::InvalidModel("tensor byte count overflow".to_owned()))?;
-    let end = cursor
-        .checked_add(nbytes)
-        .ok_or_else(|| FireWarmStartError::InvalidModel("cursor overflow".to_owned()))?;
-    let slice = bytes
-        .get(*cursor..end)
-        .ok_or_else(|| FireWarmStartError::InvalidModel("truncated f16 tensor".to_owned()))?;
-    *cursor = end;
-    let mut out = Vec::with_capacity(count);
-    for &chunk in slice.as_chunks::<2>().0 {
-        let bits = u16::from_le_bytes(chunk);
-        out.push(f64::from(f16_bits_to_f32(bits)));
-    }
-    Ok(out)
-}
-
-/// Safe IEEE-754 `f32 -> f16` conversion (round-to-nearest-even).
-fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let frac = bits & 0x007f_ffff;
-    if exp == 0xff {
-        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let unbiased = exp - 127 + 15;
-    if unbiased >= 31 {
-        return sign | 0x7bff; // clamp finite overflow to max f16
-    }
-    if unbiased <= 0 {
-        if unbiased < -10 {
-            return sign;
-        }
-        let m = frac | 0x0080_0000;
-        let shift = (14 - unbiased) as u32;
-        let half = 1u32 << (shift - 1);
-        let rounded = (m + half - 1 + ((m >> shift) & 1)) >> shift;
-        return sign | (rounded as u16);
-    }
-    let half = 0x0000_1000u32;
-    let rounded = frac + half - 1 + ((frac >> 13) & 1);
-    if (rounded & 0x0080_0000) != 0 {
-        let next_exp = (unbiased + 1) as u16;
-        if next_exp >= 31 {
-            sign | 0x7bff
-        } else {
-            sign | (next_exp << 10)
-        }
-    } else {
-        sign | ((unbiased as u16) << 10) | ((rounded >> 13) as u16)
-    }
-}
-
-/// Safe IEEE-754 `f16 -> f32` conversion.
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = (u32::from(bits & 0x8000)) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let frac = u32::from(bits & 0x03ff);
-    let out_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut f = frac;
-            let mut e = 127u32 - 14;
-            while (f & 0x0400) == 0 {
-                f <<= 1;
-                e -= 1;
-            }
-            f &= 0x03ff;
-            sign | (e << 23) | (f << 13)
-        }
-    } else if exp == 31 {
-        sign | (0xff << 23) | (frac << 13)
-    } else {
-        sign | ((exp + 127 - 15) << 23) | (frac << 13)
-    };
-    f32::from_bits(out_bits)
 }
 
 #[cfg(test)]

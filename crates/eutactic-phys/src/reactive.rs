@@ -412,7 +412,7 @@ pub struct ReactiveLammpsDeck {
 }
 
 /// Complete telemetry & trajectory output from a multiscale reactive sub-box run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReactiveRunReport {
     /// Backend display label (e.g. `"LAMMPS AIREBO (Local)"` or `"MLIP HTTP"`).
     pub backend_name: String,
