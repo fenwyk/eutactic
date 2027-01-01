@@ -1155,6 +1155,83 @@ impl FastCellGrid {
     }
 }
 
+/// Reusable Verlet neighbor-list shell state for one r-RESPA radial tier (`short` or `long`).
+#[derive(Debug, Clone)]
+struct VerletShell {
+    /// Reusable spatial hash grid for neighbor-list rebuilds.
+    grid: FastCellGrid,
+    /// Compact grouped inter-part neighbor pair blocks.
+    blocks: Vec<PairBlock>,
+    /// Sorted active surface-atom indices per part (for selective world-position updates).
+    active_atoms: Vec<Vec<u32>>,
+    /// Per-part bitmask deduplicating `active_atoms` during rebuilds.
+    active_marks: Vec<Vec<bool>>,
+    /// Whether `blocks` remain valid under the analytical displacement skin bound.
+    list_valid: bool,
+    /// Part transforms recorded at the last rebuild.
+    build_transforms: Vec<RigidTransform>,
+    /// Part bounding-sphere centers recorded at the last rebuild.
+    build_centers: Vec<DVec3>,
+    /// Part modal amplitudes (`Å`) recorded at the last rebuild.
+    build_modal_u_a: Vec<[f64; MAX_MODAL_MODES]>,
+    /// Per-part output wrenches accumulated by this shell.
+    wrenches: Vec<PartWrench>,
+    /// Exact symplectic generalized modal forces (`N`) accumulated by this shell.
+    modal_q_n: Vec<[f64; MAX_MODAL_MODES]>,
+    /// Latest total potential energy (`eV`), active pair count, minimum distance (`Å`), and rebuild tally.
+    last_u_ev: f64,
+    last_pairs: usize,
+    last_min_a: Option<f64>,
+    rebuilds: usize,
+}
+
+impl VerletShell {
+    fn new(
+        r_list_a: f64,
+        max_part_atoms: usize,
+        parts: &[PartContactCloud],
+        live_cap: usize,
+    ) -> Self {
+        let num_parts = parts.len();
+        let active_atoms = vec![Vec::new(); num_parts];
+        let active_marks = parts.iter().map(|p| vec![false; p.atoms.len()]).collect();
+        Self {
+            grid: FastCellGrid::new(r_list_a, max_part_atoms.max(256)),
+            blocks: Vec::with_capacity(live_cap),
+            active_atoms,
+            active_marks,
+            list_valid: false,
+            build_transforms: vec![RigidTransform::IDENTITY; num_parts],
+            build_centers: vec![DVec3::ZERO; num_parts],
+            build_modal_u_a: vec![[0.0; MAX_MODAL_MODES]; num_parts],
+            wrenches: vec![PartWrench::default(); num_parts],
+            modal_q_n: vec![[0.0; MAX_MODAL_MODES]; num_parts],
+            last_u_ev: 0.0,
+            last_pairs: 0,
+            last_min_a: None,
+            rebuilds: 0,
+        }
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        self.list_valid = false;
+    }
+
+    #[inline]
+    fn clear_outputs(&mut self) {
+        for w in &mut self.wrenches {
+            *w = PartWrench::default();
+        }
+        self.modal_q_n.fill([0.0; MAX_MODAL_MODES]);
+    }
+
+    #[inline]
+    fn pair_count(&self) -> usize {
+        self.blocks.iter().map(|b| b.pairs.len()).sum()
+    }
+}
+
 /// Real-time rigid-body atomistic contact engine precomputed once from an [`Assembly`].
 ///
 /// Splits the exact pre-tabulated `UFF + Δ-NN + Wolf/DSF` pair potential into two `C²`-smooth
@@ -1172,9 +1249,6 @@ pub struct AtomicContactEngine {
     active_pairs: Vec<ActivePartPair>,
     /// Reusable world-space coordinates per part (frozen parts initialized once).
     world_pos: Vec<Vec<DVec3>>,
-    /// Reusable spatial hash grids for short-range and long-range Verlet list rebuilds.
-    short_grid: FastCellGrid,
-    long_grid: FastCellGrid,
     /// Broadphase & Verlet scratch buffers (zero per-step allocations).
     world_centers: Vec<DVec3>,
     world_aabb_min: Vec<DVec3>,
@@ -1182,24 +1256,12 @@ pub struct AtomicContactEngine {
     needed_part: Vec<bool>,
     live_pairs: Vec<ActivePartPair>,
     inserted_indices: Vec<usize>,
-    /// Output wrench buffers (`short`, `long`, and combined `total`).
-    wrenches_short: Vec<PartWrench>,
-    wrenches_long: Vec<PartWrench>,
+    /// Combined (`short + long`) output wrench buffer.
     wrenches: Vec<PartWrench>,
-    /// Short-range Verlet blocks (`r_list_short = RESPA_SHORT_CUT_A + VERLET_SKIN_SHORT_A`).
-    short_blocks: Vec<PairBlock>,
-    short_active_atoms: Vec<Vec<u32>>,
-    short_active_marks: Vec<Vec<bool>>,
-    short_list_valid: bool,
-    short_build_transforms: Vec<RigidTransform>,
-    short_build_centers: Vec<DVec3>,
-    /// Long-range Verlet blocks (`r_list_long = cutoff_a + VERLET_SKIN_LONG_A`).
-    long_blocks: Vec<PairBlock>,
-    long_active_atoms: Vec<Vec<u32>>,
-    long_active_marks: Vec<Vec<bool>>,
-    long_list_valid: bool,
-    long_build_transforms: Vec<RigidTransform>,
-    long_build_centers: Vec<DVec3>,
+    /// Short-range Pauli r-RESPA Verlet shell (`r_list_short = RESPA_SHORT_CUT_A + VERLET_SKIN_SHORT_A`).
+    short_shell: VerletShell,
+    /// Long-range dispersion/polar r-RESPA Verlet shell (`r_list_long = cutoff_a + VERLET_SKIN_LONG_A`).
+    long_shell: VerletShell,
     /// Full cutoff distance in Ångströms (`6.5 Å` for AIREBO/UFF, up to `10.5 Å` for ORB3-D3).
     cutoff_a: f64,
     /// Relative contact damping scale (`0.0` in pure NVE, `1.0` at finite T / damped runs).
@@ -1211,23 +1273,6 @@ pub struct AtomicContactEngine {
     part_modal_shapes: Vec<Vec<Vec<DVec3>>>,
     /// Live modal amplitudes in Ångströms (`u_m / 1e-10`) per part (`[pid][mode_idx]`).
     part_modal_u_a: Vec<[f64; MAX_MODAL_MODES]>,
-    /// Modal amplitudes at last short-shell Verlet rebuild (`Å`).
-    short_build_modal_u_a: Vec<[f64; MAX_MODAL_MODES]>,
-    /// Modal amplitudes at last long-shell Verlet rebuild (`Å`).
-    long_build_modal_u_a: Vec<[f64; MAX_MODAL_MODES]>,
-    /// Exact symplectic generalized modal forces from the short-range shell (`N`).
-    modal_q_short_n: Vec<[f64; MAX_MODAL_MODES]>,
-    /// Exact symplectic generalized modal forces from the long-range shell (`N`).
-    modal_q_long_n: Vec<[f64; MAX_MODAL_MODES]>,
-    /// Cached telemetry from the latest short-range and long-range evaluations.
-    last_short_u_ev: f64,
-    last_long_u_ev: f64,
-    last_short_pairs: usize,
-    last_long_pairs: usize,
-    last_short_min_a: Option<f64>,
-    last_long_min_a: Option<f64>,
-    short_rebuilds: usize,
-    long_rebuilds: usize,
     last_telemetry: AtomicContactTelemetry,
 }
 
@@ -1418,10 +1463,6 @@ impl AtomicContactEngine {
         let mut world_pos = Vec::with_capacity(num_parts);
         let mut world_aabb_min = vec![DVec3::ZERO; num_parts];
         let mut world_aabb_max = vec![DVec3::ZERO; num_parts];
-        let mut short_active_atoms = Vec::with_capacity(num_parts);
-        let mut short_active_marks = Vec::with_capacity(num_parts);
-        let mut long_active_atoms = Vec::with_capacity(num_parts);
-        let mut long_active_marks = Vec::with_capacity(num_parts);
         let mut max_part_atoms = 0usize;
 
         for (pid, atoms) in part_atoms.into_iter().enumerate() {
@@ -1438,10 +1479,6 @@ impl AtomicContactEngine {
             }
             world_aabb_min[pid] = bmin;
             world_aabb_max[pid] = bmax;
-            short_active_atoms.push(Vec::new());
-            short_active_marks.push(vec![false; atoms.len()]);
-            long_active_atoms.push(Vec::new());
-            long_active_marks.push(vec![false; atoms.len()]);
             world_pos.push(wp);
             parts.push(PartContactCloud {
                 atoms,
@@ -1484,55 +1521,29 @@ impl AtomicContactEngine {
 
         let r_list_short = RESPA_SHORT_CUT_A.min(cutoff_a) + VERLET_SKIN_SHORT_A;
         let r_list_long = cutoff_a + VERLET_SKIN_LONG_A;
-        let short_grid = FastCellGrid::new(r_list_short, max_part_atoms.max(256));
-        let long_grid = FastCellGrid::new(r_list_long, max_part_atoms.max(256));
         let live_cap = active_pairs.len();
+        let short_shell = VerletShell::new(r_list_short, max_part_atoms, &parts, live_cap);
+        let long_shell = VerletShell::new(r_list_long, max_part_atoms, &parts, live_cap);
 
         Self {
             pair_table,
             parts,
             active_pairs,
             world_pos,
-            short_grid,
-            long_grid,
             world_centers: vec![DVec3::ZERO; num_parts],
             world_aabb_min,
             world_aabb_max,
             needed_part: vec![false; num_parts],
             live_pairs: Vec::with_capacity(live_cap),
             inserted_indices: Vec::with_capacity(max_part_atoms.max(64)),
-            wrenches_short: vec![PartWrench::default(); num_parts],
-            wrenches_long: vec![PartWrench::default(); num_parts],
             wrenches: vec![PartWrench::default(); num_parts],
-            short_blocks: Vec::with_capacity(live_cap),
-            short_active_atoms,
-            short_active_marks,
-            short_list_valid: false,
-            short_build_transforms: vec![RigidTransform::IDENTITY; num_parts],
-            short_build_centers: vec![DVec3::ZERO; num_parts],
-            long_blocks: Vec::with_capacity(live_cap),
-            long_active_atoms,
-            long_active_marks,
-            long_list_valid: false,
-            long_build_transforms: vec![RigidTransform::IDENTITY; num_parts],
-            long_build_centers: vec![DVec3::ZERO; num_parts],
+            short_shell,
+            long_shell,
             cutoff_a,
             damping_scale: if enable_contact_damping { 1.0 } else { 0.0 },
             part_local_atom_indices,
             part_modal_shapes: vec![Vec::new(); num_parts],
             part_modal_u_a: vec![[0.0; MAX_MODAL_MODES]; num_parts],
-            short_build_modal_u_a: vec![[0.0; MAX_MODAL_MODES]; num_parts],
-            long_build_modal_u_a: vec![[0.0; MAX_MODAL_MODES]; num_parts],
-            modal_q_short_n: vec![[0.0; MAX_MODAL_MODES]; num_parts],
-            modal_q_long_n: vec![[0.0; MAX_MODAL_MODES]; num_parts],
-            last_short_u_ev: 0.0,
-            last_long_u_ev: 0.0,
-            last_short_pairs: 0,
-            last_long_pairs: 0,
-            last_short_min_a: None,
-            last_long_min_a: None,
-            short_rebuilds: 0,
-            long_rebuilds: 0,
             last_telemetry: AtomicContactTelemetry::default(),
         }
     }
@@ -1557,8 +1568,8 @@ impl AtomicContactEngine {
 
     /// Invalidates both short-range and long-range Verlet neighbor lists (e.g. after a discrete pose reset).
     pub fn invalidate_neighbor_list(&mut self) {
-        self.short_list_valid = false;
-        self.long_list_valid = false;
+        self.short_shell.invalidate();
+        self.long_shell.invalidate();
     }
 
     /// Attaches a covalent [`ModalPartBasis`] to its owning part, enabling exact symplectic
@@ -1641,7 +1652,8 @@ impl AtomicContactEngine {
     #[inline]
     #[must_use]
     pub fn modal_short_forces_n(&self, part_id: usize) -> [f64; MAX_MODAL_MODES] {
-        self.modal_q_short_n
+        self.short_shell
+            .modal_q_n
             .get(part_id)
             .copied()
             .unwrap_or([0.0; MAX_MODAL_MODES])
@@ -1651,7 +1663,8 @@ impl AtomicContactEngine {
     #[inline]
     #[must_use]
     pub fn modal_long_forces_n(&self, part_id: usize) -> [f64; MAX_MODAL_MODES] {
-        self.modal_q_long_n
+        self.long_shell
+            .modal_q_n
             .get(part_id)
             .copied()
             .unwrap_or([0.0; MAX_MODAL_MODES])
@@ -1672,32 +1685,23 @@ impl AtomicContactEngine {
     /// Returns `(short_pair_count, long_pair_count, short_rebuilds, long_rebuilds)`.
     #[must_use]
     pub fn shell_pair_counts(&self) -> (usize, usize, usize, usize) {
-        let s: usize = self.short_blocks.iter().map(|b| b.pairs.len()).sum();
-        let l: usize = self.long_blocks.iter().map(|b| b.pairs.len()).sum();
-        (s, l, self.short_rebuilds, self.long_rebuilds)
+        (
+            self.short_shell.pair_count(),
+            self.long_shell.pair_count(),
+            self.short_shell.rebuilds,
+            self.long_shell.rebuilds,
+        )
     }
 
     /// Checks whether a Verlet shell (`short` or `long`) needs rebuilding based on the exact
     /// analytical rigid-body + modal chord displacement bound `max1 + max2 >= skin`.
     fn shell_needs_rebuild(&self, part_states: &[PartSpatialState], is_long: bool) -> bool {
-        let (valid, build_transforms, build_centers, build_modal_u_a, skin_a) = if is_long {
-            (
-                self.long_list_valid,
-                &self.long_build_transforms,
-                &self.long_build_centers,
-                &self.long_build_modal_u_a,
-                VERLET_SKIN_LONG_A,
-            )
+        let (shell, skin_a) = if is_long {
+            (&self.long_shell, VERLET_SKIN_LONG_A)
         } else {
-            (
-                self.short_list_valid,
-                &self.short_build_transforms,
-                &self.short_build_centers,
-                &self.short_build_modal_u_a,
-                VERLET_SKIN_SHORT_A,
-            )
+            (&self.short_shell, VERLET_SKIN_SHORT_A)
         };
-        if !valid {
+        if !shell.list_valid {
             return true;
         }
         let mut max1 = 0.0_f64;
@@ -1708,10 +1712,10 @@ impl AtomicContactEngine {
             }
             let tf = part_states[pid].transform;
             let cur_c = tf.transform_point(cloud.bound_center_a);
-            let dc = cur_c.distance(build_centers[pid]);
+            let dc = cur_c.distance(shell.build_centers[pid]);
             let dot = tf
                 .rotation
-                .dot(build_transforms[pid].rotation)
+                .dot(shell.build_transforms[pid].rotation)
                 .abs()
                 .min(1.0);
             let sin_half = (1.0 - dot * dot).max(0.0).sqrt();
@@ -1719,7 +1723,7 @@ impl AtomicContactEngine {
             let mut modal_disp = 0.0_f64;
             for (&u_now, &u_old) in self.part_modal_u_a[pid]
                 .iter()
-                .zip(build_modal_u_a[pid].iter())
+                .zip(shell.build_modal_u_a[pid].iter())
                 .take(n_m)
             {
                 modal_disp += (u_now - u_old).abs();
@@ -1747,28 +1751,18 @@ impl AtomicContactEngine {
         let r_list2 = r_list * r_list;
         let list_vec = DVec3::splat(r_list);
 
-        let (grid, blocks, active_atoms, active_marks, build_tfs, build_centers, build_modal_u) =
-            if is_long {
-                (
-                    &mut self.long_grid,
-                    &mut self.long_blocks,
-                    &mut self.long_active_atoms,
-                    &mut self.long_active_marks,
-                    &mut self.long_build_transforms,
-                    &mut self.long_build_centers,
-                    &mut self.long_build_modal_u_a,
-                )
-            } else {
-                (
-                    &mut self.short_grid,
-                    &mut self.short_blocks,
-                    &mut self.short_active_atoms,
-                    &mut self.short_active_marks,
-                    &mut self.short_build_transforms,
-                    &mut self.short_build_centers,
-                    &mut self.short_build_modal_u_a,
-                )
-            };
+        let shell = if is_long {
+            &mut self.long_shell
+        } else {
+            &mut self.short_shell
+        };
+        let grid = &mut shell.grid;
+        let blocks = &mut shell.blocks;
+        let active_atoms = &mut shell.active_atoms;
+        let active_marks = &mut shell.active_marks;
+        let build_tfs = &mut shell.build_transforms;
+        let build_centers = &mut shell.build_centers;
+        let build_modal_u = &mut shell.build_modal_u_a;
 
         for (pid, cloud) in self.parts.iter().enumerate() {
             let tf = part_states[pid].transform;
@@ -2080,12 +2074,41 @@ impl AtomicContactEngine {
                 atoms.sort_unstable();
             }
         }
-        if is_long {
-            self.long_list_valid = true;
-            self.long_rebuilds += 1;
+        shell.list_valid = true;
+        shell.rebuilds += 1;
+    }
+
+    /// Updates world-space coordinates only for movable atoms currently referenced by `shell`.
+    fn refresh_shell_world_positions(&mut self, part_states: &[PartSpatialState], is_long: bool) {
+        let active_atoms = if is_long {
+            &self.long_shell.active_atoms
         } else {
-            self.short_list_valid = true;
-            self.short_rebuilds += 1;
+            &self.short_shell.active_atoms
+        };
+        for (pid, cloud) in self.parts.iter().enumerate() {
+            if !cloud.movable || active_atoms[pid].is_empty() {
+                continue;
+            }
+            let tf = part_states[pid].transform;
+            let atoms = &cloud.atoms;
+            let wp = &mut self.world_pos[pid];
+            let shapes = &self.part_modal_shapes[pid];
+            if shapes.is_empty() {
+                for &idx_u32 in &active_atoms[pid] {
+                    let i = idx_u32 as usize;
+                    wp[i] = tf.transform_point(atoms[i].rest_pos_a);
+                }
+            } else {
+                let u_a = self.part_modal_u_a[pid];
+                for &idx_u32 in &active_atoms[pid] {
+                    let i = idx_u32 as usize;
+                    let mut local = atoms[i].rest_pos_a;
+                    for (m, phi_m) in shapes.iter().enumerate() {
+                        local += phi_m[i] * u_a[m];
+                    }
+                    wp[i] = tf.transform_point(local);
+                }
+            }
         }
     }
 
@@ -2096,46 +2119,19 @@ impl AtomicContactEngine {
         part_states: &[PartSpatialState],
     ) -> (f64, &[PartWrench]) {
         let num_parts = self.parts.len();
-        for w in &mut self.wrenches_short {
-            *w = PartWrench::default();
-        }
-        self.modal_q_short_n.fill([0.0; MAX_MODAL_MODES]);
+        self.short_shell.clear_outputs();
         if self.active_pairs.is_empty() || part_states.len() < num_parts {
-            self.last_short_u_ev = 0.0;
-            self.last_short_pairs = 0;
-            self.last_short_min_a = None;
+            self.short_shell.last_u_ev = 0.0;
+            self.short_shell.last_pairs = 0;
+            self.short_shell.last_min_a = None;
             self.refresh_telemetry(0);
-            return (0.0, &self.wrenches_short);
+            return (0.0, &self.short_shell.wrenches);
         }
 
         if self.shell_needs_rebuild(part_states, false) {
             self.rebuild_shell_list(part_states, false);
         } else {
-            for (pid, cloud) in self.parts.iter().enumerate() {
-                if !cloud.movable || self.short_active_atoms[pid].is_empty() {
-                    continue;
-                }
-                let tf = part_states[pid].transform;
-                let atoms = &cloud.atoms;
-                let wp = &mut self.world_pos[pid];
-                let shapes = &self.part_modal_shapes[pid];
-                if shapes.is_empty() {
-                    for &idx_u32 in &self.short_active_atoms[pid] {
-                        let i = idx_u32 as usize;
-                        wp[i] = tf.transform_point(atoms[i].rest_pos_a);
-                    }
-                } else {
-                    let u_a = self.part_modal_u_a[pid];
-                    for &idx_u32 in &self.short_active_atoms[pid] {
-                        let i = idx_u32 as usize;
-                        let mut local = atoms[i].rest_pos_a;
-                        for (m, phi_m) in shapes.iter().enumerate() {
-                            local += phi_m[i] * u_a[m];
-                        }
-                        wp[i] = tf.transform_point(local);
-                    }
-                }
-            }
+            self.refresh_shell_world_positions(part_states, false);
         }
 
         let short_cut = RESPA_SHORT_CUT_A.min(self.cutoff_a);
@@ -2147,7 +2143,7 @@ impl AtomicContactEngine {
         let mut pairs_within = 0usize;
         let mut active_repulsive = 0usize;
 
-        for block in &self.short_blocks {
+        for block in &self.short_shell.blocks {
             let pa = block.pa;
             let pb = block.pb;
             let pos_a = &self.world_pos[pa];
@@ -2249,28 +2245,34 @@ impl AtomicContactEngine {
             let tau_b_ev = -tau_a_ev + (com_b - com_a).cross(f_cons_ev);
 
             let f_cons_n = f_cons_ev * EV_PER_A_TO_N;
-            self.wrenches_short[pa].force_cons_n += f_cons_n;
-            self.wrenches_short[pa].torque_cons_nm += tau_a_ev * torque_scale;
-            self.wrenches_short[pb].force_cons_n -= f_cons_n;
-            self.wrenches_short[pb].torque_cons_nm += tau_b_ev * torque_scale;
+            self.short_shell.wrenches[pa].force_cons_n += f_cons_n;
+            self.short_shell.wrenches[pa].torque_cons_nm += tau_a_ev * torque_scale;
+            self.short_shell.wrenches[pb].force_cons_n -= f_cons_n;
+            self.short_shell.wrenches[pb].torque_cons_nm += tau_b_ev * torque_scale;
             if has_modal_a {
-                for (dst, &val) in self.modal_q_short_n[pa].iter_mut().zip(qm_a_ev.iter()) {
+                for (dst, &val) in self.short_shell.modal_q_n[pa]
+                    .iter_mut()
+                    .zip(qm_a_ev.iter())
+                {
                     *dst += val * EV_PER_A_TO_N;
                 }
             }
             if has_modal_b {
-                for (dst, &val) in self.modal_q_short_n[pb].iter_mut().zip(qm_b_ev.iter()) {
+                for (dst, &val) in self.short_shell.modal_q_n[pb]
+                    .iter_mut()
+                    .zip(qm_b_ev.iter())
+                {
                     *dst += val * EV_PER_A_TO_N;
                 }
             }
         }
 
-        self.last_short_u_ev = total_u_ev;
-        self.last_short_pairs = pairs_within;
-        self.last_short_min_a = min_dist2.is_finite().then(|| min_dist2.sqrt());
+        self.short_shell.last_u_ev = total_u_ev;
+        self.short_shell.last_pairs = pairs_within;
+        self.short_shell.last_min_a = min_dist2.is_finite().then(|| min_dist2.sqrt());
         self.refresh_telemetry(active_repulsive);
 
-        (total_u_ev * EV_TO_J, &self.wrenches_short)
+        (total_u_ev * EV_TO_J, &self.short_shell.wrenches)
     }
 
     /// Evaluates smooth velocity-dependent short-range collision damping wrenches (`force_damp_n`,
@@ -2284,7 +2286,7 @@ impl AtomicContactEngine {
         &mut self,
         part_states: &[PartSpatialState],
     ) -> &[PartWrench] {
-        for w in &mut self.wrenches_short {
+        for w in &mut self.short_shell.wrenches {
             w.force_damp_n = DVec3::ZERO;
             w.torque_damp_nm = DVec3::ZERO;
         }
@@ -2294,10 +2296,10 @@ impl AtomicContactEngine {
             || self.active_pairs.is_empty()
             || part_states.len() < self.parts.len()
         {
-            return &self.wrenches_short;
+            return &self.short_shell.wrenches;
         }
 
-        for block in &self.short_blocks {
+        for block in &self.short_shell.blocks {
             let pa = block.pa;
             let pb = block.pb;
             let pos_a = &self.world_pos[pa];
@@ -2359,13 +2361,13 @@ impl AtomicContactEngine {
                 }
             }
 
-            self.wrenches_short[pa].force_damp_n += f_damp_n;
-            self.wrenches_short[pa].torque_damp_nm += tau_a_damp;
-            self.wrenches_short[pb].force_damp_n -= f_damp_n;
-            self.wrenches_short[pb].torque_damp_nm += tau_b_damp;
+            self.short_shell.wrenches[pa].force_damp_n += f_damp_n;
+            self.short_shell.wrenches[pa].torque_damp_nm += tau_a_damp;
+            self.short_shell.wrenches[pb].force_damp_n -= f_damp_n;
+            self.short_shell.wrenches[pb].torque_damp_nm += tau_b_damp;
         }
 
-        &self.wrenches_short
+        &self.short_shell.wrenches
     }
 
     /// Evaluates the smooth r-RESPA **long-range dispersion/polar shell** (`r in [3.6, r_cut]`),
@@ -2376,48 +2378,21 @@ impl AtomicContactEngine {
         part_states: &[PartSpatialState],
     ) -> (f64, &[PartWrench]) {
         let num_parts = self.parts.len();
-        for w in &mut self.wrenches_long {
-            *w = PartWrench::default();
-        }
-        self.modal_q_long_n.fill([0.0; MAX_MODAL_MODES]);
+        self.long_shell.clear_outputs();
         if self.active_pairs.is_empty()
             || part_states.len() < num_parts
             || self.cutoff_a <= RESPA_SHORT_ON_A + 0.2
         {
-            self.last_long_u_ev = 0.0;
-            self.last_long_pairs = 0;
-            self.last_long_min_a = None;
-            return (0.0, &self.wrenches_long);
+            self.long_shell.last_u_ev = 0.0;
+            self.long_shell.last_pairs = 0;
+            self.long_shell.last_min_a = None;
+            return (0.0, &self.long_shell.wrenches);
         }
 
         if self.shell_needs_rebuild(part_states, true) {
             self.rebuild_shell_list(part_states, true);
         } else {
-            for (pid, cloud) in self.parts.iter().enumerate() {
-                if !cloud.movable || self.long_active_atoms[pid].is_empty() {
-                    continue;
-                }
-                let tf = part_states[pid].transform;
-                let atoms = &cloud.atoms;
-                let wp = &mut self.world_pos[pid];
-                let shapes = &self.part_modal_shapes[pid];
-                if shapes.is_empty() {
-                    for &idx_u32 in &self.long_active_atoms[pid] {
-                        let i = idx_u32 as usize;
-                        wp[i] = tf.transform_point(atoms[i].rest_pos_a);
-                    }
-                } else {
-                    let u_a = self.part_modal_u_a[pid];
-                    for &idx_u32 in &self.long_active_atoms[pid] {
-                        let i = idx_u32 as usize;
-                        let mut local = atoms[i].rest_pos_a;
-                        for (m, phi_m) in shapes.iter().enumerate() {
-                            local += phi_m[i] * u_a[m];
-                        }
-                        wp[i] = tf.transform_point(local);
-                    }
-                }
-            }
+            self.refresh_shell_world_positions(part_states, true);
         }
 
         let r_min2 = RESPA_SHORT_ON_A * RESPA_SHORT_ON_A;
@@ -2529,13 +2504,13 @@ impl AtomicContactEngine {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let total_long_pairs: usize = self.long_blocks.iter().map(|b| b.pairs.len()).sum();
+        let total_long_pairs = self.long_shell.pair_count();
 
         #[cfg(not(target_arch = "wasm32"))]
-        if self.long_blocks.len() == 1 && total_long_pairs >= 8192 {
+        if self.long_shell.blocks.len() == 1 && total_long_pairs >= 8192 {
             // Single-block fast path: flat single-level `par_chunks(4096)` avoids nested rayon
             // dispatch and intermediate `Vec` allocation on 2-part bearings and gear pairs.
-            let block = &self.long_blocks[0];
+            let block = &self.long_shell.blocks[0];
             let pa = block.pa;
             let pb = block.pb;
             let pos_a = &self.world_pos[pa];
@@ -2584,13 +2559,13 @@ impl AtomicContactEngine {
             pairs_within += cnt_b;
             min_dist2 = min_dist2.min(md2_b);
             let f_cons_n = f_b * EV_PER_A_TO_N;
-            self.wrenches_long[pa].force_cons_n += f_cons_n;
-            self.wrenches_long[pa].torque_cons_nm += ta_b * torque_scale;
-            self.wrenches_long[pb].force_cons_n -= f_cons_n;
-            self.wrenches_long[pb].torque_cons_nm += tb_b * torque_scale;
+            self.long_shell.wrenches[pa].force_cons_n += f_cons_n;
+            self.long_shell.wrenches[pa].torque_cons_nm += ta_b * torque_scale;
+            self.long_shell.wrenches[pb].force_cons_n -= f_cons_n;
+            self.long_shell.wrenches[pb].torque_cons_nm += tb_b * torque_scale;
             for m in 0..MAX_MODAL_MODES {
-                self.modal_q_long_n[pa][m] += qma_b[m] * EV_PER_A_TO_N;
-                self.modal_q_long_n[pb][m] += qmb_b[m] * EV_PER_A_TO_N;
+                self.long_shell.modal_q_n[pa][m] += qma_b[m] * EV_PER_A_TO_N;
+                self.long_shell.modal_q_n[pb][m] += qmb_b[m] * EV_PER_A_TO_N;
             }
         } else if total_long_pairs >= 8192 {
             struct LongBlockAccum {
@@ -2609,7 +2584,8 @@ impl AtomicContactEngine {
             let world_pos = &self.world_pos;
             let modal_shapes = &self.part_modal_shapes;
             let block_results: Vec<LongBlockAccum> = self
-                .long_blocks
+                .long_shell
+                .blocks
                 .par_iter()
                 .map(|block| {
                     let pa = block.pa;
@@ -2681,17 +2657,17 @@ impl AtomicContactEngine {
                 pairs_within += acc.cnt;
                 min_dist2 = min_dist2.min(acc.md2);
                 let f_cons_n = acc.f_ev * EV_PER_A_TO_N;
-                self.wrenches_long[acc.pa].force_cons_n += f_cons_n;
-                self.wrenches_long[acc.pa].torque_cons_nm += acc.ta_ev * torque_scale;
-                self.wrenches_long[acc.pb].force_cons_n -= f_cons_n;
-                self.wrenches_long[acc.pb].torque_cons_nm += acc.tb_ev * torque_scale;
+                self.long_shell.wrenches[acc.pa].force_cons_n += f_cons_n;
+                self.long_shell.wrenches[acc.pa].torque_cons_nm += acc.ta_ev * torque_scale;
+                self.long_shell.wrenches[acc.pb].force_cons_n -= f_cons_n;
+                self.long_shell.wrenches[acc.pb].torque_cons_nm += acc.tb_ev * torque_scale;
                 for m in 0..MAX_MODAL_MODES {
-                    self.modal_q_long_n[acc.pa][m] += acc.qma_ev[m] * EV_PER_A_TO_N;
-                    self.modal_q_long_n[acc.pb][m] += acc.qmb_ev[m] * EV_PER_A_TO_N;
+                    self.long_shell.modal_q_n[acc.pa][m] += acc.qma_ev[m] * EV_PER_A_TO_N;
+                    self.long_shell.modal_q_n[acc.pb][m] += acc.qmb_ev[m] * EV_PER_A_TO_N;
                 }
             }
         } else {
-            for block in &self.long_blocks {
+            for block in &self.long_shell.blocks {
                 let pa = block.pa;
                 let pb = block.pb;
                 let (u_b, f_b, ta_b, tb_b, qma_b, qmb_b, cnt_b, md2_b) = eval_slice(
@@ -2707,19 +2683,19 @@ impl AtomicContactEngine {
                 pairs_within += cnt_b;
                 min_dist2 = min_dist2.min(md2_b);
                 let f_cons_n = f_b * EV_PER_A_TO_N;
-                self.wrenches_long[pa].force_cons_n += f_cons_n;
-                self.wrenches_long[pa].torque_cons_nm += ta_b * torque_scale;
-                self.wrenches_long[pb].force_cons_n -= f_cons_n;
-                self.wrenches_long[pb].torque_cons_nm += tb_b * torque_scale;
+                self.long_shell.wrenches[pa].force_cons_n += f_cons_n;
+                self.long_shell.wrenches[pa].torque_cons_nm += ta_b * torque_scale;
+                self.long_shell.wrenches[pb].force_cons_n -= f_cons_n;
+                self.long_shell.wrenches[pb].torque_cons_nm += tb_b * torque_scale;
                 for m in 0..MAX_MODAL_MODES {
-                    self.modal_q_long_n[pa][m] += qma_b[m] * EV_PER_A_TO_N;
-                    self.modal_q_long_n[pb][m] += qmb_b[m] * EV_PER_A_TO_N;
+                    self.long_shell.modal_q_n[pa][m] += qma_b[m] * EV_PER_A_TO_N;
+                    self.long_shell.modal_q_n[pb][m] += qmb_b[m] * EV_PER_A_TO_N;
                 }
             }
         }
 
         #[cfg(target_arch = "wasm32")]
-        for block in &self.long_blocks {
+        for block in &self.long_shell.blocks {
             let pa = block.pa;
             let pb = block.pb;
             let (u_b, f_b, ta_b, tb_b, qma_b, qmb_b, cnt_b, md2_b) = eval_slice(
@@ -2735,42 +2711,47 @@ impl AtomicContactEngine {
             pairs_within += cnt_b;
             min_dist2 = min_dist2.min(md2_b);
             let f_cons_n = f_b * EV_PER_A_TO_N;
-            self.wrenches_long[pa].force_cons_n += f_cons_n;
-            self.wrenches_long[pa].torque_cons_nm += ta_b * torque_scale;
-            self.wrenches_long[pb].force_cons_n -= f_cons_n;
-            self.wrenches_long[pb].torque_cons_nm += tb_b * torque_scale;
+            self.long_shell.wrenches[pa].force_cons_n += f_cons_n;
+            self.long_shell.wrenches[pa].torque_cons_nm += ta_b * torque_scale;
+            self.long_shell.wrenches[pb].force_cons_n -= f_cons_n;
+            self.long_shell.wrenches[pb].torque_cons_nm += tb_b * torque_scale;
             for m in 0..MAX_MODAL_MODES {
-                self.modal_q_long_n[pa][m] += qma_b[m] * EV_PER_A_TO_N;
-                self.modal_q_long_n[pb][m] += qmb_b[m] * EV_PER_A_TO_N;
+                self.long_shell.modal_q_n[pa][m] += qma_b[m] * EV_PER_A_TO_N;
+                self.long_shell.modal_q_n[pb][m] += qmb_b[m] * EV_PER_A_TO_N;
             }
         }
 
-        self.last_long_u_ev = total_u_ev;
-        self.last_long_pairs = pairs_within;
-        self.last_long_min_a = min_dist2.is_finite().then(|| min_dist2.sqrt());
+        self.long_shell.last_u_ev = total_u_ev;
+        self.long_shell.last_pairs = pairs_within;
+        self.long_shell.last_min_a = min_dist2.is_finite().then(|| min_dist2.sqrt());
         self.refresh_telemetry(self.last_telemetry.active_repulsive_pairs);
 
-        (total_u_ev * EV_TO_J, &self.wrenches_long)
+        (total_u_ev * EV_TO_J, &self.long_shell.wrenches)
     }
 
     /// Recomputes combined short + long telemetry without heap allocations.
     fn refresh_telemetry(&mut self, active_repulsive: usize) {
         let mut peak_f_n = 0.0_f64;
-        for (ws, wl) in self.wrenches_short.iter().zip(&self.wrenches_long) {
+        for (ws, wl) in self
+            .short_shell
+            .wrenches
+            .iter()
+            .zip(&self.long_shell.wrenches)
+        {
             peak_f_n = peak_f_n.max((ws.force_cons_n + wl.force_cons_n).length());
         }
-        let min_d = match (self.last_short_min_a, self.last_long_min_a) {
+        let min_d = match (self.short_shell.last_min_a, self.long_shell.last_min_a) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
         self.last_telemetry = AtomicContactTelemetry {
-            pairs_within_cutoff: self.last_short_pairs.max(self.last_long_pairs),
+            pairs_within_cutoff: self.short_shell.last_pairs.max(self.long_shell.last_pairs),
             active_repulsive_pairs: active_repulsive,
             min_contact_dist_a: min_d,
             peak_part_force_nn: peak_f_n * 1.0e9,
-            potential_ev: self.last_short_u_ev + self.last_long_u_ev,
+            potential_ev: self.short_shell.last_u_ev + self.long_shell.last_u_ev,
         };
     }
 
@@ -2783,8 +2764,8 @@ impl AtomicContactEngine {
         for ((out, ws), wl) in self
             .wrenches
             .iter_mut()
-            .zip(&self.wrenches_short)
-            .zip(&self.wrenches_long)
+            .zip(&self.short_shell.wrenches)
+            .zip(&self.long_shell.wrenches)
         {
             out.force_cons_n = ws.force_cons_n + wl.force_cons_n;
             out.torque_cons_nm = ws.torque_cons_nm + wl.torque_cons_nm;

@@ -26,6 +26,7 @@ For the full mathematical architecture, teacher license hygiene, `v1 → v2` phy
 | `train_two_scale_delta.py` | Apple Silicon MLX trainer for the `C/H` `AIREBO` two-scale pack (paired with `crates/eutactic-cad/examples/neural_delta_lab.rs`) |
 | `train_delta_ace.py` | Early single-scale MLX ACE-MLP prototype (kept for reference; superseded by two-scale `train_two_scale_*.py`) |
 | `serve_mlip.py` | Ready-to-run localhost HTTP/1.1 `ORB-v3 + PBE-D3(BJ)` server for M5b/M10/M12 reactive sub-box simulations |
+| `requirements.txt` | Reproducible Python dependency pins for CUDA trainers, MLX trainers, ORB-v3 labeling, and localhost MLIP serving |
 
 ## Quick Start: Retrain the 9-Element `v2` Pack (CUDA)
 

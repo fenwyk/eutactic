@@ -12,7 +12,7 @@ workspace = true
 
 [[bin]]
 name = "eutactic"
-path = "src/bin/eutactic.rs"
+path = "src/bin/eutactic/main.rs"
 
 [dependencies]
 eutactic-core = { version = "0.1.0", path = "../eutactic-core" }

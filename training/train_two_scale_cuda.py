@@ -68,8 +68,8 @@ R_CUT_INTER_PAIR = 6.5
 INTER_PAIR_CENTERS = np.linspace(1.80, 6.20, 12, dtype=np.float64)
 INTER_PAIR_SIGMA = 0.45
 
-# Stage B: Intra-part covalent ACE basis (compact & well-conditioned across all 8 elements:
-# b0=8, b1=2, b2=2 -> D=208 <= 384 WGSL cap, S*b1=16 <= 48, ~396 KB f32 at H=48).
+# Stage B: Intra-part covalent ACE basis (compact & well-conditioned across all 9 elements:
+# b0=8, b1=2, b2=2 -> D=252 <= 384 WGSL cap, S*b1=18 <= 48, H=48).
 INTRA_SPEC = {
     "r_cut": 4.2,
     "rbf0_centers": np.array([0.85, 1.15, 1.48, 1.85, 2.25, 2.70, 3.20, 3.75], dtype=np.float64),

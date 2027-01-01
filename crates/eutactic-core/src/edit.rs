@@ -626,526 +626,61 @@ pub fn apply_atomic_edit(assembly: &mut Assembly, op: &AtomicEditOp) -> AtomicEd
         AtomicEditOp::TransmuteElement {
             atom_indices,
             target,
-        } => {
-            let mut count = 0usize;
-            for &idx in atom_indices {
-                if let Some(a) = assembly.atoms.get_mut(idx) {
-                    a.element = *target;
-                    a.hybridization = match target {
-                        Element::H | Element::F | Element::Cl => Hybridization::Terminal,
-                        Element::C | Element::Si | Element::Ge if a.bond_count() == 3 => {
-                            Hybridization::Sp2
-                        }
-                        _ => Hybridization::Sp3,
-                    };
-                    count += 1;
-                }
-            }
-            AtomicEditSummary {
-                description: format!("Transmuted {count} atom(s) to {}", target.display_name()),
-                affected_atoms: count,
-            }
-        }
+        } => edit_transmute_element(assembly, atom_indices, *target),
         AtomicEditOp::SetFrozen {
             atom_indices,
             frozen,
-        } => {
-            let mut count = 0usize;
-            for &idx in atom_indices {
-                if let Some(a) = assembly.atoms.get_mut(idx) {
-                    a.flags = if *frozen {
-                        a.flags.with(AtomFlags::FROZEN)
-                    } else {
-                        a.flags.without(AtomFlags::FROZEN)
-                    };
-                    count += 1;
-                }
-            }
-            AtomicEditSummary {
-                description: format!(
-                    "{} {count} atom(s)",
-                    if *frozen { "Pinned" } else { "Unpinned" }
-                ),
-                affected_atoms: count,
-            }
-        }
+        } => edit_set_flag(
+            assembly,
+            atom_indices,
+            AtomFlags::FROZEN,
+            *frozen,
+            if *frozen { "Pinned" } else { "Unpinned" },
+            "atom(s)",
+        ),
         AtomicEditOp::SetActiveSite {
             atom_indices,
             active,
-        } => {
-            let mut count = 0usize;
-            for &idx in atom_indices {
-                if let Some(a) = assembly.atoms.get_mut(idx) {
-                    a.flags = if *active {
-                        a.flags.with(AtomFlags::ACTIVE_SITE)
-                    } else {
-                        a.flags.without(AtomFlags::ACTIVE_SITE)
-                    };
-                    count += 1;
-                }
-            }
-            AtomicEditSummary {
-                description: format!(
-                    "{} active-site flag on {count} atom(s)",
-                    if *active { "Set" } else { "Cleared" }
-                ),
-                affected_atoms: count,
-            }
-        }
-        AtomicEditOp::DeleteAtoms { atom_indices } => {
-            let n = assembly.atoms.len();
-            let mut remove_mask = vec![false; n];
-            let mut removed = 0usize;
-            for &idx in atom_indices {
-                if let Some(slot) = remove_mask.get_mut(idx)
-                    && !*slot
-                {
-                    *slot = true;
-                    removed += 1;
-                }
-            }
-            if removed == 0 {
-                return AtomicEditSummary {
-                    description: "No atoms deleted".to_string(),
-                    affected_atoms: 0,
-                };
-            }
-            let mut old_to_new: Vec<Option<usize>> = vec![None; n];
-            let mut new_atoms = Vec::with_capacity(n.saturating_sub(removed));
-            for (old_idx, atom) in assembly.atoms.iter().enumerate() {
-                if !remove_mask.get(old_idx).copied().unwrap_or(false) {
-                    if let Some(slot) = old_to_new.get_mut(old_idx) {
-                        *slot = Some(new_atoms.len());
-                    }
-                    new_atoms.push(atom.clone());
-                }
-            }
-            // Remap all inline covalent bond indices cleanly.
-            for atom in &mut new_atoms {
-                let remapped: Vec<(usize, crate::element::BondOrder)> = atom
-                    .bonds
-                    .iter()
-                    .filter_map(|b| {
-                        old_to_new
-                            .get(b.target())
-                            .copied()
-                            .flatten()
-                            .map(|new_nb| (new_nb, b.order()))
-                    })
-                    .collect();
-                atom.bonds.clear();
-                for (nb, ord) in remapped {
-                    let _ = atom.add_bond(nb, ord);
-                }
-            }
-            assembly.atoms = new_atoms;
-            AtomicEditSummary {
-                description: format!("Deleted {removed} atom(s)"),
-                affected_atoms: removed,
-            }
-        }
+        } => edit_set_flag(
+            assembly,
+            atom_indices,
+            AtomFlags::ACTIVE_SITE,
+            *active,
+            if *active { "Set" } else { "Cleared" },
+            "active-site flag on atom(s)",
+        ),
+        AtomicEditOp::DeleteAtoms { atom_indices } => edit_delete_atoms(assembly, atom_indices),
         AtomicEditOp::RePassivatePart { part_id, passivant } => {
-            let mut next_uid = assembly
-                .atoms
-                .iter()
-                .map(|a| a.stable_id)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            let opts = PassivationOptions {
-                default_passivant: *passivant,
-                ..PassivationOptions::default()
-            };
-            let added = match passivate_part(
-                &mut assembly.atoms,
-                *part_id,
-                &opts,
-                &mut next_uid,
-                &BuildBudget::default(),
-            ) {
-                Ok(stats) => {
-                    assembly.next_stable_id = next_uid;
-                    stats.passivants_added + stats.concave_bridges_inserted
-                }
-                Err(_) => 0,
-            };
-            AtomicEditSummary {
-                description: format!("Added {added} passivant/bridge atom(s)"),
-                affected_atoms: added,
-            }
+            edit_repassivate_part(assembly, *part_id, *passivant)
         }
         AtomicEditOp::TranslatePart {
             part_id,
             delta_angstrom,
-        } => {
-            let mut count = 0usize;
-            for a in &mut assembly.atoms {
-                if a.part_id == *part_id {
-                    a.pos[0] += delta_angstrom.x;
-                    a.pos[1] += delta_angstrom.y;
-                    a.pos[2] += delta_angstrom.z;
-                    count += 1;
-                }
-            }
-            AtomicEditSummary {
-                description: format!(
-                    "Translated {} ({count} atoms)",
-                    assembly.part_name(*part_id)
-                ),
-                affected_atoms: count,
-            }
-        }
-        AtomicEditOp::AddBond { a, b, order } => {
-            if *a == *b || *a >= assembly.atoms.len() || *b >= assembly.atoms.len() {
-                return AtomicEditSummary {
-                    description: "Cannot bond invalid or identical atoms".to_string(),
-                    affected_atoms: 0,
-                };
-            }
-            let ok_a = set_or_add_bond(&mut assembly.atoms, *a, *b, *order);
-            let ok_b = set_or_add_bond(&mut assembly.atoms, *b, *a, *order);
-            if ok_a && ok_b {
-                AtomicEditSummary {
-                    description: format!("Bonded atom #{a} and #{b}"),
-                    affected_atoms: 2,
-                }
-            } else {
-                AtomicEditSummary {
-                    description: format!("Atom #{a} or #{b} already at max coordination"),
-                    affected_atoms: 0,
-                }
-            }
-        }
-        AtomicEditOp::RemoveBond { a, b } => {
-            let mut removed = false;
-            if let Some(atom_a) = assembly.atoms.get_mut(*a) {
-                let before = atom_a.bonds.len();
-                atom_a.bonds.retain(|bn| bn.target() != *b);
-                removed |= atom_a.bonds.len() < before;
-            }
-            if let Some(atom_b) = assembly.atoms.get_mut(*b) {
-                let before = atom_b.bonds.len();
-                atom_b.bonds.retain(|bn| bn.target() != *a);
-                removed |= atom_b.bonds.len() < before;
-            }
-            AtomicEditSummary {
-                description: if removed {
-                    format!("Removed bond between #{a} and #{b}")
-                } else {
-                    format!("Atoms #{a} and #{b} were not bonded")
-                },
-                affected_atoms: if removed { 2 } else { 0 },
-            }
-        }
+        } => edit_translate_part(assembly, *part_id, *delta_angstrom),
+        AtomicEditOp::AddBond { a, b, order } => edit_add_bond(assembly, *a, *b, *order),
+        AtomicEditOp::RemoveBond { a, b } => edit_remove_bond(assembly, *a, *b),
         AtomicEditOp::AttachGroup {
             atom_indices,
             group,
-        } => {
-            let mut next_uid = assembly
-                .atoms
-                .iter()
-                .map(|a| a.stable_id)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            let mut added_total = 0usize;
-            for &host_idx in atom_indices {
-                let Some(host) = assembly.atoms.get(host_idx) else {
-                    continue;
-                };
-                if host.bond_count() >= 6 {
-                    continue;
-                }
-                let host_pos = host.position();
-                let host_el = host.element;
-                let part_id = host.part_id;
-                let dir = open_valence_direction(&assembly.atoms, host_idx);
-                let perp = arbitrary_perpendicular(dir);
-
-                let attach_single = |atoms: &mut Vec<Atom>,
-                                     uid: &mut u32,
-                                     el: Element,
-                                     hyb: Hybridization,
-                                     bond_len: f64,
-                                     attach_dir: DVec3,
-                                     parent: usize|
-                 -> Option<usize> {
-                    let pos = atoms.get(parent)?.position() + attach_dir * bond_len;
-                    let new_idx = atoms.len();
-                    let mut atom = Atom::new([pos.x, pos.y, pos.z], el, hyb, part_id, *uid);
-                    *uid = uid.saturating_add(1);
-                    if matches!(el, Element::H | Element::F | Element::Cl) {
-                        atom.flags = atom.flags.with(AtomFlags::PASSIVANT);
-                    }
-                    let _ = atom.add_bond(parent, BondOrder::Single);
-                    atoms.push(atom);
-                    if let Some(p_atom) = atoms.get_mut(parent) {
-                        let _ = p_atom.add_bond(new_idx, BondOrder::Single);
-                    }
-                    Some(new_idx)
-                };
-
-                match group {
-                    FunctionalGroup::Hydrogen => {
-                        let d = host_el.covalent_radius_angstrom()
-                            + Element::H.covalent_radius_angstrom();
-                        if attach_single(
-                            &mut assembly.atoms,
-                            &mut next_uid,
-                            Element::H,
-                            Hybridization::Terminal,
-                            d,
-                            dir,
-                            host_idx,
-                        )
-                        .is_some()
-                        {
-                            added_total += 1;
-                        }
-                    }
-                    FunctionalGroup::Fluorine => {
-                        let d = host_el.covalent_radius_angstrom()
-                            + Element::F.covalent_radius_angstrom();
-                        if attach_single(
-                            &mut assembly.atoms,
-                            &mut next_uid,
-                            Element::F,
-                            Hybridization::Terminal,
-                            d,
-                            dir,
-                            host_idx,
-                        )
-                        .is_some()
-                        {
-                            added_total += 1;
-                        }
-                    }
-                    FunctionalGroup::Chlorine => {
-                        let d = host_el.covalent_radius_angstrom()
-                            + Element::Cl.covalent_radius_angstrom();
-                        if attach_single(
-                            &mut assembly.atoms,
-                            &mut next_uid,
-                            Element::Cl,
-                            Hybridization::Terminal,
-                            d,
-                            dir,
-                            host_idx,
-                        )
-                        .is_some()
-                        {
-                            added_total += 1;
-                        }
-                    }
-                    FunctionalGroup::Hydroxyl => {
-                        let d_o = host_el.covalent_radius_angstrom()
-                            + Element::O.covalent_radius_angstrom();
-                        if let Some(o_idx) = attach_single(
-                            &mut assembly.atoms,
-                            &mut next_uid,
-                            Element::O,
-                            Hybridization::Sp3,
-                            d_o,
-                            dir,
-                            host_idx,
-                        ) {
-                            added_total += 1;
-                            // 104.5° H-O-host angle -> bend away from -dir by 104.5°
-                            let bend = (180.0 - 104.5_f64).to_radians();
-                            let h_dir = (dir * bend.cos() + perp * bend.sin()).normalize_or(perp);
-                            if attach_single(
-                                &mut assembly.atoms,
-                                &mut next_uid,
-                                Element::H,
-                                Hybridization::Terminal,
-                                0.96,
-                                h_dir,
-                                o_idx,
-                            )
-                            .is_some()
-                            {
-                                added_total += 1;
-                            }
-                        }
-                    }
-                    FunctionalGroup::Thiol => {
-                        let d_s = host_el.covalent_radius_angstrom()
-                            + Element::S.covalent_radius_angstrom();
-                        if let Some(s_idx) = attach_single(
-                            &mut assembly.atoms,
-                            &mut next_uid,
-                            Element::S,
-                            Hybridization::Sp3,
-                            d_s,
-                            dir,
-                            host_idx,
-                        ) {
-                            added_total += 1;
-                            let bend = (180.0 - 92.1_f64).to_radians();
-                            let h_dir = (dir * bend.cos() + perp * bend.sin()).normalize_or(perp);
-                            if attach_single(
-                                &mut assembly.atoms,
-                                &mut next_uid,
-                                Element::H,
-                                Hybridization::Terminal,
-                                1.34,
-                                h_dir,
-                                s_idx,
-                            )
-                            .is_some()
-                            {
-                                added_total += 1;
-                            }
-                        }
-                    }
-                    FunctionalGroup::Methyl => {
-                        let d_c = host_el.covalent_radius_angstrom()
-                            + Element::C.covalent_radius_angstrom();
-                        if let Some(c_idx) = attach_single(
-                            &mut assembly.atoms,
-                            &mut next_uid,
-                            Element::C,
-                            Hybridization::Sp3,
-                            d_c,
-                            dir,
-                            host_idx,
-                        ) {
-                            added_total += 1;
-                            let perp2 = dir.cross(perp).normalize_or(DVec3::Y);
-                            // Tetrahedral 109.47° from -dir => cos(70.53°) = 1/3 along +dir, sqrt(8)/3 radial.
-                            let cos_t = 1.0 / 3.0;
-                            let sin_t = (8.0_f64 / 9.0).sqrt();
-                            for k in 0..3 {
-                                let phi = (k as f64) * std::f64::consts::TAU / 3.0;
-                                let radial = perp * phi.cos() + perp2 * phi.sin();
-                                let h_dir = (dir * cos_t + radial * sin_t).normalize_or(dir);
-                                if attach_single(
-                                    &mut assembly.atoms,
-                                    &mut next_uid,
-                                    Element::H,
-                                    Hybridization::Terminal,
-                                    1.09,
-                                    h_dir,
-                                    c_idx,
-                                )
-                                .is_some()
-                                {
-                                    added_total += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                let _ = host_pos;
-            }
-            assembly.next_stable_id = next_uid;
-            AtomicEditSummary {
-                description: format!("Attached {} (+{added_total} atoms)", group.display_name()),
-                affected_atoms: added_total,
-            }
-        }
+        } => edit_attach_group(assembly, atom_indices, *group),
         AtomicEditOp::RotatePart {
             part_id,
             axis_origin,
             axis_dir,
             angle_deg,
-        } => {
-            let axis = axis_dir.normalize_or(DVec3::Z);
-            let q = DQuat::from_axis_angle(axis, angle_deg.to_radians());
-            let mut count = 0usize;
-            for a in &mut assembly.atoms {
-                if a.part_id == *part_id {
-                    let p = *axis_origin + q * (a.position() - *axis_origin);
-                    a.pos = [p.x, p.y, p.z];
-                    count += 1;
-                }
-            }
-            AtomicEditSummary {
-                description: format!(
-                    "Rotated {} by {angle_deg:+.1}° ({count} atoms)",
-                    assembly.part_name(*part_id)
-                ),
-                affected_atoms: count,
-            }
-        }
+        } => edit_rotate_part(assembly, *part_id, *axis_origin, *axis_dir, *angle_deg),
         AtomicEditOp::NudgeAtoms {
             atom_indices,
             delta_angstrom,
-        } => {
-            let mut count = 0usize;
-            for &idx in atom_indices {
-                if let Some(a) = assembly.atoms.get_mut(idx) {
-                    a.pos[0] += delta_angstrom.x;
-                    a.pos[1] += delta_angstrom.y;
-                    a.pos[2] += delta_angstrom.z;
-                    count += 1;
-                }
-            }
-            AtomicEditSummary {
-                description: format!("Nudged {count} atom(s)"),
-                affected_atoms: count,
-            }
-        }
+        } => edit_nudge_atoms(assembly, atom_indices, *delta_angstrom),
         AtomicEditOp::ApplyLocalPositions { updates, label } => {
-            let mut count = 0usize;
-            for &(idx, pos) in updates {
-                if let Some(a) = assembly.atoms.get_mut(idx) {
-                    a.pos = [pos.x, pos.y, pos.z];
-                    count += 1;
-                }
-            }
-            AtomicEditSummary {
-                description: format!("{label} ({count} atom(s))"),
-                affected_atoms: count,
-            }
+            edit_apply_local_positions(assembly, updates, label)
         }
-        AtomicEditOp::DeletePart { part_id } => {
-            let part_name = assembly.part_name(*part_id).to_string();
-            let indices: Vec<usize> = assembly
-                .atoms
-                .iter()
-                .enumerate()
-                .filter_map(|(i, a)| (a.part_id == *part_id).then_some(i))
-                .collect();
-            let del = apply_atomic_edit(
-                assembly,
-                &AtomicEditOp::DeleteAtoms {
-                    atom_indices: indices,
-                },
-            );
-            assembly.parts.retain(|p| p.id != *part_id);
-            assembly.mates.retain(|m| m.part_id() != *part_id);
-            AtomicEditSummary {
-                description: format!("Deleted part '{part_name}' ({} atoms)", del.affected_atoms),
-                affected_atoms: del.affected_atoms,
-            }
-        }
+        AtomicEditOp::DeletePart { part_id } => edit_delete_part(assembly, *part_id),
         AtomicEditOp::MergeParts {
             source_part,
             target_part,
-        } => {
-            if *source_part == *target_part {
-                return AtomicEditSummary {
-                    description: "Source and target parts are identical".to_string(),
-                    affected_atoms: 0,
-                };
-            }
-            let src_name = assembly.part_name(*source_part).to_string();
-            let dst_name = assembly.part_name(*target_part).to_string();
-            let mut moved = 0usize;
-            for a in &mut assembly.atoms {
-                if a.part_id == *source_part {
-                    a.part_id = *target_part;
-                    moved += 1;
-                }
-            }
-            assembly.parts.retain(|p| p.id != *source_part);
-            assembly.mates.retain(|m| m.part_id() != *source_part);
-            AtomicEditSummary {
-                description: format!("Merged '{src_name}' into '{dst_name}' ({moved} atoms)"),
-                affected_atoms: moved,
-            }
-        }
+        } => edit_merge_parts(assembly, *source_part, *target_part),
         AtomicEditOp::AddAtom {
             pos,
             element,
@@ -1153,289 +688,783 @@ pub fn apply_atomic_edit(assembly: &mut Assembly, op: &AtomicEditOp) -> AtomicEd
             part_id,
             bond_to,
             auto_passivate_h,
-        } => {
-            if !assembly.parts.iter().any(|p| p.id == *part_id) {
-                assembly.parts.push(PartMeta {
-                    id: *part_id,
-                    name: "Freehand Sketch".to_string(),
-                    material_summary: element.display_name().to_string(),
-                    visible: true,
-                    frozen: false,
-                });
-            }
-            let mut next_uid = assembly
-                .atoms
-                .iter()
-                .map(|a| a.stable_id)
-                .max()
-                .unwrap_or(0)
-                .max(assembly.next_stable_id)
-                .saturating_add(1);
-            let order_hint = bond_to.map_or(BondOrder::Single, |(_, o)| o);
-            let resolved_hyb = if matches!(hybridization, Hybridization::Unassigned) {
-                infer_hybridization_for_bond(*element, order_hint)
-            } else {
-                *hybridization
-            };
-            let new_idx = assembly.atoms.len();
-            let mut new_atom = Atom::new(
-                [pos.x, pos.y, pos.z],
-                *element,
-                resolved_hyb,
-                *part_id,
-                next_uid,
-            );
-            next_uid = next_uid.saturating_add(1);
-            if matches!(element, Element::H | Element::F | Element::Cl) {
-                new_atom.flags = new_atom.flags.with(AtomFlags::PASSIVANT);
-            }
-            assembly.atoms.push(new_atom);
-
-            if let Some((host_idx, order)) = *bond_to
-                && host_idx < new_idx
-            {
-                let _ = set_or_add_bond(&mut assembly.atoms, host_idx, new_idx, order);
-                let _ = set_or_add_bond(&mut assembly.atoms, new_idx, host_idx, order);
-                if let Some(host) = assembly.atoms.get_mut(host_idx)
-                    && matches!(order, BondOrder::Double | BondOrder::Triple)
-                {
-                    host.hybridization = infer_hybridization_for_bond(host.element, order);
-                }
-            }
-
-            let mut added = 1usize;
-            if *auto_passivate_h && !matches!(element, Element::H | Element::F | Element::Cl) {
-                added += auto_cap_atom_with_hydrogens(&mut assembly.atoms, new_idx, &mut next_uid);
-            }
-            assembly.next_stable_id = next_uid;
-            let suffix = if added > 1 {
-                format!(" + {} H", added - 1)
-            } else {
-                String::new()
-            };
-            AtomicEditSummary {
-                description: format!("Placed {}{suffix}", element.display_name()),
-                affected_atoms: added,
-            }
-        }
+        } => edit_add_atom(
+            assembly,
+            *pos,
+            *element,
+            *hybridization,
+            *part_id,
+            *bond_to,
+            *auto_passivate_h,
+        ),
         AtomicEditOp::ReplaceTerminalWithAtom {
             terminal_idx,
             element,
             bond_order,
             auto_passivate_h,
-        } => {
-            let Some(term) = assembly.atoms.get(*terminal_idx).cloned() else {
-                return AtomicEditSummary {
-                    description: "Target atom not found".to_string(),
-                    affected_atoms: 0,
-                };
-            };
-            let parent_opt = term.bonds.first().map(|b| b.target());
-            let new_pos = if let Some(parent_idx) = parent_opt
-                && let Some(parent) = assembly.atoms.get(parent_idx)
-            {
-                let dir = (term.position() - parent.position()).normalize_or(DVec3::Z);
-                let len = ideal_bond_length_angstrom(parent.element, *element, *bond_order);
-                parent.position() + dir * len
-            } else {
-                term.position()
-            };
-
-            let resolved_hyb = infer_hybridization_for_bond(*element, *bond_order);
-            if let Some(a) = assembly.atoms.get_mut(*terminal_idx) {
-                a.element = *element;
-                a.hybridization = resolved_hyb;
-                a.pos = [new_pos.x, new_pos.y, new_pos.z];
-                if matches!(element, Element::H | Element::F | Element::Cl) {
-                    a.flags = a.flags.with(AtomFlags::PASSIVANT);
-                } else {
-                    a.flags = a.flags.without(AtomFlags::PASSIVANT);
-                }
-            }
-            if let Some(parent_idx) = parent_opt {
-                let _ =
-                    set_or_add_bond(&mut assembly.atoms, parent_idx, *terminal_idx, *bond_order);
-                let _ =
-                    set_or_add_bond(&mut assembly.atoms, *terminal_idx, parent_idx, *bond_order);
-                if let Some(parent) = assembly.atoms.get_mut(parent_idx)
-                    && matches!(bond_order, BondOrder::Double | BondOrder::Triple)
-                {
-                    parent.hybridization =
-                        infer_hybridization_for_bond(parent.element, *bond_order);
-                }
-            }
-
-            let mut next_uid = assembly
-                .atoms
-                .iter()
-                .map(|a| a.stable_id)
-                .max()
-                .unwrap_or(0)
-                .max(assembly.next_stable_id)
-                .saturating_add(1);
-            let mut added_h = 0usize;
-            if *auto_passivate_h && !matches!(element, Element::H | Element::F | Element::Cl) {
-                added_h =
-                    auto_cap_atom_with_hydrogens(&mut assembly.atoms, *terminal_idx, &mut next_uid);
-            }
-            assembly.next_stable_id = next_uid;
-            let suffix = if added_h > 0 {
-                format!(" (+{added_h} H)")
-            } else {
-                String::new()
-            };
-            AtomicEditSummary {
-                description: format!("Grew {}{suffix}", element.display_name()),
-                affected_atoms: 1 + added_h,
-            }
-        }
-        AtomicEditOp::CycleBondOrder { a, b } => {
-            let current = assembly
-                .atoms
-                .get(*a)
-                .and_then(|at| at.bonds.iter().find(|bn| bn.target() == *b))
-                .map(|bn| bn.order());
-            let Some(cur_order) = current else {
-                return AtomicEditSummary {
-                    description: format!("Atoms #{a} and #{b} are not bonded"),
-                    affected_atoms: 0,
-                };
-            };
-            let next_order = match cur_order {
-                BondOrder::Single | BondOrder::Reconstructed => BondOrder::Double,
-                BondOrder::Double | BondOrder::Aromatic => BondOrder::Triple,
-                BondOrder::Triple => BondOrder::Single,
-            };
-            let _ = set_or_add_bond(&mut assembly.atoms, *a, *b, next_order);
-            let _ = set_or_add_bond(&mut assembly.atoms, *b, *a, next_order);
-            for idx in [*a, *b] {
-                if let Some(atom) = assembly.atoms.get_mut(idx) {
-                    let max_ord = atom
-                        .bonds
-                        .iter()
-                        .map(|bn| bn.order())
-                        .max_by_key(|o| bond_order_weight(*o))
-                        .unwrap_or(BondOrder::Single);
-                    atom.hybridization = infer_hybridization_for_bond(atom.element, max_ord);
-                }
-            }
-            let order_name = match next_order {
-                BondOrder::Single | BondOrder::Reconstructed => "Single",
-                BondOrder::Double | BondOrder::Aromatic => "Double",
-                BondOrder::Triple => "Triple",
-            };
-            AtomicEditSummary {
-                description: format!("Set bond #{a}–#{b} to {order_name}"),
-                affected_atoms: 2,
-            }
-        }
+        } => edit_replace_terminal_with_atom(
+            assembly,
+            *terminal_idx,
+            *element,
+            *bond_order,
+            *auto_passivate_h,
+        ),
+        AtomicEditOp::CycleBondOrder { a, b } => edit_cycle_bond_order(assembly, *a, *b),
         AtomicEditOp::CloneAtoms {
             atom_indices,
             delta_angstrom,
             target_part_id,
-        } => {
-            let mut unique: Vec<usize> = Vec::with_capacity(atom_indices.len());
-            let mut seen: HashSet<usize> = HashSet::new();
-            for &idx in atom_indices {
-                if idx < assembly.atoms.len() && seen.insert(idx) {
-                    unique.push(idx);
-                }
-            }
-            if unique.is_empty() {
-                return AtomicEditSummary {
-                    description: "No atoms selected to clone".to_string(),
-                    affected_atoms: 0,
-                };
-            }
-            let mut next_uid = assembly
-                .atoms
-                .iter()
-                .map(|a| a.stable_id)
-                .max()
-                .unwrap_or(0)
-                .max(assembly.next_stable_id)
-                .saturating_add(1);
-            let base_new = assembly.atoms.len();
-            let mut old_to_new: HashMap<usize, usize> = HashMap::with_capacity(unique.len());
-            for (offset, &old_idx) in unique.iter().enumerate() {
-                old_to_new.insert(old_idx, base_new + offset);
-            }
-            let mut cloned_atoms: Vec<Atom> = Vec::with_capacity(unique.len());
-            for &old_idx in &unique {
-                if let Some(src) = assembly.atoms.get(old_idx) {
-                    let mut copy = src.clone();
-                    copy.pos[0] += delta_angstrom.x;
-                    copy.pos[1] += delta_angstrom.y;
-                    copy.pos[2] += delta_angstrom.z;
-                    copy.stable_id = next_uid;
-                    next_uid = next_uid.saturating_add(1);
-                    if let Some(pid) = *target_part_id {
-                        copy.part_id = pid;
-                    }
-                    copy.bonds.clear();
-                    for b in &src.bonds {
-                        if let Some(&new_nb) = old_to_new.get(&b.target()) {
-                            let _ = copy.add_bond(new_nb, b.order());
-                        }
-                    }
-                    cloned_atoms.push(copy);
-                }
-            }
-            let count = cloned_atoms.len();
-            assembly.atoms.extend(cloned_atoms);
-            assembly.next_stable_id = next_uid;
-            AtomicEditSummary {
-                description: format!("Cloned {count} atom(s)"),
-                affected_atoms: count,
-            }
-        }
+        } => edit_clone_atoms(assembly, atom_indices, *delta_angstrom, *target_part_id),
         AtomicEditOp::SplitSelectionToPart {
             atom_indices,
             part_name,
-        } => {
-            let selected: HashSet<usize> = atom_indices
-                .iter()
-                .copied()
-                .filter(|&i| i < assembly.atoms.len())
-                .collect();
-            if selected.is_empty() {
-                return AtomicEditSummary {
-                    description: "No atoms selected to split".to_string(),
-                    affected_atoms: 0,
-                };
-            }
-            let new_part_id = assembly
-                .parts
-                .iter()
-                .map(|p| p.id)
-                .max()
-                .map_or(0, |m| m.saturating_add(1));
-            let label = if part_name.trim().is_empty() {
-                format!("Custom Part {}", usize::from(new_part_id) + 1)
-            } else {
-                part_name.trim().to_string()
+        } => edit_split_selection_to_part(assembly, atom_indices, part_name),
+    }
+}
+
+fn next_stable_uid(assembly: &Assembly) -> u32 {
+    assembly
+        .atoms
+        .iter()
+        .map(|a| a.stable_id)
+        .max()
+        .unwrap_or(0)
+        .max(assembly.next_stable_id)
+        .saturating_add(1)
+}
+
+fn edit_transmute_element(
+    assembly: &mut Assembly,
+    atom_indices: &[usize],
+    target: Element,
+) -> AtomicEditSummary {
+    let mut count = 0usize;
+    for &idx in atom_indices {
+        if let Some(a) = assembly.atoms.get_mut(idx) {
+            a.element = target;
+            a.hybridization = match target {
+                Element::H | Element::F | Element::Cl => Hybridization::Terminal,
+                Element::C | Element::Si | Element::Ge if a.bond_count() == 3 => Hybridization::Sp2,
+                _ => Hybridization::Sp3,
             };
-            assembly.parts.push(PartMeta {
-                id: new_part_id,
-                name: label.clone(),
-                material_summary: format!("{} atoms", selected.len()),
-                visible: true,
-                frozen: false,
-            });
-            for (idx, atom) in assembly.atoms.iter_mut().enumerate() {
-                let in_sel = selected.contains(&idx);
-                if in_sel {
-                    atom.part_id = new_part_id;
-                    atom.bonds.retain(|bn| selected.contains(&bn.target()));
-                } else {
-                    atom.bonds.retain(|bn| !selected.contains(&bn.target()));
+            count += 1;
+        }
+    }
+    AtomicEditSummary {
+        description: format!("Transmuted {count} atom(s) to {}", target.display_name()),
+        affected_atoms: count,
+    }
+}
+
+fn edit_set_flag(
+    assembly: &mut Assembly,
+    atom_indices: &[usize],
+    flag: AtomFlags,
+    enabled: bool,
+    verb: &str,
+    noun: &str,
+) -> AtomicEditSummary {
+    let mut count = 0usize;
+    for &idx in atom_indices {
+        if let Some(a) = assembly.atoms.get_mut(idx) {
+            a.flags = if enabled {
+                a.flags.with(flag)
+            } else {
+                a.flags.without(flag)
+            };
+            count += 1;
+        }
+    }
+    let description = if flag == AtomFlags::ACTIVE_SITE {
+        format!("{verb} active-site flag on {count} atom(s)")
+    } else {
+        format!("{verb} {count} {noun}")
+    };
+    AtomicEditSummary {
+        description,
+        affected_atoms: count,
+    }
+}
+
+fn edit_delete_atoms(assembly: &mut Assembly, atom_indices: &[usize]) -> AtomicEditSummary {
+    let n = assembly.atoms.len();
+    let mut remove_mask = vec![false; n];
+    let mut removed = 0usize;
+    for &idx in atom_indices {
+        if let Some(slot) = remove_mask.get_mut(idx)
+            && !*slot
+        {
+            *slot = true;
+            removed += 1;
+        }
+    }
+    if removed == 0 {
+        return AtomicEditSummary {
+            description: "No atoms deleted".to_string(),
+            affected_atoms: 0,
+        };
+    }
+    let mut old_to_new: Vec<Option<usize>> = vec![None; n];
+    let mut new_atoms = Vec::with_capacity(n.saturating_sub(removed));
+    for (old_idx, atom) in assembly.atoms.iter().enumerate() {
+        if !remove_mask.get(old_idx).copied().unwrap_or(false) {
+            if let Some(slot) = old_to_new.get_mut(old_idx) {
+                *slot = Some(new_atoms.len());
+            }
+            new_atoms.push(atom.clone());
+        }
+    }
+    // Remap all inline covalent bond indices cleanly.
+    for atom in &mut new_atoms {
+        let remapped: Vec<(usize, crate::element::BondOrder)> = atom
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                old_to_new
+                    .get(b.target())
+                    .copied()
+                    .flatten()
+                    .map(|new_nb| (new_nb, b.order()))
+            })
+            .collect();
+        atom.bonds.clear();
+        for (nb, ord) in remapped {
+            let _ = atom.add_bond(nb, ord);
+        }
+    }
+    assembly.atoms = new_atoms;
+    AtomicEditSummary {
+        description: format!("Deleted {removed} atom(s)"),
+        affected_atoms: removed,
+    }
+}
+
+fn edit_repassivate_part(
+    assembly: &mut Assembly,
+    part_id: u16,
+    passivant: Passivant,
+) -> AtomicEditSummary {
+    let mut next_uid = next_stable_uid(assembly);
+    let opts = PassivationOptions {
+        default_passivant: passivant,
+        ..PassivationOptions::default()
+    };
+    let added = match passivate_part(
+        &mut assembly.atoms,
+        part_id,
+        &opts,
+        &mut next_uid,
+        &BuildBudget::default(),
+    ) {
+        Ok(stats) => {
+            assembly.next_stable_id = next_uid;
+            stats.passivants_added + stats.concave_bridges_inserted
+        }
+        Err(_) => 0,
+    };
+    AtomicEditSummary {
+        description: format!("Added {added} passivant/bridge atom(s)"),
+        affected_atoms: added,
+    }
+}
+
+fn edit_translate_part(
+    assembly: &mut Assembly,
+    part_id: u16,
+    delta_angstrom: DVec3,
+) -> AtomicEditSummary {
+    let mut count = 0usize;
+    for a in &mut assembly.atoms {
+        if a.part_id == part_id {
+            a.pos[0] += delta_angstrom.x;
+            a.pos[1] += delta_angstrom.y;
+            a.pos[2] += delta_angstrom.z;
+            count += 1;
+        }
+    }
+    AtomicEditSummary {
+        description: format!("Translated {} ({count} atoms)", assembly.part_name(part_id)),
+        affected_atoms: count,
+    }
+}
+
+fn edit_add_bond(
+    assembly: &mut Assembly,
+    a: usize,
+    b: usize,
+    order: BondOrder,
+) -> AtomicEditSummary {
+    if a == b || a >= assembly.atoms.len() || b >= assembly.atoms.len() {
+        return AtomicEditSummary {
+            description: "Cannot bond invalid or identical atoms".to_string(),
+            affected_atoms: 0,
+        };
+    }
+    let ok_a = set_or_add_bond(&mut assembly.atoms, a, b, order);
+    let ok_b = set_or_add_bond(&mut assembly.atoms, b, a, order);
+    if ok_a && ok_b {
+        AtomicEditSummary {
+            description: format!("Bonded atom #{a} and #{b}"),
+            affected_atoms: 2,
+        }
+    } else {
+        AtomicEditSummary {
+            description: format!("Atom #{a} or #{b} already at max coordination"),
+            affected_atoms: 0,
+        }
+    }
+}
+
+fn edit_remove_bond(assembly: &mut Assembly, a: usize, b: usize) -> AtomicEditSummary {
+    let mut removed = false;
+    if let Some(atom_a) = assembly.atoms.get_mut(a) {
+        let before = atom_a.bonds.len();
+        atom_a.bonds.retain(|bn| bn.target() != b);
+        removed |= atom_a.bonds.len() < before;
+    }
+    if let Some(atom_b) = assembly.atoms.get_mut(b) {
+        let before = atom_b.bonds.len();
+        atom_b.bonds.retain(|bn| bn.target() != a);
+        removed |= atom_b.bonds.len() < before;
+    }
+    AtomicEditSummary {
+        description: if removed {
+            format!("Removed bond between #{a} and #{b}")
+        } else {
+            format!("Atoms #{a} and #{b} were not bonded")
+        },
+        affected_atoms: if removed { 2 } else { 0 },
+    }
+}
+
+fn attach_single_bonded_atom(
+    atoms: &mut Vec<Atom>,
+    uid: &mut u32,
+    el: Element,
+    hyb: Hybridization,
+    bond_len: f64,
+    attach_dir: DVec3,
+    parent: usize,
+) -> Option<usize> {
+    let parent_atom = atoms.get(parent)?;
+    let pos = parent_atom.position() + attach_dir * bond_len;
+    let part_id = parent_atom.part_id;
+    let new_idx = atoms.len();
+    let mut atom = Atom::new([pos.x, pos.y, pos.z], el, hyb, part_id, *uid);
+    *uid = uid.saturating_add(1);
+    if matches!(el, Element::H | Element::F | Element::Cl) {
+        atom.flags = atom.flags.with(AtomFlags::PASSIVANT);
+    }
+    let _ = atom.add_bond(parent, BondOrder::Single);
+    atoms.push(atom);
+    if let Some(p_atom) = atoms.get_mut(parent) {
+        let _ = p_atom.add_bond(new_idx, BondOrder::Single);
+    }
+    Some(new_idx)
+}
+
+fn edit_attach_group(
+    assembly: &mut Assembly,
+    atom_indices: &[usize],
+    group: FunctionalGroup,
+) -> AtomicEditSummary {
+    let mut next_uid = next_stable_uid(assembly);
+    let mut added_total = 0usize;
+    for &host_idx in atom_indices {
+        let Some(host) = assembly.atoms.get(host_idx) else {
+            continue;
+        };
+        if host.bond_count() >= 6 {
+            continue;
+        }
+        let host_el = host.element;
+        let dir = open_valence_direction(&assembly.atoms, host_idx);
+        let perp = arbitrary_perpendicular(dir);
+
+        match group {
+            FunctionalGroup::Hydrogen | FunctionalGroup::Fluorine | FunctionalGroup::Chlorine => {
+                let el = match group {
+                    FunctionalGroup::Hydrogen => Element::H,
+                    FunctionalGroup::Fluorine => Element::F,
+                    FunctionalGroup::Chlorine => Element::Cl,
+                    _ => unreachable!(),
+                };
+                let d = host_el.covalent_radius_angstrom() + el.covalent_radius_angstrom();
+                if attach_single_bonded_atom(
+                    &mut assembly.atoms,
+                    &mut next_uid,
+                    el,
+                    Hybridization::Terminal,
+                    d,
+                    dir,
+                    host_idx,
+                )
+                .is_some()
+                {
+                    added_total += 1;
                 }
             }
-            AtomicEditSummary {
-                description: format!("Split {} atom(s) into '{label}'", selected.len()),
-                affected_atoms: selected.len(),
+            FunctionalGroup::Hydroxyl | FunctionalGroup::Thiol => {
+                let (head_el, bend_deg, h_len) = if matches!(group, FunctionalGroup::Hydroxyl) {
+                    (Element::O, 104.5_f64, 0.96)
+                } else {
+                    (Element::S, 92.1_f64, 1.34)
+                };
+                let d_head =
+                    host_el.covalent_radius_angstrom() + head_el.covalent_radius_angstrom();
+                if let Some(head_idx) = attach_single_bonded_atom(
+                    &mut assembly.atoms,
+                    &mut next_uid,
+                    head_el,
+                    Hybridization::Sp3,
+                    d_head,
+                    dir,
+                    host_idx,
+                ) {
+                    added_total += 1;
+                    let bend = (180.0 - bend_deg).to_radians();
+                    let h_dir = (dir * bend.cos() + perp * bend.sin()).normalize_or(perp);
+                    if attach_single_bonded_atom(
+                        &mut assembly.atoms,
+                        &mut next_uid,
+                        Element::H,
+                        Hybridization::Terminal,
+                        h_len,
+                        h_dir,
+                        head_idx,
+                    )
+                    .is_some()
+                    {
+                        added_total += 1;
+                    }
+                }
+            }
+            FunctionalGroup::Methyl => {
+                let d_c =
+                    host_el.covalent_radius_angstrom() + Element::C.covalent_radius_angstrom();
+                if let Some(c_idx) = attach_single_bonded_atom(
+                    &mut assembly.atoms,
+                    &mut next_uid,
+                    Element::C,
+                    Hybridization::Sp3,
+                    d_c,
+                    dir,
+                    host_idx,
+                ) {
+                    added_total += 1;
+                    let perp2 = dir.cross(perp).normalize_or(DVec3::Y);
+                    // Tetrahedral 109.47° from -dir => cos(70.53°) = 1/3 along +dir, sqrt(8)/3 radial.
+                    let cos_t = 1.0 / 3.0;
+                    let sin_t = (8.0_f64 / 9.0).sqrt();
+                    for k in 0..3 {
+                        let phi = (k as f64) * std::f64::consts::TAU / 3.0;
+                        let radial = perp * phi.cos() + perp2 * phi.sin();
+                        let h_dir = (dir * cos_t + radial * sin_t).normalize_or(dir);
+                        if attach_single_bonded_atom(
+                            &mut assembly.atoms,
+                            &mut next_uid,
+                            Element::H,
+                            Hybridization::Terminal,
+                            1.09,
+                            h_dir,
+                            c_idx,
+                        )
+                        .is_some()
+                        {
+                            added_total += 1;
+                        }
+                    }
+                }
             }
         }
+    }
+    assembly.next_stable_id = next_uid;
+    AtomicEditSummary {
+        description: format!("Attached {} (+{added_total} atoms)", group.display_name()),
+        affected_atoms: added_total,
+    }
+}
+
+fn edit_rotate_part(
+    assembly: &mut Assembly,
+    part_id: u16,
+    axis_origin: DVec3,
+    axis_dir: DVec3,
+    angle_deg: f64,
+) -> AtomicEditSummary {
+    let axis = axis_dir.normalize_or(DVec3::Z);
+    let q = DQuat::from_axis_angle(axis, angle_deg.to_radians());
+    let mut count = 0usize;
+    for a in &mut assembly.atoms {
+        if a.part_id == part_id {
+            let p = axis_origin + q * (a.position() - axis_origin);
+            a.pos = [p.x, p.y, p.z];
+            count += 1;
+        }
+    }
+    AtomicEditSummary {
+        description: format!(
+            "Rotated {} by {angle_deg:+.1}° ({count} atoms)",
+            assembly.part_name(part_id)
+        ),
+        affected_atoms: count,
+    }
+}
+
+fn edit_nudge_atoms(
+    assembly: &mut Assembly,
+    atom_indices: &[usize],
+    delta_angstrom: DVec3,
+) -> AtomicEditSummary {
+    let mut count = 0usize;
+    for &idx in atom_indices {
+        if let Some(a) = assembly.atoms.get_mut(idx) {
+            a.pos[0] += delta_angstrom.x;
+            a.pos[1] += delta_angstrom.y;
+            a.pos[2] += delta_angstrom.z;
+            count += 1;
+        }
+    }
+    AtomicEditSummary {
+        description: format!("Nudged {count} atom(s)"),
+        affected_atoms: count,
+    }
+}
+
+fn edit_apply_local_positions(
+    assembly: &mut Assembly,
+    updates: &[(usize, DVec3)],
+    label: &str,
+) -> AtomicEditSummary {
+    let mut count = 0usize;
+    for &(idx, pos) in updates {
+        if let Some(a) = assembly.atoms.get_mut(idx) {
+            a.pos = [pos.x, pos.y, pos.z];
+            count += 1;
+        }
+    }
+    AtomicEditSummary {
+        description: format!("{label} ({count} atom(s))"),
+        affected_atoms: count,
+    }
+}
+
+fn edit_delete_part(assembly: &mut Assembly, part_id: u16) -> AtomicEditSummary {
+    let part_name = assembly.part_name(part_id).to_string();
+    let indices: Vec<usize> = assembly
+        .atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| (a.part_id == part_id).then_some(i))
+        .collect();
+    let del = edit_delete_atoms(assembly, &indices);
+    assembly.parts.retain(|p| p.id != part_id);
+    assembly.mates.retain(|m| m.part_id() != part_id);
+    AtomicEditSummary {
+        description: format!("Deleted part '{part_name}' ({} atoms)", del.affected_atoms),
+        affected_atoms: del.affected_atoms,
+    }
+}
+
+fn edit_merge_parts(
+    assembly: &mut Assembly,
+    source_part: u16,
+    target_part: u16,
+) -> AtomicEditSummary {
+    if source_part == target_part {
+        return AtomicEditSummary {
+            description: "Source and target parts are identical".to_string(),
+            affected_atoms: 0,
+        };
+    }
+    let src_name = assembly.part_name(source_part).to_string();
+    let dst_name = assembly.part_name(target_part).to_string();
+    let mut moved = 0usize;
+    for a in &mut assembly.atoms {
+        if a.part_id == source_part {
+            a.part_id = target_part;
+            moved += 1;
+        }
+    }
+    assembly.parts.retain(|p| p.id != source_part);
+    assembly.mates.retain(|m| m.part_id() != source_part);
+    AtomicEditSummary {
+        description: format!("Merged '{src_name}' into '{dst_name}' ({moved} atoms)"),
+        affected_atoms: moved,
+    }
+}
+
+fn edit_add_atom(
+    assembly: &mut Assembly,
+    pos: DVec3,
+    element: Element,
+    hybridization: Hybridization,
+    part_id: u16,
+    bond_to: Option<(usize, BondOrder)>,
+    auto_passivate_h: bool,
+) -> AtomicEditSummary {
+    if !assembly.parts.iter().any(|p| p.id == part_id) {
+        assembly.parts.push(PartMeta {
+            id: part_id,
+            name: "Freehand Sketch".to_string(),
+            material_summary: element.display_name().to_string(),
+            visible: true,
+            frozen: false,
+        });
+    }
+    let mut next_uid = next_stable_uid(assembly);
+    let order_hint = bond_to.map_or(BondOrder::Single, |(_, o)| o);
+    let resolved_hyb = if matches!(hybridization, Hybridization::Unassigned) {
+        infer_hybridization_for_bond(element, order_hint)
+    } else {
+        hybridization
+    };
+    let new_idx = assembly.atoms.len();
+    let mut new_atom = Atom::new(
+        [pos.x, pos.y, pos.z],
+        element,
+        resolved_hyb,
+        part_id,
+        next_uid,
+    );
+    next_uid = next_uid.saturating_add(1);
+    if matches!(element, Element::H | Element::F | Element::Cl) {
+        new_atom.flags = new_atom.flags.with(AtomFlags::PASSIVANT);
+    }
+    assembly.atoms.push(new_atom);
+
+    if let Some((host_idx, order)) = bond_to
+        && host_idx < new_idx
+    {
+        let _ = set_or_add_bond(&mut assembly.atoms, host_idx, new_idx, order);
+        let _ = set_or_add_bond(&mut assembly.atoms, new_idx, host_idx, order);
+        if let Some(host) = assembly.atoms.get_mut(host_idx)
+            && matches!(order, BondOrder::Double | BondOrder::Triple)
+        {
+            host.hybridization = infer_hybridization_for_bond(host.element, order);
+        }
+    }
+
+    let mut added = 1usize;
+    if auto_passivate_h && !matches!(element, Element::H | Element::F | Element::Cl) {
+        added += auto_cap_atom_with_hydrogens(&mut assembly.atoms, new_idx, &mut next_uid);
+    }
+    assembly.next_stable_id = next_uid;
+    let suffix = if added > 1 {
+        format!(" + {} H", added - 1)
+    } else {
+        String::new()
+    };
+    AtomicEditSummary {
+        description: format!("Placed {}{suffix}", element.display_name()),
+        affected_atoms: added,
+    }
+}
+
+fn edit_replace_terminal_with_atom(
+    assembly: &mut Assembly,
+    terminal_idx: usize,
+    element: Element,
+    bond_order: BondOrder,
+    auto_passivate_h: bool,
+) -> AtomicEditSummary {
+    let Some(term) = assembly.atoms.get(terminal_idx).cloned() else {
+        return AtomicEditSummary {
+            description: "Target atom not found".to_string(),
+            affected_atoms: 0,
+        };
+    };
+    let parent_opt = term.bonds.first().map(|b| b.target());
+    let new_pos = if let Some(parent_idx) = parent_opt
+        && let Some(parent) = assembly.atoms.get(parent_idx)
+    {
+        let dir = (term.position() - parent.position()).normalize_or(DVec3::Z);
+        let len = ideal_bond_length_angstrom(parent.element, element, bond_order);
+        parent.position() + dir * len
+    } else {
+        term.position()
+    };
+
+    let resolved_hyb = infer_hybridization_for_bond(element, bond_order);
+    if let Some(a) = assembly.atoms.get_mut(terminal_idx) {
+        a.element = element;
+        a.hybridization = resolved_hyb;
+        a.pos = [new_pos.x, new_pos.y, new_pos.z];
+        if matches!(element, Element::H | Element::F | Element::Cl) {
+            a.flags = a.flags.with(AtomFlags::PASSIVANT);
+        } else {
+            a.flags = a.flags.without(AtomFlags::PASSIVANT);
+        }
+    }
+    if let Some(parent_idx) = parent_opt {
+        let _ = set_or_add_bond(&mut assembly.atoms, parent_idx, terminal_idx, bond_order);
+        let _ = set_or_add_bond(&mut assembly.atoms, terminal_idx, parent_idx, bond_order);
+        if let Some(parent) = assembly.atoms.get_mut(parent_idx)
+            && matches!(bond_order, BondOrder::Double | BondOrder::Triple)
+        {
+            parent.hybridization = infer_hybridization_for_bond(parent.element, bond_order);
+        }
+    }
+
+    let mut next_uid = next_stable_uid(assembly);
+    let mut added_h = 0usize;
+    if auto_passivate_h && !matches!(element, Element::H | Element::F | Element::Cl) {
+        added_h = auto_cap_atom_with_hydrogens(&mut assembly.atoms, terminal_idx, &mut next_uid);
+    }
+    assembly.next_stable_id = next_uid;
+    let suffix = if added_h > 0 {
+        format!(" (+{added_h} H)")
+    } else {
+        String::new()
+    };
+    AtomicEditSummary {
+        description: format!("Grew {}{suffix}", element.display_name()),
+        affected_atoms: 1 + added_h,
+    }
+}
+
+fn edit_cycle_bond_order(assembly: &mut Assembly, a: usize, b: usize) -> AtomicEditSummary {
+    let current = assembly
+        .atoms
+        .get(a)
+        .and_then(|at| at.bonds.iter().find(|bn| bn.target() == b))
+        .map(|bn| bn.order());
+    let Some(cur_order) = current else {
+        return AtomicEditSummary {
+            description: format!("Atoms #{a} and #{b} are not bonded"),
+            affected_atoms: 0,
+        };
+    };
+    let next_order = match cur_order {
+        BondOrder::Single | BondOrder::Reconstructed => BondOrder::Double,
+        BondOrder::Double | BondOrder::Aromatic => BondOrder::Triple,
+        BondOrder::Triple => BondOrder::Single,
+    };
+    let _ = set_or_add_bond(&mut assembly.atoms, a, b, next_order);
+    let _ = set_or_add_bond(&mut assembly.atoms, b, a, next_order);
+    for idx in [a, b] {
+        if let Some(atom) = assembly.atoms.get_mut(idx) {
+            let max_ord = atom
+                .bonds
+                .iter()
+                .map(|bn| bn.order())
+                .max_by_key(|o| bond_order_weight(*o))
+                .unwrap_or(BondOrder::Single);
+            atom.hybridization = infer_hybridization_for_bond(atom.element, max_ord);
+        }
+    }
+    let order_name = match next_order {
+        BondOrder::Single | BondOrder::Reconstructed => "Single",
+        BondOrder::Double | BondOrder::Aromatic => "Double",
+        BondOrder::Triple => "Triple",
+    };
+    AtomicEditSummary {
+        description: format!("Set bond #{a}–#{b} to {order_name}"),
+        affected_atoms: 2,
+    }
+}
+
+fn edit_clone_atoms(
+    assembly: &mut Assembly,
+    atom_indices: &[usize],
+    delta_angstrom: DVec3,
+    target_part_id: Option<u16>,
+) -> AtomicEditSummary {
+    let mut unique: Vec<usize> = Vec::with_capacity(atom_indices.len());
+    let mut seen: HashSet<usize> = HashSet::new();
+    for &idx in atom_indices {
+        if idx < assembly.atoms.len() && seen.insert(idx) {
+            unique.push(idx);
+        }
+    }
+    if unique.is_empty() {
+        return AtomicEditSummary {
+            description: "No atoms selected to clone".to_string(),
+            affected_atoms: 0,
+        };
+    }
+    let mut next_uid = next_stable_uid(assembly);
+    let base_new = assembly.atoms.len();
+    let mut old_to_new: HashMap<usize, usize> = HashMap::with_capacity(unique.len());
+    for (offset, &old_idx) in unique.iter().enumerate() {
+        old_to_new.insert(old_idx, base_new + offset);
+    }
+    let mut cloned_atoms: Vec<Atom> = Vec::with_capacity(unique.len());
+    for &old_idx in &unique {
+        if let Some(src) = assembly.atoms.get(old_idx) {
+            let mut copy = src.clone();
+            copy.pos[0] += delta_angstrom.x;
+            copy.pos[1] += delta_angstrom.y;
+            copy.pos[2] += delta_angstrom.z;
+            copy.stable_id = next_uid;
+            next_uid = next_uid.saturating_add(1);
+            if let Some(pid) = target_part_id {
+                copy.part_id = pid;
+            }
+            copy.bonds.clear();
+            for b in &src.bonds {
+                if let Some(&new_nb) = old_to_new.get(&b.target()) {
+                    let _ = copy.add_bond(new_nb, b.order());
+                }
+            }
+            cloned_atoms.push(copy);
+        }
+    }
+    let count = cloned_atoms.len();
+    assembly.atoms.extend(cloned_atoms);
+    assembly.next_stable_id = next_uid;
+    AtomicEditSummary {
+        description: format!("Cloned {count} atom(s)"),
+        affected_atoms: count,
+    }
+}
+
+fn edit_split_selection_to_part(
+    assembly: &mut Assembly,
+    atom_indices: &[usize],
+    part_name: &str,
+) -> AtomicEditSummary {
+    let selected: HashSet<usize> = atom_indices
+        .iter()
+        .copied()
+        .filter(|&i| i < assembly.atoms.len())
+        .collect();
+    if selected.is_empty() {
+        return AtomicEditSummary {
+            description: "No atoms selected to split".to_string(),
+            affected_atoms: 0,
+        };
+    }
+    let new_part_id = assembly
+        .parts
+        .iter()
+        .map(|p| p.id)
+        .max()
+        .map_or(0, |m| m.saturating_add(1));
+    let label = if part_name.trim().is_empty() {
+        format!("Custom Part {}", usize::from(new_part_id) + 1)
+    } else {
+        part_name.trim().to_string()
+    };
+    assembly.parts.push(PartMeta {
+        id: new_part_id,
+        name: label.clone(),
+        material_summary: format!("{} atoms", selected.len()),
+        visible: true,
+        frozen: false,
+    });
+    for (idx, atom) in assembly.atoms.iter_mut().enumerate() {
+        let in_sel = selected.contains(&idx);
+        if in_sel {
+            atom.part_id = new_part_id;
+            atom.bonds.retain(|bn| selected.contains(&bn.target()));
+        } else {
+            atom.bonds.retain(|bn| !selected.contains(&bn.target()));
+        }
+    }
+    AtomicEditSummary {
+        description: format!("Split {} atom(s) into '{label}'", selected.len()),
+        affected_atoms: selected.len(),
     }
 }
 
