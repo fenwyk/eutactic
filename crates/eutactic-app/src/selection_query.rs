@@ -837,6 +837,9 @@ pub fn build_composable_selection_inspector_card(
                     )
                     .role(Role::Button)
                     .label(format!("Apply saved selection @{name}"))
+                    .background(bg)
+                    .corner_radius(Radius::Sm)
+                    .border(1.0, border)
                     .on_click(clone!([state, ui, name], move || {
                         let mode = state.borrow().selection_combine_mode;
                         match state.borrow_mut().apply_named_selection(&name, mode) {
@@ -855,13 +858,7 @@ pub fn build_composable_selection_inspector_card(
                     }))
                     .build()
                     .key(format!("saved-selection-apply-{name}"))
-                    .with_style(move |s| {
-                        s.flex_grow(1.0)
-                            .min_width(0.0)
-                            .background(bg)
-                            .corner_radius(Radius::Sm)
-                            .border(1.0, border)
-                    }),
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 )
                 .build()
                 .with_style(|s| s.flex_grow(1.0).min_width(0.0));

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::f32::consts::TAU;
 use std::rc::Rc;
 
-use lumina::{AlignItems, CursorStyle, JustifyContent, Position, Radius, Role, Space, View, clone};
+use lumina::{AlignItems, JustifyContent, Position, Radius, Role, Space, View, clone};
 use lumina_ui::ActionId;
 use lumina_ui::component;
 use lumina_ui::layout::{label, vstack};
@@ -382,7 +382,7 @@ pub fn build_radial_wheel_overlay(
 
     // 2. Central Orbit / Pick hub.
     let orbit_active = active_mode == TransformGizmoMode::Off;
-    let hub_bg = tc.surface_elevated.with_alpha(0.97);
+    let hub_bg = tc.surface_elevated;
     let hub_border = if orbit_active { tc.primary } else { tc.border };
     let hub_icon_col = if orbit_active {
         tc.primary
@@ -421,6 +421,9 @@ pub fn build_radial_wheel_overlay(
             .role(Role::Button)
             .label("Orbit / Pick (close radial wheel)")
             .selected(orbit_active)
+            .background(hub_bg)
+            .corner_radius(Radius::Full)
+            .border(if orbit_active { 2.0 } else { 1.0 }, hub_border)
             .on_click(clone!([state, ui], move || {
                 state
                     .borrow_mut()
@@ -432,12 +435,8 @@ pub fn build_radial_wheel_overlay(
             .with_style(move |s| {
                 s.width(metrics.hub_diameter)
                     .height(metrics.hub_diameter)
-                    .corner_radius(Radius::Full)
-                    .background(hub_bg)
-                    .border(if orbit_active { 2.0 } else { 1.0 }, hub_border)
                     .align(AlignItems::Center)
                     .justify(JustifyContent::Center)
-                    .cursor(CursorStyle::Pointer)
             }),
         )
         .build()
@@ -455,7 +454,7 @@ pub fn build_radial_wheel_overlay(
         let (sx, sy) = metrics.spoke_top_left(idx);
         let active = is_spoke_active(spec.id, active_mode);
         let disabled = is_busy && matches!(spec.id, RadialToolId::Relax | RadialToolId::ThermalMd);
-        let bg = tc.surface_elevated.with_alpha(0.97);
+        let bg = tc.surface_elevated;
         let border_col = if active { tc.primary } else { tc.border };
         let fg = if disabled {
             tc.text_tertiary
@@ -492,6 +491,9 @@ pub fn build_radial_wheel_overlay(
                 .label(format!("Radial tool: {}", spec.title))
                 .selected(active)
                 .disabled(disabled)
+                .background(bg)
+                .corner_radius(Radius::Md)
+                .border(if active { 2.0 } else { 1.0 }, border_col)
                 .on_click(clone!([state, ui], move || {
                     if !disabled {
                         execute_radial_tool(id, &state, &ui);
@@ -501,16 +503,8 @@ pub fn build_radial_wheel_overlay(
                 .with_style(move |s| {
                     s.width(metrics.spoke_w)
                         .height(metrics.spoke_h)
-                        .corner_radius(Radius::Md)
-                        .background(bg)
-                        .border(if active { 2.0 } else { 1.0 }, border_col)
                         .align(AlignItems::Center)
                         .justify(JustifyContent::Center)
-                        .cursor(if disabled {
-                            CursorStyle::Default
-                        } else {
-                            CursorStyle::Pointer
-                        })
                 }),
             )
             .build()
@@ -536,15 +530,14 @@ pub fn build_radial_wheel_overlay(
         })
         .children(wheel_children);
 
-    // Click-outside scrim strictly inside the viewport host.
-    let scrim = interactive_surface(View::new().with_style(|s| s.fill()))
+    // Click-outside scrim strictly inside the viewport host (no hover background flash).
+    let scrim = View::new()
         .key("viewport-radial-scrim")
         .role(Role::Button)
         .label("Dismiss radial tool wheel")
         .on_click(clone!([ui], move || {
             ui.close_radial_wheel();
         }))
-        .build()
         .with_style(move |s| {
             s.position(Position::Absolute)
                 .left(0.0)

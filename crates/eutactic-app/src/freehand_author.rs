@@ -1468,6 +1468,9 @@ pub fn build_simple_inspector_sections(
                 )
                 .role(Role::Button)
                 .label(format!("Cycle active part ({cur_name})"))
+                .background(cycle_bg)
+                .corner_radius(Radius::Sm)
+                .border(1.0, cycle_border)
                 .on_click(clone!([state, ui], move || {
                     {
                         let mut st = state.borrow_mut();
@@ -1479,13 +1482,10 @@ pub fn build_simple_inspector_sections(
                 }))
                 .build()
                 .key("simple-active-part-cycle-btn")
-                .with_style(move |s| {
+                .with_style(|s| {
                     s.width_percent(100.0)
                         .min_width(0.0)
                         .overflow(Overflow::Hidden)
-                        .background(cycle_bg)
-                        .corner_radius(Radius::Sm)
-                        .border(1.0, cycle_border)
                 }),
             )
             .build()

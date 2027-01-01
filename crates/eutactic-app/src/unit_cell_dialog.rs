@@ -839,17 +839,14 @@ pub fn build_unit_cell_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
                     )
                     .role(Role::Button)
                     .label(format!("Edit custom motif {}", m.name))
+                    .background(tc.surface_elevated)
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Sm)
                     .on_click(clone!([ui, m_load], move || {
                         load_motif_into_editor(&ui, &m_load, unit, None);
                     }))
                     .build()
-                    .with_style(move |s| {
-                        s.flex_grow(1.0)
-                            .min_width(0.0)
-                            .background(tc.surface_elevated)
-                            .border(1.0, tc.border)
-                            .corner_radius(Radius::Sm)
-                    }),
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     Tooltip::new(format!("Delete saved custom motif '{}'", m.name))
                         .trigger(
                             button("")
