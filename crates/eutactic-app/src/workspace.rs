@@ -5775,6 +5775,78 @@ mod headless_tests {
             );
         }
 
+        // 1b. Forked PresetPart recipe: exercises Recipe Parameters (`recipe-num-*`),
+        //     `EditablePartGeometry::PresetPart` Part Properties, Recipe Editor, and
+        //     the populated 1D/2D Design Sweep toolbar (`sweep-param-select`, etc.).
+        {
+            let forked_state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+            let forked_ui = WorkbenchUi::new();
+            let (_name, toml) = forked_state
+                .borrow_mut()
+                .fork_preset_as_editable_recipe()
+                .expect("fork default preset as editable recipe");
+            forked_ui.sync_recipe_editor_text(&toml);
+            if let Some(rec) = forked_state.borrow().active_recipe.clone() {
+                forked_ui.sync_recipe_param_inputs(&rec);
+            }
+            select_part_and_sync(&forked_state, &forked_ui, 0);
+            forked_ui.sec_part_props_open.set(true);
+            forked_ui.drawer_open.set(true);
+
+            for (tab, ctx) in [
+                (5usize, "ForkedRecipe/RecipeEditor"),
+                (6usize, "ForkedRecipe/DesignSweep"),
+            ] {
+                forked_ui.drawer_tab.set(tab);
+                let vp = View::new()
+                    .key("eutactic-3d-viewport")
+                    .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+                let root = build_workbench_shell(&forked_state, &forked_ui, vp);
+                let tree = audit_tree(root, 1360.0, 840.0, ctx);
+
+                let mut has_recipe_heading = false;
+                let mut has_params_heading = false;
+                let mut recipe_num_count = 0usize;
+                let mut has_sweep_param_select = false;
+                tree.for_each_view(|v| {
+                    if v.a11y().role == (Role::Heading { level: 3 }) {
+                        if v.a11y().label.as_deref() == Some("Declarative Recipe") {
+                            has_recipe_heading = true;
+                        }
+                        if v.a11y().label.as_deref() == Some("Recipe Parameters") {
+                            has_params_heading = true;
+                        }
+                    }
+                    if let Some(k) = v.get_key() {
+                        if k.starts_with("recipe-num-") {
+                            recipe_num_count += 1;
+                        }
+                        if k == "sweep-param-select" {
+                            has_sweep_param_select = true;
+                        }
+                    }
+                });
+                assert!(
+                    has_recipe_heading,
+                    "{ctx} missing Declarative Recipe heading"
+                );
+                assert!(
+                    has_params_heading,
+                    "{ctx} missing Recipe Parameters heading"
+                );
+                assert!(
+                    recipe_num_count >= 3,
+                    "{ctx} expected >=3 dynamic recipe-num-* inputs, got {recipe_num_count}"
+                );
+                if tab == 6 {
+                    assert!(
+                        has_sweep_param_select,
+                        "{ctx} expected populated Design Sweep toolbar (sweep-param-select)"
+                    );
+                }
+            }
+        }
+
         // 2. Place, Simulate, and Factory workbench modes.
         for mode in [
             WorkbenchMode::Place,

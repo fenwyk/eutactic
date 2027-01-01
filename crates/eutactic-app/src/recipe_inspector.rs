@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{AssemblyRecipe, RecipeFormat};
-use lumina::{AlignItems, Radius, Space, View, clone};
+use lumina::{AlignItems, Radius, Role, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::theme::ThemeContext;
@@ -37,7 +37,14 @@ pub fn build_recipe_inspector_sections(
     ui.recipe_watch_toggle.set(watch_on);
     ui.sync_recipe_param_inputs(recipe);
 
-    sections.push(label("DECLARATIVE RECIPE").caption().secondary().build());
+    sections.push(
+        label("DECLARATIVE RECIPE")
+            .caption()
+            .secondary()
+            .build()
+            .role(Role::Heading { level: 3 })
+            .label("Declarative Recipe"),
+    );
 
     if let Some(err_msg) = recipe_err {
         sections.push(
@@ -236,7 +243,14 @@ pub fn build_recipe_inspector_sections(
     );
 
     sections.push(divider().build());
-    sections.push(label("RECIPE PARAMETERS").caption().secondary().build());
+    sections.push(
+        label("RECIPE PARAMETERS")
+            .caption()
+            .secondary()
+            .build()
+            .role(Role::Heading { level: 3 })
+            .label("Recipe Parameters"),
+    );
 
     if recipe.params.is_empty() {
         sections.push(
