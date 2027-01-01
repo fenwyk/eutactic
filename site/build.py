@@ -31,6 +31,12 @@ NAV_GROUPS = [
                 "Phases 1–4, Trust Contract, Δ-NN pair LUTs, 6-DOF DLM, modal elasticity & fluids.",
             ),
             (
+                "BENCHMARKS.md",
+                "benchmarks",
+                "Head-to-Head Benchmarks",
+                "Reproducible scorecard vs. LAMMPS CH.airebo, ORB-v3 + PBE-D3(BJ), UMA & SAMSON Web: hybrid-DFT barriers, µs/atom, 6-DOF bearings, EFIRE001 & 828 KB raw / 564 KB gzipped footprint.",
+            ),
+            (
                 "NEURAL_SOLVERS.md",
                 "neural-solvers",
                 "Neural Δ-Solvers & Training",

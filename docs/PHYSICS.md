@@ -2,7 +2,7 @@
 
 `eutactic` is engineered so you can design, iterate, and debug arbitrary diamondoid nanomachines—gears, planetary reducers, bearings, flexures, escapements, cams, and molecular fluid pumps—at **60 fps directly inside the CAD viewport**, while maintaining quantitative parity with full-atomistic MD (`LAMMPS CH.airebo`, `ORB-v3 + PBE-D3`, and `SAMSON`).
 
-No calibrated magic numbers. No invisible analytical springs pretending teeth are touching across empty air. Every force in the interactive simulator traces back to real atomic coordinates and primary force-field / DFT ground truth.
+No calibrated magic numbers. No invisible analytical springs pretending teeth are touching across empty air. Every force in the interactive simulator traces back to real atomic coordinates and primary force-field / DFT ground truth. For the full reproducible head-to-head comparison against `LAMMPS CH.airebo`, `ORB-v3 + PBE-D3(BJ)`, `UMA`, and `SAMSON Web`, see **[`BENCHMARKS.md`](BENCHMARKS.md)**.
 
 ---
 

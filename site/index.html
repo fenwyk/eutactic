@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>eutactic — Interactive Atomic CAD &amp; 60 fps Atomistic Physics</title>
-  <meta name="description" content="Pure-Rust atomic CAD with composable atom selection, arbitrary/CIF crystal unit cells, live-FIRE sculpting, 60 fps AIREBO/ORB3-D3 Δ-NN multibody &amp; fluid simulation, 8 embedded pure-Rust/WebGPU neural &amp; GP solvers (~634 KB, 100% opt-out), live path-traced GI &amp; keyframed AV1 camera rails, Atomic DFM/CAM, and zero-install WebGPU workbench." />
+  <meta name="description" content="Pure-Rust atomic CAD with composable atom selection, arbitrary/CIF crystal unit cells, live-FIRE sculpting, 60 fps AIREBO/ORB3-D3 Δ-NN multibody &amp; fluid simulation, 8 embedded pure-Rust/WebGPU neural &amp; GP solvers (828 KB raw / 564 KB gzipped, 100% opt-out), epistemic OOD guards, live path-traced GI &amp; keyframed AV1 camera rails, Atomic DFM/CAM, and zero-install WebGPU workbench." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <script>
     // Preserve 100% backward compatibility for legacy https://fenwyk.github.io/eutactic/?tour=<key> links.
@@ -32,11 +32,11 @@
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="./docs/physics.html">Physics</a>
+        <a href="./docs/benchmarks.html">Benchmarks</a>
         <a href="./docs/neural-solvers.html">Neural Solvers</a>
         <a href="./docs/recipes.html">Recipes</a>
         <a href="./docs/cli-and-interop.html">CLI &amp; Interop</a>
         <a href="./docs/m1-spec.html">Architecture</a>
-        <a href="./docs/roadmap.html">Roadmap</a>
       </nav>
       <div class="topbar-spacer"></div>
       <div class="topbar-actions">
@@ -58,10 +58,10 @@
           <h1>Interactive atomic CAD with 60 fps atomistic physics.</h1>
           <p class="lead">
             Design, passivate, verify, and co-simulate diamondoid nanomachines—gears, bearings,
-            flexures, Stewart arms, and molecular fluid pumps—with an embedded <strong>~634 KB</strong>
+            flexures, Stewart arms, and molecular fluid pumps—with an embedded <strong>828 KB raw (564 KB gzipped)</strong>
             pure-Rust &amp; WebGPU physics, reactive, DFM, denoiser, and GP-optimization suite
-            (100% opt-out, zero Python/CUDA) verified against <code>LAMMPS CH.airebo</code> and
-            <code>ORB-v3 + PBE-D3</code>.
+            (100% opt-out, zero Python/CUDA) verified against <code>UKS ωB97M-D3(BJ)</code> hybrid DFT,
+            <code>LAMMPS CH.airebo</code>, and <code>ORB-v3 + PBE-D3</code>.
           </p>
           <div class="hero-ctas">
             <a class="btn btn-primary btn-lg" href="./app/?tour=co2">Launch WebGPU Workbench →</a>
@@ -345,6 +345,12 @@
               <td><code>0.38 ms/step</code> · <code>2,396/s</code> (60 fps)</td>
             </tr>
             <tr>
+              <td><strong>Offline Reactive Mechanosynthesis (<code>EREACT01 v2</code>)</strong></td>
+              <td><strong><code>109.4 meV</code></strong> unseen barrier MAE (<strong><code>2.50×</code></strong> better than <code>ORB-v3</code>) · <code>5/5</code> Ge growth</td>
+              <td><code>UKS ωB97M-D3(BJ)/def2-SVP</code> hybrid DFT + <code>OOD</code> guard</td>
+              <td><code>1.29 ms/eval</code> (<code>8.7×</code> vs. RTX 5090 <code>ORB-v3</code>)</td>
+            </tr>
+            <tr>
               <td><strong>Live Path-Traced Viewport &amp; WGSL Denoiser (<code>EDNS0001</code>)</strong></td>
               <td><code>+4.96 dB</code> @ <code>4 spp</code> (<code>35.90 dB</code>, SSIM <code>0.9906</code>) · <code>1/255</code> PyTorch↔WGSL</td>
               <td><code>512 spp</code> unbiased MC reference · strict WebGPU <code>naga</code></td>
@@ -353,13 +359,16 @@
           </tbody>
         </table>
       </div>
+      <div style="margin-top: 1.25rem; display: flex; gap: 0.75rem; flex-wrap: wrap;">
+        <a class="btn btn-secondary" href="./docs/benchmarks.html">Read Full Head-to-Head Benchmark Scorecard →</a>
+      </div>
     </section>
 
     <div class="section-alt">
       <section class="section">
         <div class="section-header">
           <div class="section-kicker">Embedded Pure-Rust &amp; WebGPU AI Suite</div>
-          <h2>8 domain-specialized models in ~634 KB—zero Python, 100% opt-out.</h2>
+          <h2>8 domain-specialized models in 828 KB raw (564 KB gzipped)—zero Python, 100% opt-out.</h2>
           <p>
             Every bundled model compiles directly into native desktop, headless CLI, and browser WebGPU binaries
             with strict <code>unsafe_code = "forbid"</code>, exact physical conservation/invariance guarantees,
