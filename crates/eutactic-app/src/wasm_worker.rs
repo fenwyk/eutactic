@@ -410,22 +410,29 @@ mod tests {
             Some(eutactic_cad::RecipeFormat::Toml),
         )
         .expect("parse starter recipe");
+        let axis = eutactic_cad::DesignAxis::from_recipe(&recipe, "outer_radius", 18.0, 22.0)
+            .expect("outer_radius axis");
         let sweep_req = WasmWorkerRequest {
             job_id: 8,
             job: WorkerJob::DesignSweep {
-                recipe,
-                param_name: "outer_radius".to_string(),
-                min_val: 18.0,
-                max_val: 22.0,
-                samples: 3,
+                recipe: recipe.clone(),
+                axes: vec![axis],
+                config: eutactic_cad::DesignSweepConfig {
+                    init_samples: 3,
+                    bo_steps: 1,
+                    ..eutactic_cad::DesignSweepConfig::default()
+                },
+                delta: crate::worker::DeltaJobSpec::None,
             },
         };
         let sweep_resp = execute_wasm_worker_request(sweep_req);
         assert_eq!(sweep_resp.job_id, 8);
         match sweep_resp.into_job_result().outcome {
             Ok(WorkerPayload::DesignSweepCompleted(rep)) => {
-                assert_eq!(rep.points.len(), 3);
+                assert_eq!(rep.points.len(), 4);
                 assert!(rep.best_idx.is_some());
+                assert!(rep.surrogate.is_some());
+                assert!(!rep.suggestions.is_empty());
             }
             other => panic!("unexpected sweep outcome: {other:?}"),
         }

@@ -30,9 +30,11 @@ eutactic audit-presets
 eutactic drc --recipe ./my_bearing.eutactic.toml
 eutactic dfm --preset heteroatomic-bearing --tooltip dcb6ge --mode layer-z
 
-# Generate a starter recipe or validate parameter sweeps in CI
+# Generate a starter recipe, validate parameter overrides, or run 1D/2D Bayesian design sweeps
 eutactic init-recipe --template bearing --out ./my_bearing.eutactic.toml
 eutactic validate-recipe --recipe ./my_bearing.eutactic.toml --set housing_length=42.0
+eutactic sweep --recipe examples/recipes/sleeve_bearing.eutactic.toml --param bore_radius=11.0:13.2 --param outer_radius=19.0:24.0 --pmf --jitter --out-recipe ./best_bearing.eutactic.toml
+eutactic sweep --recipe examples/recipes/sic_flexure.eutactic.toml --param beam_height=4.8:8.0 --no-surrogate --json
 
 # Inspect or pack/unpack .eutactic project bundles (single-file <-> git-diffable directory)
 eutactic project info --in ./my_design.eutactic

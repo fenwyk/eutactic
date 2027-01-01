@@ -5,11 +5,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eutactic_cad::{AssemblyRecipe, RecipeFormat};
-use lumina::{AlignItems, Space, View, clone};
+use lumina::{AlignItems, Radius, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Tooltip;
+use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    AlertVariant, ButtonVariant, NumberInputState, alert, button, number_input, toggle,
+    AlertVariant, BadgeVariant, ButtonVariant, NumberInputState, alert, badge, button,
+    number_input, toggle,
 };
 
 use crate::icons;
@@ -339,5 +341,123 @@ pub fn build_recipe_inspector_sections(
         }
     }
 
+    // Instant (< 0.1 ms) live GP surrogate preview when a fitted surrogate matches this recipe.
+    let live_surrogate = {
+        let st = state.borrow();
+        if st.use_design_sweep_surrogate {
+            st.design_sweep
+                .as_ref()
+                .and_then(|rep| rep.surrogate.as_ref())
+                .and_then(|sur| sur.predict_recipe(recipe).map(|pred| (sur.clone(), pred)))
+        } else {
+            None
+        }
+    };
+    if let Some((sur, pred)) = live_surrogate {
+        let tc = ThemeContext::current_theme().colors().clone();
+        let pct = (pred.p_drc_clean * 100.0).round() as u32;
+        let drc_variant = if pred.p_drc_clean >= 0.80 {
+            BadgeVariant::Success
+        } else if pred.p_drc_clean >= 0.45 {
+            BadgeVariant::Warning
+        } else {
+            BadgeVariant::Error
+        };
+        let mut preview_rows: Vec<View> = vec![
+            hstack([
+                label("LIVE GP PREVIEW")
+                    .caption()
+                    .tertiary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                badge(format!("{pct}% DRC-Clean"))
+                    .variant(drc_variant)
+                    .build()
+                    .no_shrink(),
+            ])
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        ];
+
+        if let Some(gap) = pred.min_clearance_a {
+            preview_rows.push(surrogate_kv_row(
+                "Est. min gap",
+                format!(
+                    "{} ± {}",
+                    unit.format_angstrom(gap.mean),
+                    unit.format_angstrom(gap.std_dev)
+                ),
+            ));
+        }
+        if let Some(pmf) = pred.pmf_barrier_mev {
+            preview_rows.push(surrogate_kv_row(
+                "Est. PMF barrier",
+                format!("{:.1} ± {:.1} meV", pmf.mean, pmf.std_dev),
+            ));
+        }
+        preview_rows.push(surrogate_kv_row(
+            "Est. peak strain",
+            format!(
+                "{:.2} ± {:.2} eV",
+                pred.peak_strain_ev.mean, pred.peak_strain_ev.std_dev
+            ),
+        ));
+        if let Some(jit) = pred.thermal_jitter_pm {
+            preview_rows.push(surrogate_kv_row(
+                "Est. 300 K jitter",
+                format!("{:.1} ± {:.1} pm", jit.mean, jit.std_dev),
+            ));
+        }
+        preview_rows.push(
+            label(format!(
+                "Instant estimate from {} exact sweep points (exact DRC & forces still verify every edit).",
+                sur.n_observations
+            ))
+            .caption()
+            .tertiary()
+            .wrap()
+            .build(),
+        );
+
+        let bg = tc.surface_elevated;
+        let border = tc.border;
+        sections.push(
+            vstack(preview_rows)
+                .gap(Space::Px(3.0))
+                .align(AlignItems::Stretch)
+                .padding(Space::Sm)
+                .build()
+                .key("recipe-surrogate-preview-card")
+                .with_style(move |s| {
+                    s.background(bg)
+                        .border(1.0, border)
+                        .corner_radius(Radius::Sm)
+                })
+                .fill_width(),
+        );
+    }
+
     sections
+}
+
+fn surrogate_kv_row(key: &str, value: String) -> View {
+    hstack([
+        label(key)
+            .caption()
+            .secondary()
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        label(value)
+            .caption()
+            .monospace()
+            .tabular_nums()
+            .build()
+            .no_shrink(),
+    ])
+    .gap(Space::Xs)
+    .align(AlignItems::Center)
+    .build()
+    .fill_width()
 }

@@ -10,6 +10,7 @@ This guide documents the mathematical architecture, teacher provenance and licen
 > - **Neural FIRE Warm-Starter & Preconditioner** (`fire_warmstart_v1.efire`, `13.55 KB`, accelerating relaxation & sculpting without altering the conservative energy surface): **[`FIRE_WARMSTART.md`](FIRE_WARMSTART.md)**.
 > - **WGSL Studio Path-Tracer Denoiser** (`pathtrace_denoiser_v1.edenoise`, `79.7 KB`, cleaning 4–16 spp GI stills & live path-traced viewport): **[`DENOISER.md`](DENOISER.md)**.
 > - **Learned Multi-Bounce Cavity AO** (`cavity_ao_v1.ecao`, `2.58 KB`, live GPU `64³` crevice & contact shadows across `Simulate`/`Sculpt`/`MD`/`177k+` scenes): **[`CAVITY_AO.md`](CAVITY_AO.md)**.
+> - **On-the-Fly Design-Sweep GP Surrogate & Bayesian Optimizer** (`0 KB` bundled, `< 5 ms` pure-Rust ARD Matérn-5/2 GP fit, instant `< 0.1 ms` 2D trade-space previews & Constrained Expected Improvement): **[`DESIGN_SWEEP_SURROGATE.md`](DESIGN_SWEEP_SURROGATE.md)**.
 >
 > **Turning off neural force-field weights:** Select **UFF Baseline** in the Workbench Inspector or under **Preferences (`⌘,`) → Neural Models**, omit `--delta-potential` on the CLI, or build `eutactic-phys` with `--no-default-features`.
 

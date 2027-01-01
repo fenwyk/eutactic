@@ -67,6 +67,12 @@ NAV_GROUPS = [
                 "171.3 KB topology-free ZBL + 1-hop ACE-MLP (C, H, Ge) for offline & WebGPU DCB6Ge/GeH₃ strokes and M12 Factory verification.",
             ),
             (
+                "DESIGN_SWEEP_SURROGATE.md",
+                "design-sweep-surrogate",
+                "Design-Sweep GP Surrogate & Bayes Opt",
+                "0 KB runtime pure-Rust ARD Matérn-5/2 Gaussian Process, 2D trade-space previews, Constrained Expected Improvement & eutactic sweep CLI.",
+            ),
+            (
                 "RECIPES.md",
                 "recipes",
                 "Declarative Recipes",

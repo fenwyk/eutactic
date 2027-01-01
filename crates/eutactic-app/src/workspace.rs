@@ -4129,42 +4129,79 @@ mod headless_tests {
             assert!(snap_desc.contains("3.40") || snap_desc.contains("ideal"));
             assert!(st.playbook_optimized);
 
-            // 3. Populate a synthetic Design Sweep report and verify Design Sweep tab + Playbook HUD!
-            st.active_recipe = Some(eutactic_cad::build_new_machine_recipe(
+            // 3. Populate a synthetic 1D Design Sweep report (with GP surrogate) and verify Design Sweep tab + Live Inspector GP Preview + Playbook HUD!
+            let rec_bearing = eutactic_cad::build_new_machine_recipe(
                 eutactic_cad::NewMachineTemplate::RotaryBearing,
                 None,
-            ));
-            st.design_sweep = Some(crate::worker::DesignSweepReport {
-                param_name: "bore_radius".to_string(),
-                param_label: "Bore radius".to_string(),
+            );
+            let bore_ax = eutactic_cad::DesignAxis {
+                name: "bore_radius".to_string(),
+                label: "Bore radius".to_string(),
                 unit: "Å".to_string(),
-                points: vec![
-                    crate::worker::DesignSweepPoint {
-                        value: 10.5,
-                        atom_count: 9800,
-                        drc_errors: 4,
-                        drc_warnings: 12,
-                        min_clearance_a: Some(2.35),
-                        energy_per_atom_ev: 0.14,
-                    },
-                    crate::worker::DesignSweepPoint {
-                        value: 11.9,
-                        atom_count: 10244,
-                        drc_errors: 0,
-                        drc_warnings: 0,
-                        min_clearance_a: Some(3.52),
-                        energy_per_atom_ev: 0.08,
-                    },
-                    crate::worker::DesignSweepPoint {
-                        value: 13.5,
-                        atom_count: 11050,
-                        drc_errors: 0,
-                        drc_warnings: 0,
-                        min_clearance_a: Some(4.10),
-                        energy_per_atom_ev: 0.09,
-                    },
-                ],
+                min: 10.5,
+                max: 13.5,
+            };
+            let pts = vec![
+                eutactic_cad::DesignEvalPoint {
+                    coords: vec![10.5],
+                    provenance: eutactic_cad::SampleProvenance::InitialSpaceFilling,
+                    atom_count: 9800,
+                    drc_errors: 4,
+                    drc_warnings: 12,
+                    min_clearance_a: Some(2.35),
+                    pmf_barrier_mev: Some(68.0),
+                    peak_strain_ev: 1.42,
+                    thermal_jitter_pm: Some(9.2),
+                    energy_per_atom_ev: 0.14,
+                    objective_score: 9.8,
+                },
+                eutactic_cad::DesignEvalPoint {
+                    coords: vec![11.9],
+                    provenance: eutactic_cad::SampleProvenance::BayesianExpectedImprovement,
+                    atom_count: 10244,
+                    drc_errors: 0,
+                    drc_warnings: 0,
+                    min_clearance_a: Some(3.52),
+                    pmf_barrier_mev: Some(9.4),
+                    peak_strain_ev: 0.31,
+                    thermal_jitter_pm: Some(14.5),
+                    energy_per_atom_ev: 0.08,
+                    objective_score: 0.42,
+                },
+                eutactic_cad::DesignEvalPoint {
+                    coords: vec![13.5],
+                    provenance: eutactic_cad::SampleProvenance::InitialSpaceFilling,
+                    atom_count: 11050,
+                    drc_errors: 0,
+                    drc_warnings: 0,
+                    min_clearance_a: Some(4.10),
+                    pmf_barrier_mev: Some(15.2),
+                    peak_strain_ev: 0.39,
+                    thermal_jitter_pm: Some(26.0),
+                    energy_per_atom_ev: 0.09,
+                    objective_score: 1.24,
+                },
+            ];
+            let sur = eutactic_cad::DesignSweepSurrogate::fit(
+                vec![bore_ax.clone()],
+                &pts,
+                eutactic_cad::DesignObjective::BalancedNanomechanics,
+                eutactic_cad::SurrogateKernel::Matern52,
+            )
+            .expect("fit 1D synthetic GP");
+            let suggestions = sur.suggest_next_candidates(2);
+            st.active_recipe = Some(rec_bearing);
+            st.design_sweep = Some(crate::worker::DesignSweepReport {
+                recipe_name: "Rotary Bearing".to_string(),
+                axes: vec![bore_ax],
+                mode: eutactic_cad::DesignSweepMode::SurrogateBayesOpt,
+                objective: eutactic_cad::DesignObjective::BalancedNanomechanics,
+                points: pts,
                 best_idx: Some(1),
+                surrogate: Some(sur),
+                suggestions,
+                include_pmf: true,
+                include_thermal_jitter: true,
             });
         }
 
@@ -4197,6 +4234,135 @@ mod headless_tests {
                 "{key} collapsed: {b:?}"
             );
         }
+    }
+
+    #[test]
+    fn design_sweep_2d_gp_heatmap_live_preview_and_opt_out_layout() {
+        LatticeTheme::install_context();
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        {
+            let mut st = state.borrow_mut();
+            let rec = eutactic_cad::AssemblyRecipe::parse_str(
+                eutactic_cad::RecipeTemplate::SleeveBearing.toml_source(),
+                Some(eutactic_cad::RecipeFormat::Toml),
+            )
+            .expect("parse sleeve bearing");
+            let ax_x = eutactic_cad::DesignAxis::from_recipe(&rec, "bore_radius", 11.0, 13.0)
+                .expect("bore axis");
+            let ax_y = eutactic_cad::DesignAxis::from_recipe(&rec, "outer_radius", 19.0, 24.0)
+                .expect("outer axis");
+            let pts: Vec<eutactic_cad::DesignEvalPoint> =
+                eutactic_cad::generate_initial_space_filling_points(2, 6)
+                    .into_iter()
+                    .map(|u| {
+                        let x = ax_x.denormalize(u[0]);
+                        let y = ax_y.denormalize(u[1]);
+                        let gap = 3.1 + 0.35 * (x - 11.0);
+                        let score = eutactic_cad::compute_objective_score(
+                            eutactic_cad::DesignObjective::BalancedNanomechanics,
+                            0,
+                            Some(gap),
+                            Some(11.0),
+                            0.35,
+                            Some(15.0),
+                            -0.08,
+                        );
+                        eutactic_cad::DesignEvalPoint {
+                            coords: vec![x, y],
+                            provenance: eutactic_cad::SampleProvenance::InitialSpaceFilling,
+                            atom_count: 9000,
+                            drc_errors: 0,
+                            drc_warnings: 0,
+                            min_clearance_a: Some(gap),
+                            pmf_barrier_mev: Some(11.0),
+                            peak_strain_ev: 0.35,
+                            thermal_jitter_pm: Some(15.0),
+                            energy_per_atom_ev: -0.08,
+                            objective_score: score,
+                        }
+                    })
+                    .collect();
+            let sur = eutactic_cad::DesignSweepSurrogate::fit(
+                vec![ax_x.clone(), ax_y.clone()],
+                &pts,
+                eutactic_cad::DesignObjective::BalancedNanomechanics,
+                eutactic_cad::SurrogateKernel::Matern52,
+            )
+            .expect("fit 2D GP");
+            let suggestions = sur.suggest_next_candidates(2);
+            st.active_recipe = Some(rec);
+            st.design_sweep = Some(crate::worker::DesignSweepReport {
+                recipe_name: "Custom Diamondoid/CNT Bearing".to_string(),
+                axes: vec![ax_x, ax_y],
+                mode: eutactic_cad::DesignSweepMode::SurrogateBayesOpt,
+                objective: eutactic_cad::DesignObjective::BalancedNanomechanics,
+                points: pts,
+                best_idx: Some(0),
+                surrogate: Some(sur),
+                suggestions,
+                include_pmf: true,
+                include_thermal_jitter: true,
+            });
+        }
+
+        ui.drawer_open.set(true);
+        ui.drawer_tab.set(6);
+        let vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, vp);
+        let mut tree = ViewTree::new(root).expect("2d sweep tree");
+        tree.compute_layout(1440.0, 900.0).expect("2d sweep layout");
+
+        for key in [
+            "design-sweep-chart",
+            "design-sweep-heatmap-2d",
+            "sweep-param-y-select",
+            "sweep-objective-select",
+            "sweep-surrogate-toggle",
+            "sweep-bayes-step-btn",
+            "sweep-apply-best-btn",
+            "recipe-surrogate-preview-card",
+        ] {
+            let b = tree
+                .find_view_by_key(key)
+                .and_then(|id| tree.get_bounds(id))
+                .unwrap_or_else(|| panic!("2D GP sweep widget '{key}' must have layout"));
+            assert!(
+                b.width >= 12.0 && b.height >= 16.0,
+                "{key} collapsed: {b:?}"
+            );
+        }
+
+        // Verify Preferences Neural Models tab opt-out disables the live GP preview cleanly.
+        ui.prefs_tab.set(1);
+        ui.disable_all_neural_preferences_draft();
+        assert!(!ui.prefs_design_surrogate_toggle.get_untracked());
+        let prefs_shell = crate::prefs_dialog::build_preferences_shell(&state, &ui);
+        let mut prefs_tree = ViewTree::new(prefs_shell).expect("prefs tree");
+        prefs_tree
+            .compute_layout(1200.0, 800.0)
+            .expect("prefs layout");
+        assert!(
+            prefs_tree
+                .find_view_by_key("prefs-design-surrogate-toggle")
+                .is_some(),
+            "Preferences Neural Models tab must expose the GP surrogate opt-out toggle"
+        );
+
+        state.borrow_mut().use_design_sweep_surrogate = false;
+        let vp_off = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root_off = build_workbench_shell(&state, &ui, vp_off);
+        let tree_off = ViewTree::new(root_off).expect("opt-out tree");
+        assert!(
+            tree_off
+                .find_view_by_key("recipe-surrogate-preview-card")
+                .is_none(),
+            "Live GP preview must vanish when surrogate opt-out is active"
+        );
     }
 
     #[test]

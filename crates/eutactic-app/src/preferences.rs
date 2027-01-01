@@ -539,6 +539,9 @@ pub struct UserPreferences {
     /// Partial atomic charge model (`Neural` = DFT-trained `EPOLR001`, `Gasteiger` = 1980
     /// topological fallback, `Off` = nonpolar zero charges).
     pub polar_charge_mode: eutactic_phys::PartialChargeMode,
+    /// Enable the runtime pure-Rust Gaussian Process surrogate & Bayesian optimizer in Design
+    /// Sweep (`0 KB` bundled weights; set `false` for uniform grid sweeps only).
+    pub use_design_sweep_surrogate: bool,
 }
 
 impl Default for UserPreferences {
@@ -566,6 +569,7 @@ impl Default for UserPreferences {
                 crate::cavity_ao::CavityAoMode::ClassicCpu
             },
             polar_charge_mode: eutactic_phys::PartialChargeMode::default(),
+            use_design_sweep_surrogate: true,
         }
     }
 }
@@ -747,6 +751,7 @@ mod tests {
             pathtrace_denoiser: false,
             cavity_ao_mode: crate::cavity_ao::CavityAoMode::ClassicCpu,
             polar_charge_mode: eutactic_phys::PartialChargeMode::Gasteiger,
+            use_design_sweep_surrogate: false,
         };
         let json = prefs.to_json_pretty().expect("serialize");
         let parsed = UserPreferences::from_json_str(&json);
@@ -776,6 +781,7 @@ mod tests {
             parsed.polar_charge_mode,
             eutactic_phys::PartialChargeMode::Gasteiger
         );
+        assert!(!parsed.use_design_sweep_surrogate);
     }
 
     #[test]

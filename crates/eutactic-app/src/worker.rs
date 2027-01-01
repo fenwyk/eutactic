@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eutactic_cad::{
-    AssemblyRecipe, BuildOutput, FactoryTargetKind, FactoryTargetParams, PresetParams,
-    ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams, StewartWorkstationParams,
+    AssemblyRecipe, BuildOutput, DesignAxis, DesignSweepConfig, FactoryTargetKind,
+    FactoryTargetParams, PresetParams, ReactiveArmScale, ReactiveScenario, ReactiveSubboxParams,
+    SampleProvenance, StewartWorkstationParams, append_design_sweep_point,
     attach_factory_downward_tooltip, build_factory_target, build_preset,
     build_reactive_subbox_full, build_recipe, build_stewart_workstation,
-    compile_and_execute_factory,
+    compile_and_execute_factory, run_design_sweep_session,
 };
 use eutactic_core::{
     Assembly, AtomicCamPlan, BuildBudget, CamConfig, CarvedSubbox, ComplianceClass, DfmConfig,
@@ -149,37 +150,8 @@ fn delta_spec_for_dispatch(delta: Option<&TwoScaleDeltaPotential>) -> DeltaJobSp
     }
 }
 
-/// One evaluated point in a Parametric Design-Space Sweep (`Design Sweep` tab).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DesignSweepPoint {
-    /// Swept parameter value.
-    pub value: f64,
-    /// Built atom count at this parameter value.
-    pub atom_count: usize,
-    /// Hard Atomic DRC error count (`0` = structurally valid).
-    pub drc_errors: usize,
-    /// Atomic DRC warning count.
-    pub drc_warnings: usize,
-    /// Minimum inter-part atomic clearance (`Å`), if multi-part.
-    pub min_clearance_a: Option<f64>,
-    /// UFF/Δ-NN potential energy normalized per atom (`eV/atom`).
-    pub energy_per_atom_ev: f64,
-}
-
-/// Completed Parametric Design-Space Sweep & Auto-Optimization report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DesignSweepReport {
-    /// Recipe `[params]` key swept.
-    pub param_name: String,
-    /// Plain-language display label.
-    pub param_label: String,
-    /// Unit string (e.g. `"Å"`).
-    pub unit: String,
-    /// Evaluated design points in ascending parameter order.
-    pub points: Vec<DesignSweepPoint>,
-    /// Index of the recommended optimal DRC-clean design point.
-    pub best_idx: Option<usize>,
-}
+/// Re-exported canonical Parametric Design-Space Sweep & GP Surrogate report type.
+pub use eutactic_cad::DesignSweepReport;
 
 /// Unified serializable background CPU job executed identically on native worker threads and
 /// the browser `wasm32` dedicated Web Worker.
@@ -384,18 +356,30 @@ pub enum WorkerJob {
         /// Active Δ-NN selector.
         delta: DeltaJobSpec,
     },
-    /// Parametric Design-Space Sweep across a recipe parameter range.
+    /// 1D/N-D Parametric Design-Space Sweep & Bayesian Surrogate Optimization.
     DesignSweep {
         /// Active declarative recipe.
         recipe: AssemblyRecipe,
-        /// Parameter key in `[params]`.
-        param_name: String,
-        /// Sweep minimum value.
-        min_val: f64,
-        /// Sweep maximum value.
-        max_val: f64,
-        /// Number of samples.
-        samples: usize,
+        /// Swept parameter axes (`1..=4`).
+        axes: Vec<DesignAxis>,
+        /// Sweep & Bayesian optimizer configuration (including opt-out mode).
+        config: DesignSweepConfig,
+        /// Active Δ-NN selector.
+        delta: DeltaJobSpec,
+    },
+    /// Appends one exact evaluated point (`+1 Bayes Step` or clicked 2D heatmap cell) and
+    /// refits the online GP surrogate without losing prior observations.
+    DesignSweepAppendPoint {
+        /// Active declarative recipe.
+        recipe: AssemblyRecipe,
+        /// Existing sweep session to extend.
+        report: Box<DesignSweepReport>,
+        /// Exact parameter vector to evaluate.
+        coords: Vec<f64>,
+        /// Provenance tag (`BayesianExpectedImprovement` or `ManualPoint`).
+        provenance: SampleProvenance,
+        /// Active Δ-NN selector.
+        delta: DeltaJobSpec,
     },
 }
 
@@ -544,7 +528,7 @@ pub enum WorkerPayload {
         passed_all_gates: bool,
     },
     /// Completed off-thread Parametric Design-Space Sweep & Auto-Optimizer report.
-    DesignSweepCompleted(DesignSweepReport),
+    DesignSweepCompleted(Box<DesignSweepReport>),
     /// Completed off-thread `CompliantFlexure` atomistic compliance calibration.
     ComplianceCalibrated {
         /// Updated machine specification with calibrated `stiffness_si` & `cubic_stiffness_si`.
@@ -1214,95 +1198,37 @@ pub fn execute_worker_job(
         }
         WorkerJob::DesignSweep {
             recipe,
-            param_name,
-            min_val,
-            max_val,
-            samples,
+            axes,
+            config,
+            delta,
         } => {
-            let n = samples.clamp(3, 15);
-            let lo = min_val.min(max_val);
-            let hi = min_val.max(max_val);
-            let (param_label, unit) = recipe.params.get(&param_name).map_or_else(
-                || (param_name.clone(), String::new()),
-                |p| {
-                    (
-                        p.label.clone().unwrap_or_else(|| param_name.clone()),
-                        p.unit.clone().unwrap_or_default(),
-                    )
-                },
-            );
-            let budget = BuildBudget {
-                cancel: cancel.clone(),
-                ..BuildBudget::default()
-            };
-            let mut points = Vec::with_capacity(n);
-            for i in 0..n {
-                if is_cancelled(cancel.as_ref()) {
-                    return Err(MaterializeError::Cancelled);
-                }
-                let t = if n <= 1 {
-                    0.0
-                } else {
-                    (i as f64) / ((n - 1) as f64)
-                };
-                let val = lo + (hi - lo) * t;
-                let mut trial = recipe.clone();
-                if let Some(p) = trial.params.get_mut(&param_name) {
-                    p.value = val;
-                    if let Some(mn) = p.min
-                        && val < mn
-                    {
-                        p.min = Some(val);
-                    }
-                    if let Some(mx) = p.max
-                        && val > mx
-                    {
-                        p.max = Some(val);
-                    }
-                }
-                let built = build_recipe(&trial, &budget)
-                    .map_err(|e| MaterializeError::InvalidParameters(e.to_string()))?;
-                let atom_count = built.assembly.atoms.len();
-                let topo = ForceFieldTopology::from_assembly(&built.assembly, &[]);
-                let posed = built.assembly.posed_positions();
-                let eval = evaluate_forces(&topo, &posed);
-                let energy_per_atom_ev = if atom_count > 0 {
-                    eval.energy.total_ev / (atom_count as f64)
-                } else {
-                    0.0
-                };
-                points.push(DesignSweepPoint {
-                    value: val,
-                    atom_count,
-                    drc_errors: built.drc.error_count,
-                    drc_warnings: built.drc.warning_count,
-                    min_clearance_a: built.drc.min_inter_part_clearance_angstrom,
-                    energy_per_atom_ev,
-                });
-            }
-
-            let best_idx = points
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    a.drc_errors
-                        .cmp(&b.drc_errors)
-                        .then_with(|| {
-                            let ga = a.min_clearance_a.map_or(0.0, |g| (g - 3.45).abs());
-                            let gb = b.min_clearance_a.map_or(0.0, |g| (g - 3.45).abs());
-                            ga.total_cmp(&gb)
-                        })
-                        .then_with(|| a.energy_per_atom_ev.total_cmp(&b.energy_per_atom_ev))
-                })
-                .map(|(i, _)| i);
-
-            Ok(WorkerPayload::DesignSweepCompleted(DesignSweepReport {
-                param_name,
-                param_label,
-                unit,
-                points,
-                best_idx,
-            }))
+            let resolved_delta = native_delta.or_else(|| delta.resolve());
+            let report = run_design_sweep_session(
+                &recipe,
+                axes,
+                &config,
+                resolved_delta.as_deref(),
+                cancel,
+            )?;
+            Ok(WorkerPayload::DesignSweepCompleted(Box::new(report)))
+        }
+        WorkerJob::DesignSweepAppendPoint {
+            recipe,
+            report,
+            coords,
+            provenance,
+            delta,
+        } => {
+            let resolved_delta = native_delta.or_else(|| delta.resolve());
+            let updated = append_design_sweep_point(
+                &recipe,
+                *report,
+                coords,
+                provenance,
+                resolved_delta.as_deref(),
+                cancel,
+            )?;
+            Ok(WorkerPayload::DesignSweepCompleted(Box::new(updated)))
         }
     }
 }
@@ -2119,26 +2045,52 @@ impl BuildWorker {
         job_id
     }
 
-    /// Evaluates a Parametric Design-Space Sweep across `samples` evenly spaced values of
-    /// `param_name` in `[min_val, max_val]`, recording Atomic DRC, min clearance, and energy/atom.
+    /// Runs an off-thread 1D or N-D Parametric Design-Space Sweep (with online GP surrogate &
+    /// Bayesian Expected Improvement, or uniform grid opt-out).
     pub fn submit_design_sweep(
         &mut self,
         recipe: AssemblyRecipe,
-        param_name: String,
-        min_val: f64,
-        max_val: f64,
-        samples: usize,
+        axes: Vec<DesignAxis>,
+        config: DesignSweepConfig,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
     ) -> u64 {
+        let label = match config.mode {
+            eutactic_cad::DesignSweepMode::SurrogateBayesOpt => "Optimizing Design Space…",
+            eutactic_cad::DesignSweepMode::UniformGridOnly => "Sweeping Design Space…",
+        };
+        let delta_spec = delta_spec_for_dispatch(delta.as_deref());
         self.submit_job(
-            "Sweeping Design Space…",
+            label,
             WorkerJob::DesignSweep {
                 recipe,
-                param_name,
-                min_val,
-                max_val,
-                samples,
+                axes,
+                config,
+                delta: delta_spec,
             },
-            None,
+            delta,
+        )
+    }
+
+    /// Evaluates one additional exact point off-thread and refits the online GP surrogate.
+    pub fn submit_design_sweep_append_point(
+        &mut self,
+        recipe: AssemblyRecipe,
+        report: DesignSweepReport,
+        coords: Vec<f64>,
+        provenance: SampleProvenance,
+        delta: Option<Arc<TwoScaleDeltaPotential>>,
+    ) -> u64 {
+        let delta_spec = delta_spec_for_dispatch(delta.as_deref());
+        self.submit_job(
+            "Evaluating Bayesian Candidate…",
+            WorkerJob::DesignSweepAppendPoint {
+                recipe,
+                report: Box::new(report),
+                coords,
+                provenance,
+                delta: delta_spec,
+            },
+            delta,
         )
     }
 

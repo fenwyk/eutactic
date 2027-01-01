@@ -5,6 +5,7 @@ mod build;
 mod export;
 mod factory;
 mod sim;
+mod sweep;
 
 use std::process::ExitCode;
 
@@ -23,6 +24,7 @@ use sim::{
     run_calibrate_steric, run_inspect_trajectory, run_machine_cli, run_md, run_pmf, run_relax,
     run_stewart_report, run_stiffness,
 };
+use sweep::run_sweep_cli;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
         "md" => run_md(&args[1..]),
         "stiffness" => run_stiffness(&args[1..]),
         "pmf" => run_pmf(&args[1..]),
+        "sweep" => run_sweep_cli(&args[1..]),
         "calibrate-steric" => run_calibrate_steric(&args[1..]),
         "inspect-trajectory" => run_inspect_trajectory(&args[1..]),
         "stewart-report" => run_stewart_report(&args[1..]),
@@ -107,6 +110,9 @@ fn print_usage() {
     );
     println!(
         "  pmf                (--preset <slug> | --recipe <file> | --input <file>) [--set key=val ...] [--mate <idx>] [--samples <n>] [--relax-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--json]"
+    );
+    println!(
+        "  sweep              (--recipe <file> | --preset <slug>) [--param key=min:max ...] [--set key=val ...] [--objective balanced|clearance|pmf|strain|jitter|energy] [--target-clearance <Å>] [--mode bayes|grid] [--no-surrogate] [--kernel matern52|rbf] [--init-samples <n>] [--bo-steps <n>] [--pmf] [--jitter] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--out-recipe <file.eutactic.toml>] [--json]"
     );
     println!(
         "  calibrate-steric   (--cell <slug> | --recipe <file>) [--set key=val ...] [--mate <idx>] --out <calibrated.json> [--samples <n>] [--relax-steps <n>] [--measure-drag] [--drag-steps <n>] [--delta-potential <weights.edelta|json|bundled|bundled-dft>] [--csv <pmf.csv>]"

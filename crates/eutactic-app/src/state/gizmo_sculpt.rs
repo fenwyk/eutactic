@@ -935,13 +935,12 @@ impl WorkbenchState {
         }
     }
 
-    /// Submits an off-thread Parametric Design-Space Sweep across `param_name`.
+    /// Submits an off-thread 1D or 2D Parametric Design-Space Sweep (with online GP surrogate &
+    /// Bayesian Expected Improvement, or uniform grid opt-out).
     pub fn request_design_sweep(
         &mut self,
-        param_name: String,
-        min_val: f64,
-        max_val: f64,
-        samples: usize,
+        axes: Vec<eutactic_cad::DesignAxis>,
+        config: eutactic_cad::DesignSweepConfig,
     ) {
         let Some(rec) = self.active_recipe.clone() else {
             self.pending_toast = Some((
@@ -951,9 +950,28 @@ impl WorkbenchState {
             ));
             return;
         };
+        let delta = self.selected_delta();
+        self.playbook_optimized = true;
+        self.worker.submit_design_sweep(rec, axes, config, delta);
+    }
+
+    /// Evaluates one additional exact design point (`+1 Bayes Step` or clicked 2D heatmap cell)
+    /// and refits the online GP surrogate without losing prior observations.
+    pub fn request_design_sweep_append_point(
+        &mut self,
+        coords: Vec<f64>,
+        provenance: eutactic_cad::SampleProvenance,
+    ) {
+        let Some(rec) = self.active_recipe.clone() else {
+            return;
+        };
+        let Some(report) = self.design_sweep.clone() else {
+            return;
+        };
+        let delta = self.selected_delta();
         self.playbook_optimized = true;
         self.worker
-            .submit_design_sweep(rec, param_name, min_val, max_val, samples);
+            .submit_design_sweep_append_point(rec, report, coords, provenance, delta);
     }
 
     /// Fast real-time minimum inter-part atomic clearance (`Å`) between the currently dragged part

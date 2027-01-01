@@ -13,6 +13,7 @@ pub mod recipe_expr;
 pub mod report;
 pub mod standard_parts;
 pub mod stewart_platform;
+pub mod surrogate;
 
 pub use factory::{
     FactoryBuildError, FactoryTarget, FactoryTargetKind, FactoryTargetParams,
@@ -76,4 +77,14 @@ pub use standard_parts::{
 };
 pub use stewart_platform::{
     StewartPlatformParams, build_stewart_platform, generate_stewart_pick_and_place_trajectory,
+};
+pub use surrogate::{
+    BayesianSuggestion, Curve1DPoint, DEFAULT_TARGET_CLEARANCE_A,
+    DESIGN_SWEEP_SURROGATE_UI_EXPLANATION, DesignAxis, DesignEvalPoint, DesignObjective,
+    DesignPrediction, DesignSweepConfig, DesignSweepMode, DesignSweepReport, DesignSweepSurrogate,
+    GaussianProcess, GpConfig, GpPrediction, LooValidation, SampleProvenance, SurrogateError,
+    SurrogateKernel, TradeSpaceGrid2D, append_design_sweep_point, compute_objective_score,
+    evaluate_recipe_design_point, expected_improvement, generate_halton_unit_points,
+    generate_initial_space_filling_points, generate_uniform_grid_unit_points, normal_cdf,
+    normal_pdf, rank_best_exact_point, run_design_sweep_session,
 };

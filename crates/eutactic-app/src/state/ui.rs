@@ -136,6 +136,8 @@ pub struct WorkbenchUiInner {
     pub prefs_cavity_ao_select: SelectState,
     /// Preferences dialog polar surface-charge model selector.
     pub prefs_polar_charge_select: SelectState,
+    /// Preferences dialog toggle for the on-the-fly Design-Sweep GP surrogate & Bayesian optimizer.
+    pub prefs_design_surrogate_toggle: Signal<bool>,
     /// Inspector Energetics polar surface-charge model selector.
     pub inspector_polar_charge_select: SelectState,
     /// Preferences dialog workspace complexity profile (`Full` engineering vs. `Simple` beginner).
@@ -418,16 +420,34 @@ pub struct WorkbenchUiInner {
     pub part_context_menu_pos: Signal<(f32, f32)>,
     /// Floating Guided Nanomachine Build Playbook visibility.
     pub playbook_open: Signal<bool>,
-    /// Design Sweep parameter selector dropdown.
+    /// Design Sweep primary parameter (Axis X) selector dropdown.
     pub sweep_param_select: SelectState,
-    /// Last parameter name seeded into `sweep_min_input`/`sweep_max_input`.
+    /// Last primary parameter name seeded into `sweep_min_input`/`sweep_max_input`.
     pub sweep_last_param: Rc<RefCell<Option<String>>>,
-    /// Design Sweep minimum value input.
+    /// Design Sweep Axis X minimum value input.
     pub sweep_min_input: NumberInputState,
-    /// Design Sweep maximum value input.
+    /// Design Sweep Axis X maximum value input.
     pub sweep_max_input: NumberInputState,
-    /// Design Sweep sample count (`3..=11`).
+    /// Design Sweep optional secondary parameter (Axis Y) selector (`0 = None (1D)`).
+    pub sweep_param_y_select: SelectState,
+    /// Last secondary parameter name seeded into `sweep_min_y_input`/`sweep_max_y_input`.
+    pub sweep_last_param_y: Rc<RefCell<Option<String>>>,
+    /// Design Sweep Axis Y minimum value input.
+    pub sweep_min_y_input: NumberInputState,
+    /// Design Sweep Axis Y maximum value input.
+    pub sweep_max_y_input: NumberInputState,
+    /// Design Sweep optimization objective selector.
+    pub sweep_objective_select: SelectState,
+    /// Design Sweep initial sample count (`3..=15`).
     pub sweep_steps_input: NumberInputState,
+    /// Design Sweep sequential Bayesian EI refinement steps (`0..=12`).
+    pub sweep_bo_steps_input: NumberInputState,
+    /// Design Sweep GP surrogate & Bayesian optimization toggle (`false` = uniform grid opt-out).
+    pub sweep_surrogate_toggle: Signal<bool>,
+    /// Design Sweep fast rigid kinematic PMF barrier evaluation toggle.
+    pub sweep_include_pmf_toggle: Signal<bool>,
+    /// Design Sweep fast rigid 300 K thermal jitter probe toggle.
+    pub sweep_include_jitter_toggle: Signal<bool>,
     /// Scroll controller for Design Sweep table.
     pub sweep_scroll: ScrollController,
     /// When `true`, clicking atoms appends them to the 3D caliper without holding `Shift`.
@@ -535,6 +555,7 @@ impl WorkbenchUi {
             prefs_denoise_toggle: Signal::new(prefs.pathtrace_denoiser),
             prefs_cavity_ao_select: SelectState::new(Some(prefs.cavity_ao_mode.index())),
             prefs_polar_charge_select: SelectState::new(Some(prefs.polar_charge_mode.index())),
+            prefs_design_surrogate_toggle: Signal::new(prefs.use_design_sweep_surrogate),
             inspector_polar_charge_select: SelectState::new(Some(prefs.polar_charge_mode.index())),
             prefs_profile_select: SelectState::new(Some(prefs.workspace_profile.index())),
             workspace_profile: Signal::new(prefs.workspace_profile),
@@ -693,7 +714,16 @@ impl WorkbenchUi {
             sweep_last_param: Rc::new(RefCell::new(None)),
             sweep_min_input: NumberInputState::new(9.5),
             sweep_max_input: NumberInputState::new(14.5),
-            sweep_steps_input: NumberInputState::new(5.0),
+            sweep_param_y_select: SelectState::new(Some(0)),
+            sweep_last_param_y: Rc::new(RefCell::new(None)),
+            sweep_min_y_input: NumberInputState::new(18.0),
+            sweep_max_y_input: NumberInputState::new(24.0),
+            sweep_objective_select: SelectState::new(Some(0)),
+            sweep_steps_input: NumberInputState::new(6.0),
+            sweep_bo_steps_input: NumberInputState::new(4.0),
+            sweep_surrogate_toggle: Signal::new(prefs.use_design_sweep_surrogate),
+            sweep_include_pmf_toggle: Signal::new(true),
+            sweep_include_jitter_toggle: Signal::new(false),
             sweep_scroll: ScrollController::new(0.0, 0.0),
             caliper_mode: Signal::new(false),
             file_drop_hover: Signal::new(None),
@@ -972,6 +1002,8 @@ impl WorkbenchUi {
             .set(Some(prefs.default_force_model.index()));
         self.fire_warmstart_toggle
             .set(prefs.use_neural_fire_warmstart);
+        self.sweep_surrogate_toggle
+            .set(prefs.use_design_sweep_surrogate);
         self.reactive_backend_select
             .selected_signal()
             .set(Some(prefs.default_reactive_backend.index()));
@@ -1060,6 +1092,8 @@ impl WorkbenchUi {
         self.prefs_polar_charge_select
             .selected_signal()
             .set(Some(prefs.polar_charge_mode.index()));
+        self.prefs_design_surrogate_toggle
+            .set(prefs.use_design_sweep_surrogate);
         self.inspector_polar_charge_select
             .selected_signal()
             .set(Some(prefs.polar_charge_mode.index()));
@@ -1165,6 +1199,7 @@ impl WorkbenchUi {
             pathtrace_denoiser: self.prefs_denoise_toggle.get_untracked(),
             cavity_ao_mode,
             polar_charge_mode,
+            use_design_sweep_surrogate: self.prefs_design_surrogate_toggle.get_untracked(),
         }
         .sanitized()
     }
@@ -1297,10 +1332,11 @@ impl WorkbenchUi {
             .selected_signal()
             .set(Some(crate::cavity_ao::CavityAoMode::ClassicCpu.index()));
         self.prefs_denoise_toggle.set(false);
+        self.prefs_design_surrogate_toggle.set(false);
     }
 
-    /// Restores all six local neural-model draft controls in Preferences to their recommended
-    /// factory defaults without modifying theme or viewport settings (reversible with Cancel).
+    /// Restores all seven local neural & surrogate draft controls in Preferences to their
+    /// recommended factory defaults without modifying theme or viewport settings.
     pub fn restore_neural_preferences_draft(&self) {
         let def = UserPreferences::default();
         self.prefs_force_select
@@ -1318,6 +1354,8 @@ impl WorkbenchUi {
             .selected_signal()
             .set(Some(def.cavity_ao_mode.index()));
         self.prefs_denoise_toggle.set(def.pathtrace_denoiser);
+        self.prefs_design_surrogate_toggle
+            .set(def.use_design_sweep_surrogate);
     }
 
     /// Opens or toggles the interactive Keyboard Shortcuts modal.

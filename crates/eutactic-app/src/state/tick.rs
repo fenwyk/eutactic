@@ -617,21 +617,28 @@ impl WorkbenchState {
                 state_changed = true;
             }
             Ok(WorkerPayload::DesignSweepCompleted(report)) => {
-                let clean_cnt = report.points.iter().filter(|p| p.drc_errors == 0).count();
-                let best_txt = report
-                    .best_idx
-                    .and_then(|i| report.points.get(i))
-                    .map_or_else(String::new, |p| {
-                        format!(" · optimal {} = {:.2}", report.param_label, p.value)
-                    });
+                let clean_cnt = report.clean_count();
+                let best_txt = report.best_point().map_or_else(String::new, |p| {
+                    let kv = report
+                        .axes
+                        .iter()
+                        .zip(p.coords.iter())
+                        .map(|(ax, &v)| format!("{} = {:.2}", ax.label, v))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" · optimal {kv}")
+                });
+                let sur_txt = report.surrogate.as_ref().map_or_else(String::new, |s| {
+                    format!(" · GP fit {:.1} ms", s.fit_time_ms)
+                });
                 self.pending_toast = Some((
                     false,
                     format!(
-                        "Design Sweep finished ({clean_cnt}/{} DRC-clean{best_txt})",
+                        "Design Sweep finished ({clean_cnt}/{} DRC-clean{best_txt}{sur_txt})",
                         report.points.len()
                     ),
                 ));
-                self.design_sweep = Some(report);
+                self.design_sweep = Some(*report);
                 self.playbook_optimized = true;
                 state_changed = true;
             }

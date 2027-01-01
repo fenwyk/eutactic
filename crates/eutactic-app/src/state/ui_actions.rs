@@ -154,6 +154,7 @@ impl WorkbenchUi {
                 rescale(&self.mate_param_input);
             }
             *self.sweep_last_param.borrow_mut() = None;
+            *self.sweep_last_param_y.borrow_mut() = None;
         }
         self.bump_scene();
     }

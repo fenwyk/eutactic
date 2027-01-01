@@ -398,12 +398,14 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
             .unwrap_or(0)
             == crate::cavity_ao::CavityAoMode::Neural.index();
         let denoise_is_neural = ui.prefs_denoise_toggle.get();
+        let surrogate_is_on = ui.prefs_design_surrogate_toggle.get();
         let active_neural_count = usize::from(force_is_neural)
             + usize::from(fire_is_neural)
             + usize::from(polar_is_neural)
             + usize::from(reactive_is_neural)
             + usize::from(cavity_ao_is_neural)
-            + usize::from(denoise_is_neural);
+            + usize::from(denoise_is_neural)
+            + usize::from(surrogate_is_on);
 
         let neural_summary_btn = if active_neural_count > 0 {
             button("Turn All Off")
@@ -425,7 +427,7 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
 
         let neural_summary_rows = vstack([
             hstack([
-                label(format!("{active_neural_count} of 6 local neural models enabled"))
+                label(format!("{active_neural_count} of 7 local neural & surrogate models enabled"))
                     .body()
                     .build()
                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
@@ -514,6 +516,23 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 Some("prefs-denoise-toggle"),
             ),
             label(crate::pathtracer_denoiser::DENOISER_UI_EXPLANATION)
+                .caption()
+                .secondary()
+                .wrap()
+                .build(),
+        ])
+        .gap(Space::Sm)
+        .build()
+        .fill_width();
+
+        let neural_design_rows = vstack([
+            section_heading("DESIGN OPTIMIZATION"),
+            toggle_row(
+                "On-the-fly Design-Sweep GP surrogate & Bayesian optimizer",
+                &ui.prefs_design_surrogate_toggle,
+                Some("prefs-design-surrogate-toggle"),
+            ),
+            label(eutactic_cad::DESIGN_SWEEP_SURROGATE_UI_EXPLANATION)
                 .caption()
                 .secondary()
                 .wrap()
@@ -629,6 +648,8 @@ pub fn build_preferences_shell(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 neural_physics_rows,
                 divider().build(),
                 neural_rendering_rows,
+                divider().build(),
+                neural_design_rows,
                 storage_caption,
             ])
             .gap(Space::Md)

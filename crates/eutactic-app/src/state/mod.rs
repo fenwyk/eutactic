@@ -235,6 +235,9 @@ pub struct WorkbenchState {
     /// Whether the compact equivariant neural FIRE warm-starter & preconditioner is enabled
     /// for relaxation, stiffness probing, and live sculpting (`false` = plain standard FIRE).
     pub use_neural_fire_warmstart: bool,
+    /// Whether the runtime pure-Rust Gaussian Process surrogate & Bayesian optimizer is enabled
+    /// in Design Sweep (`false` = uniform grid sweeps only).
+    pub use_design_sweep_surrogate: bool,
     /// Active partial atomic charge model (`Neural` DFT-trained `EPOLR001`, `Gasteiger`, or `Off`).
     pub polar_charge_mode: eutactic_phys::PartialChargeMode,
     /// Cached per-atom partial charges (`e`) for the active assembly & `polar_charge_mode`.
@@ -567,6 +570,7 @@ impl WorkbenchState {
             custom_delta_label: None,
             force_model_notice: None,
             use_neural_fire_warmstart: prefs.use_neural_fire_warmstart,
+            use_design_sweep_surrogate: prefs.use_design_sweep_surrogate,
             polar_charge_mode: prefs
                 .polar_charge_mode
                 .effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some()),
@@ -931,6 +935,7 @@ impl WorkbenchState {
             .cavity_ao_mode
             .effective(cfg!(feature = "bundled-cavity-ao"));
         self.use_neural_fire_warmstart = prefs.use_neural_fire_warmstart;
+        self.use_design_sweep_surrogate = prefs.use_design_sweep_surrogate;
         self.polar_charge_mode = prefs
             .polar_charge_mode
             .effective(eutactic_phys::PolarChargeModel::bundled_v1().is_some());
