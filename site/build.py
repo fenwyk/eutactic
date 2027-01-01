@@ -64,13 +64,13 @@ NAV_GROUPS = [
                 "REACTIVE_MECHANOSYNTH.md",
                 "reactive-mechanosynth",
                 "Offline Reactive Mechanosynthesis NN",
-                "171.3 KB topology-free ZBL + 1-hop ACE-MLP (C, H, Ge) distilled from UKS ωB97M-D3(BJ) hybrid DFT (2.5× better radical barriers than ORB-v3) for offline & WebGPU DCB6Ge/GeH₃ strokes and M12 Factory verification.",
+                "180.6 KB topology-free ZBL + 1-hop ACE-MLP (C, H, Ge) distilled from UKS ωB97M-D3(BJ) hybrid DFT (2.5× better radical barriers than ORB-v3) with embedded Spectral Mahalanobis OOD guard for offline & WebGPU DCB6Ge/GeH₃ strokes and M12 Factory verification.",
             ),
             (
                 "CHEMICAL_YIELD.md",
                 "chemical-yield",
                 "Chemical Yield & Side-Reaction Risk (DFM/CAM)",
-                "33.09 KB O(3)-invariant hybrid-DFT-trained advisory chemical yield predictor upgrading Atomic DFM heatmaps & CAM build-order ranking.",
+                "36.06 KB O(3)-invariant hybrid-DFT-trained advisory chemical yield predictor with embedded Spectral Mahalanobis OOD guard upgrading Atomic DFM heatmaps & CAM build-order ranking.",
             ),
             (
                 "DESIGN_SWEEP_SURROGATE.md",

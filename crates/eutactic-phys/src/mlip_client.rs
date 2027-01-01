@@ -5,7 +5,7 @@
 //! - `GET  /health`   -> `{"status": "ok", "model_name": "mace-off23-medium", ...}`
 //! - `POST /evaluate` -> [`MlipEvaluateRequest`] JSON -> [`MlipEvaluateResponse`] JSON
 
-use eutactic_core::Element;
+use eutactic_core::{Element, OOD_TRUST_WARNING_TEXT, OodStatus};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -50,6 +50,64 @@ impl MlipEvaluateRequest {
     }
 }
 
+/// Aggregated epistemic domain-of-applicability summary for a reactive neural evaluation or run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReactiveOodSummary {
+    /// Worst domain-of-applicability tier observed across evaluated frames.
+    pub status: OodStatus,
+    /// Peak normalized OOD ratio (`>= 1.0` indicates [`OodStatus::OutOfDomain`]).
+    pub max_ood_score: f64,
+    /// Number of evaluated frames classified as [`OodStatus::OutOfDomain`].
+    pub ood_frame_count: usize,
+    /// Maximum number of individual atoms exceeding the single-atom OOD threshold in one frame.
+    pub peak_ood_atom_count: usize,
+    /// Atom index associated with `max_ood_score`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_ood_atom: Option<usize>,
+    /// Plain-language Trust Contract warning emitted when `status == OodStatus::OutOfDomain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+impl ReactiveOodSummary {
+    /// Constructs a single-frame [`ReactiveOodSummary`] from a specialist evaluation.
+    #[must_use]
+    pub fn from_single_eval(
+        status: OodStatus,
+        ood_score: f64,
+        ood_atom_count: usize,
+        worst_ood_atom: Option<usize>,
+    ) -> Self {
+        Self {
+            status,
+            max_ood_score: ood_score,
+            ood_frame_count: usize::from(status.is_out_of_domain()),
+            peak_ood_atom_count: ood_atom_count,
+            worst_ood_atom,
+            warning: status
+                .is_out_of_domain()
+                .then(|| OOD_TRUST_WARNING_TEXT.to_owned()),
+        }
+    }
+
+    /// Merges another frame or stroke summary into `self`, preserving the worst status and peak score.
+    pub fn merge(&mut self, other: &Self) {
+        self.status = self.status.worst(other.status);
+        if other.max_ood_score > self.max_ood_score {
+            self.max_ood_score = other.max_ood_score;
+            self.worst_ood_atom = other.worst_ood_atom;
+        }
+        self.ood_frame_count += other.ood_frame_count;
+        self.peak_ood_atom_count = self.peak_ood_atom_count.max(other.peak_ood_atom_count);
+        if self.status.is_out_of_domain() && self.warning.is_none() {
+            self.warning = other
+                .warning
+                .clone()
+                .or_else(|| Some(OOD_TRUST_WARNING_TEXT.to_owned()));
+        }
+    }
+}
+
 /// JSON response payload returned by a localhost MLIP HTTP server (`POST /evaluate`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MlipEvaluateResponse {
@@ -63,6 +121,9 @@ pub struct MlipEvaluateResponse {
     /// Optional Voigt stress tensor in `eV / Å³`.
     #[serde(default)]
     pub stress_ev_per_a3: Option<[f64; 6]>,
+    /// Optional epistemic OOD domain-of-applicability summary reported by a compact specialist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ood_summary: Option<ReactiveOodSummary>,
 }
 
 /// JSON response payload returned by `GET /health` on a localhost MLIP server.
@@ -633,6 +694,7 @@ mod tests {
                         forces_ev_per_angstrom: forces,
                         model_name: Some("mock-mace-off23".to_string()),
                         stress_ev_per_a3: None,
+                        ood_summary: None,
                     })
                     .expect("resp json")
                 };

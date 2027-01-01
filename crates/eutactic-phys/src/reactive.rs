@@ -16,7 +16,7 @@ use thiserror::Error;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lammps::parse_thermo_log;
 use crate::lammps::{LammpsPotential, ThermoSample};
-use crate::mlip_client::{MlipError, MlipEvaluateRequest, MlipEvaluator};
+use crate::mlip_client::{MlipError, MlipEvaluateRequest, MlipEvaluator, ReactiveOodSummary};
 use crate::reactive_nn::{ReactiveAcePotential, ReactivePotentialError};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::trajectory::parse_lammps_dump;
@@ -444,6 +444,9 @@ pub struct ReactiveRunReport {
     pub thermo_samples: Vec<ThermoSample>,
     /// Output directory where the deck/trajectory were written (if persisted).
     pub output_dir: Option<PathBuf>,
+    /// Optional epistemic OOD domain-of-applicability summary across the reactive trajectory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ood_report: Option<ReactiveOodSummary>,
 }
 
 /// Errors returned while exporting or executing multiscale reactive sub-box coupling.
@@ -1016,6 +1019,7 @@ pub fn run_lammps_reactive_subbox(
             peak_tip_force_nn,
             thermo_samples,
             Some(work_dir.to_path_buf()),
+            None,
         ))
     }
 }
@@ -1122,57 +1126,59 @@ fn run_evaluator_reactive_subbox<E: MlipEvaluator>(
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
     };
 
-    let eval_total = |positions: &[DVec3],
-                      offset: DVec3,
-                      reported_model: &mut String|
-     -> Result<(f64, Vec<DVec3>, f64), ReactiveError> {
-        let req = MlipEvaluateRequest::from_subbox(&elements, positions, 10.0);
-        let resp = evaluator.evaluate(&req)?;
-        if let Some(m) = resp.model_name {
-            *reported_model = m;
-        }
-        // Match `run_lammps_reactive_subbox`'s exact per-atom anisotropic harmonic boundary springs
-        // (`per_atom_k_xyz_ev_a2`) so LAMMPS and MLIP integrate the identical coupled Hamiltonian
-        // without concentrating macro-arm rotational stiffness onto a few-Ångström sub-box cluster.
-        let kx = calibration.per_atom_k_xyz_ev_a2[0];
-        let ky = calibration.per_atom_k_xyz_ev_a2[1];
-        let kz = calibration.per_atom_k_xyz_ev_a2[2];
-        let mut spring_e = 0.0_f64;
-        let mut f_tot_ev_a = DVec3::ZERO;
-        let mut total_f: Vec<DVec3> = resp
-            .forces_ev_per_angstrom
-            .iter()
-            .map(|f| DVec3::new(f[0], f[1], f[2]))
-            .collect();
-        for &idx in &coupled_indices {
-            if let (Some(&r0), Some(&r), Some(slot)) = (
-                ref_positions.get(idx),
-                positions.get(idx),
-                total_f.get_mut(idx),
-            ) {
-                let d = r - (r0 + offset);
-                let sf = DVec3::new(-kx * d.x, -ky * d.y, -kz * d.z);
-                spring_e += 0.5 * (kx * d.x * d.x + ky * d.y * d.y + kz * d.z * d.z);
-                f_tot_ev_a += sf;
-                *slot += sf;
+    let eval_total =
+        |positions: &[DVec3],
+         offset: DVec3,
+         reported_model: &mut String|
+         -> Result<(f64, Vec<DVec3>, f64, Option<ReactiveOodSummary>), ReactiveError> {
+            let req = MlipEvaluateRequest::from_subbox(&elements, positions, 10.0);
+            let resp = evaluator.evaluate(&req)?;
+            if let Some(m) = resp.model_name {
+                *reported_model = m;
             }
-        }
-        for i in 0..n_atoms {
-            if fixed_mask.get(i).copied().unwrap_or(false)
-                && let Some(slot) = total_f.get_mut(i)
-            {
-                *slot = DVec3::ZERO;
+            // Match `run_lammps_reactive_subbox`'s exact per-atom anisotropic harmonic boundary springs
+            // (`per_atom_k_xyz_ev_a2`) so LAMMPS and MLIP integrate the identical coupled Hamiltonian
+            // without concentrating macro-arm rotational stiffness onto a few-Ångström sub-box cluster.
+            let kx = calibration.per_atom_k_xyz_ev_a2[0];
+            let ky = calibration.per_atom_k_xyz_ev_a2[1];
+            let kz = calibration.per_atom_k_xyz_ev_a2[2];
+            let mut spring_e = 0.0_f64;
+            let mut f_tot_ev_a = DVec3::ZERO;
+            let mut total_f: Vec<DVec3> = resp
+                .forces_ev_per_angstrom
+                .iter()
+                .map(|f| DVec3::new(f[0], f[1], f[2]))
+                .collect();
+            for &idx in &coupled_indices {
+                if let (Some(&r0), Some(&r), Some(slot)) = (
+                    ref_positions.get(idx),
+                    positions.get(idx),
+                    total_f.get_mut(idx),
+                ) {
+                    let d = r - (r0 + offset);
+                    let sf = DVec3::new(-kx * d.x, -ky * d.y, -kz * d.z);
+                    spring_e += 0.5 * (kx * d.x * d.x + ky * d.y * d.y + kz * d.z * d.z);
+                    f_tot_ev_a += sf;
+                    *slot += sf;
+                }
             }
-        }
-        Ok((
-            resp.energy_ev + spring_e,
-            total_f,
-            f_tot_ev_a.length() * EV_PER_A_TO_NN,
-        ))
-    };
+            for i in 0..n_atoms {
+                if fixed_mask.get(i).copied().unwrap_or(false)
+                    && let Some(slot) = total_f.get_mut(i)
+                {
+                    *slot = DVec3::ZERO;
+                }
+            }
+            Ok((
+                resp.energy_ev + spring_e,
+                total_f,
+                f_tot_ev_a.length() * EV_PER_A_TO_NN,
+                resp.ood_summary,
+            ))
+        };
 
     let mut reported_model = evaluator.model_label();
-    let (mut cur_energy, mut cur_forces, _) =
+    let (mut cur_energy, mut cur_forces, _, _) =
         eval_total(&cur_positions, DVec3::ZERO, &mut reported_model)?;
 
     // Stage 0: Quick overdamped quench at `offset = 0` (matching LAMMPS's `minimize` Stage 0)
@@ -1193,13 +1199,14 @@ fn run_evaluator_reactive_subbox<E: MlipEvaluator>(
             cur_positions[i] += dr;
             velocities[i] = v;
         }
-        let (e_q, f_q, _) = eval_total(&cur_positions, DVec3::ZERO, &mut reported_model)?;
+        let (e_q, f_q, _, _) = eval_total(&cur_positions, DVec3::ZERO, &mut reported_model)?;
         cur_energy = e_q;
         cur_forces = f_q;
     }
     velocities.fill(DVec3::ZERO);
 
     let mut peak_tip_force_nn = 0.0_f64;
+    let mut ood_report: Option<ReactiveOodSummary> = None;
     let mut raw_frames: Vec<(u64, Option<f64>, Vec<DVec3>)> =
         Vec::with_capacity(n_stage * 2 + (n_stage / 2).max(1) + 2);
     raw_frames.push((0, Some(cur_energy), cur_positions.clone()));
@@ -1243,10 +1250,18 @@ fn run_evaluator_reactive_subbox<E: MlipEvaluator>(
             velocities[i] = v;
         }
 
-        let (e_next, f_next, tip_f_nn) = eval_total(&cur_positions, offset, &mut reported_model)?;
+        let (e_next, f_next, tip_f_nn, step_ood) =
+            eval_total(&cur_positions, offset, &mut reported_model)?;
         cur_energy = e_next;
         cur_forces = f_next;
         peak_tip_force_nn = peak_tip_force_nn.max(tip_f_nn);
+        if let Some(ref s_ood) = step_ood {
+            if let Some(ref mut acc) = ood_report {
+                acc.merge(s_ood);
+            } else {
+                ood_report = Some(s_ood.clone());
+            }
+        }
 
         // Second B (half-kick).
         for i in 0..n_atoms {
@@ -1281,9 +1296,17 @@ fn run_evaluator_reactive_subbox<E: MlipEvaluator>(
             cur_positions[i] += dr;
             velocities[i] = v;
         }
-        let (e_s, f_s, _) = eval_total(&cur_positions, final_offset, &mut reported_model)?;
+        let (e_s, f_s, _, step_ood) =
+            eval_total(&cur_positions, final_offset, &mut reported_model)?;
         cur_energy = e_s;
         cur_forces = f_s;
+        if let Some(ref s_ood) = step_ood {
+            if let Some(ref mut acc) = ood_report {
+                acc.merge(s_ood);
+            } else {
+                ood_report = Some(s_ood.clone());
+            }
+        }
     }
     raw_frames.push((total_steps as u64, Some(cur_energy), cur_positions.clone()));
 
@@ -1297,6 +1320,7 @@ fn run_evaluator_reactive_subbox<E: MlipEvaluator>(
         peak_tip_force_nn,
         Vec::new(),
         None,
+        ood_report,
     ))
 }
 
@@ -1310,6 +1334,7 @@ fn finalize_reactive_report(
     peak_tip_force_nn: f64,
     thermo_samples: Vec<ThermoSample>,
     output_dir: Option<PathBuf>,
+    ood_report: Option<ReactiveOodSummary>,
 ) -> ReactiveRunReport {
     let elements: Vec<Element> = subbox.assembly.atoms.iter().map(|a| a.element).collect();
     let frame_bond_diffs = trajectory.analyze_dynamic_bonds(&elements, DEFAULT_DYNAMIC_BOND_SCALE);
@@ -1348,6 +1373,7 @@ fn finalize_reactive_report(
         final_energy_ev,
         thermo_samples,
         output_dir,
+        ood_report,
     }
 }
 
@@ -1576,6 +1602,7 @@ mod tests {
                     forces_ev_per_angstrom: f.into_iter().map(|v| [v.x, v.y, v.z]).collect(),
                     model_name: Some("reactive-morse-oracle".to_string()),
                     stress_ev_per_a3: None,
+                    ood_summary: None,
                 })
             }
         }

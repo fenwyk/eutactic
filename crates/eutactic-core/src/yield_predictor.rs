@@ -45,7 +45,7 @@ pub const YIELD_FEATURE_DIM: usize = 80;
 pub const YIELD_OUTPUT_DIM: usize = 6;
 
 /// Plain-language UI explanation shown across Atomic DFM, Preferences, and Factory tooltips.
-pub const YIELD_PREDICTOR_UI_EXPLANATION: &str = "Advisory local neural model trained on open-shell hybrid-DFT (UKS wB97M-D3(BJ)) + ORB-v3 reactive trajectories (~33 KB, 100% offline). Estimates per-site reaction yield, side-reaction risk, activation barrier, and peak tip force for Atomic DFM heatmaps and CAM step ordering. Exact 5-axis geometry still gates DFM reachability, and live reactive physics still verifies Factory motifs; turn off for geometry-only DFM and raster CAM order.";
+pub const YIELD_PREDICTOR_UI_EXPLANATION: &str = "Advisory local neural model trained on open-shell hybrid-DFT (UKS wB97M-D3(BJ)) + ORB-v3 reactive trajectories (~36 KB with embedded OOD guard, 100% offline). Estimates per-site reaction yield, side-reaction risk, activation barrier, and peak tip force for Atomic DFM heatmaps and CAM step ordering, and warns when sites fall outside the trained motif manifold. Exact 5-axis geometry still gates DFM reachability, and live reactive physics still verifies Factory motifs; turn off for geometry-only DFM and raster CAM order.";
 
 /// User-selectable operating mode for the Chemical Yield & Side-Reaction Risk Predictor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -160,6 +160,134 @@ impl ChemicalRiskLevel {
     }
 }
 
+/// Plain-language Trust Contract warning emitted whenever an input structure or site falls
+/// outside the calibrated training motif manifold of a compact specialist neural model.
+pub const OOD_TRUST_WARNING_TEXT: &str =
+    "Outside trained motif manifold — verify with external MLIP or DFT.";
+
+/// Epistemic domain-of-applicability classification for a specialist neural prediction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OodStatus {
+    /// Inside the calibrated training motif manifold.
+    #[default]
+    InDomain,
+    /// Near the boundary of the training motif manifold.
+    Borderline,
+    /// Outside the calibrated training motif manifold; verify with an external MLIP or DFT.
+    OutOfDomain,
+}
+
+impl OodStatus {
+    /// Plain-language display label for UI badges and CLI reports.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::InDomain => "In Domain",
+            Self::Borderline => "Borderline",
+            Self::OutOfDomain => "Outside Trained Manifold",
+        }
+    }
+
+    /// Returns `true` when this prediction lies outside the calibrated training manifold.
+    #[must_use]
+    pub const fn is_out_of_domain(self) -> bool {
+        matches!(self, Self::OutOfDomain)
+    }
+
+    /// Returns `true` when this prediction is either `Borderline` or `OutOfDomain`.
+    #[must_use]
+    pub const fn is_flagged(self) -> bool {
+        !matches!(self, Self::InDomain)
+    }
+
+    /// Returns the more severe of two domain statuses (`OutOfDomain > Borderline > InDomain`).
+    #[must_use]
+    pub const fn worst(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::OutOfDomain, _) | (_, Self::OutOfDomain) => Self::OutOfDomain,
+            (Self::Borderline, _) | (_, Self::Borderline) => Self::Borderline,
+            (Self::InDomain, Self::InDomain) => Self::InDomain,
+        }
+    }
+}
+
+/// Optional header metadata describing the embedded Spectral Mahalanobis OOD guard inside `EYIELD01`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct YieldOodHeader {
+    /// Number of orthonormal principal components retained (`1..=feature_dim`).
+    pub rank: usize,
+    /// RMS Mahalanobis distance threshold for [`OodStatus::Borderline`].
+    pub warn_threshold: f64,
+    /// RMS Mahalanobis distance threshold for [`OodStatus::OutOfDomain`].
+    pub ood_threshold: f64,
+    /// Regularized inverse residual variance for the orthogonal complement `⊥ span(basis)`.
+    pub inv_residual_var: f64,
+}
+
+/// Compact Spectral Mahalanobis epistemic OOD guard over the standardized 80-D site descriptor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct YieldOodGuard {
+    /// Calibration thresholds and rank metadata.
+    pub header: YieldOodHeader,
+    /// Training mean in standardized `x_norm` space (`feature_dim`).
+    pub mean: Vec<f64>,
+    /// Regularized inverse eigenvalues `1 / (λ_k + ε)` (`rank`).
+    pub inv_eigvals: Vec<f64>,
+    /// Row-major orthonormal principal basis `[rank, feature_dim]`.
+    pub basis: Vec<f64>,
+}
+
+impl YieldOodGuard {
+    /// Evaluates the exact $O(3)$-invariant RMS Spectral Mahalanobis distance, normalized score
+    /// (`d_M / ood_threshold`), and [`OodStatus`] on a standardized feature vector `x_norm`.
+    #[must_use]
+    pub fn evaluate(&self, x_norm: &[f64]) -> (OodStatus, f64, f64) {
+        let d = x_norm.len();
+        if d == 0 || self.mean.len() != d || self.header.rank == 0 {
+            return (OodStatus::InDomain, 0.0, 0.0);
+        }
+        let mut norm2 = 0.0_f64;
+        for (i, &xv) in x_norm.iter().enumerate() {
+            let diff = xv - self.mean.get(i).copied().unwrap_or(0.0);
+            norm2 += diff * diff;
+        }
+        let mut proj2 = 0.0_f64;
+        let mut weighted_proj2 = 0.0_f64;
+        let rank = self.header.rank;
+        for k in 0..rank {
+            let row_start = k.saturating_mul(d);
+            let Some(row) = self.basis.get(row_start..row_start.saturating_add(d)) else {
+                continue;
+            };
+            let mut dot = 0.0_f64;
+            for (j, &u) in row.iter().enumerate() {
+                let diff = x_norm.get(j).copied().unwrap_or(0.0)
+                    - self.mean.get(j).copied().unwrap_or(0.0);
+                dot += u * diff;
+            }
+            let dot2 = dot * dot;
+            proj2 += dot2;
+            let inv_ev = self.inv_eigvals.get(k).copied().unwrap_or(0.0);
+            weighted_proj2 += dot2 * inv_ev;
+        }
+        let res2 = (norm2 - proj2).max(0.0);
+        let d_f = f64::from(u32::try_from(d).unwrap_or(1));
+        let d_m = ((weighted_proj2 + res2 * self.header.inv_residual_var).max(0.0) / d_f).sqrt();
+        let ood_thr = self.header.ood_threshold.max(1.0e-6);
+        let warn_thr = self.header.warn_threshold.max(1.0e-6);
+        let score = d_m / ood_thr;
+        let status = if d_m >= ood_thr {
+            OodStatus::OutOfDomain
+        } else if d_m >= warn_thr {
+            OodStatus::Borderline
+        } else {
+            OodStatus::InDomain
+        };
+        (status, score, d_m)
+    }
+}
+
 /// Advisory chemical yield and side-reaction risk prediction for a single surface site or dimer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SiteYieldPrediction {
@@ -181,6 +309,12 @@ pub struct SiteYieldPrediction {
     pub risk_level: ChemicalRiskLevel,
     /// Always `true`: marks this prediction as strictly advisory (never replaces live verification).
     pub is_advisory: bool,
+    /// Epistemic domain-of-applicability classification from the embedded OOD guard.
+    #[serde(default)]
+    pub ood_status: OodStatus,
+    /// Normalized Mahalanobis OOD ratio (`d_M / ood_threshold`; `>= 1.0` marks `OutOfDomain`).
+    #[serde(default)]
+    pub ood_score: f32,
 }
 
 /// Errors returned while loading, decoding, or validating a [`ChemicalYieldPredictor`].
@@ -230,6 +364,9 @@ pub struct YieldModelMetadata {
     pub logit_temperature: f64,
     /// Scale multiplier applied to `softplus(raw_force)` to produce `nN` (default `10.0`).
     pub force_scale_nn: f64,
+    /// Optional embedded Spectral Mahalanobis OOD guard metadata (backward-compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ood_guard: Option<YieldOodHeader>,
 }
 
 /// Compact pure-Rust multi-task neural predictor for mechanosynthetic chemical yield,
@@ -258,6 +395,8 @@ pub struct ChemicalYieldPredictor {
     pub w_out: Vec<f64>,
     /// Output head biases (`output_dim`).
     pub b_out: Vec<f64>,
+    /// Optional embedded Spectral Mahalanobis epistemic OOD guard.
+    pub ood_guard: Option<YieldOodGuard>,
 }
 
 impl ChemicalYieldPredictor {
@@ -352,6 +491,44 @@ impl ChemicalYieldPredictor {
         let b3 = reader.read_f32_as_f64_vec(h3)?;
         let w_out = reader.read_weights_f64(o.saturating_mul(h3), use_f16)?;
         let b_out = reader.read_f32_as_f64_vec(o)?;
+        let ood_guard = if let Some(ref oh) = meta.ood_guard {
+            if oh.rank == 0 || oh.rank > d {
+                return Err(YieldPredictorError::InvalidModel(format!(
+                    "ood_guard rank {} must be in 1..={d}",
+                    oh.rank
+                )));
+            }
+            if !oh.warn_threshold.is_finite()
+                || !oh.ood_threshold.is_finite()
+                || !oh.inv_residual_var.is_finite()
+                || oh.warn_threshold <= 0.0
+                || oh.ood_threshold < oh.warn_threshold
+                || oh.inv_residual_var < 0.0
+            {
+                return Err(YieldPredictorError::InvalidModel(
+                    "invalid ood_guard calibration thresholds".to_string(),
+                ));
+            }
+            let mean = reader.read_f32_as_f64_vec(d)?;
+            let inv_eigvals = reader.read_f32_as_f64_vec(oh.rank)?;
+            let basis = reader.read_weights_f64(oh.rank.saturating_mul(d), use_f16)?;
+            if !mean
+                .iter()
+                .chain(&inv_eigvals)
+                .chain(&basis)
+                .all(|v| v.is_finite())
+            {
+                return Err(YieldPredictorError::Codec(BinaryCodecError::NonFiniteFloat));
+            }
+            Some(YieldOodGuard {
+                header: oh.clone(),
+                mean,
+                inv_eigvals,
+                basis,
+            })
+        } else {
+            None
+        };
         reader.ensure_exhausted()?;
 
         let all_finite = feat_mean
@@ -382,15 +559,18 @@ impl ChemicalYieldPredictor {
             b3,
             w_out,
             b_out,
+            ood_guard,
         })
     }
 
     /// Serializes this model to the compact `EYIELD01` binary format.
     pub fn to_bytes(&self) -> Result<Vec<u8>, YieldPredictorError> {
-        let header_bytes = serde_json::to_vec(&self.meta)?;
-        let mut out = Vec::with_capacity(header_bytes.len() + 36_000);
+        let mut meta = self.meta.clone();
+        meta.ood_guard = self.ood_guard.as_ref().map(|g| g.header.clone());
+        let header_bytes = serde_json::to_vec(&meta)?;
+        let mut out = Vec::with_capacity(header_bytes.len() + 40_000);
         write_envelope_header(&mut out, EYIELD_MAGIC, &header_bytes)?;
-        let use_f16 = self.meta.weights_f16;
+        let use_f16 = meta.weights_f16;
         append_f32_from_f64_slice(&mut out, &self.feat_mean);
         append_f32_from_f64_slice(&mut out, &self.feat_inv_std);
         append_weights_from_f64_slice(&mut out, &self.w1, use_f16, true);
@@ -401,6 +581,11 @@ impl ChemicalYieldPredictor {
         append_f32_from_f64_slice(&mut out, &self.b3);
         append_weights_from_f64_slice(&mut out, &self.w_out, use_f16, true);
         append_f32_from_f64_slice(&mut out, &self.b_out);
+        if let Some(ref guard) = self.ood_guard {
+            append_f32_from_f64_slice(&mut out, &guard.mean);
+            append_f32_from_f64_slice(&mut out, &guard.inv_eigvals);
+            append_weights_from_f64_slice(&mut out, &guard.basis, use_f16, true);
+        }
         Ok(out)
     }
 
@@ -509,6 +694,11 @@ impl ChemicalYieldPredictor {
             (score, level)
         };
 
+        let (ood_status, ood_score, _) = self
+            .ood_guard
+            .as_ref()
+            .map_or((OodStatus::InDomain, 0.0, 0.0), |g| g.evaluate(&x_norm));
+
         #[allow(clippy::cast_possible_truncation)]
         SiteYieldPrediction {
             p_success: p_success as f32,
@@ -520,6 +710,8 @@ impl ChemicalYieldPredictor {
             risk_score: risk_score as f32,
             risk_level,
             is_advisory: true,
+            ood_status,
+            ood_score: ood_score as f32,
         }
     }
 
@@ -1459,6 +1651,7 @@ mod tests {
                 weights_f16: true,
                 logit_temperature: 1.15,
                 force_scale_nn: 10.0,
+                ood_guard: None,
             },
             feat_mean: vec![0.0; d],
             feat_inv_std: vec![1.0; d],
@@ -1470,6 +1663,7 @@ mod tests {
             b3: det(h3, 6.0),
             w_out: det(o * h3, 7.0),
             b_out: vec![1.5, -0.5, -1.2, -0.2, 0.8, -4.0],
+            ood_guard: None,
         }
     }
 
@@ -1635,6 +1829,35 @@ mod tests {
                 sum_stiff.max_peak_force_nn,
                 sum_soft.max_peak_force_nn
             );
+            // Embedded epistemic OOD guard must be present, stay quiet on diamond (100),
+            // and flag extreme off-manifold adversarial feature vectors as OutOfDomain.
+            assert!(
+                model.ood_guard.is_some(),
+                "bundled EYIELD01 v2 pack must carry a calibrated OOD guard"
+            );
+            assert_eq!(
+                sum_stiff.ood_site_count, 0,
+                "standard diamond (100) slab should have 0 OOD sites, got {} (max_ood={:.2})",
+                sum_stiff.ood_site_count, sum_stiff.max_ood_score
+            );
+            assert!(sum_stiff.ood_warning.is_none());
+
+            let mut adv_feat = [0.0_f64; YIELD_FEATURE_DIM];
+            adv_feat[15] = 4.0;
+            adv_feat[20] = 5.0;
+            adv_feat[29] = 6.0;
+            adv_feat[31] = 5.0;
+            for (k, slot) in adv_feat[36..60].iter_mut().enumerate() {
+                *slot = if k % 2 == 0 { 4.5 } else { -4.5 };
+            }
+            let adv_pred = model.predict_features(&adv_feat, false);
+            assert_eq!(
+                adv_pred.ood_status,
+                OodStatus::OutOfDomain,
+                "adversarial exotic/strained feature vector must trigger OutOfDomain (score={:.2})",
+                adv_pred.ood_score
+            );
+            assert!(adv_pred.ood_score >= 1.0);
         }
         #[cfg(not(feature = "bundled-yield-predictor"))]
         {

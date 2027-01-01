@@ -56,6 +56,7 @@ pub use atomic_contact::{
     compute_contact_wolf_charges, compute_contact_wolf_charges_with_mode,
     compute_gasteiger_charges, evaluate_inter_part_wolf_dsf,
 };
+pub use eutactic_core::{OOD_TRUST_WARNING_TEXT, OodStatus};
 pub use extxyz::export_extxyz;
 pub use fire::{
     EnergyBreakdown, FireConfig, ForceEvaluation, PmfCurve, PmfSample, RelaxationResult,
@@ -94,7 +95,7 @@ pub use mechanosynthesis::{
 };
 pub use mlip_client::{
     MlipClientConfig, MlipError, MlipEvaluateRequest, MlipEvaluateResponse, MlipEvaluator,
-    MlipHealthResponse, MlipHttpClient,
+    MlipHealthResponse, MlipHttpClient, ReactiveOodSummary,
 };
 pub use motif_cache::{
     ExecutionProvenance, FactoryExecutionConfig, FactoryExecutionReport, MotifCache,
@@ -133,8 +134,9 @@ pub use reactive_nn::{
 };
 pub use reactive_nn::{
     EREACT_MAGIC, EnvEncoderMlp, REACTIVE_NN_SCHEMA_VERSION, REACTIVE_NN_UI_EXPLANATION,
-    ReactiveAcePotential, ReactiveEnergyMlp, ReactiveEvaluation, ReactivePotentialError,
-    ReactivePotentialMetadata, evaluate_zbl_pair,
+    ReactiveAcePotential, ReactiveEnergyMlp, ReactiveEvaluation, ReactiveOodGuard,
+    ReactiveOodHeader, ReactivePotentialError, ReactivePotentialMetadata, SpeciesOodStats,
+    evaluate_zbl_pair,
 };
 pub use roundtrip::{
     PartDriftRow, RelaxedComparisonReport, RoundTripVerdict, apply_relaxed_positions,

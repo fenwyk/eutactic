@@ -292,6 +292,18 @@ pub struct DfmChemicalRiskSummary {
     pub max_peak_force_nn: f64,
     /// Always `true`: advisory only; exact 5-axis geometry still gates reachability.
     pub is_advisory: bool,
+    /// Number of scored surface sites near the boundary of the training motif manifold.
+    #[serde(default)]
+    pub borderline_ood_count: usize,
+    /// Number of scored surface sites outside the calibrated training motif manifold.
+    #[serde(default)]
+    pub ood_site_count: usize,
+    /// Peak normalized OOD Mahalanobis ratio (`d_M / ood_threshold`) across scored sites.
+    #[serde(default)]
+    pub max_ood_score: f32,
+    /// Plain-language Trust Contract warning emitted when `ood_site_count > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ood_warning: Option<String>,
 }
 
 /// Complete Atomic DFM manufacturability report for an [`Assembly`].
@@ -412,6 +424,9 @@ pub fn run_atomic_dfm_with_predictor(
     let mut max_p_side = 0.0_f64;
     let mut sum_barrier = 0.0_f64;
     let mut max_peak_force = 0.0_f64;
+    let mut borderline_ood_count = 0usize;
+    let mut ood_site_count = 0usize;
+    let mut max_ood_score = 0.0_f32;
     let compliance_scale = config.compliance.stiffness_scale();
 
     let gather_r = env.shank_length_angstrom + 2.5;
@@ -648,6 +663,12 @@ pub fn run_atomic_dfm_with_predictor(
                 ChemicalRiskLevel::High | ChemicalRiskLevel::Blocked => high_risk_count += 1,
             }
             if status != DfmSiteStatus::Blocked {
+                max_ood_score = max_ood_score.max(y_pred.ood_score);
+                match y_pred.ood_status {
+                    crate::yield_predictor::OodStatus::Borderline => borderline_ood_count += 1,
+                    crate::yield_predictor::OodStatus::OutOfDomain => ood_site_count += 1,
+                    crate::yield_predictor::OodStatus::InDomain => {}
+                }
                 reach_scored_count += 1;
                 sum_p_success += f64::from(y_pred.p_success);
                 min_p_success = min_p_success.min(f64::from(y_pred.p_success));
@@ -813,6 +834,16 @@ pub fn run_atomic_dfm_with_predictor(
             },
             max_peak_force_nn: max_peak_force,
             is_advisory: true,
+            borderline_ood_count,
+            ood_site_count,
+            max_ood_score,
+            ood_warning: if ood_site_count > 0 {
+                Some(format!(
+                    "{ood_site_count} surface site(s) fall outside the trained motif manifold — verify with external MLIP or DFT."
+                ))
+            } else {
+                None
+            },
         }
     });
 

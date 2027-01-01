@@ -479,6 +479,12 @@ pub(crate) fn run_dfm_cli(args: &[String]) -> ExitCode {
                 chem.elevated_risk_count,
                 chem.high_risk_count,
             );
+            if let Some(ref warn) = chem.ood_warning {
+                println!(
+                    "Trust Warning: {warn} ({} OOD sites · max OOD={:.2}×)",
+                    chem.ood_site_count, chem.max_ood_score
+                );
+            }
         }
         for f in report.findings.iter().take(8) {
             println!("  [{}] {}", f.status.display_name(), f.summary);

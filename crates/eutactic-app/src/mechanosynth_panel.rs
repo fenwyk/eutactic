@@ -491,7 +491,7 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
                 BadgeVariant::Error
             }
         };
-        vec![
+        let mut items = vec![
             hstack([
                 label("Reactive Stroke Verdict").caption().secondary().build(),
                 spacer().build(),
@@ -515,7 +515,28 @@ pub fn build_mechanosynth_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Wor
             .monospace()
             .tabular_nums()
             .build(),
-        ]
+        ];
+        if let Some(warn) = rep
+            .reactive
+            .ood_report
+            .as_ref()
+            .and_then(|o| o.warning.as_deref())
+        {
+            items.push(
+                hstack([
+                    badge("Outside Trained Manifold")
+                        .variant(BadgeVariant::Warning)
+                        .build()
+                        .no_shrink(),
+                    label(warn).caption().build(),
+                ])
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+        }
+        items
     } else if let Some(last) = history.last() {
         vec![
             hstack([

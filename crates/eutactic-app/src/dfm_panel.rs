@@ -265,6 +265,18 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                         .build()
                         .no_shrink(),
                 );
+                if let Some(ref warn) = chem.ood_warning {
+                    row1_items.push(
+                        Tooltip::new(warn.as_str())
+                            .trigger(
+                                badge("Outside Trained Manifold")
+                                    .variant(BadgeVariant::Warning)
+                                    .build(),
+                            )
+                            .build()
+                            .no_shrink(),
+                    );
+                }
             }
         }
 
@@ -305,20 +317,30 @@ pub fn build_dfm_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
             let mut row2_items: Vec<View> = vec![filter_seg];
             if let Some(ref chem) = rep.chemical_risk {
-                row2_items.push(
-                    label(format!(
+                let caption_text = if let Some(ref warn) = chem.ood_warning {
+                    format!(
+                        "{warn} ({} OOD sites) · min {:.0}% yield · mean barrier {:.2} eV",
+                        chem.ood_site_count,
+                        chem.min_p_success * 100.0,
+                        chem.mean_barrier_ev,
+                    )
+                } else {
+                    format!(
                         "Advisory yield: min {:.0}% · max side-rxn {:.0}% · mean barrier {:.2} eV · max tip force {:.1} nN (geometry gates DFM; live physics verifies Factory)",
                         chem.min_p_success * 100.0,
                         chem.max_p_side_reaction * 100.0,
                         chem.mean_barrier_ev,
                         chem.max_peak_force_nn,
-                    ))
-                    .caption()
-                    .secondary()
-                    .monospace()
-                    .tabular_nums()
-                    .build()
-                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    )
+                };
+                row2_items.push(
+                    label(caption_text)
+                        .caption()
+                        .secondary()
+                        .monospace()
+                        .tabular_nums()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                 );
             } else {
                 row2_items.push(

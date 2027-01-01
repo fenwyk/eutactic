@@ -1,6 +1,6 @@
 # Chemical Yield & Side-Reaction Risk Predictor (`EYIELD01`) — Architecture & Training Guide
 
-`eutactic` embeds a compact (**`33.09 KB`** `EYIELD01` mixed `f16`/`f32`, `16,262` parameters), pure-safe Rust (`unsafe_code = "forbid"`, `wasm32`-clean, zero Python/PyTorch/CUDA runtime deps) **Chemical Yield & Side-Reaction Risk Predictor** (`crates/eutactic-core/src/yield_predictor.rs`) trained directly on live **open-shell hybrid-DFT (`UKS ωB97M-D3(BJ)/def2-SVP` + Δ-distilled `ORB-v3`)** reactive mechanosynthesis trajectory outcomes (`MIT OR Apache-2.0`).
+`eutactic` embeds a compact (**`36.06 KB`** `EYIELD01` mixed `f16`/`f32`, `16,262` parameters + embedded Spectral Mahalanobis OOD guard), pure-safe Rust (`unsafe_code = "forbid"`, `wasm32`-clean, zero Python/PyTorch/CUDA runtime deps) **Chemical Yield & Side-Reaction Risk Predictor** (`crates/eutactic-core/src/yield_predictor.rs`) trained directly on live **open-shell hybrid-DFT (`UKS ωB97M-D3(BJ)/def2-SVP` + Δ-distilled `ORB-v3`)** reactive mechanosynthesis trajectory outcomes (`MIT OR Apache-2.0`).
 
 Upgrading the **Atomic DFM** lens beyond pure 5-axis geometric cone reachability, `ChemicalYieldPredictor` estimates calibrated per-site reaction yield (`P(success)`), benign non-transfer (`P(failed)`), unwanted side-reaction/tip-damage risk (`P(side)`), effective forward activation barrier (`ΔE‡` in eV), peak tool-tip force (`F_peak` in nN), and Freitas–Merkle per-step defect probability (`p_err`) at **`~5.9 µs/site`**. In **Atomic CAM** (`crates/eutactic-core/src/cam.rs`), it greedily ranks deposition order within each additive layer to minimize cumulative defect probability while logging a transparent advisory A/B comparison against naive Y–X raster order.
 
@@ -51,8 +51,9 @@ Every target site (single atom for `H-Abstraction`/`H-Donation`, or 2-atom epita
 
 ## 3. Compact `EYIELD01` Binary Format (`.eyield`)
 
-`ChemicalYieldPredictor::{from_file, from_bytes, to_bytes}` uses `eutactic-core`'s shared zero-`unsafe` `binary_codec` envelope (`8`-byte `EYIELD01` magic + `u32` little-endian JSON header length + JSON metadata + `f32` standardization stats & layer biases + IEEE-754 `f16` weight matrices):
-- **Bundled pack:** `training/models/chemical_yield_v2.eyield` — **`33,889` bytes (`33.09 KB`)** (`16,262` params, `MIT OR Apache-2.0`).
+`ChemicalYieldPredictor::{from_file, from_bytes, to_bytes}` uses `eutactic-core`'s shared zero-`unsafe` `binary_codec` envelope (`8`-byte `EYIELD01` magic + `u32` little-endian JSON header length + JSON metadata + `f32` standardization stats & layer biases + IEEE-754 `f16` weight matrices + optional trailing `YieldOodGuard` suffix):
+- **Bundled pack:** `training/models/chemical_yield_v2.eyield` — **`36,928` bytes (`36.06 KB`)** (`16,262` params + `+2.97 KB` rank-16 Spectral Mahalanobis OOD guard, `MIT OR Apache-2.0`, 100% backward compatible with schema v1).
+- **Embedded Epistemic OOD Uncertainty Guard (`YieldOodGuard`):** Strictly $O(3)$- and permutation-invariant rank-16 Spectral Mahalanobis distance on the standardized 80-D site descriptor (`ε = 0.50`, `warn = 1.65`, `ood = 2.25`) producing `0` false OOD alarms across all `39` unseen validation sites (`val max = 1.464`), `diamond-100-seed`, `concave-channel`, `stepped-anvil`, and `diamond-rod`, while flagging adversarial strained/exotic/radical-swarm inputs (`2.6–4.8`) with the Trust Contract warning (*"Outside trained motif manifold — verify with external MLIP or DFT."*) across `DfmChemicalRiskSummary`, `AtomicCamPlan`, CLI (`eutactic dfm` / `cam`), and Workbench UI. Refit/embed anytime via `training/fit_ood_guards.py`.
 - **Clean license provenance:** Trained exclusively on live `orb-v3-conservative-inf-omat + PBE-D3(BJ) + Δ(UKS ωB97M-D3(BJ)/def2-SVP)` (`Apache-2.0` + self-generated `GPU4PySCF` hybrid DFT) reactive mechanosynthesis strokes recorded by `yield_dataset_lab.rs`—zero ASL/FAIR or proprietary teacher data.
 
 ---

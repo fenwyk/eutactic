@@ -65,6 +65,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         recent_records,
         report_summary,
         cam_yield_info,
+        factory_ood_warning,
     ) = {
         let mut st = state.borrow_mut();
         if st.factory_preflight.is_none() {
@@ -130,6 +131,16 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
                 p.advisory_high_risk_steps,
             )
         });
+        let factory_ood_warning = st
+            .factory_report
+            .as_ref()
+            .and_then(|r| r.ood_report.as_ref())
+            .and_then(|o| o.warning.clone())
+            .or_else(|| {
+                st.factory_plan
+                    .as_ref()
+                    .and_then(|p| p.advisory_ood_warning.clone())
+            });
         (
             st.worker.is_busy(),
             st.factory_playing,
@@ -148,6 +159,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             recent_records,
             summary,
             cam_yield_info,
+            factory_ood_warning,
         )
     };
 
@@ -747,7 +759,7 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         _ => "Live reactive verification governs all motif provenance.".to_string(),
     };
 
-    let reliability_card = vstack([
+    let mut rel_children = vec![
         hstack([
             label("Motif Cache & Reliability")
                 .caption()
@@ -787,18 +799,34 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             .monospace()
             .tabular_nums()
             .build(),
-    ])
-    .gap(Space::Xs)
-    .padding(Space::Sm)
-    .build()
-    .key("factory-reliability-card")
-    .with_style(move |s| {
-        s.flex_grow(1.15)
-            .min_width(250.0)
-            .background(tc.surface_elevated)
-            .corner_radius(lumina::Radius::Sm)
-            .border(1.0, tc.border)
-    });
+    ];
+    if let Some(ref warn) = factory_ood_warning {
+        rel_children.push(
+            hstack([
+                badge("Outside Trained Manifold")
+                    .variant(BadgeVariant::Warning)
+                    .build()
+                    .no_shrink(),
+                label(warn.as_str()).caption().build(),
+            ])
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+    }
+    let reliability_card = vstack(rel_children)
+        .gap(Space::Xs)
+        .padding(Space::Sm)
+        .build()
+        .key("factory-reliability-card")
+        .with_style(move |s| {
+            s.flex_grow(1.15)
+                .min_width(250.0)
+                .background(tc.surface_elevated)
+                .corner_radius(lumina::Radius::Sm)
+                .border(1.0, tc.border)
+        });
 
     // Card 3: Live Reaction Log & Cumulative Energy / Time
     let mut log_children: Vec<View> = Vec::new();

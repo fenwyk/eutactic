@@ -31,14 +31,16 @@ use std::sync::Arc;
 #[cfg(feature = "bundled-reactive-mechanosynth")]
 use std::sync::OnceLock;
 
-use eutactic_core::{Element, SpatialHash};
+use eutactic_core::{Element, OodStatus, SpatialHash};
 use glam::DVec3;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::mlip_client::{MlipError, MlipEvaluateRequest, MlipEvaluateResponse, MlipEvaluator};
+use crate::mlip_client::{
+    MlipError, MlipEvaluateRequest, MlipEvaluateResponse, MlipEvaluator, ReactiveOodSummary,
+};
 
 /// Current schema version for [`ReactiveAcePotential`].
 pub const REACTIVE_NN_SCHEMA_VERSION: u32 = 1;
@@ -46,9 +48,10 @@ pub const REACTIVE_NN_SCHEMA_VERSION: u32 = 1;
 /// Magic header for compact `.ereact` v1 binary weight packs (`EREACT01`).
 pub const EREACT_MAGIC: &[u8; 8] = b"EREACT01";
 
-/// Bundled offline `{C, H, Ge}` reactive mechanosynthesis specialist v2 (`171.32 KB` mixed
-/// `f16`/`f32`, `83,538` parameters, distilled from spin-unrestricted hybrid DFT
-/// `UKS wB97M-D3(BJ)/def2-SVP` + Δ-distilled `orb-v3-conservative-inf-omat`, `MIT OR Apache-2.0`).
+/// Bundled offline `{C, H, Ge}` reactive mechanosynthesis specialist v2 (`180.58 KB` mixed
+/// `f16`/`f32`, `83,538` weights + embedded Spectral Mahalanobis OOD guard, distilled from
+/// spin-unrestricted hybrid DFT `UKS wB97M-D3(BJ)/def2-SVP` + Δ-distilled
+/// `orb-v3-conservative-inf-omat`, `MIT OR Apache-2.0`).
 #[cfg(feature = "bundled-reactive-mechanosynth")]
 pub const BUNDLED_REACTIVE_MECHANOSYNTH_CHGE_V2_EREACT: &[u8] =
     include_bytes!("../../../training/models/reactive_mechanosynth_chge_v2.ereact");
@@ -131,6 +134,118 @@ pub struct ReactiveEnergyMlp {
     pub b_out: f64,
 }
 
+/// Optional header metadata describing the embedded Spectral Mahalanobis OOD guard in `EREACT01`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReactiveOodHeader {
+    /// Number of orthonormal principal components retained per species (`1..=D2`).
+    pub rank: usize,
+    /// Structure-mean median-normalized Mahalanobis ratio threshold for [`OodStatus::Borderline`].
+    pub warn_mean_ratio: f64,
+    /// Structure-mean median-normalized Mahalanobis ratio threshold for [`OodStatus::OutOfDomain`].
+    pub ood_mean_ratio: f64,
+    /// Worst-atom `p99.9`-normalized Mahalanobis ratio threshold for [`OodStatus::Borderline`].
+    pub warn_atom_ratio: f64,
+    /// Worst-atom `p99.9`-normalized Mahalanobis ratio threshold for [`OodStatus::OutOfDomain`].
+    pub ood_atom_ratio: f64,
+}
+
+/// Per-species Spectral Mahalanobis parameters in standardized Stage-2 `x_norm` space (`[D2]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeciesOodStats {
+    /// Training mean in standardized Stage-2 `x_norm` space (`[D2]`).
+    pub mean: Vec<f64>,
+    /// Regularized inverse eigenvalues `1 / (λ_k + ε)` (`[rank]`).
+    pub inv_eigvals: Vec<f64>,
+    /// Regularized inverse residual variance for the orthogonal complement `⊥ span(basis)`.
+    pub inv_residual_var: f64,
+    /// Training median (`p50`) RMS Mahalanobis distance for this species.
+    pub median_dist: f64,
+    /// Training `99.9`-percentile (`p99.9`) RMS Mahalanobis distance for this species.
+    pub p999_dist: f64,
+    /// Row-major orthonormal principal basis `[rank, D2]`.
+    pub basis: Vec<f64>,
+}
+
+/// Strictly $O(3)$- and permutation-invariant dual-channel Spectral Mahalanobis OOD guard over
+/// standardized Stage-2 ACE descriptors (`x_norm`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReactiveOodGuard {
+    /// Rank and calibrated dual-channel ratio thresholds.
+    pub header: ReactiveOodHeader,
+    /// Per-species spectral statistics aligned with [`ReactiveAcePotential::species`].
+    pub species: Vec<SpeciesOodStats>,
+}
+
+impl ReactiveOodGuard {
+    /// Evaluates `(median_ratio, atom_ratio)` for a single atom's standardized Stage-2 vector.
+    #[must_use]
+    pub fn eval_atom(&self, species_idx: usize, x_norm: &[f64]) -> (f64, f64) {
+        let Some(st) = self.species.get(species_idx) else {
+            return (0.0, 0.0);
+        };
+        let d = x_norm.len();
+        let rank = self.header.rank;
+        if d == 0 || rank == 0 || st.mean.len() != d || st.basis.len() != rank * d {
+            return (0.0, 0.0);
+        }
+        let mut norm2 = 0.0_f64;
+        for (k, &xk) in x_norm.iter().enumerate() {
+            let xc = xk - st.mean.get(k).copied().unwrap_or(0.0);
+            norm2 += xc * xc;
+        }
+        let mut proj2 = 0.0_f64;
+        let mut d2 = 0.0_f64;
+        for r in 0..rank {
+            let row = r * d;
+            let mut dot = 0.0_f64;
+            for (k, &xk) in x_norm.iter().enumerate() {
+                let xc = xk - st.mean.get(k).copied().unwrap_or(0.0);
+                dot += st.basis.get(row + k).copied().unwrap_or(0.0) * xc;
+            }
+            let p2 = dot * dot;
+            proj2 += p2;
+            d2 += p2 * st.inv_eigvals.get(r).copied().unwrap_or(0.0);
+        }
+        let res2 = (norm2 - proj2).max(0.0);
+        d2 += res2 * st.inv_residual_var;
+        let dist = (d2.max(0.0) / (d as f64)).sqrt();
+        (
+            dist / st.median_dist.max(1e-6),
+            dist / st.p999_dist.max(1e-6),
+        )
+    }
+
+    /// Combines structure-mean and worst-atom channels into an [`OodStatus`] and normalized score
+    /// (`>= 1.0` indicates [`OodStatus::OutOfDomain`]).
+    #[must_use]
+    pub fn summarize(
+        &self,
+        sum_median_ratio: f64,
+        atom_count: usize,
+        max_atom_ratio: f64,
+    ) -> (OodStatus, f64) {
+        if atom_count == 0 {
+            return (OodStatus::InDomain, 0.0);
+        }
+        let mean_ratio = sum_median_ratio / (atom_count as f64);
+        let score_mean = mean_ratio / self.header.ood_mean_ratio.max(1e-6);
+        let score_atom = max_atom_ratio / self.header.ood_atom_ratio.max(1e-6);
+        let score = score_mean.max(score_atom);
+        let status = if mean_ratio >= self.header.ood_mean_ratio
+            || max_atom_ratio >= self.header.ood_atom_ratio
+        {
+            OodStatus::OutOfDomain
+        } else if mean_ratio >= self.header.warn_mean_ratio
+            || max_atom_ratio >= self.header.warn_atom_ratio
+        {
+            OodStatus::Borderline
+        } else {
+            OodStatus::InDomain
+        };
+        (status, score)
+    }
+}
+
 /// Complete offline conservative reactive potential (`ZBL + pair spline + 1-hop ACE-MLP`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReactiveAcePotential {
@@ -198,6 +313,9 @@ pub struct ReactiveAcePotential {
     pub hidden_dim: usize,
     /// One Stage-2 [`ReactiveEnergyMlp`] per center species (`[S]`).
     pub energy_mlps: Vec<ReactiveEnergyMlp>,
+    /// Optional embedded Spectral Mahalanobis epistemic OOD guard over Stage-2 descriptors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ood_guard: Option<ReactiveOodGuard>,
 }
 
 /// Evaluation output from [`ReactiveAcePotential::evaluate`].
@@ -213,6 +331,14 @@ pub struct ReactiveEvaluation {
     pub ace_energy_ev: f64,
     /// Exact conservative atomic forces `F_k = -∂E_total / ∂r_k` (`eV / Å`).
     pub forces: Vec<DVec3>,
+    /// Epistemic domain-of-applicability classification (`InDomain` when no OOD guard is attached).
+    pub ood_status: OodStatus,
+    /// Peak normalized OOD ratio (`>= 1.0` indicates [`OodStatus::OutOfDomain`]).
+    pub ood_score: f64,
+    /// Number of individual atoms exceeding the single-atom OOD threshold in this structure.
+    pub ood_atom_count: usize,
+    /// Index of the atom with the largest per-atom OOD ratio (when an OOD guard is attached).
+    pub worst_ood_atom: Option<usize>,
 }
 
 /// Errors arising when loading, validating, or evaluating a [`ReactiveAcePotential`].
@@ -588,6 +714,47 @@ impl ReactiveAcePotential {
                 )));
             }
         }
+        if let Some(ref ood) = self.ood_guard {
+            let r = ood.header.rank;
+            if r == 0 || r > d2 {
+                return Err(ReactivePotentialError::InvalidModel(format!(
+                    "ood_guard rank {r} out of range 1..={d2}"
+                )));
+            }
+            if !ood.header.warn_mean_ratio.is_finite()
+                || !ood.header.ood_mean_ratio.is_finite()
+                || !ood.header.warn_atom_ratio.is_finite()
+                || !ood.header.ood_atom_ratio.is_finite()
+                || ood.header.ood_mean_ratio <= 0.0
+                || ood.header.ood_atom_ratio <= 0.0
+            {
+                return Err(ReactivePotentialError::InvalidModel(
+                    "ood_guard thresholds must be finite and positive".to_owned(),
+                ));
+            }
+            if ood.species.len() != s {
+                return Err(ReactivePotentialError::InvalidModel(format!(
+                    "ood_guard species count {} does not match {s}",
+                    ood.species.len()
+                )));
+            }
+            for (idx, st) in ood.species.iter().enumerate() {
+                if st.mean.len() != d2
+                    || st.inv_eigvals.len() != r
+                    || st.basis.len() != r * d2
+                    || !st.inv_residual_var.is_finite()
+                    || st.inv_residual_var < 0.0
+                    || !st.median_dist.is_finite()
+                    || st.median_dist <= 0.0
+                    || !st.p999_dist.is_finite()
+                    || st.p999_dist <= 0.0
+                {
+                    return Err(ReactivePotentialError::InvalidModel(format!(
+                        "ood_guard.species[{idx}] invalid dimensions or calibration stats"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -616,6 +783,10 @@ impl ReactiveAcePotential {
                 pair_energy_ev: 0.0,
                 ace_energy_ev: 0.0,
                 forces: Vec::new(),
+                ood_status: OodStatus::InDomain,
+                ood_score: 0.0,
+                ood_atom_count: 0,
+                worst_ood_atom: None,
             });
         }
 
@@ -777,6 +948,10 @@ impl ReactiveAcePotential {
             forces: Vec<DVec3>,
             adj_s_emb: Vec<f64>,
             adj_m_own: Vec<f64>,
+            ood_sum_median_ratio: f64,
+            ood_max_atom_ratio: f64,
+            ood_atom_count: usize,
+            worst_ood_atom: Option<usize>,
         }
         impl Stage2Accum {
             fn new(n: usize, k_tot: usize, c_msg: usize) -> Self {
@@ -785,6 +960,10 @@ impl ReactiveAcePotential {
                     forces: vec![DVec3::ZERO; n],
                     adj_s_emb: vec![0.0; n * k_tot],
                     adj_m_own: vec![0.0; n * c_msg],
+                    ood_sum_median_ratio: 0.0,
+                    ood_max_atom_ratio: 0.0,
+                    ood_atom_count: 0,
+                    worst_ood_atom: None,
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -798,6 +977,18 @@ impl ReactiveAcePotential {
                 }
                 for (a, b) in self.adj_m_own.iter_mut().zip(other.adj_m_own.iter()) {
                     *a += *b;
+                }
+                self.ood_sum_median_ratio += other.ood_sum_median_ratio;
+                self.ood_atom_count += other.ood_atom_count;
+                if other.ood_max_atom_ratio > self.ood_max_atom_ratio
+                    || (other.ood_max_atom_ratio == self.ood_max_atom_ratio
+                        && other.worst_ood_atom.is_some()
+                        && self
+                            .worst_ood_atom
+                            .is_none_or(|a| other.worst_ood_atom.is_some_and(|b| b < a)))
+                {
+                    self.ood_max_atom_ratio = other.ood_max_atom_ratio;
+                    self.worst_ood_atom = other.worst_ood_atom;
                 }
                 self
             }
@@ -822,6 +1013,10 @@ impl ReactiveAcePotential {
                                 &mut acc.forces,
                                 &mut acc.adj_s_emb,
                                 &mut acc.adj_m_own,
+                                &mut acc.ood_sum_median_ratio,
+                                &mut acc.ood_max_atom_ratio,
+                                &mut acc.ood_atom_count,
+                                &mut acc.worst_ood_atom,
                             );
                             acc
                         },
@@ -843,6 +1038,10 @@ impl ReactiveAcePotential {
                         &mut acc.forces,
                         &mut acc.adj_s_emb,
                         &mut acc.adj_m_own,
+                        &mut acc.ood_sum_median_ratio,
+                        &mut acc.ood_max_atom_ratio,
+                        &mut acc.ood_atom_count,
+                        &mut acc.worst_ood_atom,
                     );
                 }
                 acc
@@ -933,12 +1132,32 @@ impl ReactiveAcePotential {
         }
 
         let total_energy_ev = zbl_energy_ev + pair_energy_ev + ace_energy_ev;
+        let (ood_status, ood_score, ood_atom_count, worst_ood_atom) =
+            if let Some(ref guard) = self.ood_guard {
+                let (status, score) = guard.summarize(
+                    stage2_out.ood_sum_median_ratio,
+                    n,
+                    stage2_out.ood_max_atom_ratio,
+                );
+                (
+                    status,
+                    score,
+                    stage2_out.ood_atom_count,
+                    stage2_out.worst_ood_atom,
+                )
+            } else {
+                (OodStatus::InDomain, 0.0, 0, None)
+            };
         Ok(ReactiveEvaluation {
             total_energy_ev,
             zbl_energy_ev,
             pair_energy_ev,
             ace_energy_ev,
             forces,
+            ood_status,
+            ood_score,
+            ood_atom_count,
+            worst_ood_atom,
         })
     }
 
@@ -1091,6 +1310,10 @@ impl ReactiveAcePotential {
         forces_acc: &mut [DVec3],
         adj_s_emb_acc: &mut [f64],
         adj_m_own_acc: &mut [f64],
+        ood_sum_median_acc: &mut f64,
+        ood_max_atom_acc: &mut f64,
+        ood_atom_count_acc: &mut usize,
+        worst_ood_atom_acc: &mut Option<usize>,
     ) {
         let Some(&pi) = positions.get(i) else {
             return;
@@ -1271,6 +1494,20 @@ impl ReactiveAcePotential {
             let inv_std = mlp.feat_inv_std.get(k).copied().unwrap_or(1.0);
             if let Some(dst) = x_norm.get_mut(k) {
                 *dst = (g - mean) * inv_std;
+            }
+        }
+
+        if let Some(ref guard) = self.ood_guard {
+            let (med_ratio, atom_ratio) = guard.eval_atom(si, &x_norm);
+            *ood_sum_median_acc += med_ratio;
+            if atom_ratio >= guard.header.ood_atom_ratio {
+                *ood_atom_count_acc += 1;
+            }
+            if atom_ratio > *ood_max_atom_acc
+                || (atom_ratio == *ood_max_atom_acc && worst_ood_atom_acc.is_none_or(|w| i < w))
+            {
+                *ood_max_atom_acc = atom_ratio;
+                *worst_ood_atom_acc = Some(i);
             }
         }
 
@@ -1781,6 +2018,7 @@ impl ReactiveAcePotential {
             } else {
                 "f32".to_owned()
             },
+            ood_guard: self.ood_guard.as_ref().map(|g| g.header.clone()),
         };
         let hdr_json = serde_json::to_vec(&header)?;
         let mut out = Vec::with_capacity(12 + hdr_json.len() + self.parameter_count() * 2 + 4096);
@@ -1821,6 +2059,18 @@ impl ReactiveAcePotential {
             append_weights_from_f64_slice(&mut out, &m.w1, mixed_f16, true);
             append_weights_from_f64_slice(&mut out, &m.w2, mixed_f16, true);
             append_weights_from_f64_slice(&mut out, &m.w_out, mixed_f16, true);
+        }
+
+        if let Some(ref ood) = self.ood_guard {
+            for st in &ood.species {
+                append_f32_from_f64_slice(&mut out, &st.mean);
+                append_f32_from_f64_slice(&mut out, &st.inv_eigvals);
+                append_f32_from_f64_slice(
+                    &mut out,
+                    &[st.inv_residual_var, st.median_dist, st.p999_dist],
+                );
+                append_weights_from_f64_slice(&mut out, &st.basis, mixed_f16, true);
+            }
         }
 
         Ok(out)
@@ -1932,6 +2182,36 @@ impl ReactiveAcePotential {
             });
         }
 
+        let ood_guard = if let Some(ood_hdr) = hdr.ood_guard {
+            let r = ood_hdr.rank;
+            let mut sp_stats = Vec::with_capacity(s);
+            for _ in 0..s {
+                let mean = reader.read_f32_as_f64_vec(d2).map_err(map_codec)?;
+                let inv_eigvals = reader.read_f32_as_f64_vec(r).map_err(map_codec)?;
+                let scalars = reader.read_f32_as_f64_vec(3).map_err(map_codec)?;
+                let inv_residual_var = scalars.first().copied().unwrap_or(0.0);
+                let median_dist = scalars.get(1).copied().unwrap_or(1.0);
+                let p999_dist = scalars.get(2).copied().unwrap_or(1.0);
+                let basis = reader
+                    .read_weights_f64(r * d2, use_f16)
+                    .map_err(map_codec)?;
+                sp_stats.push(SpeciesOodStats {
+                    mean,
+                    inv_eigvals,
+                    inv_residual_var,
+                    median_dist,
+                    p999_dist,
+                    basis,
+                });
+            }
+            Some(ReactiveOodGuard {
+                header: ood_hdr,
+                species: sp_stats,
+            })
+        } else {
+            None
+        };
+
         reader.ensure_exhausted().map_err(map_codec)?;
 
         let pot = Self {
@@ -1964,6 +2244,7 @@ impl ReactiveAcePotential {
             b_msg,
             hidden_dim: hdr.hidden_dim,
             energy_mlps,
+            ood_guard,
         };
         pot.validate()?;
         Ok(pot)
@@ -1986,11 +2267,20 @@ impl MlipEvaluator for ReactiveAcePotential {
         let eval = self
             .evaluate(&positions, &elements)
             .map_err(|e| MlipError::Evaluator(e.to_string()))?;
+        let ood_summary = self.ood_guard.as_ref().map(|_| {
+            ReactiveOodSummary::from_single_eval(
+                eval.ood_status,
+                eval.ood_score,
+                eval.ood_atom_count,
+                eval.worst_ood_atom,
+            )
+        });
         Ok(MlipEvaluateResponse {
             energy_ev: eval.total_energy_ev,
             forces_ev_per_angstrom: eval.forces.iter().map(|f| [f.x, f.y, f.z]).collect(),
             model_name: Some(self.metadata.name.clone()),
             stress_ev_per_a3: None,
+            ood_summary,
         })
     }
 
@@ -2053,6 +2343,8 @@ struct BinaryReactiveHeader {
     k2: usize,
     hidden_dim: usize,
     weight_dtype: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ood_guard: Option<ReactiveOodHeader>,
 }
 
 #[cfg(test)]
@@ -2175,6 +2467,7 @@ mod tests {
             b_msg,
             hidden_dim,
             energy_mlps,
+            ood_guard: None,
         };
         pot.validate().expect("valid synthetic potential");
         pot
@@ -2371,5 +2664,205 @@ mod tests {
                 assert!((eval.forces[i][ax] - fd).abs() < 1e-5);
             }
         }
+    }
+
+    #[cfg(feature = "bundled-reactive-mechanosynth")]
+    #[test]
+    fn bundled_reactive_ood_guard_is_o3_invariant_and_flags_adversarial_structures() {
+        let pot_arc = ReactiveAcePotential::cached_bundled_mechanosynth_chge_v2()
+            .expect("bundled reactive pack");
+        let pot = pot_arc.as_ref();
+        let guard = pot
+            .ood_guard
+            .as_ref()
+            .expect("bundled v2 pack must embed Spectral Mahalanobis OOD guard");
+        assert_eq!(guard.header.rank, 8);
+        assert_eq!(guard.species.len(), 3);
+
+        // Verify binary round-trip preserves the OOD guard bit-for-bit in f16.
+        let reencoded = pot.to_ereact_bytes(true).expect("re-encode f16 with ood");
+        let decoded = ReactiveAcePotential::from_ereact_bytes(&reencoded).expect("decode ood");
+        assert_eq!(decoded.ood_guard, pot.ood_guard);
+
+        // 1) In-domain C3v H-Ge(CH3)3 H-donation tooltip: must stay InDomain and O(3)/perm-invariant.
+        let sin_t = 8.0_f64.sqrt() / 3.0;
+        let cos_t = 1.0 / 3.0;
+        let mut geh3_el = vec![Element::H, Element::Ge];
+        let mut geh3_pos = vec![DVec3::new(0.0, 0.0, 0.0), DVec3::new(0.0, 0.0, 1.53)];
+        for leg_k in 0..3 {
+            let la = (leg_k as f64) * std::f64::consts::TAU / 3.0;
+            let ug = DVec3::new(sin_t * la.cos(), sin_t * la.sin(), cos_t);
+            let ap = DVec3::new(0.0, 0.0, 1.53) + ug * 1.95;
+            geh3_el.push(Element::C);
+            geh3_pos.push(ap);
+            let p1 = DVec3::new(-cos_t * la.cos(), -cos_t * la.sin(), sin_t);
+            let p2 = DVec3::new(-la.sin(), la.cos(), 0.0);
+            for k in 0..3 {
+                let a = (k as f64) * std::f64::consts::TAU / 3.0 + std::f64::consts::FRAC_PI_3;
+                let uch = ug * cos_t + (p1 * a.cos() + p2 * a.sin()) * sin_t;
+                geh3_el.push(Element::H);
+                geh3_pos.push(ap + uch * 1.09);
+            }
+        }
+        let ev_in = pot.evaluate(&geh3_pos, &geh3_el).expect("eval H-Ge(CH3)3");
+        assert!(
+            !ev_in.ood_status.is_out_of_domain(),
+            "C3v H-Ge(CH3)3 tooltip must not trigger OutOfDomain (got {:?}, score {:.3})",
+            ev_in.ood_status,
+            ev_in.ood_score
+        );
+        assert!(ev_in.ood_score < 1.0);
+
+        // 1b) In-domain tetrahedral diamondoid sp3 core (neopentane-like C5H12): must be InDomain.
+        let neo_el = vec![
+            Element::C,
+            Element::C,
+            Element::C,
+            Element::C,
+            Element::C,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+            Element::H,
+        ];
+        let tet = [
+            DVec3::new(1.0, 1.0, 1.0).normalize(),
+            DVec3::new(1.0, -1.0, -1.0).normalize(),
+            DVec3::new(-1.0, 1.0, -1.0).normalize(),
+            DVec3::new(-1.0, -1.0, 1.0).normalize(),
+        ];
+        let mut neo_pos = vec![DVec3::ZERO];
+        for &u in &tet {
+            neo_pos.push(u * 1.54);
+        }
+        for (idx, &u) in tet.iter().enumerate() {
+            let c_pos = u * 1.54;
+            for (j, &v) in tet.iter().enumerate() {
+                if j != idx {
+                    neo_pos.push(c_pos - v * 1.09);
+                }
+            }
+        }
+        let ev_neo = pot
+            .evaluate(&neo_pos, &neo_el)
+            .expect("eval diamondoid core");
+        assert_eq!(
+            ev_neo.ood_status,
+            OodStatus::InDomain,
+            "Tetrahedral sp3 C5H12 diamondoid core must be InDomain (got score {:.3})",
+            ev_neo.ood_score
+        );
+
+        // O(3) improper reflection + translation + permutation invariance of ood_score.
+        let rot = DMat3::from_euler(glam::EulerRot::ZYX, 0.61, -0.94, 1.27);
+        let refl = DMat3::from_diagonal(DVec3::new(-1.0, 1.0, 1.0)) * rot;
+        let shift = DVec3::new(9.5, -4.2, 3.1);
+        let pos_refl: Vec<DVec3> = geh3_pos.iter().rev().map(|&p| refl * p + shift).collect();
+        let el_rev: Vec<Element> = geh3_el.iter().copied().rev().collect();
+        let ev_refl = pot.evaluate(&pos_refl, &el_rev).expect("eval refl");
+        assert!(
+            (ev_refl.ood_score - ev_in.ood_score).abs() < 1e-11,
+            "OOD score must be strictly O(3) & permutation invariant (diff={:.3e})",
+            (ev_refl.ood_score - ev_in.ood_score).abs()
+        );
+
+        // 2) Adversarial OOD: planar sp2 graphene sheet (24 C atoms).
+        let mut graph_pos = Vec::new();
+        let mut graph_el = Vec::new();
+        let a = 1.42_f64;
+        for ix in 0..3 {
+            for iy in 0..4 {
+                let x0 = (ix as f64) * 3.0 * a;
+                let y0 = (iy as f64) * 3.0_f64.sqrt() * a;
+                for (dx, dy) in [
+                    (0.0, 0.0),
+                    (a, 0.0),
+                    (1.5 * a, 0.5 * 3.0_f64.sqrt() * a),
+                    (2.5 * a, 0.5 * 3.0_f64.sqrt() * a),
+                ] {
+                    graph_pos.push(DVec3::new(x0 + dx, y0 + dy, 0.0));
+                    graph_el.push(Element::C);
+                }
+            }
+        }
+        let ev_graphene = pot.evaluate(&graph_pos, &graph_el).expect("eval graphene");
+        assert_eq!(
+            ev_graphene.ood_status,
+            OodStatus::OutOfDomain,
+            "Planar sp2 graphene must trigger OutOfDomain (score={:.3})",
+            ev_graphene.ood_score
+        );
+
+        // 3) Adversarial OOD: bulk Ge8 diamond cluster (Ge-Ge bonds never in training manifold).
+        let ge_pos = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.41, 1.41, 1.41),
+            DVec3::new(2.83, 2.83, 0.0),
+            DVec3::new(2.83, 0.0, 2.83),
+            DVec3::new(0.0, 2.83, 2.83),
+            DVec3::new(4.24, 4.24, 1.41),
+            DVec3::new(4.24, 1.41, 4.24),
+            DVec3::new(1.41, 4.24, 4.24),
+        ];
+        let ge_el = vec![Element::Ge; ge_pos.len()];
+        let ev_ge = pot.evaluate(&ge_pos, &ge_el).expect("eval Ge8");
+        assert_eq!(
+            ev_ge.ood_status,
+            OodStatus::OutOfDomain,
+            "Bulk Ge8 cluster must trigger OutOfDomain (score={:.3})",
+            ev_ge.ood_score
+        );
+
+        // 4) Adversarial OOD: hypervalent 5-coordinate carbon (trigonal bipyramidal C(C)5).
+        let hv_pos = vec![
+            DVec3::ZERO,
+            DVec3::new(1.45, 0.0, 0.0),
+            DVec3::new(-0.725, 1.256, 0.0),
+            DVec3::new(-0.725, -1.256, 0.0),
+            DVec3::new(0.0, 0.0, 1.45),
+            DVec3::new(0.0, 0.0, -1.45),
+        ];
+        let hv_el = vec![Element::C; hv_pos.len()];
+        let ev_hv = pot.evaluate(&hv_pos, &hv_el).expect("eval hypervalent C");
+        assert_eq!(
+            ev_hv.ood_status,
+            OodStatus::OutOfDomain,
+            "Hypervalent 5-coord C must trigger OutOfDomain (score={:.3})",
+            ev_hv.ood_score
+        );
+
+        // 5) Adversarial OOD: extreme short-range C-C clash (0.85 A).
+        let clash_pos = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.85, 0.0, 0.0),
+            DVec3::new(-0.5, 0.95, 0.0),
+            DVec3::new(1.35, -0.95, 0.0),
+        ];
+        let clash_el = vec![Element::C, Element::C, Element::H, Element::H];
+        let ev_clash = pot.evaluate(&clash_pos, &clash_el).expect("eval clash");
+        assert_eq!(
+            ev_clash.ood_status,
+            OodStatus::OutOfDomain,
+            "0.85 A C-C clash must trigger OutOfDomain (score={:.3})",
+            ev_clash.ood_score
+        );
+
+        // Verify MlipEvaluator surfaces the Trust Contract warning text.
+        let req = MlipEvaluateRequest::from_subbox(&ge_el, &ge_pos, 10.0);
+        let resp = MlipEvaluator::evaluate(pot, &req).expect("mlip eval Ge8");
+        let summary = resp.ood_summary.expect("must attach ood_summary");
+        assert_eq!(summary.status, OodStatus::OutOfDomain);
+        assert_eq!(
+            summary.warning.as_deref(),
+            Some(eutactic_core::OOD_TRUST_WARNING_TEXT)
+        );
     }
 }

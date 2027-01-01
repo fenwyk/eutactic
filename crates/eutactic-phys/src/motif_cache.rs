@@ -35,6 +35,7 @@ use crate::forcefield::ForceFieldTopology;
 use crate::mechanosynthesis::{
     MechanosynthConfig, MechanosynthPhysError, execute_mechanosynthetic_stroke,
 };
+use crate::mlip_client::ReactiveOodSummary;
 use crate::reactive::ReactiveBackendKind;
 
 /// Errors returned while auditing or executing an [`AtomicCamPlan`] with [`MotifCache`].
@@ -305,6 +306,9 @@ pub struct FactoryExecutionReport {
     /// Complete manufactured assembly (omitted from compact JSON reliability summaries).
     #[serde(skip)]
     pub grown_assembly: Option<Assembly>,
+    /// Aggregated epistemic OOD domain-of-applicability summary across live-verified strokes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ood_report: Option<ReactiveOodSummary>,
 }
 
 /// Executes an [`AtomicCamPlan`] from its seed crystal to the complete target part, live-verifying
@@ -335,6 +339,7 @@ pub fn execute_cam_plan_with_cache(
     let mut rng_state = cfg.kmc_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
 
     let mut step_records: Vec<StepExecutionRecord> = Vec::with_capacity(plan.steps.len());
+    let mut factory_ood: Option<ReactiveOodSummary> = None;
     // Track per-(tooltip, compliance) live verification results within this run so every distinct
     // 2-hop motif hash gets its own verified entry backed by a real live stroke for that tooltip.
     let mut live_tooltip_runs: HashMap<(TooltipKind, ComplianceClass), LiveStrokeSummary> =
@@ -435,6 +440,13 @@ pub fn execute_cam_plan_with_cache(
         } else {
             let stage = live_stage.get_or_insert_with(LiveMotifStage::build);
             let res = run_live_motif_verification(stage, step.tooltip, cfg)?;
+            if let Some(ref s_ood) = res.ood_report {
+                if let Some(ref mut acc) = factory_ood {
+                    acc.merge(s_ood);
+                } else {
+                    factory_ood = Some(s_ood.clone());
+                }
+            }
             live_tooltip_runs.insert((step.tooltip, active_compliance), res.clone());
             res
         };
@@ -529,6 +541,7 @@ pub fn execute_cam_plan_with_cache(
         verified_motifs: cache.entries_sorted(),
         step_records,
         grown_assembly: Some(growing),
+        ood_report: factory_ood,
     })
 }
 
@@ -540,6 +553,7 @@ struct LiveStrokeSummary {
     peak_force_nn: f64,
     delta_energy_ev: f64,
     wall_ms: f64,
+    ood_report: Option<ReactiveOodSummary>,
 }
 
 /// Live diamond `(100) 2×1` reactive test bench maintained across the 3 tooltip families
@@ -839,6 +853,7 @@ fn run_live_motif_verification(
         peak_force_nn: report.reactive.peak_tip_force_nn,
         delta_energy_ev: delta_e,
         wall_ms: t0.elapsed().as_secs_f64() * 1_000.0,
+        ood_report: report.reactive.ood_report,
     })
 }
 
@@ -1070,6 +1085,14 @@ mod tests {
         assert!(report.live_reactive_steps >= 3);
         assert!(report.cache_hit_rate > 0.90);
         assert!(report.expected_yield_fraction > 0.9999);
+        assert!(
+            report
+                .ood_report
+                .as_ref()
+                .is_some_and(|r| !r.status.is_out_of_domain()),
+            "Nominal diamondoid factory run must stay inside trained motif manifold (got {:?})",
+            report.ood_report
+        );
 
         // Degraded 0.002x stiffness -> honest defects, zero fake passes cached!
         let mut deg_cache = MotifCache::new();

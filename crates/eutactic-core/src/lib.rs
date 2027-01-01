@@ -81,7 +81,8 @@ pub use subbox::{
 pub use volume::{Aabb, MaterializeError, VolumeExpr};
 pub use yield_predictor::{
     ChemicalRiskLevel, ChemicalYieldMode, ChemicalYieldPredictor, EYIELD_MAGIC,
-    EYIELD_SCHEMA_VERSION, SiteYieldPrediction, YIELD_FEATURE_DIM, YIELD_OUTPUT_DIM,
-    YIELD_PREDICTOR_UI_EXPLANATION, YieldModelMetadata, YieldPredictorError, extract_site_features,
+    EYIELD_SCHEMA_VERSION, OOD_TRUST_WARNING_TEXT, OodStatus, SiteYieldPrediction,
+    YIELD_FEATURE_DIM, YIELD_OUTPUT_DIM, YIELD_PREDICTOR_UI_EXPLANATION, YieldModelMetadata,
+    YieldOodGuard, YieldOodHeader, YieldPredictorError, extract_site_features,
     extract_site_features_with_grid, resolve_dfm_yield_targets,
 };

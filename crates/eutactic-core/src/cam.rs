@@ -809,6 +809,15 @@ pub struct AtomicCamPlan {
     /// Number of planned reaction steps flagged `Elevated`, `High`, or `Blocked` by the advisory predictor.
     #[serde(default)]
     pub advisory_high_risk_steps: usize,
+    /// Number of planned reaction steps flagged outside the calibrated training motif manifold.
+    #[serde(default)]
+    pub advisory_ood_steps: usize,
+    /// Peak normalized OOD Mahalanobis score across planned reaction steps.
+    #[serde(default)]
+    pub advisory_max_ood_score: f32,
+    /// Plain-language Trust Contract warning emitted when `advisory_ood_steps > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory_ood_warning: Option<String>,
     /// Ordered sequence of reaction and tooltip-recharge steps.
     pub steps: Vec<CamStep>,
 }
@@ -1670,6 +1679,24 @@ pub fn compile_atomic_cam_with_predictor(
         None
     };
 
+    let mut advisory_ood_steps = 0usize;
+    let mut advisory_max_ood_score = 0.0_f32;
+    for st in &steps {
+        if let Some(ref y) = st.advisory_yield {
+            advisory_max_ood_score = advisory_max_ood_score.max(y.ood_score);
+            if y.ood_status.is_out_of_domain() {
+                advisory_ood_steps += 1;
+            }
+        }
+    }
+    let advisory_ood_warning = if advisory_ood_steps > 0 {
+        Some(format!(
+            "{advisory_ood_steps} planned CAM step(s) fall outside the trained motif manifold — verify with external MLIP or DFT."
+        ))
+    } else {
+        None
+    };
+
     Ok(AtomicCamPlan {
         schema_version: CAM_SCHEMA_VERSION,
         part_name: target.name.clone(),
@@ -1686,6 +1713,9 @@ pub fn compile_atomic_cam_with_predictor(
         advisory_expected_yield,
         advisory_raster_baseline_yield,
         advisory_high_risk_steps,
+        advisory_ood_steps,
+        advisory_max_ood_score,
+        advisory_ood_warning,
         steps,
     })
 }

@@ -302,6 +302,7 @@ fn print_reactive_run_report(
             "initial_energy_ev": report.initial_energy_ev,
             "final_energy_ev": report.final_energy_ev,
             "calibration": report.calibration,
+            "ood_report": report.ood_report,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             println!("{text}");
@@ -340,6 +341,14 @@ fn print_reactive_run_report(
                 e0,
                 e1,
                 e1 - e0
+            );
+        }
+        if let Some(ref ood) = report.ood_report
+            && let Some(ref warn) = ood.warning
+        {
+            println!(
+                "Trust Warning: {warn} (peak OOD={:.2}× · {} OOD frames)",
+                ood.max_ood_score, ood.ood_frame_count
             );
         }
     }
@@ -619,6 +628,7 @@ pub(crate) fn run_mechanosynth_cli(args: &[String]) -> ExitCode {
             "bonds_broken": report.reactive.bonds_broken_final.len(),
             "atoms_after": built.assembly.atoms.len(),
             "post_commit_drc_errors": commit.as_ref().map(|c| c.post_commit_drc.error_count),
+            "ood_report": report.reactive.ood_report,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             println!("{text}");
@@ -640,6 +650,14 @@ pub(crate) fn run_mechanosynth_cli(args: &[String]) -> ExitCode {
         );
         if let Some(ref c) = commit {
             println!("Commit:       {}", c.description);
+        }
+        if let Some(ref ood) = report.reactive.ood_report
+            && let Some(ref warn) = ood.warning
+        {
+            println!(
+                "Trust Warning: {warn} (peak OOD={:.2}× · {} OOD frames)",
+                ood.max_ood_score, ood.ood_frame_count
+            );
         }
     }
 
@@ -705,6 +723,14 @@ fn run_mechanosynth_grow_dimer_sequence(
                     .map(|d| format!(" · {d}"))
                     .unwrap_or_default()
             );
+            if let Some(ref ood) = rep.reactive.ood_report
+                && let Some(ref warn) = ood.warning
+            {
+                println!(
+                    "    Trust Warning: {warn} (peak OOD={:.2}× · {} OOD frames)",
+                    ood.max_ood_score, ood.ood_frame_count
+                );
+            }
         }
         step_logs.push(serde_json::json!({
             "step": step_name,
@@ -714,6 +740,7 @@ fn run_mechanosynth_grow_dimer_sequence(
             "explanation": rep.outcome.explanation,
             "peak_tip_force_nn": rep.reactive.peak_tip_force_nn,
             "commit": commit_desc,
+            "ood_report": rep.reactive.ood_report,
         }));
         Ok(ok)
     };
@@ -1066,6 +1093,9 @@ pub(crate) fn run_cam_cli(args: &[String]) -> ExitCode {
             "advisory_expected_yield": plan.advisory_expected_yield,
             "advisory_raster_baseline_yield": plan.advisory_raster_baseline_yield,
             "advisory_high_risk_steps": plan.advisory_high_risk_steps,
+            "advisory_ood_steps": plan.advisory_ood_steps,
+            "advisory_max_ood_score": plan.advisory_max_ood_score,
+            "advisory_ood_warning": plan.advisory_ood_warning,
             "estimated_time_ns": estimated_time_ns,
             "compile_ms": elapsed_ms,
         });
@@ -1100,6 +1130,12 @@ pub(crate) fn run_cam_cli(args: &[String]) -> ExitCode {
                 } else {
                     "raster"
                 }
+            );
+        }
+        if let Some(ref warn) = plan.advisory_ood_warning {
+            println!(
+                "Trust Warning: {warn} ({} OOD steps · max OOD={:.2}×)",
+                plan.advisory_ood_steps, plan.advisory_max_ood_score
             );
         }
         println!(
@@ -1457,6 +1493,14 @@ pub(crate) fn run_factory_cli(args: &[String]) -> ExitCode {
             report.final_drc_errors,
             report.final_drc_warnings
         );
+        if let Some(ref ood) = report.ood_report
+            && let Some(ref warn) = ood.warning
+        {
+            println!(
+                "Trust Warning: {warn} (peak OOD={:.2}× · {} OOD frames)",
+                ood.max_ood_score, ood.ood_frame_count
+            );
+        }
     }
 
     if passed {

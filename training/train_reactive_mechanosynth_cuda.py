@@ -701,6 +701,12 @@ def load_ereact_into_model(
             model.e_w2[s_idx].copy_(torch.tensor(read_w(HIDDEN_DIM * HIDDEN_DIM).reshape(HIDDEN_DIM, HIDDEN_DIM), device=device))
             model.e_wout[s_idx].copy_(torch.tensor(read_w(HIDDEN_DIM), device=device))
 
+    ood_hdr = hdr.get("ood_guard")
+    if ood_hdr is not None:
+        r_ood = int(ood_hdr["rank"])
+        w_bytes = 2 if use_f16 else 4
+        cursor += S * (D_S2 * 4 + r_ood * 4 + 3 * 4 + r_ood * D_S2 * w_bytes)
+
     if cursor != len(raw):
         raise ValueError(f"EREACT01 cursor mismatch: {cursor} != {len(raw)}")
     return atomic_e0, pair_weights

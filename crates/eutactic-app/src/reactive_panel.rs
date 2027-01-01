@@ -447,7 +447,7 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                 ),
             };
 
-            vstack([
+            let mut run_items = vec![
                 hstack([
                     label(format!("REACTIVE RUN ({})", rep.model_name))
                         .caption()
@@ -466,17 +466,33 @@ pub fn build_reactive_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
                     .monospace()
                     .tabular_nums()
                     .build(),
-            ])
-            .gap(Space::Xs)
-            .padding(Space::Sm)
-            .build()
-            .with_style(move |s| {
-                s.flex(1.0)
-                    .min_width(0.0)
-                    .background(tc.surface_elevated)
-                    .border(1.0, tc.border)
-                    .corner_radius(lumina::Radius::Sm)
-            })
+            ];
+            if let Some(warn) = rep.ood_report.as_ref().and_then(|o| o.warning.as_deref()) {
+                run_items.push(
+                    hstack([
+                        badge("Outside Trained Manifold")
+                            .variant(BadgeVariant::Warning)
+                            .build()
+                            .no_shrink(),
+                        label(warn).caption().build(),
+                    ])
+                    .gap(Space::Xs)
+                    .align(AlignItems::Center)
+                    .build()
+                    .fill_width(),
+                );
+            }
+            vstack(run_items)
+                .gap(Space::Xs)
+                .padding(Space::Sm)
+                .build()
+                .with_style(move |s| {
+                    s.flex(1.0)
+                        .min_width(0.0)
+                        .background(tc.surface_elevated)
+                        .border(1.0, tc.border)
+                        .corner_radius(lumina::Radius::Sm)
+                })
         } else {
             vstack([
                 label("REACTIVE SOLVER READY")

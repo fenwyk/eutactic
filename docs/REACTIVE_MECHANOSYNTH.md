@@ -1,6 +1,6 @@
 # Offline Reactive Mechanosynthesis Specialist (`ZBL + 1-Hop ACE-MLP`) — Architecture & Training Guide
 
-`eutactic` embeds a compact (`171.32 KB` mixed `f16`/`f32`, `83,538` parameters), strictly conservative, topology-free reactive force field (`crates/eutactic-phys/src/reactive_nn.rs`) directly in pure safe Rust (`unsafe_code = "forbid"`, `wasm32`-clean, Rayon-parallel on native desktop, zero Python/PyTorch/CUDA/LAMMPS runtime dependencies).
+`eutactic` embeds a compact (`180.58 KB` mixed `f16`/`f32`, `83,538` parameters + embedded Spectral Mahalanobis OOD guard), strictly conservative, topology-free reactive force field (`crates/eutactic-phys/src/reactive_nn.rs`) directly in pure safe Rust (`unsafe_code = "forbid"`, `wasm32`-clean, Rayon-parallel on native desktop, zero Python/PyTorch/CUDA/LAMMPS runtime dependencies).
 
 Scoped to **`{C, H, Ge}`** diamondoid mechanosynthesis, `v2` (`training/models/reactive_mechanosynth_chge_v2.ereact`, `MIT OR Apache-2.0`) is distilled from **spin-unrestricted open-shell hybrid DFT (`UKS ωB97M-D3(BJ)/def2-SVP` via `GPU4PySCF`)** combined with a Δ-corrected `ORB-v3` full-slab teacher (`T_hyb = ORB-v3 + PBE-D3(BJ) + Δ(UKS ωB97M-D3(BJ))`). It runs live covalent bond breaking and bond formation — including real Germanium-bridged **`DCB6Ge`** `C₂` dimer deposition, real **`C₃v` `H–Ge(CH₃)₃`** hydrogen donation, ethynyl radical **`–C≡C•`** hydrogen abstraction, M5b `(111)` / hexapod reactive sub-boxes, and M12 Additive Factory motif-cache verification — completely offline on macOS, Linux, Windows, and browser WebGPU (`wasm32`), while **beating the 25M-parameter `ORB-v3 + PBE-D3(BJ)` foundation model by `2.50×` on held-out ab-initio hybrid-DFT radical reaction barriers** (`109.4` vs. `273.8 meV` MAE) at **`1.21 ms/eval`**.
 
@@ -47,7 +47,8 @@ $$\mathbf{F}_k = -\frac{\partial E_{\text{total}}}{\partial \mathbf{r}_k}$$
 - **Exact analytical conservation (`< 1e-7 eV/Å`):** Full `ZBL + pair + Stage-1 + Stage-2` analytical forces match central finite differences to `< 1e-7 eV/Å` (`< 1e-5` on bundled `f16`-packed weights).
 - **Exact full $O(3)$ equivariance (`< 1e-11`):** Rotations, improper reflections ($\det Q = -1$), and translations commute identically with energy and forces.
 - **Exact Newton's 3rd Law & permutation invariance (`< 1e-11`):** $|\sum_i \mathbf{F}_i| < 10^{-11}\text{ eV/Å}$ and bit-consistent invariance under arbitrary atom-index permutations.
-- **Compact `EREACT01` Binary Format:** `8`-byte `EREACT01` magic + `u32` header length + JSON metadata/hyperparameters + little-endian payload storing weight matrices in IEEE-754 `f16` and `e0`, `pair_weights`, `b_msg`, biases, and standardization vectors in `f32` (**`171.32 KB`** raw, `~105 KB` gzipped, `MIT OR Apache-2.0`).
+- **Compact `EREACT01` Binary Format:** `8`-byte `EREACT01` magic + `u32` header length + JSON metadata/hyperparameters (including optional `ood_guard`) + little-endian payload storing weight matrices in IEEE-754 `f16`, `e0`/`pair_weights`/`b_msg`/biases/standardization vectors in `f32`, and an optional trailing Spectral Mahalanobis OOD guard suffix (**`180.58 KB`** raw, `~112 KB` gzipped, `MIT OR Apache-2.0`, 100% backward compatible with schema v1).
+- **Embedded Epistemic OOD Uncertainty Guard (`ReactiveOodGuard`, `+9.15 KB`):** Strictly $O(3)$- and permutation-invariant (`< 1e-11` parity) dual-channel rank-8 Spectral Mahalanobis metric over standardized Stage-2 ACE descriptors (`x_norm`, `154-D`) tracking both structure-mean shift (`mean_i(d_i / p50_s)`, `warn = 1.90`, `ood = 2.50`) and single-atom defect outliers (`max_i(d_i / p99.9_s)`, `warn = 1.15`, `ood = 1.50`) with zero impact on energies or conservative forces (`~1.5%` compute overhead). Surfaces the explicit Trust Contract warning (*"Outside trained motif manifold — verify with external MLIP or DFT."*) across Rust APIs, CLI, and Workbench UI on out-of-domain structures (`graphene`, bulk `Ge₈`, hypervalent 5-coord `C`, `0.85 Å` clash) while staying silent across all 10 held-out diamondoid validation sets, M10 strokes, and M12 Factory builds. Refit/embed anytime via `training/fit_ood_guards.py`.
 
 ---
 
@@ -147,7 +148,7 @@ cargo run --release -p eutactic-cad --bin eutactic -- factory --target diamond-r
 
 ### Head-to-Head on Strictly Held-Out Ab-Initio `UKS ωB97M-D3(BJ)/def2-SVP` Validation (`6` Unseen Trajectories, `47` Frames)
 
-| Strictly Held-Out Ab-Initio Benchmark | `ORB-v3 + PBE-D3(BJ)` (25M-param GPU GNN) | `EREACT01 v1` (`171 KB`, PBE teacher) | **`EREACT01 v2` (`171.3 KB`, Hybrid-DFT teacher)** |
+| Strictly Held-Out Ab-Initio Benchmark | `ORB-v3 + PBE-D3(BJ)` (25M-param GPU GNN) | `EREACT01 v1` (`171 KB`, PBE teacher) | **`EREACT01 v2` (`180.6 KB` w/ OOD guard, Hybrid-DFT)** |
 | :--- | :---: | :---: | :---: |
 | **`val_ts_diamantane_geh3` barrier (`ref +0.639 eV`)** | `+0.000 eV` (wiped out) | `+0.964 eV` (`+325 meV` err) | **`+0.618 eV` (`-21 meV` err!)** |
 | **`val_ts_diamantane_geh3` `ΔE` (`ref -0.957 eV`)** | `-0.983 eV` | `-1.702 eV` | **`-0.983 eV` (`-26 meV` err)** |
@@ -159,7 +160,7 @@ cargo run --release -p eutactic-cad --bin eutactic -- factory --target diamond-r
 | **Aggregate Within-Trajectory `relΔE` MAE** | `502.4 meV` | `525.5 meV` | **`251.4 meV` (`2.00×` better than ORB-v3, `2.09×` better than v1)** |
 | **Pure-Rust Desktop Throughput (`141`-atom sub-box)** | `~14 ms/eval` (RTX 5090 CUDA) | `1.21 ms/eval` (CPU) | **`1.21 ms/eval` (`8.58 µs/atom`, pure Rust/WASM)** |
 
-### Pure-Rust Offline Functional Acceptance Scorecard (`reactive_mechanosynth_chge_v2.ereact`, `171.32 KB`)
+### Pure-Rust Offline Functional Acceptance Scorecard (`reactive_mechanosynth_chge_v2.ereact`, `180.58 KB`)
 
 - **Combined held-out validation (`571` unseen frames, `81,277` atoms):** `val F_all = 97.6 meV/Å`, `val F_act = 101.2 meV/Å`, `val E = 2.45 meV/at` (vs. `509.8 meV/Å` ZBL+Pair floor).
 
