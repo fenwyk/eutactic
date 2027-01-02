@@ -1638,7 +1638,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             icons::CHECK_CIRCLE
         };
         let drc_btn = Tooltip::new(format!(
-            "{}: inspect steric clashes, dangling bonds, over-coordination, and bond-strain diagnostics",
+            "{}: open the Analysis Drawer on Atomic DRC to inspect steric clashes, dangling bonds, over-coordination, and bond-strain diagnostics",
             crate::keybindings::label_with_shortcut(
                 "Atomic Design Rule Check",
                 &ui.actions,
@@ -2174,7 +2174,9 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                 ("Clean".to_string(), icons::CHECK_CIRCLE)
             };
             let status_drc_btn = with_control_size(ControlSize::Small, || {
-                Tooltip::new("Click to inspect Atomic Design Rule Check diagnostics")
+                Tooltip::new(
+                    "Open the Analysis Drawer on Atomic DRC to inspect steric clashes, dangling bonds, and clearances",
+                )
                     .trigger(
                         button(&drc_txt)
                             .variant(ButtonVariant::Ghost)
@@ -2189,6 +2191,38 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             }))
                             .build()
                             .key("status-drc-btn")
+                            .no_shrink(),
+                    )
+                    .build()
+            });
+
+            let drawer_is_open = ui.drawer_open.get();
+            let _drawer_actions_rev = ui.actions.revision().get();
+            let drawer_tip = format!(
+                "{}: toggle bottom dock (Atomic DRC, PMF, Trajectory, Atomic DFM, Reactive, Recipe Editor, Design Sweep)",
+                crate::keybindings::label_with_shortcut(
+                    "Analysis Drawer",
+                    &ui.actions,
+                    crate::keybindings::VIEW_DRAWER,
+                )
+            );
+            let status_drawer_btn = with_control_size(ControlSize::Small, || {
+                Tooltip::new(drawer_tip)
+                    .trigger(
+                        button("Drawer")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::DRAWER)
+                            .active(drawer_is_open)
+                            .on_click(clone!([state, ui], move || {
+                                if ui.workspace_profile.get_untracked().is_simple() {
+                                    ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+                                    ui.drawer_open.set(true);
+                                    return;
+                                }
+                                ui.drawer_open.set(!ui.drawer_open.get_untracked());
+                            }))
+                            .build()
+                            .key("status-drawer-btn")
                             .no_shrink(),
                     )
                     .build()
@@ -2290,17 +2324,20 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     .caption()
                     .monospace()
                     .tabular_nums()
-                    .build(),
+                    .build()
+                    .no_shrink(),
                 label(&gap_txt)
                     .caption()
                     .secondary()
                     .monospace()
                     .tabular_nums()
-                    .build(),
+                    .build()
+                    .no_shrink(),
                 status_drc_btn,
+                status_drawer_btn,
             ];
             if let Some(rs) = recipe_status {
-                left_items.push(label(rs).caption().secondary().build());
+                left_items.push(label(rs).caption().secondary().build().no_shrink());
             }
             if let Some(fm) = force_model_status {
                 left_items.push(label(fm).caption().secondary().build());

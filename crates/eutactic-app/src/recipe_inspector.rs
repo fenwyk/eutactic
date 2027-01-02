@@ -243,13 +243,36 @@ pub fn build_recipe_inspector_sections(
     );
 
     sections.push(divider().build());
-    sections.push(
-        label("RECIPE PARAMETERS")
-            .caption()
-            .secondary()
+    let sweep_btn = Tooltip::new(
+        "Open Design Sweep & Bayesian Optimizer in the bottom drawer to sweep these recipe parameters",
+    )
+    .trigger(
+        button("Design Sweep")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::GAUGE)
+            .on_click(clone!([state, ui], move || {
+                ui.open_design_sweep(&state);
+            }))
             .build()
-            .role(Role::Heading { level: 3 })
-            .label("Recipe Parameters"),
+            .key("inspector-recipe-design-sweep-btn")
+            .no_shrink(),
+    )
+    .build();
+    sections.push(
+        hstack([
+            label("PARAMETERS")
+                .caption()
+                .secondary()
+                .build()
+                .role(Role::Heading { level: 3 })
+                .label("Recipe Parameters"),
+            spacer().build(),
+            sweep_btn,
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build()
+        .fill_width(),
     );
 
     if recipe.params.is_empty() {

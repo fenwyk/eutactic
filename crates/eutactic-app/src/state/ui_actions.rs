@@ -468,6 +468,19 @@ impl WorkbenchUi {
         self.drawer_open.set(true);
     }
 
+    /// Opens the Parametric Design Sweep & Bayesian Optimizer bottom drawer tab in `Design` mode.
+    pub fn open_design_sweep(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        if self.workspace_profile.get_untracked().is_simple() {
+            self.set_workspace_profile(WorkspaceProfile::Full, state);
+        }
+        if self.drawer_height.get_untracked() < 260.0 {
+            self.drawer_height.set(280.0);
+        }
+        self.set_workbench_mode(WorkbenchMode::Design, state);
+        self.drawer_tab.set(6);
+        self.drawer_open.set(true);
+    }
+
     /// Switches the top-level studio workflow mode (`Design`, `Place`, `Simulate`, `Factory`)
     /// **non-destructively**, preserving the user's active assembly across all four modes.
     pub fn set_workbench_mode(&self, mode: WorkbenchMode, state: &Rc<RefCell<WorkbenchState>>) {
@@ -493,12 +506,14 @@ impl WorkbenchUi {
         }
         match mode {
             WorkbenchMode::Design => {
-                if self.drawer_tab.get_untracked() >= 6 {
-                    self.drawer_tab.set(0);
-                }
                 if prev != WorkbenchMode::Design {
+                    if self.drawer_tab.get_untracked() >= 6 {
+                        self.drawer_tab.set(0);
+                    }
                     state.borrow_mut().unmount_factory_scene_restore_design();
                     self.drawer_open.set(false);
+                } else if self.drawer_tab.get_untracked() > 6 {
+                    self.drawer_tab.set(0);
                 }
             }
             WorkbenchMode::Place => {

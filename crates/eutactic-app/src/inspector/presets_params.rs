@@ -8,7 +8,7 @@ use eutactic_cad::{
     generate_stewart_pick_and_place_trajectory,
 };
 use lumina::{AlignItems, Space, View, clone};
-use lumina_ui::layout::{divider, hstack, label};
+use lumina_ui::layout::{divider, hstack, label, spacer};
 use lumina_ui::overlay::Tooltip;
 use lumina_ui::widgets::{ButtonVariant, button, toggle};
 
@@ -27,7 +27,28 @@ pub(super) fn build_preset_params_sections(
     ui: &WorkbenchUi,
 ) -> Vec<View> {
     let mut sections: Vec<View> = Vec::new();
-    sections.push(section_heading("PARAMETERS"));
+    let sweep_btn = Tooltip::new(
+        "Open Design Sweep & Bayesian Optimizer in the bottom drawer to sweep parameters across DRC, clearance, and energy",
+    )
+    .trigger(
+        button("Design Sweep")
+            .variant(ButtonVariant::Ghost)
+            .icon(icons::GAUGE)
+            .on_click(clone!([state, ui], move || {
+                ui.open_design_sweep(&state);
+            }))
+            .build()
+            .key("inspector-preset-design-sweep-btn")
+            .no_shrink(),
+    )
+    .build();
+    sections.push(
+        hstack([section_heading("PARAMETERS"), spacer().build(), sweep_btn])
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+    );
     match params {
         PresetParams::HeteroatomicBearing(_) => {
             sections.push(param_length_row(

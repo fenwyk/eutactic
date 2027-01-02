@@ -778,6 +778,14 @@ pub fn build_app_menu_bar(
                     }
                 }))
                 .into(),
+            menu_item("Design Sweep & Optimizer…")
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    ui.open_design_sweep(&state);
+                }))
+                .into(),
             menu_separator(),
             menu_item("Build / Place (Mechanosynthesis)")
                 .action(clone!([state, ui], move || {

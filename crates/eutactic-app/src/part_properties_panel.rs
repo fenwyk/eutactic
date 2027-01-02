@@ -368,12 +368,23 @@ pub fn build_selected_part_properties_section(
         } => {
             card_rows.push(
                 label(format!(
-                    "Parametric part from {preset_display_name}. Adjust shared parameters in Recipe Parameters or Design Sweep, or transform below."
+                    "Parametric part from {preset_display_name}. Adjust shared parameters above or in Design Sweep, or transform below."
                 ))
                 .caption()
                 .tertiary()
                 .wrap()
                 .build(),
+            );
+            card_rows.push(
+                button("Open Design Sweep")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::GAUGE)
+                    .on_click(clone!([state, ui], move || {
+                        ui.open_design_sweep(&state);
+                    }))
+                    .build()
+                    .key("part-props-open-design-sweep-btn")
+                    .fill_width(),
             );
         }
         EditablePartGeometry::CompoundCrystal => {

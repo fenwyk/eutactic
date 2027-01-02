@@ -2,6 +2,8 @@
 
 `eutactic` includes an on-the-fly, pure-Rust multi-output **Gaussian Process (GP) Surrogate & Constrained Bayesian Optimizer** (`crates/eutactic-cad/src/surrogate/`, `unsafe_code = "forbid"`, `wasm32`-clean, **`0 KB` bundled weights**, zero external linear-algebra or Python dependencies) powering 1D–4D parametric recipe optimization in the interactive Workbench, browser WebGPU build, and headless `eutactic sweep` CLI.
 
+> **Opening Design Sweep in the Workbench:** In `Design` mode, click **`Design Sweep`** in the right-hand Inspector **`PARAMETERS`** header (for both built-in presets and declarative recipes), choose **`Physics → Design Sweep & Optimizer…`**, click **`Drawer`** in the bottom status bar (or press `D`) and select the **`Design Sweep`** tab, or run **`⌘K` → Design Sweep**.
+
 > **Explicit Opt-Out:** Turn off the GP surrogate at any time to run purely deterministic uniform grid sweeps via the **GP Surrogate** toggle inside the **Design Sweep** drawer tab, **Preferences (`⌘,`) → Neural Models → On-the-fly Design-Sweep GP surrogate & Bayesian optimizer**, CLI `--no-surrogate` / `--mode grid`, or Rust API `DesignSweepMode::UniformGridOnly`. Every applied or exported design is always gated by exact deterministic crystal build, Atomic DRC, and force evaluations.
 
 ---

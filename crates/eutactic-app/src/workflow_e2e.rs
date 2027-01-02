@@ -2340,3 +2340,125 @@ N1 N 0.666667 0.333333 0.25
 
     Ok(())
 }
+
+/// Real pointer-click E2E regression test for Design Sweep discoverability from Design mode:
+/// - Inspector `PARAMETERS` -> `Design Sweep` button opens the bottom drawer directly on tab 6.
+/// - Re-entering `WorkbenchMode::Design` preserves Design Sweep (`tab 6`) without resetting to DRC.
+/// - Status bar `Drawer` button toggles the bottom dock open/closed while preserving the active tab.
+/// - Declarative recipe Inspector `PARAMETERS` -> `Design Sweep` button opens Design Sweep cleanly.
+/// - Bottom drawer 7-tab header & Atomic DRC summary sub-bar stay unclipped at `960x680` and `1360x840`.
+#[test]
+fn e2e_design_sweep_discoverability_from_design_mode() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1360, 840)?;
+
+    // Starts in Design mode with the bottom drawer closed.
+    assert_eq!(ui.workbench_mode.get_untracked(), WorkbenchMode::Design);
+    assert!(!ui.drawer_open.get_untracked());
+
+    // 1. Click Inspector's built-in preset "Design Sweep" button -> opens drawer on tab 6.
+    let preset_sweep_btn = harness.find(&by_key("inspector-preset-design-sweep-btn"))?;
+    assert!(
+        preset_sweep_btn.bounds.width >= 48.0 && preset_sweep_btn.bounds.height >= 18.0,
+        "preset Design Sweep button collapsed: {:?}",
+        preset_sweep_btn.bounds
+    );
+    harness.click(&by_key("inspector-preset-design-sweep-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.drawer_open.get_untracked());
+    assert_eq!(ui.drawer_tab.get_untracked(), 6);
+    assert!(ui.drawer_height.get_untracked() >= 260.0);
+
+    // Design Sweep tab button must sit cleanly within window bounds.
+    let sweep_tab = harness.find(&by_key("drawer-tab-design-sweep"))?;
+    assert!(
+        sweep_tab.bounds.x + sweep_tab.bounds.width <= 1360.0,
+        "Design Sweep tab overflowed window: {:?}",
+        sweep_tab.bounds
+    );
+
+    // 2. Re-applying Design mode while already in Design preserves Design Sweep (tab 6).
+    ui.set_workbench_mode(WorkbenchMode::Design, &state);
+    assert_eq!(
+        ui.drawer_tab.get_untracked(),
+        6,
+        "re-setting Design mode must not reset Design Sweep tab back to Atomic DRC"
+    );
+
+    // 3. Status bar "Drawer" button toggles the drawer closed & open while keeping tab 6.
+    let drawer_btn = harness.find(&by_key("status-drawer-btn"))?;
+    assert!(
+        drawer_btn.bounds.width >= 40.0 && drawer_btn.bounds.height >= 16.0,
+        "status Drawer button collapsed: {:?}",
+        drawer_btn.bounds
+    );
+    harness.click(&by_key("status-drawer-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!ui.drawer_open.get_untracked());
+
+    harness.click(&by_key("status-drawer-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.drawer_open.get_untracked());
+    assert_eq!(
+        ui.drawer_tab.get_untracked(),
+        6,
+        "re-opening Drawer from status bar must restore Design Sweep tab"
+    );
+
+    // 4. Switch to Atomic DRC tab (0) and verify the sticky DRC summary sub-bar is present
+    //    while the 7-tab header keeps Design Sweep unclipped.
+    ui.drawer_tab.set(0);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let summary_bar = harness.find(&by_key("drc-summary-bar"))?;
+    assert!(
+        summary_bar.bounds.width >= 400.0 && summary_bar.bounds.height >= 20.0,
+        "DRC summary bar collapsed: {:?}",
+        summary_bar.bounds
+    );
+    let sweep_tab_on_drc = harness.find(&by_key("drawer-tab-design-sweep"))?;
+    assert!(
+        sweep_tab_on_drc.bounds.x + sweep_tab_on_drc.bounds.width <= 960.0,
+        "Design Sweep tab must fit cleanly even on a 960px window when DRC is active: {:?}",
+        sweep_tab_on_drc.bounds
+    );
+
+    // 5. Fork to a declarative recipe, close the drawer, then click Inspector's recipe "Design Sweep".
+    ui.drawer_tab.set(6);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    harness.click(&by_key("sweep-fork-recipe-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    ui.drawer_open.set(false);
+    ui.drawer_tab.set(0);
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    let recipe_sweep_btn = harness.find(&by_key("inspector-recipe-design-sweep-btn"))?;
+    assert!(
+        recipe_sweep_btn.bounds.width >= 48.0 && recipe_sweep_btn.bounds.height >= 18.0,
+        "recipe Design Sweep button collapsed: {:?}",
+        recipe_sweep_btn.bounds
+    );
+    harness.click(&by_key("inspector-recipe-design-sweep-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.drawer_open.get_untracked());
+    assert_eq!(ui.drawer_tab.get_untracked(), 6);
+
+    // 6. Narrow 960x680 check: status Drawer button, Design Sweep tab, and recipe Design Sweep fit.
+    harness.resize(960, 680)?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    for key in [
+        "status-drawer-btn",
+        "drawer-tab-design-sweep",
+        "inspector-recipe-design-sweep-btn",
+    ] {
+        let node = harness.find(&by_key(key))?;
+        assert!(
+            node.bounds.width >= 32.0
+                && node.bounds.height >= 16.0
+                && node.bounds.x + node.bounds.width <= 961.0,
+            "{key} clipped or collapsed at 960x680: {:?}",
+            node.bounds
+        );
+    }
+
+    Ok(())
+}

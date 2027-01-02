@@ -46,7 +46,7 @@ pub struct WorkbenchUiInner {
     pub drawer_open: Signal<bool>,
     /// Persistent height (in logical pixels) of the resizable bottom analysis drawer.
     pub drawer_height: Signal<f32>,
-    /// Active bottom drawer tab (`0` = Atomic DRC, `1` = Kinematic PMF, `2` = Trajectory, `3` = Atomic DFM, `4` = Reactive Sub-Box, `5` = Recipe Editor).
+    /// Active bottom drawer tab (`0` = Atomic DRC, `1` = Kinematic PMF, `2` = Trajectory, `3` = Atomic DFM, `4` = Reactive Sub-Box, `5` = Recipe Editor, `6` = Design Sweep).
     pub drawer_tab: Signal<usize>,
     /// Persistent rope-backed TOML code editor for the embedded Live Recipe Editor drawer tab.
     pub recipe_editor: CodeEditorState,

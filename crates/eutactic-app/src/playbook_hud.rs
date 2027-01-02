@@ -16,7 +16,7 @@ use lumina_ui::widgets::{
 };
 
 use crate::icons;
-use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi};
+use crate::state::{WorkbenchState, WorkbenchUi};
 
 /// Builds the dismissible bottom-right **Guided Nanomachine Build** checklist HUD.
 pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
@@ -195,12 +195,7 @@ pub fn build_guided_playbook_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 let go_4 = button("Sweep")
                     .variant(ButtonVariant::Secondary)
                     .on_click(clone!([state, ui], move || {
-                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
-                        ui.drawer_open.set(true);
-                        ui.drawer_tab.set(6);
-                        if ui.drawer_height.get_untracked() < 260.0 {
-                            ui.drawer_height.set(280.0);
-                        }
+                        ui.open_design_sweep(&state);
                     }))
                     .build()
                     .no_shrink();

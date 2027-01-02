@@ -26,7 +26,7 @@ use crate::state::{WorkbenchMode, WorkbenchState, WorkbenchUi, format_count};
 use crate::sweep_panel::build_design_sweep_tab_body;
 use crate::traj_panel::build_trajectory_tab_body;
 
-/// Builds the collapsible bottom dock (`Design`: 6-tab diagnostic/authoring strip; `Place` / `Simulate` / `Factory`: dedicated studio workflow dock).
+/// Builds the collapsible bottom dock (`Design`: 7-tab diagnostic/authoring strip; `Place` / `Simulate` / `Factory`: dedicated studio workflow dock).
 pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -51,23 +51,6 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
     };
 
     let header = with_control_size(ControlSize::Small, || {
-        let err_badge = badge(format!("{errors} Errors"))
-            .variant(if errors > 0 {
-                BadgeVariant::Error
-            } else {
-                BadgeVariant::Success
-            })
-            .build()
-            .no_shrink();
-        let warn_badge = badge(format!("{warnings} Warnings"))
-            .variant(if warnings > 0 {
-                BadgeVariant::Warning
-            } else {
-                BadgeVariant::Default
-            })
-            .build()
-            .no_shrink();
-
         let mut tab_items: Vec<View> = match mode {
             WorkbenchMode::Design => {
                 let drc_tab = button("Atomic DRC")
@@ -198,26 +181,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 }))
                 .no_shrink();
 
-                let mut items = vec![tab_strip];
-                if active_tab == 0 {
-                    items.push(err_badge);
-                    items.push(warn_badge);
-                    if can_check_env {
-                        let env_btn = button("Check Motion Envelope")
-                            .variant(ButtonVariant::Secondary)
-                            .icon(icons::SHIELD_CHECK)
-                            .disabled(is_busy)
-                            .on_click(clone!([state, ui], move || {
-                                state.borrow_mut().request_swept_drc_design();
-                                ui.bump_scene();
-                            }))
-                            .build()
-                            .key("drc-check-envelope-btn")
-                            .no_shrink();
-                        items.push(env_btn);
-                    }
-                }
-                items
+                vec![tab_strip]
             }
             WorkbenchMode::Place => {
                 let drc_jump = button("Atomic DRC")
@@ -329,14 +293,7 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }
         };
 
-        let meta = if mode == WorkbenchMode::Design && active_tab == 0 {
-            format!(
-                "{:.0} ms · {} H · {} bridges",
-                build_ms, pass_stats.passivants_added, pass_stats.concave_bridges_inserted
-            )
-        } else {
-            format!("{:.0} ms", build_ms)
-        };
+        let meta = format!("{:.0} ms", build_ms);
 
         tab_items.push(spacer().build());
         tab_items.push(
@@ -771,12 +728,66 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             }
         }
 
+        let drc_summary_bar = with_control_size(ControlSize::Small, || {
+            let err_badge = badge(format!("{errors} Errors"))
+                .variant(if errors > 0 {
+                    BadgeVariant::Error
+                } else {
+                    BadgeVariant::Success
+                })
+                .build()
+                .no_shrink();
+            let warn_badge = badge(format!("{warnings} Warnings"))
+                .variant(if warnings > 0 {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Default
+                })
+                .build()
+                .no_shrink();
+            let mut summary_items = vec![err_badge, warn_badge];
+            if can_check_env {
+                let env_btn = button("Check Motion Envelope")
+                    .variant(ButtonVariant::Secondary)
+                    .icon(icons::SHIELD_CHECK)
+                    .disabled(is_busy)
+                    .on_click(clone!([state, ui], move || {
+                        state.borrow_mut().request_swept_drc_design();
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("drc-check-envelope-btn")
+                    .no_shrink();
+                summary_items.push(env_btn);
+            }
+            summary_items.push(spacer().build());
+            summary_items.push(
+                label(format!(
+                    "{} H · {} bridges",
+                    pass_stats.passivants_added, pass_stats.concave_bridges_inserted
+                ))
+                .caption()
+                .secondary()
+                .monospace()
+                .tabular_nums()
+                .build()
+                .no_shrink(),
+            );
+            hstack(summary_items)
+                .gap(Space::Sm)
+                .align(AlignItems::Center)
+                .padding_edges(Space::Xs, Space::Md, Space::Xs, Space::Md)
+                .build()
+                .key("drc-summary-bar")
+                .no_shrink()
+        });
+
         let list_view = scroll_view(vstack(rows).gap(Space::Xs).build().fill_width())
             .controller(&ui.drc_scroll)
             .key_prefix("drc-scroll")
             .fill()
             .build();
-        View::new()
+        let list_host = View::new()
             .with_style(|s| {
                 s.column()
                     .flex_grow(1.0)
@@ -784,7 +795,16 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                     .min_height(0.0)
                     .overflow(Overflow::Hidden)
             })
-            .child(list_view)
+            .child(list_view);
+        vstack([drc_summary_bar, divider().build(), list_host])
+            .gap(Space::Px(0.0))
+            .build()
+            .with_style(|s| {
+                s.flex_grow(1.0)
+                    .min_width(0.0)
+                    .min_height(0.0)
+                    .overflow(Overflow::Hidden)
+            })
     };
 
     let body_view = if mode == WorkbenchMode::Design {

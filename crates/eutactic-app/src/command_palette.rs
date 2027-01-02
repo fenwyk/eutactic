@@ -1387,15 +1387,7 @@ pub fn execute_palette_command(
             report_visual_result(res, state, ui);
         }
         CommandId::OpenDesignSweep => {
-            if ui.workspace_profile.get_untracked().is_simple() {
-                ui.set_workspace_profile(WorkspaceProfile::Full, state);
-            }
-            ui.set_workbench_mode(WorkbenchMode::Design, state);
-            ui.drawer_open.set(true);
-            ui.drawer_tab.set(6);
-            if ui.drawer_height.get_untracked() < 260.0 {
-                ui.drawer_height.set(280.0);
-            }
+            ui.open_design_sweep(state);
         }
         CommandId::ToggleGuidedPlaybook => {
             ui.playbook_open.set(!ui.playbook_open.get_untracked());
