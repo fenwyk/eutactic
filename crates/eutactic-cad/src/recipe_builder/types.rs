@@ -184,6 +184,9 @@ pub struct ShapeFillSpec {
     /// Positive half-extents `[hx, hy, hz]` (`Å`). For `Cylinder`, radius is `hx.max(hy)` and
     /// half-length is `hz`; for `Sphere`, radius is `hx.max(hy).max(hz)`.
     pub half_extents_a: [f64; 3],
+    /// Euler `XYZ` orientation angles `[rx, ry, rz]` in degrees around `center_a`.
+    #[serde(default)]
+    pub rotation_deg: [f64; 3],
     /// Wall thickness (`Å`) when `mode == ShapeFillMode::HollowShell`.
     pub wall_thickness_a: f64,
     /// Crystal lattice motif used to fill the shape.
@@ -201,6 +204,7 @@ impl Default for ShapeFillSpec {
             mode: ShapeFillMode::SolidCrystal,
             center_a: [0.0, 0.0, 0.0],
             half_extents_a: [6.0, 6.0, 4.5],
+            rotation_deg: [0.0, 0.0, 0.0],
             wall_thickness_a: 3.5,
             motif: RecipeMotif::CubicDiamond { a: None },
             passivant: RecipePassivantKind::Hydrogen,
@@ -209,7 +213,44 @@ impl Default for ShapeFillSpec {
     }
 }
 
+fn normalize_angle_deg(deg: f64) -> f64 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut a = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if a <= -180.0 {
+        a = 180.0;
+    }
+    if a.abs() < 1.0e-6 { 0.0 } else { a }
+}
+
 impl ShapeFillSpec {
+    /// Returns `true` when this shape has a non-identity 3D rotation.
+    #[must_use]
+    pub fn has_rotation(&self) -> bool {
+        self.rotation_deg.iter().any(|&v| v.abs() > 1.0e-6)
+    }
+
+    /// Returns the unit quaternion (`EulerRot::XYZ`) corresponding to [`Self::rotation_deg`].
+    #[must_use]
+    pub fn rotation_quat(&self) -> glam::DQuat {
+        glam::DQuat::from_euler(
+            glam::EulerRot::XYZ,
+            self.rotation_deg[0].to_radians(),
+            self.rotation_deg[1].to_radians(),
+            self.rotation_deg[2].to_radians(),
+        )
+    }
+
+    /// Updates [`Self::rotation_deg`] from unit quaternion `q` using `EulerRot::XYZ` in `(-180°, 180°]`.
+    pub fn set_rotation_quat(&mut self, q: glam::DQuat) {
+        let (rx, ry, rz) = q.normalize().to_euler(glam::EulerRot::XYZ);
+        self.rotation_deg = [
+            normalize_angle_deg(rx.to_degrees()),
+            normalize_angle_deg(ry.to_degrees()),
+            normalize_angle_deg(rz.to_degrees()),
+        ];
+    }
     /// Fast analytical estimate of total atoms (bulk + surface passivants) for real-time 3D HUD
     /// previews without running crystal materialization on every pointer move.
     #[must_use]
@@ -279,7 +320,12 @@ impl ShapeFillSpec {
     /// Converts this shape specification into a [`RecipeVolume`] in world coordinates.
     #[must_use]
     pub fn to_recipe_volume(&self) -> RecipeVolume {
-        let [cx, cy, cz] = self.center_a;
+        let has_rot = self.has_rotation();
+        let [cx, cy, cz] = if has_rot {
+            [0.0, 0.0, 0.0]
+        } else {
+            self.center_a
+        };
         let hx = self.half_extents_a[0].abs().max(1.5);
         let hy = self.half_extents_a[1].abs().max(1.5);
         let hz = self.half_extents_a[2].abs().max(1.5);
@@ -299,7 +345,7 @@ impl ShapeFillSpec {
                 radius: ScalarExpr::Literal(hx.max(hy).max(hz)),
             },
         };
-        if self.mode == ShapeFillMode::HollowShell {
+        let local_vol = if self.mode == ShapeFillMode::HollowShell {
             let w = self.wall_thickness_a.clamp(2.2, 30.0);
             let inner = match self.kind {
                 ShapeFillKind::Box if hx > w + 1.0 && hy > w + 1.0 && hz > w + 1.0 => {
@@ -325,19 +371,37 @@ impl ShapeFillSpec {
                 _ => None,
             };
             if let Some(cut) = inner {
-                return RecipeVolume::Subtract {
+                RecipeVolume::Subtract {
                     base: Box::new(outer),
                     cut: Box::new(cut),
-                };
+                }
+            } else {
+                outer
             }
+        } else {
+            outer
+        };
+        if has_rot {
+            let has_center = self.center_a.iter().any(|&v| v.abs() > 1.0e-6);
+            RecipeVolume::Transform {
+                inner: Box::new(local_vol),
+                translation: has_center.then(|| lit_vec3(self.center_a)),
+                rotation_deg: Some(lit_vec3(self.rotation_deg)),
+            }
+        } else {
+            local_vol
         }
-        outer
     }
 
     /// Converts this shape specification into a [`eutactic_core::VolumeExpr`] for standalone materialization.
     #[must_use]
     pub fn to_volume_expr(&self) -> eutactic_core::VolumeExpr {
-        let c = DVec3::from_array(self.center_a);
+        let has_rot = self.has_rotation();
+        let c = if has_rot {
+            DVec3::ZERO
+        } else {
+            DVec3::from_array(self.center_a)
+        };
         let hx = self.half_extents_a[0].abs().max(1.5);
         let hy = self.half_extents_a[1].abs().max(1.5);
         let hz = self.half_extents_a[2].abs().max(1.5);
@@ -354,7 +418,7 @@ impl ShapeFillSpec {
                 radius: hx.max(hy).max(hz),
             },
         };
-        if self.mode == ShapeFillMode::HollowShell {
+        let local_vol = if self.mode == ShapeFillMode::HollowShell {
             let w = self.wall_thickness_a.clamp(2.2, 30.0);
             let inner = match self.kind {
                 ShapeFillKind::Box if hx > w + 1.0 && hy > w + 1.0 && hz > w + 1.0 => {
@@ -375,10 +439,22 @@ impl ShapeFillSpec {
                 _ => None,
             };
             if let Some(cut) = inner {
-                return outer.difference(cut);
+                outer.difference(cut)
+            } else {
+                outer
             }
+        } else {
+            outer
+        };
+        if has_rot {
+            eutactic_core::VolumeExpr::Transform {
+                inner: Box::new(local_vol),
+                translation: DVec3::from_array(self.center_a),
+                rotation: self.rotation_quat(),
+            }
+        } else {
+            local_vol
         }
-        outer
     }
 }
 

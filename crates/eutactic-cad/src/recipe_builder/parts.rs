@@ -49,12 +49,15 @@ pub fn recipe_add_shape_fill_part(
     };
     let name = format!("{prefix} {} ({id})", spec.kind.display_name());
     let has_center = spec.center_a.iter().any(|&v| v.abs() > 1.0e-6);
+    let has_rot = spec.has_rotation();
     let local_spec = ShapeFillSpec {
         center_a: [0.0, 0.0, 0.0],
+        rotation_deg: [0.0, 0.0, 0.0],
         ..spec.clone()
     };
     let volume = Box::new(local_spec.to_recipe_volume());
     let translation = has_center.then(|| lit_vec3(spec.center_a));
+    let rotation_deg = has_rot.then(|| lit_vec3(spec.rotation_deg));
     recipe.parts.push(RecipePart {
         id: id.clone(),
         name,
@@ -64,7 +67,7 @@ pub fn recipe_add_shape_fill_part(
         geometry: RecipeGeometry::Crystal {
             motif: spec.motif.clone(),
             align_miller_to_z: None,
-            rotation_deg: None,
+            rotation_deg,
             translation,
             volume,
             lattice_offset: None,
@@ -140,6 +143,8 @@ pub fn recipe_carve_shape_from_part(
             });
         let local_c = part_r.inverse() * (DVec3::from_array(spec.center_a) - part_t);
         carve_spec.center_a = [local_c.x, local_c.y, local_c.z];
+        let local_r = part_r.inverse() * spec.rotation_quat();
+        carve_spec.set_rotation_quat(local_r);
     }
     let solid_cut = carve_spec.to_recipe_volume();
     let prev = std::mem::replace(
@@ -174,6 +179,7 @@ pub fn materialize_shape_fill_standalone(
         .map_err(eutactic_core::MaterializeError::InvalidParameters)?;
     let mut frame = eutactic_core::CrystalFrame::new(motif);
     frame.transform.translation = DVec3::from_array(spec.center_a);
+    frame.transform.rotation = spec.rotation_quat();
     let vol = spec.to_volume_expr();
     let mut atoms = eutactic_core::materialize_crystal(&frame, &vol, part_id, 1, budget)?;
     let mut next_uid = atoms

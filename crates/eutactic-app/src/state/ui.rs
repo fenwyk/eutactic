@@ -178,6 +178,12 @@ pub struct WorkbenchUiInner {
     pub shape_center_y: NumberInputState,
     /// 3D Box/Shape Fill center Z (`Å` or `nm`).
     pub shape_center_z: NumberInputState,
+    /// 3D Box/Shape Fill Euler X rotation (`°`).
+    pub shape_rot_x: NumberInputState,
+    /// 3D Box/Shape Fill Euler Y rotation (`°`).
+    pub shape_rot_y: NumberInputState,
+    /// 3D Box/Shape Fill Euler Z rotation (`°`).
+    pub shape_rot_z: NumberInputState,
     /// 3D Box/Shape Fill hollow shell wall thickness (`Å` or `nm`).
     pub shape_wall_thickness: NumberInputState,
     /// 3D Box/Shape Fill crystal lattice motif selector.
@@ -632,6 +638,9 @@ impl WorkbenchUi {
             shape_center_x: NumberInputState::new(0.0),
             shape_center_y: NumberInputState::new(0.0),
             shape_center_z: NumberInputState::new(0.0),
+            shape_rot_x: NumberInputState::new(0.0),
+            shape_rot_y: NumberInputState::new(0.0),
+            shape_rot_z: NumberInputState::new(0.0),
             shape_wall_thickness: NumberInputState::new(3.5),
             shape_motif_select: SelectState::new(Some(0)),
             shape_passivant_select: SelectState::new(Some(0)),

@@ -183,11 +183,27 @@ impl AtomicRenderer {
         origin: Vec3,
         axis: TransformGizmoAxis,
     ) -> f32 {
+        self.gizmo_dir_drag_delta_a(u0, v0, u1, v1, origin, axis.unit_dir())
+    }
+
+    /// Projects a viewport pointer drag from `(u0, v0)` to `(u1, v1)` onto the 3D world line
+    /// passing through `origin` along arbitrary unit vector `world_dir`, returning the signed
+    /// displacement in Ångströms.
+    #[must_use]
+    pub fn gizmo_dir_drag_delta_a(
+        &self,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        origin: Vec3,
+        world_dir: Vec3,
+    ) -> f32 {
         if self.width == 0 || self.height == 0 {
             return 0.0;
         }
+        let dir = world_dir.normalize_or(Vec3::Z);
         let aspect = (self.width as f32) / (self.height.max(1) as f32);
-        let dir = axis.unit_dir();
         let (ro0, rd0) = self.camera.ray_from_uv(u0, v0, aspect);
         let (ro1, rd1) = self.camera.ray_from_uv(u1, v1, aspect);
         let t0 = closest_axis_param_to_ray(origin, dir, ro0, rd0);
@@ -195,8 +211,51 @@ impl AtomicRenderer {
         (t1 - t0).clamp(-40.0, 40.0)
     }
 
-    /// Ray-picks one of the 7 interactive handles (`Center`, `±X`, `±Y`, `±Z`) on a 3D Box /
-    /// Cylinder / Sphere reference wireframe at normalized viewport UV `(u, v)`.
+    /// Computes the signed rotation delta (degrees) around `world_axis` centered at `origin` for
+    /// a pointer drag from `(u0, v0)` to `(u1, v1)`. Projects onto the ring plane directly when
+    /// well-conditioned, and falls back smoothly to screen horizontal drag when viewing the ring
+    /// nearly edge-on.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gizmo_ring_drag_angle_deg(
+        &self,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        dx_px: f32,
+        origin: Vec3,
+        world_axis: Vec3,
+    ) -> f32 {
+        if self.width == 0 || self.height == 0 {
+            return 0.0;
+        }
+        let axis = world_axis.normalize_or(Vec3::Z);
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        let (ro0, rd0) = self.camera.ray_from_uv(u0, v0, aspect);
+        let (ro1, rd1) = self.camera.ray_from_uv(u1, v1, aspect);
+        let denom0 = rd0.dot(axis);
+        let denom1 = rd1.dot(axis);
+        if denom0.abs() >= 0.14 && denom1.abs() >= 0.14 {
+            let t0 = (origin - ro0).dot(axis) / denom0;
+            let t1 = (origin - ro1).dot(axis) / denom1;
+            if t0 > 0.0 && t1 > 0.0 {
+                let p0 = ro0 + rd0 * t0 - origin;
+                let p1 = ro1 + rd1 * t1 - origin;
+                if p0.length_squared() > 0.25 && p1.length_squared() > 0.25 {
+                    let n0 = p0.normalize();
+                    let n1 = p1.normalize();
+                    let sin_a = n0.cross(n1).dot(axis);
+                    let cos_a = n0.dot(n1).clamp(-1.0, 1.0);
+                    return sin_a.atan2(cos_a).to_degrees().clamp(-45.0, 45.0);
+                }
+            }
+        }
+        (dx_px * 0.45).clamp(-45.0, 45.0)
+    }
+
+    /// Ray-picks one of the 10 interactive handles (`Center`, `±X/±Y/±Z` faces, or `Rotate X/Y/Z`
+    /// rings) on a 3D Box / Cylinder / Sphere reference wireframe at normalized viewport UV `(u, v)`.
     #[must_use]
     pub fn pick_shape_fill_handle(
         &self,
@@ -212,7 +271,7 @@ impl AtomicRenderer {
         let max_h = overlay.half_extents.max_element().max(3.0);
         let pick_r = (max_h * 0.14).clamp(0.95, 2.4);
         let mut best: Option<(ShapeFillHandle, f32)> = None;
-        for handle in ShapeFillHandle::ALL {
+        for handle in ShapeFillHandle::FACE_HANDLES {
             let center = handle.world_pos(overlay);
             let oc = ro - center;
             let b = oc.dot(rd);
@@ -223,6 +282,31 @@ impl AtomicRenderer {
                 if t > 0.0 && best.is_none_or(|(_, bt)| t < bt) {
                     best = Some((handle, t));
                 }
+            }
+        }
+        if let Some((h, _)) = best {
+            return Some(h);
+        }
+        // Test the 3 outer RGB analytical rotation rings.
+        let ring_r = overlay.rotation_ring_radius();
+        let ring_tol = (ring_r * 0.14).clamp(0.95, 3.2);
+        for handle in ShapeFillHandle::ROTATE_HANDLES {
+            let Some(local_axis) = handle.rotation_axis_local() else {
+                continue;
+            };
+            let n = (overlay.rotation * local_axis).normalize_or(local_axis);
+            let denom = rd.dot(n);
+            if denom.abs() < 1.0e-4 {
+                continue;
+            }
+            let ray_t = (overlay.center - ro).dot(n) / denom;
+            if ray_t <= 0.0 {
+                continue;
+            }
+            let hit_p = ro + rd * ray_t;
+            let radial_err = ((hit_p - overlay.center).length() - ring_r).abs();
+            if radial_err <= ring_tol && best.is_none_or(|(_, bt)| ray_t < bt) {
+                best = Some((handle, ray_t));
             }
         }
         best.map(|(h, _)| h)

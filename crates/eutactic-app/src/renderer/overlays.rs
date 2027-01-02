@@ -2,7 +2,7 @@
 //! (joint drive arrows, approach cones, transform gizmos, freehand ghosts, and shape-fill handles).
 
 use eutactic_core::Element;
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 use super::ao_cpu::rendered_atom_radius;
 use super::{
@@ -198,11 +198,17 @@ pub enum ShapeFillHandle {
     PosZ,
     /// `-Z` bottom face pull handle.
     NegZ,
+    /// Rotation ring around the shape's local `X` axis (red).
+    RotateX,
+    /// Rotation ring around the shape's local `Y` axis (green).
+    RotateY,
+    /// Rotation ring around the shape's local `Z` axis (blue).
+    RotateZ,
 }
 
 impl ShapeFillHandle {
-    /// All 7 interactive shape handles in hit-test order.
-    pub const ALL: [Self; 7] = [
+    /// All 7 sphere-bead position/size handles in hit-test order.
+    pub const FACE_HANDLES: [Self; 7] = [
         Self::Center,
         Self::PosX,
         Self::NegX,
@@ -211,6 +217,40 @@ impl ShapeFillHandle {
         Self::PosZ,
         Self::NegZ,
     ];
+
+    /// The 3 orthogonal analytical rotation ring handles (`X`, `Y`, `Z`).
+    pub const ROTATE_HANDLES: [Self; 3] = [Self::RotateX, Self::RotateY, Self::RotateZ];
+
+    /// All 10 interactive shape handles (face/center beads + rotation rings).
+    pub const ALL: [Self; 10] = [
+        Self::Center,
+        Self::PosX,
+        Self::NegX,
+        Self::PosY,
+        Self::NegY,
+        Self::PosZ,
+        Self::NegZ,
+        Self::RotateX,
+        Self::RotateY,
+        Self::RotateZ,
+    ];
+
+    /// Returns `true` when this handle is one of the 3 rotation rings.
+    #[must_use]
+    pub const fn is_rotation_ring(self) -> bool {
+        matches!(self, Self::RotateX | Self::RotateY | Self::RotateZ)
+    }
+
+    /// Local-space rotation axis for ring handles (`None` for face/center handles).
+    #[must_use]
+    pub const fn rotation_axis_local(self) -> Option<Vec3> {
+        match self {
+            Self::RotateX => Some(Vec3::X),
+            Self::RotateY => Some(Vec3::Y),
+            Self::RotateZ => Some(Vec3::Z),
+            _ => None,
+        }
+    }
 
     /// World-space position of this handle on `overlay`.
     #[must_use]
@@ -231,22 +271,23 @@ impl ShapeFillHandle {
             eutactic_cad::ShapeFillKind::Box | eutactic_cad::ShapeFillKind::Cylinder => h.z,
             eutactic_cad::ShapeFillKind::Sphere => h.x.max(h.y).max(h.z),
         };
-        match self {
-            Self::Center => c,
-            Self::PosX => c + Vec3::new(rx, 0.0, 0.0),
-            Self::NegX => c + Vec3::new(-rx, 0.0, 0.0),
-            Self::PosY => c + Vec3::new(0.0, ry, 0.0),
-            Self::NegY => c + Vec3::new(0.0, -ry, 0.0),
-            Self::PosZ => c + Vec3::new(0.0, 0.0, rz),
-            Self::NegZ => c + Vec3::new(0.0, 0.0, -rz),
-        }
+        let local = match self {
+            Self::Center | Self::RotateX | Self::RotateY | Self::RotateZ => Vec3::ZERO,
+            Self::PosX => Vec3::new(rx, 0.0, 0.0),
+            Self::NegX => Vec3::new(-rx, 0.0, 0.0),
+            Self::PosY => Vec3::new(0.0, ry, 0.0),
+            Self::NegY => Vec3::new(0.0, -ry, 0.0),
+            Self::PosZ => Vec3::new(0.0, 0.0, rz),
+            Self::NegZ => Vec3::new(0.0, 0.0, -rz),
+        };
+        c + overlay.rotation * local
     }
 
-    /// Outward axis unit vector for face handles (`None` for [`Self::Center`]).
+    /// Local-space outward axis unit vector for face handles (`None` for center / rotation rings).
     #[must_use]
     pub const fn outward_dir(self) -> Option<Vec3> {
         match self {
-            Self::Center => None,
+            Self::Center | Self::RotateX | Self::RotateY | Self::RotateZ => None,
             Self::PosX => Some(Vec3::X),
             Self::NegX => Some(Vec3::NEG_X),
             Self::PosY => Some(Vec3::Y),
@@ -254,6 +295,13 @@ impl ShapeFillHandle {
             Self::PosZ => Some(Vec3::Z),
             Self::NegZ => Some(Vec3::NEG_Z),
         }
+    }
+
+    /// World-space outward axis unit vector for face handles, rotated by `overlay.rotation`.
+    #[must_use]
+    pub fn world_outward_dir(self, overlay: &ShapeFillOverlay) -> Option<Vec3> {
+        self.outward_dir()
+            .map(|d| (overlay.rotation * d).normalize_or(d))
     }
 
     /// Plain-language handle label for HUD readouts.
@@ -267,6 +315,9 @@ impl ShapeFillHandle {
             Self::NegY => "-Y Face",
             Self::PosZ => "+Z Top",
             Self::NegZ => "-Z Base",
+            Self::RotateX => "Rotate X",
+            Self::RotateY => "Rotate Y",
+            Self::RotateZ => "Rotate Z",
         }
     }
 }
@@ -282,10 +333,30 @@ pub struct ShapeFillOverlay {
     pub center: Vec3,
     /// Positive half-extents `[hx, hy, hz]` (`Å`).
     pub half_extents: Vec3,
+    /// World-space orientation quaternion around `center`.
+    pub rotation: Quat,
     /// Wall thickness (`Å`) rendered as an inner analytical cavity wireframe in `HollowShell` mode.
     pub wall_thickness_a: f32,
     /// Currently hovered or actively dragged handle.
     pub active_handle: Option<ShapeFillHandle>,
+}
+
+impl ShapeFillOverlay {
+    /// Radius (`Å`) of the 3 outer analytical RGB rotation rings framing the shape cage.
+    #[must_use]
+    pub fn rotation_ring_radius(&self) -> f32 {
+        let h = Vec3::new(
+            self.half_extents.x.abs().max(1.5),
+            self.half_extents.y.abs().max(1.5),
+            self.half_extents.z.abs().max(1.5),
+        );
+        let base_r = match self.kind {
+            eutactic_cad::ShapeFillKind::Box => h.length(),
+            eutactic_cad::ShapeFillKind::Cylinder => h.x.max(h.y).hypot(h.z),
+            eutactic_cad::ShapeFillKind::Sphere => h.x.max(h.y).max(h.z),
+        };
+        base_r * 1.16 + 0.9
+    }
 }
 
 /// Appends a solid analytical ray-traced 3D machined cone arrowhead (`part_ids.w = 1`) from
@@ -801,6 +872,11 @@ pub(super) fn append_shape_fill_overlays(
     sf: &ShapeFillOverlay,
 ) {
     let c = sf.center;
+    let rot = sf.rotation;
+    let ax_x = (rot * Vec3::X).normalize_or(Vec3::X);
+    let ax_y = (rot * Vec3::Y).normalize_or(Vec3::Y);
+    let ax_z = (rot * Vec3::Z).normalize_or(Vec3::Z);
+    let to_world = |local: Vec3| c + rot * local;
     let h = Vec3::new(
         sf.half_extents.x.abs().max(1.5),
         sf.half_extents.y.abs().max(1.5),
@@ -817,14 +893,14 @@ pub(super) fn append_shape_fill_overlays(
     match sf.kind {
         eutactic_cad::ShapeFillKind::Box => {
             let corners = [
-                c + Vec3::new(-h.x, -h.y, -h.z),
-                c + Vec3::new(h.x, -h.y, -h.z),
-                c + Vec3::new(h.x, h.y, -h.z),
-                c + Vec3::new(-h.x, h.y, -h.z),
-                c + Vec3::new(-h.x, -h.y, h.z),
-                c + Vec3::new(h.x, -h.y, h.z),
-                c + Vec3::new(h.x, h.y, h.z),
-                c + Vec3::new(-h.x, h.y, h.z),
+                to_world(Vec3::new(-h.x, -h.y, -h.z)),
+                to_world(Vec3::new(h.x, -h.y, -h.z)),
+                to_world(Vec3::new(h.x, h.y, -h.z)),
+                to_world(Vec3::new(-h.x, h.y, -h.z)),
+                to_world(Vec3::new(-h.x, -h.y, h.z)),
+                to_world(Vec3::new(h.x, -h.y, h.z)),
+                to_world(Vec3::new(h.x, h.y, h.z)),
+                to_world(Vec3::new(-h.x, h.y, h.z)),
             ];
             let edges = [
                 (0, 1),
@@ -854,9 +930,9 @@ pub(super) fn append_shape_fill_overlays(
             ] {
                 push_gizmo_ring(
                     gizmo_arcs,
-                    c + Vec3::new(0.0, 0.0, z_off),
-                    Vec3::Z,
-                    Vec3::X,
+                    to_world(Vec3::new(0.0, 0.0, z_off)),
+                    ax_z,
+                    ax_x,
                     r,
                     wire_r * rad_scale,
                     col,
@@ -869,8 +945,8 @@ pub(super) fn append_shape_fill_overlays(
                 let ry = r * ang.sin();
                 push_overlay_capsule(
                     gpu_bonds,
-                    c + Vec3::new(rx, ry, -h.z),
-                    c + Vec3::new(rx, ry, h.z),
+                    to_world(Vec3::new(rx, ry, -h.z)),
+                    to_world(Vec3::new(rx, ry, h.z)),
                     wire_r,
                     col,
                     0.94,
@@ -880,9 +956,7 @@ pub(super) fn append_shape_fill_overlays(
         eutactic_cad::ShapeFillKind::Sphere => {
             let r = h.x.max(h.y).max(h.z);
             // 3 exact orthogonal analytical great-circle torus rings (3 GPU instances total).
-            for (ring_axis, ring_ref) in
-                [(Vec3::Z, Vec3::X), (Vec3::Y, Vec3::X), (Vec3::X, Vec3::Y)]
-            {
+            for (ring_axis, ring_ref) in [(ax_z, ax_x), (ax_y, ax_x), (ax_x, ax_y)] {
                 push_gizmo_ring(gizmo_arcs, c, ring_axis, ring_ref, r, wire_r, col, 0.96);
             }
         }
@@ -898,14 +972,14 @@ pub(super) fn append_shape_fill_overlays(
             eutactic_cad::ShapeFillKind::Box if h.x > w + 1.0 && h.y > w + 1.0 && h.z > w + 1.0 => {
                 let ih = h - Vec3::splat(w);
                 let ic = [
-                    c + Vec3::new(-ih.x, -ih.y, -ih.z),
-                    c + Vec3::new(ih.x, -ih.y, -ih.z),
-                    c + Vec3::new(ih.x, ih.y, -ih.z),
-                    c + Vec3::new(-ih.x, ih.y, -ih.z),
-                    c + Vec3::new(-ih.x, -ih.y, ih.z),
-                    c + Vec3::new(ih.x, -ih.y, ih.z),
-                    c + Vec3::new(ih.x, ih.y, ih.z),
-                    c + Vec3::new(-ih.x, ih.y, ih.z),
+                    to_world(Vec3::new(-ih.x, -ih.y, -ih.z)),
+                    to_world(Vec3::new(ih.x, -ih.y, -ih.z)),
+                    to_world(Vec3::new(ih.x, ih.y, -ih.z)),
+                    to_world(Vec3::new(-ih.x, ih.y, -ih.z)),
+                    to_world(Vec3::new(-ih.x, -ih.y, ih.z)),
+                    to_world(Vec3::new(ih.x, -ih.y, ih.z)),
+                    to_world(Vec3::new(ih.x, ih.y, ih.z)),
+                    to_world(Vec3::new(-ih.x, ih.y, ih.z)),
                 ];
                 for (i, j) in [
                     (0, 1),
@@ -930,9 +1004,9 @@ pub(super) fn append_shape_fill_overlays(
                 for z_off in [-ihz, ihz] {
                     push_gizmo_ring(
                         gizmo_arcs,
-                        c + Vec3::new(0.0, 0.0, z_off),
-                        Vec3::Z,
-                        Vec3::X,
+                        to_world(Vec3::new(0.0, 0.0, z_off)),
+                        ax_z,
+                        ax_x,
                         ir,
                         inner_r,
                         inner_col,
@@ -945,8 +1019,8 @@ pub(super) fn append_shape_fill_overlays(
                     let ry = ir * ang.sin();
                     push_overlay_capsule(
                         gpu_bonds,
-                        c + Vec3::new(rx, ry, -ihz),
-                        c + Vec3::new(rx, ry, ihz),
+                        to_world(Vec3::new(rx, ry, -ihz)),
+                        to_world(Vec3::new(rx, ry, ihz)),
                         inner_r,
                         inner_col,
                         0.62,
@@ -955,9 +1029,7 @@ pub(super) fn append_shape_fill_overlays(
             }
             eutactic_cad::ShapeFillKind::Sphere if h.x.max(h.y).max(h.z) > w + 1.0 => {
                 let ir = h.x.max(h.y).max(h.z) - w;
-                for (ring_axis, ring_ref) in
-                    [(Vec3::Z, Vec3::X), (Vec3::Y, Vec3::X), (Vec3::X, Vec3::Y)]
-                {
+                for (ring_axis, ring_ref) in [(ax_z, ax_x), (ax_y, ax_x), (ax_x, ax_y)] {
                     push_gizmo_ring(
                         gizmo_arcs, c, ring_axis, ring_ref, ir, inner_r, inner_col, 0.66,
                     );
@@ -967,12 +1039,54 @@ pub(super) fn append_shape_fill_overlays(
         }
     }
 
-    // Machined analytical collar rings around all 7 ray-pickable handles, plus an outward solid
-    // machined cone indicator on the actively hovered/dragged face handle.
+    let gold = [0.98, 0.84, 0.24, 1.0];
+
+    // 3 outer orthogonal analytical RGB rotation rings (`Rotate X / Y / Z`) framing the cage so
+    // any Box, Cylinder, or Sphere can be tilted to any 3D orientation directly in the viewport.
+    let rot_ring_r = sf.rotation_ring_radius();
+    let rot_tube_base = (wire_r * 0.92).clamp(0.09, 0.26);
+    for (handle, axis_dir, ref_dir, base_col) in [
+        (
+            ShapeFillHandle::RotateX,
+            ax_x,
+            ax_y,
+            [0.95, 0.34, 0.30, 1.0],
+        ),
+        (
+            ShapeFillHandle::RotateY,
+            ax_y,
+            ax_z,
+            [0.26, 0.88, 0.48, 1.0],
+        ),
+        (
+            ShapeFillHandle::RotateZ,
+            ax_z,
+            ax_x,
+            [0.30, 0.62, 0.98, 1.0],
+        ),
+    ] {
+        let is_active = sf.active_handle == Some(handle);
+        push_gizmo_ring(
+            gizmo_arcs,
+            c,
+            axis_dir,
+            ref_dir,
+            rot_ring_r,
+            if is_active {
+                rot_tube_base * 1.48
+            } else {
+                rot_tube_base
+            },
+            if is_active { gold } else { base_col },
+            if is_active { 1.0 } else { 0.78 },
+        );
+    }
+
+    // Machined analytical collar rings around all 7 ray-pickable face/center handles, plus an
+    // outward solid machined cone indicator on the actively hovered/dragged face handle.
     let handle_r = (max_h.max(3.0) * 0.085).clamp(0.48, 1.35);
     let collar_tube = (handle_r * 0.16).clamp(0.06, 0.18);
-    let gold = [0.98, 0.84, 0.24, 1.0];
-    for handle in ShapeFillHandle::ALL {
+    for handle in ShapeFillHandle::FACE_HANDLES {
         let pos = handle.world_pos(sf);
         let is_active = sf.active_handle == Some(handle);
         let h_col = if is_active {
@@ -983,6 +1097,9 @@ pub(super) fn append_shape_fill_overlays(
                 ShapeFillHandle::PosX | ShapeFillHandle::NegX => [0.95, 0.38, 0.34, 1.0],
                 ShapeFillHandle::PosY | ShapeFillHandle::NegY => [0.28, 0.88, 0.52, 1.0],
                 ShapeFillHandle::PosZ | ShapeFillHandle::NegZ => [0.34, 0.66, 0.98, 1.0],
+                ShapeFillHandle::RotateX | ShapeFillHandle::RotateY | ShapeFillHandle::RotateZ => {
+                    gold
+                }
             }
         };
         let collar_r = if is_active {
@@ -990,7 +1107,7 @@ pub(super) fn append_shape_fill_overlays(
         } else {
             handle_r * 1.40
         };
-        if let Some(outward) = handle.outward_dir() {
+        if let Some(outward) = handle.world_outward_dir(sf) {
             let ref_v = if outward.z.abs() < 0.9 {
                 Vec3::Z
             } else {
@@ -1017,8 +1134,8 @@ pub(super) fn append_shape_fill_overlays(
             push_gizmo_ring(
                 gizmo_arcs,
                 pos,
-                Vec3::Z,
-                Vec3::X,
+                ax_z,
+                ax_x,
                 collar_r,
                 collar_tube,
                 h_col,
@@ -1028,8 +1145,8 @@ pub(super) fn append_shape_fill_overlays(
                 push_gizmo_ring(
                     gizmo_arcs,
                     pos,
-                    Vec3::X,
-                    Vec3::Y,
+                    ax_x,
+                    ax_y,
                     collar_r,
                     collar_tube,
                     gold,

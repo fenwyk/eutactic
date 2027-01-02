@@ -397,7 +397,7 @@ impl AtomicRenderer {
         if let Some(sf) = diag.shape_fill {
             let max_h = sf.half_extents.max_element().max(3.0);
             let handle_r = (max_h * 0.085).clamp(0.48, 1.35);
-            for handle in ShapeFillHandle::ALL {
+            for handle in ShapeFillHandle::FACE_HANDLES {
                 let pos = handle.world_pos(sf);
                 let is_active = sf.active_handle == Some(handle);
                 let rgb = if is_active {
@@ -408,6 +408,9 @@ impl AtomicRenderer {
                         ShapeFillHandle::PosX | ShapeFillHandle::NegX => [0.95, 0.38, 0.34],
                         ShapeFillHandle::PosY | ShapeFillHandle::NegY => [0.28, 0.88, 0.52],
                         ShapeFillHandle::PosZ | ShapeFillHandle::NegZ => [0.34, 0.66, 0.98],
+                        ShapeFillHandle::RotateX
+                        | ShapeFillHandle::RotateY
+                        | ShapeFillHandle::RotateZ => [0.98, 0.84, 0.24],
                     }
                 };
                 surface_atoms.push(GpuAtom {

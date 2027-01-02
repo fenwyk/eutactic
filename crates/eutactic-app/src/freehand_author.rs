@@ -255,6 +255,7 @@ impl FreehandAuthorState {
     /// Builds the 3D wireframe overlay for `TransformGizmoMode::ShapeFill`.
     #[must_use]
     pub fn build_shape_overlay(&self) -> ShapeFillOverlay {
+        let q = self.shape_spec.rotation_quat();
         ShapeFillOverlay {
             kind: self.shape_spec.kind,
             mode: self.shape_spec.mode,
@@ -268,6 +269,8 @@ impl FreehandAuthorState {
                 self.shape_spec.half_extents_a[1] as f32,
                 self.shape_spec.half_extents_a[2] as f32,
             ),
+            rotation: glam::Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32)
+                .normalize(),
             wall_thickness_a: self.shape_spec.wall_thickness_a as f32,
             active_handle: self.shape_active_handle,
         }
@@ -777,6 +780,16 @@ pub fn build_viewport_authoring_subbar(
                             .key("shape-fill-est-badge")
                             .no_shrink(),
                     ];
+                    if shape_spec.has_rotation() {
+                        let r = shape_spec.rotation_deg;
+                        row2.push(
+                            badge(format!("{:.0}° · {:.0}° · {:.0}°", r[0], r[1], r[2]))
+                                .variant(BadgeVariant::Info)
+                                .build()
+                                .key("shape-fill-rot-badge")
+                                .no_shrink(),
+                        );
+                    }
                     if let Some(h) = active_handle {
                         row2.push(
                             badge(h.label())
@@ -1051,7 +1064,7 @@ pub fn build_shape_fill_inspector_card(
         step,
         state,
         ui,
-        false,
+        "shape-s",
     ));
     sections.push(shape_num_row(
         &format!("Center X / Y / Z ({unit_lbl})"),
@@ -1063,8 +1076,133 @@ pub fn build_shape_fill_inspector_card(
         step,
         state,
         ui,
-        true,
+        "shape-c",
     ));
+    sections.push(shape_num_row(
+        "Rotation X / Y / Z (°)",
+        &ui.shape_rot_x,
+        &ui.shape_rot_y,
+        &ui.shape_rot_z,
+        -180.0,
+        180.0,
+        5.0,
+        state,
+        ui,
+        "shape-r",
+    ));
+
+    let cur_rot = shape_spec.rotation_deg;
+    let is_rot_eq = |target: [f64; 3]| {
+        (cur_rot[0] - target[0]).abs() < 0.5
+            && (cur_rot[1] - target[1]).abs() < 0.5
+            && (cur_rot[2] - target[2]).abs() < 0.5
+    };
+    let axis_x_active = is_rot_eq([0.0, 90.0, 0.0]);
+    let axis_y_active = is_rot_eq([-90.0, 0.0, 0.0]);
+    let axis_z_active = is_rot_eq([0.0, 0.0, 0.0]);
+    let has_rot = shape_spec.has_rotation();
+    let mut orient_row: Vec<View> = vec![
+        label("Align axis")
+            .caption()
+            .secondary()
+            .build()
+            .no_shrink(),
+        Tooltip::new("Orient shape along the X axis (0°, 90°, 0°) — or drag the red, green, and blue 3D rings")
+            .trigger(
+                button("X")
+                    .variant(if axis_x_active {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .active(axis_x_active)
+                    .on_click(clone!([state, ui], move || {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.authoring.shape_spec.rotation_deg = [0.0, 90.0, 0.0];
+                            st.gpu_dirty = true;
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("shape-align-x-btn")
+                    .no_shrink(),
+            )
+            .build(),
+        Tooltip::new("Orient shape along the Y axis (-90°, 0°, 0°) — or drag the red, green, and blue 3D rings")
+            .trigger(
+                button("Y")
+                    .variant(if axis_y_active {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .active(axis_y_active)
+                    .on_click(clone!([state, ui], move || {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.authoring.shape_spec.rotation_deg = [-90.0, 0.0, 0.0];
+                            st.gpu_dirty = true;
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("shape-align-y-btn")
+                    .no_shrink(),
+            )
+            .build(),
+        Tooltip::new("Orient shape along the Z axis (0°, 0°, 0°)")
+            .trigger(
+                button("Z")
+                    .variant(if axis_z_active {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .active(axis_z_active)
+                    .on_click(clone!([state, ui], move || {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.authoring.shape_spec.rotation_deg = [0.0, 0.0, 0.0];
+                            st.gpu_dirty = true;
+                        }
+                        ui.bump_scene();
+                    }))
+                    .build()
+                    .key("shape-align-z-btn")
+                    .no_shrink(),
+            )
+            .build(),
+        spacer().build(),
+    ];
+    if has_rot {
+        orient_row.push(
+            Tooltip::new("Reset shape orientation back to 0° on all axes")
+                .trigger(
+                    button("Reset")
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(clone!([state, ui], move || {
+                            {
+                                let mut st = state.borrow_mut();
+                                st.authoring.shape_spec.rotation_deg = [0.0, 0.0, 0.0];
+                                st.gpu_dirty = true;
+                            }
+                            ui.bump_scene();
+                        }))
+                        .build()
+                        .key("shape-rot-reset-btn")
+                        .no_shrink(),
+                )
+                .build(),
+        );
+    }
+    sections.push(
+        hstack(orient_row)
+            .gap(Space::Xs)
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+    );
 
     if shape_spec.mode == ShapeFillMode::HollowShell {
         let wall_min = match unit {
@@ -1985,7 +2123,7 @@ fn shape_num_row(
     step: f32,
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
-    is_center: bool,
+    key_prefix: &str,
 ) -> View {
     let apply = clone!([state, ui], move || {
         ui.apply_shape_fill_inputs(&state);
@@ -1999,11 +2137,7 @@ fn shape_num_row(
                 .step(step)
                 .on_change(clone!([apply], move |_| apply()))
                 .build()
-                .key(if is_center {
-                    "shape-cx-input"
-                } else {
-                    "shape-sx-input"
-                })
+                .key(format!("{key_prefix}x-input"))
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
             number_input(ny)
                 .label(format!("{caption} Y"))
@@ -2011,11 +2145,7 @@ fn shape_num_row(
                 .step(step)
                 .on_change(clone!([apply], move |_| apply()))
                 .build()
-                .key(if is_center {
-                    "shape-cy-input"
-                } else {
-                    "shape-sy-input"
-                })
+                .key(format!("{key_prefix}y-input"))
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
             number_input(nz)
                 .label(format!("{caption} Z"))
@@ -2023,11 +2153,7 @@ fn shape_num_row(
                 .step(step)
                 .on_change(clone!([apply], move |_| apply()))
                 .build()
-                .key(if is_center {
-                    "shape-cz-input"
-                } else {
-                    "shape-sz-input"
-                })
+                .key(format!("{key_prefix}z-input"))
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
         ])
         .gap(Space::Xs)

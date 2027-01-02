@@ -407,6 +407,76 @@ mod tests {
     }
 
     #[test]
+    fn rotated_cylinder_and_box_fill_and_carve_preserve_3d_orientation() {
+        let budget = BuildBudget::default();
+
+        // 1. Standalone cylinder rotated 90° around Y aligns its long Z axis along world X.
+        let cyl_x = ShapeFillSpec {
+            kind: ShapeFillKind::Cylinder,
+            mode: ShapeFillMode::SolidCrystal,
+            center_a: [0.0, 0.0, 0.0],
+            half_extents_a: [4.5, 4.5, 13.0],
+            rotation_deg: [0.0, 90.0, 0.0],
+            ..ShapeFillSpec::default()
+        };
+        let asm_cyl =
+            materialize_shape_fill_standalone(&cyl_x, 0, "X Cylinder", &budget).expect("cyl fill");
+        let bb = asm_cyl.posed_bounds().expect("cylinder bounds");
+        let span_x = bb.max.x - bb.min.x;
+        let span_y = bb.max.y - bb.min.y;
+        let span_z = bb.max.z - bb.min.z;
+        assert!(
+            span_x > 22.0 && span_y < 14.0 && span_z < 14.0,
+            "90° Y-rotated cylinder must extend along X, got spans ({span_x:.1}, {span_y:.1}, {span_z:.1})"
+        );
+        let drc = eutactic_core::run_drc(&asm_cyl, &eutactic_core::DrcConfig::default());
+        assert_eq!(drc.error_count, 0, "rotated cylinder must be DRC-clean");
+
+        // 2. Recipe fill + rotated horizontal cylinder carve produces a clean through-bore along X.
+        let mut rec = build_new_machine_recipe(NewMachineTemplate::FreehandSeed, Some("RotCarve"));
+        let block_spec = ShapeFillSpec {
+            kind: ShapeFillKind::Box,
+            mode: ShapeFillMode::SolidCrystal,
+            center_a: [30.0, 0.0, 0.0],
+            half_extents_a: [10.0, 10.0, 10.0],
+            rotation_deg: [0.0, 0.0, 25.0],
+            ..ShapeFillSpec::default()
+        };
+        recipe_add_shape_fill_part(&mut rec, &block_spec).expect("add rotated box");
+
+        let bore_x = ShapeFillSpec {
+            kind: ShapeFillKind::Cylinder,
+            mode: ShapeFillMode::CarveFromSelected,
+            center_a: [30.0, 0.0, 0.0],
+            half_extents_a: [4.2, 4.2, 16.0],
+            rotation_deg: [0.0, 90.0, 0.0],
+            ..ShapeFillSpec::default()
+        };
+        recipe_carve_shape_from_part(&mut rec, 1, &bore_x).expect("carve X-aligned cylinder");
+        let built = build_recipe(&rec, &budget).expect("build rotated box + X-bore");
+        let block_c_atoms: Vec<_> = built
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.part_id == 1 && a.element == eutactic_core::Element::C)
+            .collect();
+        assert!(block_c_atoms.len() > 1_000);
+        // No carbon atom may remain inside the horizontal X-aligned bore (y^2 + z^2 < 3.4^2).
+        assert!(
+            block_c_atoms
+                .iter()
+                .all(|a| a.pos[1] * a.pos[1] + a.pos[2] * a.pos[2] > 3.4 * 3.4),
+            "found carbon atom inside horizontal X-aligned carved cylinder bore"
+        );
+        // Carbon atoms above and below the bore along +/-Z must remain intact.
+        assert!(
+            block_c_atoms.iter().any(|a| a.pos[2] > 7.0)
+                && block_c_atoms.iter().any(|a| a.pos[2] < -7.0),
+            "top/bottom walls around horizontal X bore should remain intact"
+        );
+    }
+
+    #[test]
     fn all_builtin_presets_fork_faithfully_without_sleeve_bearing_fallback() {
         let budget = BuildBudget::default();
         for kind in PresetKind::ALL {

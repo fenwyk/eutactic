@@ -418,7 +418,7 @@ pub fn build_3d_viewport(
                             if e.view_width > 0.0 && e.view_height > 0.0 {
                                 let u = e.local_x / e.view_width;
                                 let v = e.local_y / e.view_height;
-                                if st.update_authoring_drag(u, v, e.local_x, e.local_y) {
+                                if st.update_authoring_drag(u, v, e.local_x, e.local_y, dx) {
                                     drop(st);
                                     ui.bump_hud();
                                     return EventResult::Consume;
@@ -6150,6 +6150,93 @@ mod headless_tests {
                 .iter()
                 .all(|a| a.bond_count() == a.target_valence()),
             "bonded carved diamond cavity must have zero dangling valences"
+        );
+    }
+
+    #[test]
+    fn shape_cage_rotation_handles_drag_snap_materialization_and_inspector_layout() {
+        let state = Rc::new(RefCell::new(WorkbenchState::new_default()));
+        let ui = WorkbenchUi::new();
+        {
+            let mut st = state.borrow_mut();
+            st.start_empty_freehand_canvas();
+            st.activate_transform_gizmo_mode(TransformGizmoMode::ShapeFill);
+            st.authoring.shape_spec.kind = eutactic_cad::ShapeFillKind::Cylinder;
+            st.authoring.shape_spec.mode = eutactic_cad::ShapeFillMode::SolidCrystal;
+            st.authoring.shape_spec.center_a = [0.0, 0.0, 0.0];
+            st.authoring.shape_spec.half_extents_a = [4.5, 4.5, 13.0];
+            st.authoring.shape_spec.rotation_deg = [0.0, 90.0, 0.0];
+
+            // 1. +Z Top handle must rotate with the cage onto +X (13.0, 0, 0), and outward dir -> +X.
+            let overlay = st.authoring.build_shape_overlay();
+            let top_pos = crate::renderer::ShapeFillHandle::PosZ.world_pos(&overlay);
+            assert!(
+                (top_pos - glam::Vec3::new(13.0, 0.0, 0.0)).length() < 1e-3,
+                "expected +Z Top handle at +X (13,0,0), got {top_pos:?}"
+            );
+            let top_dir = crate::renderer::ShapeFillHandle::PosZ
+                .world_outward_dir(&overlay)
+                .expect("top outward dir");
+            assert!((top_dir - glam::Vec3::X).length() < 1e-3);
+
+            // 2. Dragging RotateY ring updates rotation_deg and soft-snaps near 45° multiples on release.
+            st.authoring.shape_spec.rotation_deg = [0.0, 88.8, 0.0];
+            st.authoring.shape_active_handle = Some(crate::renderer::ShapeFillHandle::RotateY);
+            st.authoring.shape_dragging = true;
+            st.authoring.shape_drag_last_uv = [0.5, 0.5];
+            assert!(st.update_authoring_drag(0.502, 0.5, 502.0, 400.0, 1.0));
+            let msg = st
+                .finish_authoring_interaction(0.502, 0.5, false, false, false)
+                .expect("rotation drag finish toast");
+            assert!(msg.contains("Rotated Cylinder"), "unexpected toast: {msg}");
+            assert!(
+                (st.authoring.shape_spec.rotation_deg[1] - 90.0).abs() < 1e-6,
+                "expected soft snap to 90°, got {:?}",
+                st.authoring.shape_spec.rotation_deg
+            );
+        }
+
+        // 3. Layout audit: Rotation X/Y/Z inputs, Align X/Y/Z/Reset buttons, and rotation badge
+        // lay out cleanly without collapsing in both Full and Simple modes.
+        let placeholder_vp = View::new()
+            .key("eutactic-3d-viewport")
+            .with_style(|s| s.flex_grow(1.0).min_width(240.0).min_height(240.0));
+        let root = build_workbench_shell(&state, &ui, placeholder_vp);
+        let mut tree = ViewTree::new(root).expect("pro shape rotation shell");
+        tree.compute_layout(1360.0, 840.0)
+            .expect("pro shape rotation layout");
+        for key in [
+            "shape-fill-rot-badge",
+            "shape-rx-input",
+            "shape-ry-input",
+            "shape-rz-input",
+            "shape-align-x-btn",
+            "shape-align-y-btn",
+            "shape-align-z-btn",
+            "shape-rot-reset-btn",
+        ] {
+            let b = tree
+                .find_view_by_key(key)
+                .and_then(|id| tree.get_bounds(id))
+                .unwrap_or_else(|| panic!("Shape rotation control '{key}' missing layout"));
+            assert!(
+                b.width >= 16.0 && b.height >= 18.0,
+                "{key} collapsed: {b:?}"
+            );
+        }
+
+        // 4. Materializing the 90° Y-rotated cylinder produces an X-aligned diamond cylinder.
+        ui.commit_active_shape_fill(&state);
+        let bb = state
+            .borrow()
+            .assembly
+            .posed_bounds()
+            .expect("rotated cylinder bounds");
+        let span_x = bb.max.x - bb.min.x;
+        let span_z = bb.max.z - bb.min.z;
+        assert!(
+            span_x > span_z + 10.0,
+            "committed 90° Y-rotated cylinder should be longer along X than Z ({span_x:.1} vs {span_z:.1})"
         );
     }
 }

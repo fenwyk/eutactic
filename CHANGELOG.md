@@ -4,6 +4,12 @@ All notable changes to `eutactic` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **3D Orientation & Rotation Rings for Box / Cylinder / Sphere Fill & Carve Cages (`eutactic-cad::recipe_builder::{types, parts}`, `eutactic-app::{renderer/{overlays, upload, picking}, authoring_ops, freehand_author, state/ui, workspace}`, `README.md`)**:
+  - Added Euler `XYZ` 3D orientation (`ShapeFillSpec::rotation_deg`) across `Solid Fill`, `Hollow Shell`, and `Carve Cut` in both standalone and declarative recipe builds (rotating both the analytical clipping volume and crystal lattice frame on fill, and transforming local carve cuts accurately into rotated target parts).
+  - Rendered **3 outer analytical RGB rotation rings (`Rotate X / Y / Z`)** directly around the 3D Box / Cylinder / Sphere wireframe cage with ray-plane ring picking, true ring-plane angular drag with soft `45°` cardinal snapping on release, rotated local face pull handles (keeping the opposite face anchored while extending a tilted cylinder or box), and rotated wireframe camera framing.
+  - Added **`Rotation X / Y / Z (°)`** numeric inputs, 1-click **`Align axis` (`X | Y | Z | Reset`)** orientation buttons, and a live rotation HUD badge shared across both Full Engineering and Simple Builder modes.
+
 ### Fixed
 - **Eliminated Freeze When Carving Shapes Out of the 1-Million-Atom Benchmark & Large Assemblies (`eutactic-core::{passivation, edit, drc}`, `eutactic-cad::recipe_builder::presets`, `eutactic-app::{authoring_ops, state/{mod, editing, visual_cad}, workspace}`)**:
   - Replaced both `O(N_clusters × N_atoms)` linear atom proximity scans in `passivate_part` (concave-bridge and pinhole-bridge placement) with padded-AABB `SpatialHash` lookups (`O(1)` per bridge), pre-allocated `SpatialHash` capacities in `infer_part_bonds` and `passivate_part`, and refactored `relax_passivant_angles` to index stationary atoms inside the passivants' padded AABB once instead of re-hashing the entire part 10 times.

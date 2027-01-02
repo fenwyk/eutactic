@@ -67,9 +67,19 @@ impl WorkbenchState {
             self.authoring.shape_spec.half_extents_a[1].abs().max(1.5),
             self.authoring.shape_spec.half_extents_a[2].abs().max(1.5),
         );
+        let rot = self.authoring.shape_spec.rotation_quat();
         let pad = DVec3::splat(2.5);
-        let mut min_p = c - h - pad;
-        let mut max_p = c + h + pad;
+        let mut min_p = DVec3::splat(f64::INFINITY);
+        let mut max_p = DVec3::splat(f64::NEG_INFINITY);
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                for sz in [-1.0, 1.0] {
+                    let corner = c + rot * DVec3::new(sx * h.x, sy * h.y, sz * h.z);
+                    min_p = min_p.min(corner - pad);
+                    max_p = max_p.max(corner + pad);
+                }
+            }
+        }
         for p in self.assembly.posed_positions() {
             min_p = min_p.min(p - DVec3::splat(1.8));
             max_p = max_p.max(p + DVec3::splat(1.8));
@@ -207,9 +217,16 @@ impl WorkbenchState {
         }
     }
 
-    /// Advances an active authoring drag (`BoxSelect` marquee, `ShapeFill` handle/sketch, or `Draw`
-    /// atom-to-atom bond drag). Returns `true` if handled.
-    pub fn update_authoring_drag(&mut self, u: f32, v: f32, local_x: f32, local_y: f32) -> bool {
+    /// Advances an active authoring drag (`BoxSelect` marquee, `ShapeFill` handle/ring/sketch, or
+    /// `Draw` atom-to-atom bond drag). Returns `true` if handled.
+    pub fn update_authoring_drag(
+        &mut self,
+        u: f32,
+        v: f32,
+        local_x: f32,
+        local_y: f32,
+        dx_px: f32,
+    ) -> bool {
         if self.authoring.marquee_dragging {
             self.authoring.marquee_cur_px = [local_x, local_y];
             self.authoring.marquee_cur_uv = [u, v];
@@ -226,6 +243,9 @@ impl WorkbenchState {
                 self.authoring.shape_spec.center_a[1] as f32,
                 self.authoring.shape_spec.center_a[2] as f32,
             );
+            let q_d = self.authoring.shape_spec.rotation_quat();
+            let q_f = glam::Quat::from_xyzw(q_d.x as f32, q_d.y as f32, q_d.z as f32, q_d.w as f32)
+                .normalize();
             if handle == ShapeFillHandle::Center {
                 if let Some(r) = self.renderer.as_ref() {
                     let aspect = r.viewport_aspect();
@@ -240,36 +260,52 @@ impl WorkbenchState {
                         self.gpu_dirty = true;
                     }
                 }
-            } else if let Some(dir) = handle.outward_dir() {
-                let axis = if dir.x.abs() > 0.5 {
-                    crate::renderer::TransformGizmoAxis::X
-                } else if dir.y.abs() > 0.5 {
-                    crate::renderer::TransformGizmoAxis::Y
+            } else if let Some(local_axis_f) = handle.rotation_axis_local() {
+                let world_axis_f = (q_f * local_axis_f).normalize_or(local_axis_f);
+                let d_deg = self.renderer.as_ref().map_or(dx_px * 0.45, |r| {
+                    r.gizmo_ring_drag_angle_deg(u0, v0, u, v, dx_px, c, world_axis_f)
+                });
+                if d_deg.abs() > 1.0e-4 {
+                    let local_axis_d = DVec3::new(
+                        f64::from(local_axis_f.x),
+                        f64::from(local_axis_f.y),
+                        f64::from(local_axis_f.z),
+                    );
+                    let q_next = q_d
+                        * glam::DQuat::from_axis_angle(local_axis_d, f64::from(d_deg).to_radians());
+                    self.authoring.shape_spec.set_rotation_quat(q_next);
+                    self.gpu_dirty = true;
+                }
+            } else if let Some(local_dir) = handle.outward_dir() {
+                let (axis_idx, local_axis_f, outward_sign) = if local_dir.x.abs() > 0.5 {
+                    (0usize, Vec3::X, local_dir.x.signum() as f64)
+                } else if local_dir.y.abs() > 0.5 {
+                    (1usize, Vec3::Y, local_dir.y.signum() as f64)
                 } else {
-                    crate::renderer::TransformGizmoAxis::Z
+                    (2usize, Vec3::Z, local_dir.z.signum() as f64)
                 };
-                let signed_axis_delta = self
-                    .renderer
-                    .as_ref()
-                    .map_or(0.0, |r| r.gizmo_axis_drag_delta_a(u0, v0, u, v, c, axis));
-                let outward_sign = if dir.x + dir.y + dir.z >= 0.0 {
-                    1.0_f64
-                } else {
-                    -1.0_f64
-                };
+                let world_axis_f = (q_f * local_axis_f).normalize_or(local_axis_f);
+                let world_axis_d = (q_d
+                    * DVec3::new(
+                        f64::from(local_axis_f.x),
+                        f64::from(local_axis_f.y),
+                        f64::from(local_axis_f.z),
+                    ))
+                .normalize_or(DVec3::Z);
+                let signed_axis_delta = self.renderer.as_ref().map_or(0.0, |r| {
+                    r.gizmo_dir_drag_delta_a(u0, v0, u, v, c, world_axis_f)
+                });
                 let expand = f64::from(signed_axis_delta) * outward_sign;
-                let axis_idx = match axis {
-                    crate::renderer::TransformGizmoAxis::X => 0,
-                    crate::renderer::TransformGizmoAxis::Y => 1,
-                    crate::renderer::TransformGizmoAxis::Z => 2,
-                };
                 match self.authoring.shape_spec.kind {
                     eutactic_cad::ShapeFillKind::Box => {
                         let old_h = self.authoring.shape_spec.half_extents_a[axis_idx];
                         let new_h = (old_h + expand * 0.5).clamp(1.5, 60.0);
                         let actual_delta = new_h - old_h;
                         self.authoring.shape_spec.half_extents_a[axis_idx] = new_h;
-                        self.authoring.shape_spec.center_a[axis_idx] += actual_delta * outward_sign;
+                        let shift = world_axis_d * (actual_delta * outward_sign);
+                        self.authoring.shape_spec.center_a[0] += shift.x;
+                        self.authoring.shape_spec.center_a[1] += shift.y;
+                        self.authoring.shape_spec.center_a[2] += shift.z;
                     }
                     eutactic_cad::ShapeFillKind::Cylinder => {
                         if axis_idx == 2 {
@@ -277,7 +313,10 @@ impl WorkbenchState {
                             let new_h = (old_h + expand * 0.5).clamp(1.5, 60.0);
                             let actual_delta = new_h - old_h;
                             self.authoring.shape_spec.half_extents_a[2] = new_h;
-                            self.authoring.shape_spec.center_a[2] += actual_delta * outward_sign;
+                            let shift = world_axis_d * (actual_delta * outward_sign);
+                            self.authoring.shape_spec.center_a[0] += shift.x;
+                            self.authoring.shape_spec.center_a[1] += shift.y;
+                            self.authoring.shape_spec.center_a[2] += shift.z;
                         } else {
                             let new_r = (self.authoring.shape_spec.half_extents_a[0]
                                 .max(self.authoring.shape_spec.half_extents_a[1])
@@ -394,10 +433,42 @@ impl WorkbenchState {
             return Some("Cleared selection.".to_string());
         }
 
-        // 2. 3D Box / Shape Fill handle or sketch drag completion
+        // 2. 3D Box / Shape Fill handle, rotation ring, or sketch drag completion
         if self.authoring.shape_dragging || self.authoring.shape_sketching {
+            let was_rot = self
+                .authoring
+                .shape_active_handle
+                .is_some_and(ShapeFillHandle::is_rotation_ring);
             self.authoring.shape_dragging = false;
             self.authoring.shape_sketching = false;
+            if was_rot {
+                // Softly snap angles within 2.0° of crisp 45° multiples (0°, ±45°, ±90°, ±135°,
+                // ±180°) and round others to 0.5° so exact orthogonal alignments are effortless.
+                for deg in &mut self.authoring.shape_spec.rotation_deg {
+                    let nearest_45 = (*deg / 45.0).round() * 45.0;
+                    if (*deg - nearest_45).abs() <= 2.0 {
+                        *deg = if nearest_45.abs() < 1.0e-6 {
+                            0.0
+                        } else if nearest_45 <= -180.0 {
+                            180.0
+                        } else {
+                            nearest_45
+                        };
+                    } else {
+                        let r = (*deg * 2.0).round() * 0.5;
+                        *deg = if r.abs() < 1.0e-6 { 0.0 } else { r };
+                    }
+                }
+                self.gpu_dirty = true;
+                let r = self.authoring.shape_spec.rotation_deg;
+                return Some(format!(
+                    "Rotated {} wireframe ({:.0}°, {:.0}°, {:.0}°).",
+                    self.authoring.shape_spec.kind.display_name(),
+                    r[0],
+                    r[1],
+                    r[2],
+                ));
+            }
             // Snap half-extents cleanly to 0.5 Å increments for crisp crystal alignment.
             for h in &mut self.authoring.shape_spec.half_extents_a {
                 *h = (*h * 2.0).round() * 0.5;
@@ -1289,6 +1360,9 @@ impl WorkbenchUi {
         self.shape_center_x.sync((spec.center_a[0] * scale) as f32);
         self.shape_center_y.sync((spec.center_a[1] * scale) as f32);
         self.shape_center_z.sync((spec.center_a[2] * scale) as f32);
+        self.shape_rot_x.sync(spec.rotation_deg[0] as f32);
+        self.shape_rot_y.sync(spec.rotation_deg[1] as f32);
+        self.shape_rot_z.sync(spec.rotation_deg[2] as f32);
         self.shape_wall_thickness
             .sync((spec.wall_thickness_a * scale) as f32);
         if !matches!(
@@ -1321,6 +1395,11 @@ impl WorkbenchUi {
                 f64::from(self.shape_center_x.get_untracked()) * to_a,
                 f64::from(self.shape_center_y.get_untracked()) * to_a,
                 f64::from(self.shape_center_z.get_untracked()) * to_a,
+            ];
+            st.authoring.shape_spec.rotation_deg = [
+                f64::from(self.shape_rot_x.get_untracked()).clamp(-180.0, 180.0),
+                f64::from(self.shape_rot_y.get_untracked()).clamp(-180.0, 180.0),
+                f64::from(self.shape_rot_z.get_untracked()).clamp(-180.0, 180.0),
             ];
             st.authoring.shape_spec.wall_thickness_a =
                 (f64::from(self.shape_wall_thickness.get_untracked()) * to_a).clamp(2.2, 30.0);
