@@ -759,60 +759,6 @@ pub fn build_viewport_authoring_subbar(
                         unit.format_angstrom(shape_spec.half_extents_a[1] * 2.0),
                         unit.format_angstrom(shape_spec.half_extents_a[2] * 2.0),
                     );
-                    let kind_idx = match shape_spec.kind {
-                        ShapeFillKind::Box => 0,
-                        ShapeFillKind::Cylinder => 1,
-                        ShapeFillKind::Sphere => 2,
-                    };
-                    let mode_idx = match shape_spec.mode {
-                        ShapeFillMode::SolidCrystal => 0,
-                        ShapeFillMode::HollowShell => 1,
-                        ShapeFillMode::CarveFromSelected => 2,
-                    };
-                    let kind_seg = segmented_control_controlled(
-                        ShapeFillKind::LABELS,
-                        Some(kind_idx),
-                        clone!([state, ui], move |idx| {
-                            let k = ShapeFillKind::from_index(idx);
-                            {
-                                let mut st = state.borrow_mut();
-                                st.authoring.shape_spec.kind = k;
-                                st.frame_shape_fill_in_view();
-                            }
-                            ui.bump_scene();
-                        }),
-                    )
-                    .key("shape-kind-segmented")
-                    .label("3D shape geometry")
-                    .build()
-                    .no_shrink();
-
-                    let mode_seg = segmented_control_controlled(
-                        &["Solid", "Shell", "Carve"],
-                        Some(mode_idx),
-                        clone!([state, ui], move |idx| {
-                            let m = ShapeFillMode::from_index(idx);
-                            {
-                                let mut st = state.borrow_mut();
-                                st.authoring.shape_spec.mode = m;
-                                if m == ShapeFillMode::HollowShell {
-                                    let min_h = st.authoring.shape_spec.wall_thickness_a + 2.0;
-                                    for h in &mut st.authoring.shape_spec.half_extents_a {
-                                        if *h < min_h {
-                                            *h = min_h;
-                                        }
-                                    }
-                                }
-                                st.frame_shape_fill_in_view();
-                            }
-                            ui.bump_scene();
-                        }),
-                    )
-                    .key("shape-mode-segmented")
-                    .label("3D shape fill mode")
-                    .build()
-                    .no_shrink();
-
                     let mut row2: Vec<View> = vec![
                         label(dims)
                             .caption()
@@ -881,19 +827,11 @@ pub fn build_viewport_authoring_subbar(
                         .build(),
                     );
 
-                    vstack([
-                        hstack([kind_seg, mode_seg])
-                            .gap(Space::Xs)
-                            .align(AlignItems::Center)
-                            .build(),
-                        hstack(row2)
-                            .gap(Space::Xs)
-                            .align(AlignItems::Center)
-                            .build(),
-                    ])
-                    .gap(Space::Px(3.0))
-                    .padding(Space::Px(4.0))
-                    .build()
+                    hstack(row2)
+                        .gap(Space::Xs)
+                        .align(AlignItems::Center)
+                        .padding(Space::Px(4.0))
+                        .build()
                 }
                 TransformGizmoMode::BoxSelect => {
                     crate::selection_query::build_select_subbar_content(
@@ -2017,7 +1955,7 @@ pub fn build_simple_inspector_sections(
                 }))
                 .build()
                 .with_style(|s| s.flex(1.0).min_width(0.0)),
-            button("Pro Mode")
+            button("Switch to Pro")
                 .variant(ButtonVariant::Ghost)
                 .icon(icons::SETTINGS)
                 .on_click(clone!([state, ui], move || {

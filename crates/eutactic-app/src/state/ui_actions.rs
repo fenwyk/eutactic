@@ -481,6 +481,62 @@ impl WorkbenchUi {
         self.drawer_open.set(true);
     }
 
+    /// Opens Studio Still & Video Capture directly on the **Camera Rail** tab.
+    pub fn open_camera_rail(&self, state: &Rc<RefCell<WorkbenchState>>) {
+        self.open_studio_capture_dialog(state);
+        self.studio_tab.set(1);
+    }
+
+    /// Exports a single part (by `part_id`) as a standalone `.mmp` or `.mol2` file via file dialog.
+    pub fn export_part_via_dialog(
+        &self,
+        part_id: u16,
+        as_mol2: bool,
+        state: &Rc<RefCell<WorkbenchState>>,
+    ) {
+        let extracted = {
+            let mut st = state.borrow_mut();
+            st.selected_part = Some(part_id);
+            st.extract_selected_part()
+        };
+        match extracted {
+            Ok((part_asm, slug)) => {
+                let n_atoms = part_asm.atoms.len();
+                let ui = self.clone();
+                if as_mol2 {
+                    let fname = format!("{slug}.mol2");
+                    crate::platform_io::save_mol2_file(part_asm, &fname, move |res| match res {
+                        Ok(Some(dest)) => {
+                            let _ = ui
+                                .toasts
+                                .success(format!("Exported part ({n_atoms} atoms) to {dest}."));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    });
+                } else {
+                    let fname = format!("{slug}.mmp");
+                    crate::platform_io::save_mmp_file(part_asm, &fname, move |res| match res {
+                        Ok(Some(dest)) => {
+                            let _ = ui
+                                .toasts
+                                .success(format!("Exported part ({n_atoms} atoms) to {dest}."));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    });
+                }
+            }
+            Err(err) => {
+                let _ = self.toasts.error(err);
+            }
+        }
+    }
+
     /// Switches the top-level studio workflow mode (`Design`, `Place`, `Simulate`, `Factory`)
     /// **non-destructively**, preserving the user's active assembly across all four modes.
     pub fn set_workbench_mode(&self, mode: WorkbenchMode, state: &Rc<RefCell<WorkbenchState>>) {
@@ -525,8 +581,8 @@ impl WorkbenchUi {
             }
             WorkbenchMode::Simulate => {
                 self.drawer_tab.set(7);
-                if self.drawer_height.get_untracked() < 264.0 {
-                    self.drawer_height.set(264.0);
+                if self.drawer_height.get_untracked() < 308.0 {
+                    self.drawer_height.set(308.0);
                 }
                 self.drawer_open.set(true);
                 let mut st = state.borrow_mut();
@@ -540,6 +596,9 @@ impl WorkbenchUi {
             }
             WorkbenchMode::Factory => {
                 self.drawer_tab.set(8);
+                if self.drawer_height.get_untracked() < 308.0 {
+                    self.drawer_height.set(308.0);
+                }
                 self.drawer_open.set(true);
                 let mut st = state.borrow_mut();
                 st.machine_playing = false;

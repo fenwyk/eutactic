@@ -1233,6 +1233,11 @@ impl WorkbenchUi {
             st.save_preferences_if_enabled();
             if profile.is_simple() && st.transform_gizmo_mode == TransformGizmoMode::Off {
                 st.activate_transform_gizmo_mode(TransformGizmoMode::Draw);
+            } else if !profile.is_simple()
+                && st.transform_gizmo_mode == TransformGizmoMode::Draw
+                && st.authoring.draw_drag_from_atom.is_none()
+            {
+                st.activate_transform_gizmo_mode(TransformGizmoMode::Off);
             }
         }
         let msg = if profile.is_simple() {

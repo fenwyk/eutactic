@@ -756,6 +756,47 @@ pub fn build_selected_part_properties_section(
         }
     }
 
+    let part_id = selected_part.unwrap_or(part_idx as u16);
+    card_rows.push(divider().build());
+    card_rows.push(
+        hstack([
+            Tooltip::new("Export only this part as a standalone NanoEngineer-1 .mmp file")
+                .trigger(
+                    button("Export .mmp")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::EXPORT)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui], move || {
+                            ui.export_part_via_dialog(part_id, false, &state);
+                        }))
+                        .build()
+                        .key("part-props-export-mmp-btn")
+                        .with_style(|s| s.flex_grow(1.0)),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0)),
+            Tooltip::new("Export only this part as a standalone bond-preserving Tripos .mol2 file")
+                .trigger(
+                    button("Export .mol2")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::EXPORT)
+                        .disabled(is_busy)
+                        .on_click(clone!([state, ui], move || {
+                            ui.export_part_via_dialog(part_id, true, &state);
+                        }))
+                        .build()
+                        .key("part-props-export-mol2-btn")
+                        .with_style(|s| s.flex_grow(1.0)),
+                )
+                .build()
+                .with_style(|s| s.flex_grow(1.0)),
+        ])
+        .gap(Space::Xs)
+        .align(AlignItems::Center)
+        .build()
+        .fill_width(),
+    );
+
     let card = vstack(card_rows)
         .gap(Space::Xs)
         .align(AlignItems::Stretch)

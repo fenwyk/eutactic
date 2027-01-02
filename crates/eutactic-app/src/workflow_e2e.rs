@@ -2462,3 +2462,114 @@ fn e2e_design_sweep_discoverability_from_design_mode() -> Result<(), TestError> 
 
     Ok(())
 }
+
+/// Real pointer-click E2E test verifying Wave 1 + Wave 2 UX & discoverability invariants:
+/// - Every status bar button fits strictly inside the status bar height (zero border overflow).
+/// - Surface Chemistry, Weld & Scale is visible on built-in presets and forks in 1 click.
+/// - Sculpt (S) shows the contextual SCULPT & MOTIF GRAFTING card before any atom is clicked.
+/// - CAMERA VIEWS -> Rail… opens Studio Capture directly on the Camera Rail tab.
+/// - Part Context Menu & PART PROPERTIES expose standalone Export .mmp / .mol2.
+/// - Switching Simple -> Pro clears auto-armed Draw mode and preserves Command Palette in Simple.
+/// - Simulate and Factory auto-open with >= 308 px drawer height so telemetry cards never clip.
+#[test]
+fn e2e_ux_waves_status_bar_fit_and_feature_discoverability() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1360, 840)?;
+
+    // 1. Status bar buttons fit strictly inside the status bar height (<= 22px in 26px bar).
+    ui.drawer_open.set(true);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    for key in [
+        "status-drc-btn",
+        "status-drawer-btn",
+        "status-guide-btn",
+        "status-shortcuts-btn",
+        "status-ui-size-btn",
+        "status-unit-btn",
+    ] {
+        let node = harness.find(&by_key(key))?;
+        assert!(
+            node.bounds.height >= 20.0 && node.bounds.height <= 22.0,
+            "status bar button '{key}' must sit strictly inside the 26px status bar: {:?}",
+            node.bounds
+        );
+        assert!(
+            node.bounds.y >= 840.0 - 26.0 + 1.0
+                && node.bounds.y + node.bounds.height <= 840.0 - 1.0,
+            "status bar button '{key}' overflowed status bar vertical bounds: {:?}",
+            node.bounds
+        );
+    }
+    ui.drawer_open.set(false);
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    // 2. Surface Chemistry, Weld & Scale is visible on launch for built-in presets & forks cleanly.
+    let chem_btn = harness.find(&by_key("chem-accordion-btn"))?;
+    assert!(chem_btn.bounds.width >= 100.0 && chem_btn.bounds.height >= 18.0);
+    harness.click(&by_key("chem-accordion-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let _fork_chem = harness.find(&by_key("chem-fork-recipe-btn"))?;
+    harness.click(&by_key("chem-fork-recipe-btn"))?;
+    harness.run_until_idle(Duration::from_secs(1))?;
+    pump_worker_until_idle(&state, &ui, Duration::from_secs(20));
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(state.borrow().active_recipe.is_some());
+    assert!(ui.sec_chemistry_open.get_untracked());
+
+    // 3. Sculpt (S) surfaces the contextual Sculpt & Motif Grafting card before selecting an atom.
+    state
+        .borrow_mut()
+        .activate_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Sculpt);
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let sculpt_card = harness.find(&by_key("inspector-sculpt-guide-card"))?;
+    assert!(sculpt_card.bounds.width >= 140.0 && sculpt_card.bounds.height >= 80.0);
+
+    // 4. CAMERA VIEWS -> Rail… opens Studio Capture directly on Camera Rail (tab 1).
+    ui.open_camera_rail(&state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(ui.studio_open.get_untracked());
+    assert_eq!(ui.studio_tab.get_untracked(), 1);
+    ui.studio_open.set(false);
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    // 5. Part Properties and Part Context Menu both expose standalone Export .mmp / .mol2.
+    ui.sec_part_props_open.set(true);
+    ui.bump_scene();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let _mmp_prop = harness.find(&by_key("part-props-export-mmp-btn"))?;
+    let _mol2_prop = harness.find(&by_key("part-props-export-mol2-btn"))?;
+
+    ui.open_part_context_menu(0, 420.0, 320.0);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let _mmp_ctx = harness.find(&by_key("ctx-export-part-mmp-btn"))?;
+    let _mol2_ctx = harness.find(&by_key("ctx-export-part-mol2-btn"))?;
+    ui.close_part_context_menu();
+
+    // 6. Simple -> Pro keeps Command Palette in Simple and clears auto-armed Draw on return to Pro.
+    state
+        .borrow_mut()
+        .activate_transform_gizmo_mode(crate::renderer::TransformGizmoMode::Off);
+    ui.set_workspace_profile(crate::preferences::WorkspaceProfile::Simple, &state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        state.borrow().transform_gizmo_mode,
+        crate::renderer::TransformGizmoMode::Draw
+    );
+    let _cmd_in_simple = harness.find(&by_key("toolbar-cmd-palette-btn"))?;
+    ui.set_workspace_profile(crate::preferences::WorkspaceProfile::Full, &state);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert_eq!(
+        state.borrow().transform_gizmo_mode,
+        crate::renderer::TransformGizmoMode::Off
+    );
+
+    // 7. Simulate & Factory auto-open with >= 308 px drawer height so cards never clip.
+    ui.drawer_height.set(220.0);
+    ui.set_workbench_mode(WorkbenchMode::Simulate, &state);
+    assert!(ui.drawer_height.get_untracked() >= 308.0);
+    ui.drawer_height.set(220.0);
+    ui.set_workbench_mode(WorkbenchMode::Factory, &state);
+    assert!(ui.drawer_height.get_untracked() >= 308.0);
+
+    Ok(())
+}

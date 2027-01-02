@@ -31,21 +31,26 @@ const DOPING_PRESET_OPTIONS: &[&str] = &[
     VisualDopingPreset::NitrogenSpline.display_name(),
 ];
 
-/// Builds the Wave 3 **Surface Chemistry, Covalent Welding & Parametric Scaling** card when an
-/// editable recipe is active.
+/// Builds the Wave 3 **Surface Chemistry, Covalent Welding & Parametric Scaling** card.
+///
+/// On built-in presets or imported assemblies (before forking), still exposes the collapsed
+/// accordion header with a 1-click *Fork as Recipe* prompt so surface coatings, doping,
+/// welding, and invariant-gap scaling remain discoverable from launch.
 pub fn build_chemistry_weld_and_links_section(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
 ) -> Vec<View> {
-    let (snap_opt, is_busy, other_parts, other_crystal_parts, unit) = {
+    let (has_recipe, snap_opt, is_busy, other_parts, other_crystal_parts, unit) = {
         let st = state.borrow();
         let Some(ref rec) = st.active_recipe else {
-            return Vec::new();
+            return build_chemistry_preset_stub(state, ui, st.worker.is_busy());
         };
         let sel_pid = match st.selected_part {
             Some(id) => id,
             None if st.assembly.parts.len() == 1 => st.assembly.parts[0].id,
-            None => return Vec::new(),
+            None => {
+                return build_chemistry_select_part_stub(ui);
+            }
         };
         let sel_idx = usize::from(sel_pid);
         let snap = recipe_inspect_part(rec, sel_idx);
@@ -64,6 +69,7 @@ pub fn build_chemistry_weld_and_links_section(
             }
         }
         (
+            true,
             snap,
             st.worker.is_busy(),
             others,
@@ -71,6 +77,7 @@ pub fn build_chemistry_weld_and_links_section(
             st.length_unit,
         )
     };
+    let _ = has_recipe;
 
     let Some(snap) = snap_opt else {
         return Vec::new();
@@ -734,5 +741,152 @@ pub fn build_chemistry_weld_and_links_section(
         })
         .key("wave3-chemistry-links-card");
 
+    vec![card]
+}
+
+fn build_chemistry_preset_stub(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    is_busy: bool,
+) -> Vec<View> {
+    let tc = ThemeContext::current_theme().colors().clone();
+    let is_open = ui.sec_chemistry_open.get();
+    let mut rows: Vec<View> = vec![
+        Tooltip::new(
+            "Coat surface zones (H/F/Cl/Bare), apply heteroatomic doping, weld crystals smoothly, or link & scale clearances.",
+        )
+        .trigger(
+            button("SURFACE CHEMISTRY, WELD & SCALE")
+                .variant(ButtonVariant::Ghost)
+                .icon(if is_open {
+                    icons::CHEVRON_DOWN
+                } else {
+                    icons::CHEVRON_RIGHT
+                })
+                .on_click(clone!([ui], move || {
+                    ui.sec_chemistry_open
+                        .set(!ui.sec_chemistry_open.get_untracked());
+                }))
+                .build()
+                .key("chem-accordion-btn")
+                .with_style(|s| s.justify(JustifyContent::Start))
+                .fill_width(),
+        )
+        .build()
+        .fill_width(),
+    ];
+    if is_open {
+        rows.push(
+            label(
+                "Fork this assembly as an editable recipe to coat surface zones with H/F/Cl, apply Si/Ge/O/S/N doping, weld crystals, or link & scale clearances.",
+            )
+            .caption()
+            .secondary()
+            .wrap()
+            .build(),
+        );
+        rows.push(
+            button("Fork as Recipe")
+                .variant(ButtonVariant::Secondary)
+                .icon(icons::FILE_CODE)
+                .disabled(is_busy)
+                .on_click(clone!([state, ui], move || {
+                    let res = state.borrow_mut().fork_preset_as_editable_recipe();
+                    match res {
+                        Ok((name, toml)) => {
+                            ui.preset_select.selected_signal().set(None);
+                            ui.sync_recipe_editor_text(&toml);
+                            {
+                                let mut st = state.borrow_mut();
+                                if st.selected_part.is_none() {
+                                    st.selected_part = st.assembly.parts.first().map(|p| p.id);
+                                }
+                                if let Some(ref rec) = st.active_recipe {
+                                    ui.sync_recipe_param_inputs(rec);
+                                }
+                                ui.sync_selected_part_inputs(&st);
+                            }
+                            ui.sec_chemistry_open.set(true);
+                            ui.sync_chemistry_preview(&state);
+                            let _ = ui.toasts.success(format!(
+                                "Forked '{name}' for surface chemistry, welding & scaling."
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    }
+                    ui.bump_scene();
+                }))
+                .build()
+                .key("chem-fork-recipe-btn")
+                .fill_width(),
+        );
+    }
+    let card = vstack(rows)
+        .gap(Space::Xs)
+        .align(AlignItems::Stretch)
+        .build()
+        .fill_width()
+        .with_style(move |s| {
+            s.background(tc.surface_elevated)
+                .border(1.0, tc.border)
+                .corner_radius(Radius::Sm)
+                .padding_edges(Space::Sm, Space::Sm, Space::Sm, Space::Sm)
+        })
+        .key("wave3-chemistry-links-card");
+    vec![card]
+}
+
+fn build_chemistry_select_part_stub(ui: &WorkbenchUi) -> Vec<View> {
+    let tc = ThemeContext::current_theme().colors().clone();
+    let is_open = ui.sec_chemistry_open.get();
+    let mut rows: Vec<View> = vec![
+        Tooltip::new(
+            "Select a part in the Assembly list or 3D viewport to coat surface zones, weld crystals, or link & scale clearances.",
+        )
+        .trigger(
+            button("SURFACE CHEMISTRY, WELD & SCALE")
+                .variant(ButtonVariant::Ghost)
+                .icon(if is_open {
+                    icons::CHEVRON_DOWN
+                } else {
+                    icons::CHEVRON_RIGHT
+                })
+                .on_click(clone!([ui], move || {
+                    ui.sec_chemistry_open
+                        .set(!ui.sec_chemistry_open.get_untracked());
+                }))
+                .build()
+                .key("chem-accordion-btn")
+                .with_style(|s| s.justify(JustifyContent::Start))
+                .fill_width(),
+        )
+        .build()
+        .fill_width(),
+    ];
+    if is_open {
+        rows.push(
+            label(
+                "Select a part in the Assembly list or 3D viewport to edit surface passivation zones, doping, welding, and clearance links.",
+            )
+            .caption()
+            .secondary()
+            .wrap()
+            .build(),
+        );
+    }
+    let card = vstack(rows)
+        .gap(Space::Xs)
+        .align(AlignItems::Stretch)
+        .build()
+        .fill_width()
+        .with_style(move |s| {
+            s.background(tc.surface_elevated)
+                .border(1.0, tc.border)
+                .corner_radius(Radius::Sm)
+                .padding_edges(Space::Sm, Space::Sm, Space::Sm, Space::Sm)
+        })
+        .key("wave3-chemistry-links-card");
     vec![card]
 }

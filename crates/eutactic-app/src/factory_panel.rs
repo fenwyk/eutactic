@@ -634,10 +634,19 @@ pub fn build_factory_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         };
         (rec.provenance.badge_label().to_string(), var, detail)
     } else {
+        let backend_idx = ui
+            .mechanosynth_backend_select
+            .selected_signal()
+            .get()
+            .unwrap_or(0);
+        let backend_name = BACKEND_OPTIONS
+            .get(backend_idx)
+            .copied()
+            .unwrap_or("reactive physics");
         (
             "Ready".to_string(),
             BadgeVariant::Default,
-            "Click Compile & Verify to run live LAMMPS motif verification.".to_string(),
+            format!("Click Compile & Verify to run live motif verification via {backend_name}."),
         )
     };
 

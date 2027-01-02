@@ -70,6 +70,8 @@ pub fn build_app_menu_bar(
         has_selection,
         is_busy,
         has_mate,
+        has_recipe,
+        gizmo_mode,
         bookmark_names,
     ) = {
         let st = state.borrow();
@@ -99,6 +101,8 @@ pub fn build_app_menu_bar(
             has_sel,
             st.worker.is_busy(),
             st.clamped_mate_index().is_some(),
+            st.active_recipe.is_some(),
+            st.transform_gizmo_mode,
             bms,
         )
     };
@@ -156,6 +160,32 @@ pub fn build_app_menu_bar(
                         return;
                     }
                     ui.open_recipe_editor(&state);
+                }))
+                .into(),
+            menu_item("Fork as Editable Recipe")
+                .disabled(is_busy || has_recipe)
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    let res = state.borrow_mut().fork_preset_as_editable_recipe();
+                    match res {
+                        Ok((name, toml)) => {
+                            ui.preset_select.selected_signal().set(None);
+                            ui.sync_recipe_editor_text(&toml);
+                            if let Some(ref rec) = state.borrow().active_recipe {
+                                ui.sync_recipe_param_inputs(rec);
+                            }
+                            ui.sync_selected_part_inputs(&state.borrow());
+                            let _ = ui
+                                .toasts
+                                .success(format!("Forked '{name}' as an editable recipe."));
+                        }
+                        Err(err) => {
+                            let _ = ui.toasts.error(err);
+                        }
+                    }
+                    ui.bump_scene();
                 }))
                 .into(),
             menu_item("Import Structure…")
@@ -274,6 +304,98 @@ pub fn build_app_menu_bar(
                 if state.borrow_mut().frame_active_selection() {
                     ui.bump_scene();
                 }
+            }))
+            .into(),
+        menu_separator(),
+        menu_item("3D Authoring Tools")
+            .submenu(vec![
+                menu_item("Orbit / Pick")
+                    .checked(gizmo_mode == crate::renderer::TransformGizmoMode::Off)
+                    .action(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                        state.borrow_mut().activate_transform_gizmo_mode(
+                            crate::renderer::TransformGizmoMode::Off,
+                        );
+                        ui.bump_scene();
+                    }))
+                    .into(),
+                menu_item("Freehand Atom & Bond Draw")
+                    .shortcut_opt(sc(keybindings::TOOL_DRAW))
+                    .checked(gizmo_mode == crate::renderer::TransformGizmoMode::Draw)
+                    .action(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                        state.borrow_mut().activate_transform_gizmo_mode(
+                            crate::renderer::TransformGizmoMode::Draw,
+                        );
+                        ui.bump_scene();
+                    }))
+                    .into(),
+                menu_item("3D Box / Shape Crystal Fill")
+                    .shortcut_opt(sc(keybindings::TOOL_SHAPE_FILL))
+                    .checked(gizmo_mode == crate::renderer::TransformGizmoMode::ShapeFill)
+                    .action(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                        state.borrow_mut().activate_transform_gizmo_mode(
+                            crate::renderer::TransformGizmoMode::ShapeFill,
+                        );
+                        ui.bump_scene();
+                    }))
+                    .into(),
+                menu_item("2D Box / Marquee Select")
+                    .shortcut_opt(sc(keybindings::TOOL_BOX_SELECT))
+                    .checked(gizmo_mode == crate::renderer::TransformGizmoMode::BoxSelect)
+                    .action(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                        state.borrow_mut().activate_transform_gizmo_mode(
+                            crate::renderer::TransformGizmoMode::BoxSelect,
+                        );
+                        ui.bump_scene();
+                    }))
+                    .into(),
+                menu_item("Sculpt Atoms (Live FIRE)")
+                    .shortcut_opt(sc(keybindings::TOOL_SCULPT))
+                    .checked(gizmo_mode == crate::renderer::TransformGizmoMode::Sculpt)
+                    .action(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                        state.borrow_mut().activate_transform_gizmo_mode(
+                            crate::renderer::TransformGizmoMode::Sculpt,
+                        );
+                        ui.bump_scene();
+                    }))
+                    .into(),
+                menu_item("Move Part Gizmo")
+                    .shortcut_opt(sc(keybindings::TOOL_MOVE))
+                    .checked(gizmo_mode == crate::renderer::TransformGizmoMode::Translate)
+                    .action(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                        state.borrow_mut().activate_transform_gizmo_mode(
+                            crate::renderer::TransformGizmoMode::Translate,
+                        );
+                        ui.bump_scene();
+                    }))
+                    .into(),
+                menu_item("Rotate Part Gizmo")
+                    .shortcut_opt(sc(keybindings::TOOL_ROTATE))
+                    .checked(gizmo_mode == crate::renderer::TransformGizmoMode::Rotate)
+                    .action(clone!([state, ui], move || {
+                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                        state.borrow_mut().activate_transform_gizmo_mode(
+                            crate::renderer::TransformGizmoMode::Rotate,
+                        );
+                        ui.bump_scene();
+                    }))
+                    .into(),
+            ])
+            .into(),
+        menu_item("Surface Chemistry, Weld & Scale")
+            .action(clone!([state, ui], move || {
+                if ui.workspace_profile.get_untracked().is_simple() {
+                    ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+                }
+                ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                ui.sec_chemistry_open.set(true);
+                ui.sync_chemistry_preview(&state);
+                ui.bump_scene();
             }))
             .into(),
         menu_separator(),
@@ -432,6 +554,14 @@ pub fn build_app_menu_bar(
                         WorkspaceProfile::Simple
                     };
                     ui.set_workspace_profile(next, &state);
+                }))
+                .into(),
+            menu_item("Radial Tool Wheel")
+                .action(clone!([ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    ui.toggle_radial_wheel(None);
                 }))
                 .into(),
             menu_item("Dark Appearance")
@@ -732,6 +862,20 @@ pub fn build_app_menu_bar(
                     }
                 }))
                 .into(),
+            menu_item("Run Driven Full-Atom MD")
+                .disabled(is_busy || !has_mate)
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    let mut st = state.borrow_mut();
+                    if !st.worker.is_busy() {
+                        st.request_driven_md();
+                        drop(st);
+                        ui.bump_scene();
+                    }
+                }))
+                .into(),
             menu_separator(),
             menu_item("Measure 6×6 Stiffness")
                 .disabled(is_busy)
@@ -784,6 +928,34 @@ pub fn build_app_menu_bar(
                         return;
                     }
                     ui.open_design_sweep(&state);
+                }))
+                .into(),
+            menu_item("Reactive Sub-Box Lab")
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    if ui.workspace_profile.get_untracked().is_simple() {
+                        ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+                    }
+                    ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                    ui.drawer_tab.set(4);
+                    ui.drawer_open.set(true);
+                    ui.bump_scene();
+                }))
+                .into(),
+            menu_item("Trajectory Player")
+                .action(clone!([state, ui], move || {
+                    if ui.any_modal_open() {
+                        return;
+                    }
+                    if ui.workspace_profile.get_untracked().is_simple() {
+                        ui.set_workspace_profile(WorkspaceProfile::Full, &state);
+                    }
+                    ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                    ui.drawer_tab.set(2);
+                    ui.drawer_open.set(true);
+                    ui.bump_scene();
                 }))
                 .into(),
             menu_separator(),

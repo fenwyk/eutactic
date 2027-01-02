@@ -57,7 +57,7 @@ pub const QUICK_SELECTION_PRESETS: &[(&str, &str, &str)] = &[
 ];
 
 const COMBINE_LABELS_FULL: &[&str] = &["Replace", "Add", "Subtract", "Intersect"];
-const COMBINE_LABELS_SHORT: &[&str] = &["New", "Add", "Sub", "Int"];
+const COMBINE_LABELS_SHORT: &[&str] = &["Replace", "Add", "Sub", "Int"];
 
 /// Evaluates and applies the current query text from `ui.selection_query_input` (or `override_query`)
 /// using the active [`SelectionCombineMode`], surfacing a plain-language toast and refreshing the 3D halos.
@@ -254,83 +254,6 @@ pub fn build_select_subbar_content(
     .build();
 
     let mut row2: Vec<View> = Vec::new();
-    row2.push(
-        Tooltip::new("Grow selection by 1 covalent bond hop")
-            .trigger(
-                button("Grow +1")
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(sel_count == 0)
-                    .on_click(clone!([state, ui], move || {
-                        let n = state.borrow_mut().grow_active_selection_bonds(1);
-                        let _ = ui.toasts.info(format!(
-                            "Expanded selection to {} atom(s).",
-                            format_count(n)
-                        ));
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("selection-grow-btn")
-                    .no_shrink(),
-            )
-            .build(),
-    );
-    row2.push(
-        Tooltip::new("Expand selection to complete covalently connected molecules")
-            .trigger(
-                button("Molecule")
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(sel_count == 0)
-                    .on_click(clone!([state, ui], move || {
-                        let n = state.borrow_mut().expand_active_selection_molecules();
-                        let _ = ui.toasts.info(format!(
-                            "Selected connected molecule(s) ({} atoms).",
-                            format_count(n)
-                        ));
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("selection-molecule-btn")
-                    .no_shrink(),
-            )
-            .build(),
-    );
-    row2.push(
-        Tooltip::new("Invert atom selection across the entire assembly")
-            .trigger(
-                button("Invert")
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(clone!([state, ui], move || {
-                        let n = state.borrow_mut().invert_active_selection();
-                        let _ = ui
-                            .toasts
-                            .info(format!("Inverted selection ({} atoms).", format_count(n)));
-                        ui.bump_scene();
-                    }))
-                    .build()
-                    .key("selection-invert-btn")
-                    .no_shrink(),
-            )
-            .build(),
-    );
-    row2.push(
-        Tooltip::new("Frame the 3D viewport camera around selected atoms")
-            .trigger(
-                button("Frame")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::FIT_VIEW)
-                    .disabled(sel_count == 0)
-                    .on_click(clone!([state, ui], move || {
-                        if state.borrow_mut().frame_active_selection() {
-                            ui.bump_scene();
-                        }
-                    }))
-                    .build()
-                    .key("selection-frame-btn")
-                    .no_shrink(),
-            )
-            .build(),
-    );
-
     if sel_count > 0 {
         row2.push(
             button("Copy")
@@ -401,16 +324,22 @@ pub fn build_select_subbar_content(
         );
     }
 
-    vstack([
-        row1,
-        hstack(row2)
-            .gap(Space::Xs)
-            .align(AlignItems::Center)
-            .build(),
-    ])
-    .gap(Space::Px(3.0))
-    .padding(Space::Px(4.0))
-    .build()
+    if row2.is_empty() {
+        View::new()
+            .with_style(|s| s.padding(Space::Px(4.0)))
+            .child(row1)
+    } else {
+        vstack([
+            row1,
+            hstack(row2)
+                .gap(Space::Xs)
+                .align(AlignItems::Center)
+                .build(),
+        ])
+        .gap(Space::Px(3.0))
+        .padding(Space::Px(4.0))
+        .build()
+    }
 }
 
 /// Builds the **ATOM SELECTION** Inspector card shared by Full Pro mode and the Simple Builder's

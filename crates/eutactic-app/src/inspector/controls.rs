@@ -339,6 +339,21 @@ pub(super) fn build_camera_bookmarks_section(
             hstack([
                 section_heading("CAMERA VIEWS"),
                 spacer().build(),
+                Tooltip::new(
+                    "Open Studio Capture on the Camera Rail tab to author smooth keyframed flythrough videos",
+                )
+                .trigger(
+                    button("Rail…")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::SPLINE_RAIL)
+                        .on_click(clone!([state, ui], move || {
+                            ui.open_camera_rail(&state);
+                        }))
+                        .build()
+                        .key("inspector-camera-rail-btn")
+                        .no_shrink(),
+                )
+                .build(),
                 button("Save View")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::FIT_VIEW)
@@ -352,7 +367,8 @@ pub(super) fn build_camera_bookmarks_section(
                         ui.bump_scene();
                     }))
                     .build()
-                    .key("inspector-save-camera-view-btn"),
+                    .key("inspector-save-camera-view-btn")
+                    .no_shrink(),
             ])
             .gap(Space::Xs)
             .align(AlignItems::Center)

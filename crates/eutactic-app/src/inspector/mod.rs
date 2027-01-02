@@ -483,17 +483,19 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 .key("simple-inspector-content");
         }
 
-        let (is_shape_fill_active, is_box_select_active, has_named_selections) = {
+        let (is_shape_fill_active, is_box_select_active, is_sculpt_active, has_named_selections) = {
             let st = state.borrow();
             (
                 st.transform_gizmo_mode == crate::renderer::TransformGizmoMode::ShapeFill,
                 st.transform_gizmo_mode == crate::renderer::TransformGizmoMode::BoxSelect,
+                st.transform_gizmo_mode == crate::renderer::TransformGizmoMode::Sculpt,
                 !st.named_selections.is_empty(),
             )
         };
         if ui.workbench_mode.get() == WorkbenchMode::Factory
             || is_shape_fill_active
             || is_box_select_active
+            || is_sculpt_active
             || has_named_selections
         {
             let _ = ui.hud_rev.get();
@@ -527,6 +529,10 @@ pub fn build_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         let has_active_atom_selection = snap.selected_atom.is_some()
             || !snap.edit_context.edit_ids.is_empty()
             || !snap.caliper_ids.is_empty();
+        if is_sculpt_active && !has_active_atom_selection {
+            sections.extend(build_sculpt_motif_guide_card(ui));
+            sections.push(divider().build());
+        }
         if is_box_select_active || has_active_atom_selection || has_named_selections {
             sections.extend(
                 crate::selection_query::build_composable_selection_inspector_card(state, ui, false),
@@ -851,4 +857,45 @@ pub(super) fn kv_row(key: &str, value: String) -> View {
     .align(AlignItems::Center)
     .build()
     .fill_width()
+}
+
+fn build_sculpt_motif_guide_card(ui: &WorkbenchUi) -> Vec<View> {
+    let tc = ThemeContext::current_theme().colors().clone();
+    let card = vstack([
+        section_heading("SCULPT & MOTIF GRAFTING"),
+        label(
+            "Drag any atom in the 3D viewport to bend its 2-hop covalent neighborhood with live FIRE relaxation.",
+        )
+        .caption()
+        .secondary()
+        .wrap()
+        .build(),
+        label("Nanomechanics motif palette (8 motifs)")
+            .caption()
+            .tertiary()
+            .build(),
+        select_with_state(MOTIF_OPTIONS, &ui.motif_select)
+            .label("Covalent grafting motif")
+            .build()
+            .fill_width(),
+        label(
+            "Click any surface atom or passivant to unlock Graft & Settle, Settle Local, Transmute, and Pin controls.",
+        )
+        .caption()
+        .tertiary()
+        .wrap()
+        .build(),
+    ])
+    .gap(Space::Xs)
+    .align(AlignItems::Stretch)
+    .padding(Space::Sm)
+    .build()
+    .key("inspector-sculpt-guide-card")
+    .with_style(move |s| {
+        s.background(tc.surface_elevated)
+            .border(1.0, tc.border)
+            .corner_radius(lumina::Radius::Sm)
+    })
+    .fill_width();
+    vec![card]
 }

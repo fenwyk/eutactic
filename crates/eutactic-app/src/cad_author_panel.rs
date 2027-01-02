@@ -180,7 +180,7 @@ pub fn build_visual_cad_and_mate_sections(
         action_btns.push(
             Tooltip::new("Convert the current assembly into an editable recipe")
                 .trigger(
-                    button("Fork")
+                    button("Fork Recipe")
                         .variant(ButtonVariant::Secondary)
                         .icon(icons::FILE_CODE)
                         .disabled(is_busy)

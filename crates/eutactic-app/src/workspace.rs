@@ -1333,16 +1333,16 @@ fn build_viewport_overlay_chip(state: &Rc<RefCell<WorkbenchState>>, ui: &Workben
 
         let _actions_rev = ui.actions.revision().get();
         let capture_tip = format!(
-            "{}: progressive WGSL path-traced stills, 360° turntables & simulation APNGs",
+            "{}: path-traced stills, MP4/APNG turntables, keyframed camera rails & simulation video",
             crate::keybindings::label_with_shortcut(
-                "Studio Still & Turntable Capture",
+                "Studio Capture",
                 &ui.actions,
                 crate::keybindings::FILE_STUDIO_CAPTURE,
             )
         );
         let capture_btn = Tooltip::new(capture_tip)
             .trigger(
-                button("Still")
+                button("Capture")
                     .variant(ButtonVariant::Ghost)
                     .icon(icons::CAMERA)
                     .on_click(clone!([state, ui], move || {
@@ -1727,31 +1727,31 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
             .key("toolbar-export-btn");
 
         let is_simple = ui.workspace_profile.get_untracked().is_simple();
-        let profile_btn = Tooltip::new(if is_simple {
-            "Simple (Beginner) Mode active — click to switch to the Pro Engineering workbench (all edits preserved)"
-        } else {
-            "Switch to Simple (Beginner) Mode: streamlined Freehand Draw & 3D Box Fill workspace"
-        })
-        .trigger(
-            button(if is_simple { "Simple" } else { "Pro" })
-                .variant(if is_simple {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .active(is_simple)
-                .on_click(clone!([state, ui], move || {
-                    let next = if ui.workspace_profile.get_untracked().is_simple() {
-                        WorkspaceProfile::Full
-                    } else {
-                        WorkspaceProfile::Simple
-                    };
-                    ui.set_workspace_profile(next, &state);
-                }))
-                .build()
-                .key("toolbar-profile-toggle-btn"),
+        let profile_btn = Tooltip::new(
+            "Switch between Simple (Beginner) Mode and Pro Engineering Mode — all edits preserved",
         )
-        .build();
+        .trigger(
+            segmented_control_controlled(
+                &["Simple", "Pro"],
+                Some(if is_simple { 0 } else { 1 }),
+                clone!([state, ui], move |idx| {
+                    let next = if idx == 0 {
+                        WorkspaceProfile::Simple
+                    } else {
+                        WorkspaceProfile::Full
+                    };
+                    if ui.workspace_profile.get_untracked() != next {
+                        ui.set_workspace_profile(next, &state);
+                    }
+                }),
+            )
+            .key("toolbar-profile-toggle-btn")
+            .label("Workspace profile")
+            .build()
+            .no_shrink(),
+        )
+        .build()
+        .no_shrink();
 
         let tc = ThemeContext::current_theme().colors().clone();
         let ui_size = ui.ui_size.get_untracked();
@@ -1810,6 +1810,7 @@ fn build_studio_toolbar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 ToolbarItem::custom(fit_btn),
                 ToolbarItem::Spacer,
                 ToolbarItem::custom(profile_btn),
+                ToolbarItem::custom(cmd_palette_btn),
                 ToolbarItem::custom(prefs_btn),
                 ToolbarItem::custom(theme_btn),
                 ToolbarItem::custom(export_btn),
@@ -2173,11 +2174,21 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             } else {
                 ("Clean".to_string(), icons::CHECK_CIRCLE)
             };
+            let sb_metrics = ThemeContext::current_theme().status_bar();
+            let sb_btn_h = (sb_metrics.height - sb_metrics.border_width - 4.0).max(20.0);
+            let fit_sb_btn = |v: View| {
+                v.with_style(move |s| {
+                    s.height(sb_btn_h)
+                        .padding_top(Space::Px(0.0))
+                        .padding_bottom(Space::Px(0.0))
+                })
+            };
+
             let status_drc_btn = with_control_size(ControlSize::Small, || {
                 Tooltip::new(
                     "Open the Analysis Drawer on Atomic DRC to inspect steric clashes, dangling bonds, and clearances",
                 )
-                    .trigger(
+                    .trigger(fit_sb_btn(
                         button(&drc_txt)
                             .variant(ButtonVariant::Ghost)
                             .icon(drc_icon)
@@ -2192,7 +2203,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             .build()
                             .key("status-drc-btn")
                             .no_shrink(),
-                    )
+                    ))
                     .build()
             });
 
@@ -2208,7 +2219,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             );
             let status_drawer_btn = with_control_size(ControlSize::Small, || {
                 Tooltip::new(drawer_tip)
-                    .trigger(
+                    .trigger(fit_sb_btn(
                         button("Drawer")
                             .variant(ButtonVariant::Ghost)
                             .icon(icons::DRAWER)
@@ -2224,14 +2235,14 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             .build()
                             .key("status-drawer-btn")
                             .no_shrink(),
-                    )
+                    ))
                     .build()
             });
 
             let guide_open = ui.playbook_open.get();
             let guide_btn = with_control_size(ControlSize::Small, || {
                 Tooltip::new("Guided Nanomachine Build Playbook: interactive 5-step checklist")
-                    .trigger(
+                    .trigger(fit_sb_btn(
                         button("Guide")
                             .variant(ButtonVariant::Ghost)
                             .icon(icons::CHECK_CIRCLE)
@@ -2242,7 +2253,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             .build()
                             .key("status-guide-btn")
                             .no_shrink(),
-                    )
+                    ))
                     .build()
             });
 
@@ -2253,7 +2264,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     &ui.actions,
                     crate::keybindings::APP_KEYBOARD_SHORTCUTS,
                 ))
-                .trigger(
+                .trigger(fit_sb_btn(
                     button("Shortcuts")
                         .variant(ButtonVariant::Ghost)
                         .icon(icons::KEYBOARD)
@@ -2263,7 +2274,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                         .build()
                         .key("status-shortcuts-btn")
                         .no_shrink(),
-                )
+                ))
                 .build()
             });
 
@@ -2286,7 +2297,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
             };
             let ui_size_btn = with_control_size(ControlSize::Small, || {
                 Tooltip::new(ui_size_tip)
-                    .trigger(
+                    .trigger(fit_sb_btn(
                         button(format!("UI: {}%", ui_size.percent()))
                             .variant(ButtonVariant::Ghost)
                             .active(ui_size != crate::preferences::SizePreset::Compact)
@@ -2296,13 +2307,13 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             .build()
                             .key("status-ui-size-btn")
                             .no_shrink(),
-                    )
+                    ))
                     .build()
             });
 
             let unit_btn = with_control_size(ControlSize::Small, || {
                 Tooltip::new("Switch display units between Ångströms (Å) and nanometers (nm)")
-                    .trigger(
+                    .trigger(fit_sb_btn(
                         button(format!("Units: {}", unit.suffix()))
                             .variant(ButtonVariant::Ghost)
                             .on_click(clone!([state, ui], move || {
@@ -2315,7 +2326,7 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                             .build()
                             .key("status-unit-btn")
                             .no_shrink(),
-                    )
+                    ))
                     .build()
             });
 
@@ -2351,17 +2362,19 @@ fn build_status_bar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> Vi
                     prog.percent()
                 );
                 let cancel_btn = with_control_size(ControlSize::Small, || {
-                    button("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .on_click(clone!([state, ui], move || {
-                            if state.borrow_mut().cancel_active_capture() {
-                                ui.capture_progress.set(None);
-                                ui.bump_scene();
-                                let _ = ui.toasts.info("Video capture cancelled.");
-                            }
-                        }))
-                        .build()
-                        .key("status-capture-cancel-btn")
+                    fit_sb_btn(
+                        button("Cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(clone!([state, ui], move || {
+                                if state.borrow_mut().cancel_active_capture() {
+                                    ui.capture_progress.set(None);
+                                    ui.bump_scene();
+                                    let _ = ui.toasts.info("Video capture cancelled.");
+                                }
+                            }))
+                            .build()
+                            .key("status-capture-cancel-btn"),
+                    )
                 });
                 left_items.push(
                     hstack([

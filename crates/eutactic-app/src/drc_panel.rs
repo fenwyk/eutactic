@@ -184,16 +184,22 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 vec![tab_strip]
             }
             WorkbenchMode::Place => {
-                let drc_jump = button("Atomic DRC")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::DRAWER)
-                    .on_click(clone!([state, ui], move || {
-                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
-                        ui.drawer_tab.set(0);
-                        ui.drawer_open.set(true);
-                    }))
-                    .build()
-                    .no_shrink();
+                let drc_jump =
+                    Tooltip::new("Return to Design mode and open the Atomic DRC diagnostics tab")
+                        .trigger(
+                            button("Atomic DRC")
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::DRAWER)
+                                .on_click(clone!([state, ui], move || {
+                                    ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                                    ui.drawer_tab.set(0);
+                                    ui.drawer_open.set(true);
+                                }))
+                                .build()
+                                .no_shrink(),
+                        )
+                        .build()
+                        .no_shrink();
                 let header_title = hstack([
                     lumina_ui::widgets::icon(icons::ATOM_PLACE)
                         .size(crate::theme::scaled_px(15.0))
@@ -220,16 +226,22 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 vec![header_title, drc_jump]
             }
             WorkbenchMode::Simulate => {
-                let drc_jump = button("Atomic DRC")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::DRAWER)
-                    .on_click(clone!([state, ui], move || {
-                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
-                        ui.drawer_tab.set(0);
-                        ui.drawer_open.set(true);
-                    }))
-                    .build()
-                    .no_shrink();
+                let drc_jump =
+                    Tooltip::new("Return to Design mode and open the Atomic DRC diagnostics tab")
+                        .trigger(
+                            button("Atomic DRC")
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::DRAWER)
+                                .on_click(clone!([state, ui], move || {
+                                    ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                                    ui.drawer_tab.set(0);
+                                    ui.drawer_open.set(true);
+                                }))
+                                .build()
+                                .no_shrink(),
+                        )
+                        .build()
+                        .no_shrink();
                 let header_title = hstack([
                     lumina_ui::widgets::icon(icons::MACHINE)
                         .size(crate::theme::scaled_px(15.0))
@@ -256,16 +268,22 @@ pub fn build_drc_drawer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -
                 vec![header_title, drc_jump]
             }
             WorkbenchMode::Factory => {
-                let drc_jump = button("Atomic DRC")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icons::DRAWER)
-                    .on_click(clone!([state, ui], move || {
-                        ui.set_workbench_mode(WorkbenchMode::Design, &state);
-                        ui.drawer_tab.set(0);
-                        ui.drawer_open.set(true);
-                    }))
-                    .build()
-                    .no_shrink();
+                let drc_jump =
+                    Tooltip::new("Return to Design mode and open the Atomic DRC diagnostics tab")
+                        .trigger(
+                            button("Atomic DRC")
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::DRAWER)
+                                .on_click(clone!([state, ui], move || {
+                                    ui.set_workbench_mode(WorkbenchMode::Design, &state);
+                                    ui.drawer_tab.set(0);
+                                    ui.drawer_open.set(true);
+                                }))
+                                .build()
+                                .no_shrink(),
+                        )
+                        .build()
+                        .no_shrink();
                 let header_title = hstack([
                     lumina_ui::widgets::icon(icons::FACTORY)
                         .size(crate::theme::scaled_px(15.0))

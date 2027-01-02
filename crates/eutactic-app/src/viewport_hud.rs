@@ -211,8 +211,8 @@ pub fn build_viewport_simulate_gizmo_chip(
                     .with_style(|s| s.position(Position::Absolute).top(8.0).left(8.0))
                     .child(hint_card);
             };
-            let short_part_name = if part_name.chars().count() > 20 {
-                let head: String = part_name.chars().take(19).collect();
+            let short_part_name = if part_name.chars().count() > 14 {
+                let head: String = part_name.chars().take(13).collect();
                 format!("{}…", head.trim_end())
             } else {
                 part_name.clone()
@@ -1011,6 +1011,51 @@ pub fn build_part_context_menu_card(state: &Rc<RefCell<WorkbenchState>>, ui: &Wo
                         .build(),
                 ));
             }
+        }
+
+        if !is_simple {
+            rows.push(divider().build());
+            rows.push(
+                hstack([
+                    Tooltip::new("Export only this part as a standalone NanoEngineer-1 .mmp file")
+                        .trigger(
+                            button("Export .mmp")
+                                .variant(ButtonVariant::Ghost)
+                                .icon(icons::EXPORT)
+                                .disabled(is_busy)
+                                .on_click(clone!([state, ui], move || {
+                                    ui.close_part_context_menu();
+                                    ui.export_part_via_dialog(part_id, false, &state);
+                                }))
+                                .build()
+                                .key("ctx-export-part-mmp-btn")
+                                .with_style(|s| s.flex(1.0)),
+                        )
+                        .build()
+                        .with_style(|s| s.flex(1.0)),
+                    Tooltip::new(
+                        "Export only this part as a standalone bond-preserving Tripos .mol2 file",
+                    )
+                    .trigger(
+                        button("Export .mol2")
+                            .variant(ButtonVariant::Ghost)
+                            .icon(icons::EXPORT)
+                            .disabled(is_busy)
+                            .on_click(clone!([state, ui], move || {
+                                ui.close_part_context_menu();
+                                ui.export_part_via_dialog(part_id, true, &state);
+                            }))
+                            .build()
+                            .key("ctx-export-part-mol2-btn")
+                            .with_style(|s| s.flex(1.0)),
+                    )
+                    .build()
+                    .with_style(|s| s.flex(1.0)),
+                ])
+                .gap(Space::Xs)
+                .build()
+                .fill_width(),
+            );
         }
 
         vstack(rows)

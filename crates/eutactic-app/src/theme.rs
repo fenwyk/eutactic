@@ -563,9 +563,9 @@ impl LatticeTheme {
         let panel_r = if is_hc { 2.0 } else { 4.0 };
         let small_btn_h = 25.0_f32.max(12.0 * text_k + 10.0) * k;
         let status_bar_h = if size == SizePreset::Compact {
-            24.0
+            26.0
         } else {
-            (24.0 * k).max(small_btn_h + 2.0).round()
+            (26.0 * k).max(small_btn_h + 4.0).round()
         };
 
         let shadow_sm = Self::make_shadow(variant, ShadowLevel::Sm);

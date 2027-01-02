@@ -287,7 +287,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             "Write the current simulation drive, temperature, and physics mode back to the recipe",
         )
         .trigger(
-            button("Sync")
+            button("Sync to Recipe")
                 .variant(ButtonVariant::Ghost)
                 .icon(icons::FILE_CODE)
                 .disabled(!has_dofs || is_busy)
@@ -468,6 +468,7 @@ pub fn build_machine_tab_body(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
             temp_sel,
             drive_sel,
             spacer().build(),
+            label("Examples:").caption().tertiary().build().no_shrink(),
             load_ortho,
             load_planetary,
             toggle_100k,
