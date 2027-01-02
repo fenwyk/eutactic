@@ -598,7 +598,7 @@ impl WorkbenchState {
                                 a.pos = [pos.x, pos.y, pos.z];
                             }
                         }
-                        self.drc = run_drc(&self.assembly, &DrcConfig::default());
+                        self.refresh_drc_bounded();
                     }
                 }
             }
@@ -681,14 +681,20 @@ impl WorkbenchState {
                 .or_else(|| self.assembly.parts.first().map(|p| p.id))
                 .unwrap_or(0);
             let posed = self.assembly.posed_positions();
+            let mut part_has_bonds = false;
             let to_delete: Vec<usize> = self
                 .assembly
                 .atoms
                 .iter()
                 .enumerate()
                 .filter_map(|(i, a)| {
-                    (a.part_id == sel_pid && posed.get(i).is_some_and(|&p| vol.contains(p)))
-                        .then_some(i)
+                    if a.part_id != sel_pid {
+                        return None;
+                    }
+                    if !a.bonds.is_empty() {
+                        part_has_bonds = true;
+                    }
+                    posed.get(i).is_some_and(|&p| vol.contains(p)).then_some(i)
                 })
                 .collect();
             if to_delete.is_empty() {
@@ -704,29 +710,42 @@ impl WorkbenchState {
                     atom_indices: to_delete,
                 },
             );
-            let passivant = match spec.passivant {
-                eutactic_cad::RecipePassivantKind::Fluorine => Passivant::Fluorine,
-                eutactic_cad::RecipePassivantKind::Chlorine => Passivant::Chlorine,
-                eutactic_cad::RecipePassivantKind::Bare => Passivant::BareActiveSite,
-                eutactic_cad::RecipePassivantKind::Hydrogen => Passivant::Hydrogen,
-            };
-            let _ = apply_atomic_edit(
-                &mut self.assembly,
-                &AtomicEditOp::RePassivatePart {
-                    part_id: sel_pid,
-                    passivant,
-                },
-            );
-            self.drc = run_drc(&self.assembly, &DrcConfig::default());
+            // Clear stale selection indices invalidated by atom deletion.
+            self.caliper_atoms.clear();
+            self.batch_selected_atoms.clear();
+            self.view.selected_atom = None;
+            let mut passivated = false;
+            if part_has_bonds {
+                let passivant = match spec.passivant {
+                    eutactic_cad::RecipePassivantKind::Fluorine => Passivant::Fluorine,
+                    eutactic_cad::RecipePassivantKind::Chlorine => Passivant::Chlorine,
+                    eutactic_cad::RecipePassivantKind::Bare => Passivant::BareActiveSite,
+                    eutactic_cad::RecipePassivantKind::Hydrogen => Passivant::Hydrogen,
+                };
+                let _ = apply_atomic_edit(
+                    &mut self.assembly,
+                    &AtomicEditOp::RePassivatePart {
+                        part_id: sel_pid,
+                        passivant,
+                    },
+                );
+                passivated = true;
+            }
+            self.refresh_drc_bounded();
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
-            return Ok((
+            let msg = if passivated {
                 format!(
                     "Carved {} atom(s) and re-passivated cut surface.",
                     del.affected_atoms
-                ),
-                None,
-            ));
+                )
+            } else {
+                format!(
+                    "Carved {} atom(s) (surface passivation skipped on unbonded bulk part).",
+                    del.affected_atoms
+                )
+            };
+            return Ok((msg, None));
         }
 
         let new_pid = self
@@ -753,7 +772,7 @@ impl WorkbenchState {
         self.append_assembly_part(built);
         self.selected_part = Some(new_pid);
         self.is_standalone_assembly = true;
-        self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        self.refresh_drc_bounded();
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.pending_refit = true;
         self.gpu_dirty = true;
@@ -1036,7 +1055,7 @@ impl WorkbenchState {
         self.view.selected_atom = Some(base_idx);
         self.authoring.has_freehand_edits = true;
         self.sync_inline_freehand_recipe_if_applicable();
-        self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        self.refresh_drc_bounded();
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.pending_refit = true;
         self.gpu_dirty = true;

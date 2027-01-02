@@ -153,7 +153,7 @@ impl WorkbenchState {
             }
             self.assembly.parts.push(new_meta);
             self.selected_part = Some(new_pid);
-            self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
+            self.refresh_drc_bounded();
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
             self.clear_machine_sim();
@@ -253,7 +253,7 @@ impl WorkbenchState {
                 frozen: orig_meta.frozen,
             });
             self.selected_part = Some(new_pid);
-            self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
+            self.refresh_drc_bounded();
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
             self.clear_machine_sim();
@@ -976,8 +976,12 @@ impl WorkbenchState {
         let mut other_atoms: Vec<eutactic_core::Atom> =
             Vec::with_capacity(self.assembly.atoms.len().saturating_sub(count));
         let mut cut_count = 0usize;
+        let mut part_had_bonds = false;
         for a in &self.assembly.atoms {
             if a.part_id == pid {
+                if !a.bonds.is_empty() {
+                    part_had_bonds = true;
+                }
                 if should_cut(a.position()) {
                     cut_count += 1;
                 } else {
@@ -1005,29 +1009,32 @@ impl WorkbenchState {
             ));
         }
 
-        // Remove orphaned passivants and under-coordinated stubs on the cut face, then re-passivate.
-        eutactic_core::infer_part_bonds(&mut kept_part, pid);
-        kept_part.retain(|a| {
-            !(a.flags.contains(eutactic_core::AtomFlags::PASSIVANT) && a.bonds.is_empty())
-        });
-        for a in &mut kept_part {
-            a.bonds.clear();
+        // Remove orphaned passivants and under-coordinated stubs on the cut face, then re-passivate
+        // (skip full bond re-inference & passivation on unbonded bulk benchmark parts).
+        if part_had_bonds {
+            eutactic_core::infer_part_bonds(&mut kept_part, pid);
+            kept_part.retain(|a| {
+                !(a.flags.contains(eutactic_core::AtomFlags::PASSIVANT) && a.bonds.is_empty())
+            });
+            for a in &mut kept_part {
+                a.bonds.clear();
+            }
+            eutactic_core::infer_part_bonds(&mut kept_part, pid);
+            let pass_opts = eutactic_core::PassivationOptions {
+                default_passivant: eutactic_core::Passivant::Hydrogen,
+                reconstruct_100_dimers: false,
+                concave_policy: eutactic_core::ConcavePolicy::FillWith(eutactic_core::Element::C),
+                ..eutactic_core::PassivationOptions::default()
+            };
+            let budget = BuildBudget::default();
+            let _ = eutactic_core::passivate_part(
+                &mut kept_part,
+                pid,
+                &pass_opts,
+                &mut self.assembly.next_stable_id,
+                &budget,
+            );
         }
-        eutactic_core::infer_part_bonds(&mut kept_part, pid);
-        let pass_opts = eutactic_core::PassivationOptions {
-            default_passivant: eutactic_core::Passivant::Hydrogen,
-            reconstruct_100_dimers: false,
-            concave_policy: eutactic_core::ConcavePolicy::FillWith(eutactic_core::Element::C),
-            ..eutactic_core::PassivationOptions::default()
-        };
-        let budget = BuildBudget::default();
-        let _ = eutactic_core::passivate_part(
-            &mut kept_part,
-            pid,
-            &pass_opts,
-            &mut self.assembly.next_stable_id,
-            &budget,
-        );
 
         // Rebuild global atom list preserving intra-part bond indices cleanly.
         let mut merged: Vec<eutactic_core::Atom> =
@@ -1074,7 +1081,7 @@ impl WorkbenchState {
         }
 
         self.assembly.atoms = merged;
-        self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
+        self.refresh_drc_bounded();
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
         self.gpu_dirty = true;
         self.clear_machine_sim();
@@ -1174,10 +1181,7 @@ impl WorkbenchState {
                             a.element = el;
                         }
                     }
-                    self.drc = eutactic_core::run_drc(
-                        &self.assembly,
-                        &eutactic_core::DrcConfig::default(),
-                    );
+                    self.refresh_drc_bounded();
                     self.geometry_rev = self.geometry_rev.wrapping_add(1);
                     self.gpu_dirty = true;
                     self.clear_machine_sim();
@@ -1265,7 +1269,7 @@ impl WorkbenchState {
                 p.id = u16::try_from(new_idx).unwrap_or(0);
             }
             self.selected_part = Some(0);
-            self.drc = eutactic_core::run_drc(&self.assembly, &eutactic_core::DrcConfig::default());
+            self.refresh_drc_bounded();
             self.geometry_rev = self.geometry_rev.wrapping_add(1);
             self.gpu_dirty = true;
             self.clear_machine_sim();

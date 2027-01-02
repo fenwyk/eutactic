@@ -6029,4 +6029,127 @@ mod headless_tests {
             "RoundtripDialog",
         );
     }
+
+    #[test]
+    fn carving_20k_sphere_from_million_atom_benchmark_completes_quickly_and_undoes_cleanly() {
+        let budget = eutactic_core::BuildBudget::default();
+        let built =
+            eutactic_cad::build_preset(&eutactic_cad::PresetParams::MillionAtomBenchmark, &budget)
+                .expect("build million-atom benchmark");
+        let initial_count = built.assembly.atoms.len();
+        assert!(
+            initial_count >= 1_000_000,
+            "expected >= 1M atoms, got {initial_count}"
+        );
+
+        let mut st = WorkbenchState::new_default();
+        st.active_recipe = None;
+        st.params = eutactic_cad::PresetParams::MillionAtomBenchmark;
+        st.assembly = built.assembly;
+        st.drc = built.drc;
+        st.selected_part = Some(0);
+        st.authoring.shape_spec.kind = eutactic_cad::ShapeFillKind::Sphere;
+        st.authoring.shape_spec.mode = eutactic_cad::ShapeFillMode::CarveFromSelected;
+        st.authoring.shape_spec.center_a = [0.0, 0.0, 0.0];
+        // R = 30 Å in cubic diamond (~0.176 atoms/Å³) encloses ~19,900 atoms (~20k).
+        st.authoring.shape_spec.half_extents_a = [30.0, 30.0, 30.0];
+        st.authoring.shape_spec.passivant = eutactic_cad::RecipePassivantKind::Hydrogen;
+
+        let t0 = std::time::Instant::now();
+        let (msg, toml_opt) = st
+            .commit_shape_fill()
+            .expect("carving 20k sphere from 1M benchmark must succeed");
+        let elapsed = t0.elapsed();
+        assert!(toml_opt.is_none());
+        assert!(msg.contains("Carved"), "unexpected message: {msg}");
+
+        let after_count = st.assembly.atoms.len();
+        let carved = initial_count.saturating_sub(after_count);
+        assert!(
+            (18_000..=22_000).contains(&carved),
+            "expected ~20k carved atoms, carved {carved} ({initial_count} -> {after_count})"
+        );
+        // Verify zero surviving atoms lie inside the carved 30 Å sphere.
+        assert!(
+            st.assembly
+                .atoms
+                .iter()
+                .all(|a| a.position().length_squared() > 30.0 * 30.0),
+            "found surviving atom inside carved sphere"
+        );
+        assert_eq!(st.drc.per_atom_clearance_angstrom.len(), after_count);
+        assert!(
+            elapsed.as_secs_f64() < 10.0,
+            "carving 20k sphere from 1M benchmark took too long: {elapsed:?}"
+        );
+
+        // Undo restores the exact original 1M-atom assembly.
+        assert!(st.undo_direct_edit());
+        assert_eq!(st.assembly.atoms.len(), initial_count);
+    }
+
+    #[test]
+    fn carving_sphere_from_bonded_standalone_part_repassivates_cut_surface() {
+        let mut st = WorkbenchState::new_default();
+        st.start_empty_freehand_canvas();
+        st.authoring.shape_spec.kind = eutactic_cad::ShapeFillKind::Box;
+        st.authoring.shape_spec.mode = eutactic_cad::ShapeFillMode::SolidCrystal;
+        st.authoring.shape_spec.center_a = [0.0, 0.0, 0.0];
+        st.authoring.shape_spec.half_extents_a = [10.0, 10.0, 10.0];
+        st.authoring.shape_spec.passivant = eutactic_cad::RecipePassivantKind::Hydrogen;
+        let _ = st.commit_shape_fill().expect("create bonded diamond box");
+        let c_before = st
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.element == eutactic_core::Element::C)
+            .count();
+        let h_before = st
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.element == eutactic_core::Element::H)
+            .count();
+        assert!(c_before > 1_000);
+
+        // Now carve a 5 Å sphere out of the bonded diamond cube and verify cut wall re-passivation.
+        st.authoring.shape_spec.kind = eutactic_cad::ShapeFillKind::Sphere;
+        st.authoring.shape_spec.mode = eutactic_cad::ShapeFillMode::CarveFromSelected;
+        st.authoring.shape_spec.center_a = [0.0, 0.0, 0.0];
+        st.authoring.shape_spec.half_extents_a = [5.0, 5.0, 5.0];
+        let (msg, _) = st
+            .commit_shape_fill()
+            .expect("carve sphere from bonded box");
+        assert!(
+            msg.contains("re-passivated"),
+            "bonded carve should re-passivate cut surface, got: {msg}"
+        );
+        let c_after = st
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.element == eutactic_core::Element::C)
+            .count();
+        let h_after = st
+            .assembly
+            .atoms
+            .iter()
+            .filter(|a| a.element == eutactic_core::Element::H)
+            .count();
+        assert!(
+            c_after < c_before,
+            "carving 5 Å sphere must remove carbon atoms ({c_before} -> {c_after})"
+        );
+        assert!(
+            h_after > h_before,
+            "carving bonded diamond must add surface H passivants ({h_before} -> {h_after})"
+        );
+        assert!(
+            st.assembly
+                .atoms
+                .iter()
+                .all(|a| a.bond_count() == a.target_valence()),
+            "bonded carved diamond cavity must have zero dangling valences"
+        );
+    }
 }

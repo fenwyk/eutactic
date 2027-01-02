@@ -5,11 +5,11 @@ use eutactic_cad::{
     preset_has_exact_recipe, preset_to_editable_recipe_with_assembly,
 };
 use eutactic_core::{
-    AtomicEditOp, AtomicEditSummary, DrcConfig, Element, ImportOptions, ImportSummary,
-    NamedSelectionSet, PassivationStats, SelectionCombineMode, SelectionContext, SelectionError,
-    SelectionExpr, apply_atomic_edit, combine_selections, evaluate_selection,
-    expand_selection_to_molecules, grow_selection_by_bonds, import_structure_str, invert_selection,
-    run_drc, sanitize_selection_name, summarize_selection,
+    AtomicEditOp, AtomicEditSummary, Element, ImportOptions, ImportSummary, NamedSelectionSet,
+    PassivationStats, SelectionCombineMode, SelectionContext, SelectionError, SelectionExpr,
+    apply_atomic_edit, combine_selections, evaluate_selection, expand_selection_to_molecules,
+    grow_selection_by_bonds, import_structure_str, invert_selection, sanitize_selection_name,
+    summarize_selection,
 };
 use eutactic_phys::{RelaxedComparisonReport, apply_relaxed_positions, compare_relaxed_structure};
 use glam::{DVec3, Vec3};
@@ -442,10 +442,21 @@ impl WorkbenchState {
         summary
     }
 
-    /// Pushes paired assembly & recipe snapshots onto the bounded 20-step Undo stack.
+    /// Pushes paired assembly & recipe snapshots onto the bounded Undo stack (up to 20 steps,
+    /// or up to ~4M stored atoms / at least 2 steps on million-atom assemblies so RAM stays
+    /// bounded).
     pub fn push_undo_snapshot(&mut self) {
-        if self.undo_stack.len() >= 20 {
-            self.undo_stack.remove(0);
+        const MAX_UNDO_STEPS: usize = 20;
+        const MAX_UNDO_TOTAL_ATOMS: usize = 4_000_000;
+        const MIN_LARGE_UNDO_STEPS: usize = 2;
+        let new_atoms = self.assembly.atoms.len();
+        let mut stored_atoms: usize = self.undo_stack.iter().map(|a| a.atoms.len()).sum();
+        while self.undo_stack.len() >= MAX_UNDO_STEPS
+            || (self.undo_stack.len() >= MIN_LARGE_UNDO_STEPS
+                && stored_atoms.saturating_add(new_atoms) > MAX_UNDO_TOTAL_ATOMS)
+        {
+            let removed = self.undo_stack.remove(0);
+            stored_atoms = stored_atoms.saturating_sub(removed.atoms.len());
             if !self.recipe_undo_stack.is_empty() {
                 self.recipe_undo_stack.remove(0);
             }
@@ -791,7 +802,7 @@ impl WorkbenchState {
         }
         self.push_undo_snapshot();
         apply_relaxed_positions(&mut self.assembly, &rep.relaxed_positions);
-        self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        self.refresh_drc_bounded();
         self.is_relaxed = true;
         self.gpu_dirty = true;
         Ok(format!(

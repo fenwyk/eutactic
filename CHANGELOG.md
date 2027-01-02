@@ -4,6 +4,12 @@ All notable changes to `eutactic` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Eliminated Freeze When Carving Shapes Out of the 1-Million-Atom Benchmark & Large Assemblies (`eutactic-core::{passivation, edit, drc}`, `eutactic-cad::recipe_builder::presets`, `eutactic-app::{authoring_ops, state/{mod, editing, visual_cad}, workspace}`)**:
+  - Replaced both `O(N_clusters × N_atoms)` linear atom proximity scans in `passivate_part` (concave-bridge and pinhole-bridge placement) with padded-AABB `SpatialHash` lookups (`O(1)` per bridge), pre-allocated `SpatialHash` capacities in `infer_part_bonds` and `passivate_part`, and refactored `relax_passivant_angles` to index stationary atoms inside the passivants' padded AABB once instead of re-hashing the entire part 10 times.
+  - Guarded `commit_shape_fill` (`Carve Cut`) and direct assembly CSG booleans against running bulk surface passivation on unbonded benchmark parts (whose atoms carry `0` covalent bonds, which previously generated `~4M` false interior dangling sites), made `edit_repassivate_part` infer bonds on unbonded parts `<= 200k` atoms or skip safely above `200k`, and removed per-atom `Vec` heap allocations in `edit_delete_atoms` using inline `SmallVec`.
+  - Replaced unconditional synchronous `run_drc` calls across interactive authoring/editing paths with `WorkbenchState::refresh_drc_bounded()` (skipping synchronous DRC above `200k` atoms while resizing `per_atom_clearance_angstrom`), made `run_drc` finding formatting lazy past `max_findings_per_rule`, bounded undo-stack atom memory on million-atom assemblies, and set `MillionAtomBenchmark`'s editable recipe passivation explicitly to `Bare` / `FlagOnly`.
+
 ### Added
 - **App-Wide Discoverability, Status-Bar Sizing & Sub-Bar UX Polish (`eutactic-app::{theme, workspace, chemistry_panel, inspector/{mod, controls}, part_properties_panel, viewport_hud, menu, factory_panel, machine_panel, drc_panel, cad_author_panel, authoring_ops, selection_query, freehand_author, state/ui_actions, workflow_e2e}`)**:
   - **Status-Bar Button Sizing (`theme.rs`, `workspace.rs`):** Raised `Compact` status-bar height (`24 → 26 px`, scaled across all 4 magnification tiers) and sized every status-bar button (`Clean`/`Warn`, `Drawer`, `Guide`, `Shortcuts`, `UI: 100%`, `Units`, `Cancel`) to `sb.height - sb.border_width - 4.0` (`21 px` at Compact, matching `lumina-ui`'s `status_bar::ITEM_INSET = 2 px`) so active pills sit strictly inside the bar with zero border bleed.

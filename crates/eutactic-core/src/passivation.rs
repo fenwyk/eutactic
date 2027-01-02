@@ -127,8 +127,8 @@ pub struct PassivationStats {
 
 /// Infers covalent bonds among atoms belonging to `part_id` using covalent radii.
 pub fn infer_part_bonds(atoms: &mut [Atom], part_id: u16) {
-    let mut part_indices: Vec<usize> = Vec::new();
-    let mut grid = SpatialHash::new(2.6);
+    let mut part_indices: Vec<usize> = Vec::with_capacity(atoms.len());
+    let mut grid = SpatialHash::with_capacity(2.6, atoms.len() / 4 + 1);
 
     for (idx, atom) in atoms.iter().enumerate() {
         if atom.part_id == part_id {
@@ -360,6 +360,9 @@ pub fn passivate_part(
     let base_len = atoms.len();
 
     for idx in 0..base_len {
+        if idx & 4095 == 0 {
+            budget.check_cancelled()?;
+        }
         let Some(atom) = atoms.get(idx) else {
             continue;
         };
@@ -402,7 +405,7 @@ pub fn passivate_part(
     }
 
     // Step 2: Detect concave clashes via coinciding virtual-carbon extensions.
-    let mut v_grid = SpatialHash::new(1.0);
+    let mut v_grid = SpatialHash::with_capacity(1.0, virtual_sites.len() / 2 + 1);
     for (vi, vs) in virtual_sites.iter().enumerate() {
         v_grid.insert(vi, vs.v_pos);
     }
@@ -411,6 +414,9 @@ pub fn passivate_part(
     let mut concave_clusters: Vec<Vec<usize>> = Vec::new();
 
     for vi in 0..virtual_sites.len() {
+        if vi & 4095 == 0 {
+            budget.check_cancelled()?;
+        }
         if visited.get(vi).copied().unwrap_or(true) {
             continue;
         }
@@ -451,69 +457,109 @@ pub fn passivate_part(
     stats.concave_clashes_detected = concave_clusters.len();
 
     let mut inserted_bridges: Vec<usize> = Vec::new();
-    for cluster in concave_clusters {
-        match opts.concave_policy {
-            ConcavePolicy::FillWith(bridge_elem) => {
-                let mut sum = DVec3::ZERO;
-                let mut count = 0.0;
-                for &vi in &cluster {
-                    if let Some(vs) = virtual_sites.get(vi) {
-                        sum += vs.v_pos;
-                        count += 1.0;
-                    }
+    if let ConcavePolicy::FillWith(bridge_elem) = opts.concave_policy
+        && !concave_clusters.is_empty()
+    {
+        // Compute candidate bridge positions and a tight padded AABB so proximity checks
+        // query an O(1) spatial hash instead of scanning all part atoms per cluster.
+        let mut candidates: Vec<(Vec<usize>, DVec3)> = Vec::with_capacity(concave_clusters.len());
+        let mut bb_min = DVec3::splat(f64::INFINITY);
+        let mut bb_max = DVec3::splat(f64::NEG_INFINITY);
+        for cluster in concave_clusters {
+            let mut sum = DVec3::ZERO;
+            let mut count = 0.0;
+            for &vi in &cluster {
+                if let Some(vs) = virtual_sites.get(vi) {
+                    sum += vs.v_pos;
+                    count += 1.0;
                 }
-                if count < 2.0 {
-                    continue;
-                }
-                let bridge_pos = sum / count;
-                // Skip if another atom already occupies this site (< 1.1 Å).
-                let too_close = atoms.iter().any(|a| {
-                    a.part_id == part_id && a.position().distance_squared(bridge_pos) < 1.1 * 1.1
-                });
-                if too_close {
-                    continue;
-                }
-                budget.check_count(atoms.len() + 1)?;
-                let bridge_idx = atoms.len();
-                let hyb = match bridge_elem {
-                    Element::C | Element::Si | Element::Ge => Hybridization::Sp3,
-                    _ => Hybridization::Unassigned,
-                };
-                let mut bridge_atom = Atom::new(
-                    [bridge_pos.x, bridge_pos.y, bridge_pos.z],
-                    bridge_elem,
-                    hyb,
-                    part_id,
-                    *next_stable_id,
-                );
-                *next_stable_id = next_stable_id.wrapping_add(1);
-                bridge_atom.flags = AtomFlags::CONCAVE_BRIDGE.with(AtomFlags::SURFACE);
-
-                let mut hosts = Vec::new();
-                for &vi in &cluster {
-                    if let Some(vs) = virtual_sites.get_mut(vi) {
-                        vs.resolved = true;
-                        hosts.push(vs.host_idx);
-                    }
-                }
-                for &host_idx in &hosts {
-                    bridge_atom.add_bond(host_idx, BondOrder::Single);
-                }
-                atoms.push(bridge_atom);
-                for host_idx in hosts {
-                    if let Some(host) = atoms.get_mut(host_idx) {
-                        host.add_bond(bridge_idx, BondOrder::Single);
-                    }
-                }
-                inserted_bridges.push(bridge_idx);
-                stats.concave_bridges_inserted += 1;
             }
-            ConcavePolicy::FlagOnly => {
-                // Leave unresolved so Atomic DRC reports the dangling/clashing concave pocket.
-                for &vi in &cluster {
-                    if let Some(vs) = virtual_sites.get_mut(vi) {
-                        vs.resolved = true;
-                    }
+            if count < 2.0 {
+                continue;
+            }
+            let bridge_pos = sum / count;
+            bb_min = bb_min.min(bridge_pos);
+            bb_max = bb_max.max(bridge_pos);
+            candidates.push((cluster, bridge_pos));
+        }
+        let pad = DVec3::splat(1.25);
+        let box_min = bb_min - pad;
+        let box_max = bb_max + pad;
+        let mut existing_grid = SpatialHash::with_capacity(1.2, candidates.len().max(16));
+        if !candidates.is_empty() {
+            for (idx, a) in atoms.iter().enumerate() {
+                if a.part_id != part_id {
+                    continue;
+                }
+                let p = a.position();
+                if p.x >= box_min.x
+                    && p.x <= box_max.x
+                    && p.y >= box_min.y
+                    && p.y <= box_max.y
+                    && p.z >= box_min.z
+                    && p.z <= box_max.z
+                {
+                    existing_grid.insert(idx, p);
+                }
+            }
+        }
+        for (cluster, bridge_pos) in candidates {
+            budget.check_cancelled()?;
+            // Skip if another atom already occupies this site (< 1.1 Å).
+            let mut too_close = false;
+            existing_grid.for_each_in_radius(bridge_pos, 1.1, |idx| {
+                if !too_close
+                    && let Some(a) = atoms.get(idx)
+                    && a.position().distance_squared(bridge_pos) < 1.1 * 1.1
+                {
+                    too_close = true;
+                }
+            });
+            if too_close {
+                continue;
+            }
+            budget.check_count(atoms.len() + 1)?;
+            let bridge_idx = atoms.len();
+            let hyb = match bridge_elem {
+                Element::C | Element::Si | Element::Ge => Hybridization::Sp3,
+                _ => Hybridization::Unassigned,
+            };
+            let mut bridge_atom = Atom::new(
+                [bridge_pos.x, bridge_pos.y, bridge_pos.z],
+                bridge_elem,
+                hyb,
+                part_id,
+                *next_stable_id,
+            );
+            *next_stable_id = next_stable_id.wrapping_add(1);
+            bridge_atom.flags = AtomFlags::CONCAVE_BRIDGE.with(AtomFlags::SURFACE);
+
+            let mut hosts = Vec::new();
+            for &vi in &cluster {
+                if let Some(vs) = virtual_sites.get_mut(vi) {
+                    vs.resolved = true;
+                    hosts.push(vs.host_idx);
+                }
+            }
+            for &host_idx in &hosts {
+                bridge_atom.add_bond(host_idx, BondOrder::Single);
+            }
+            atoms.push(bridge_atom);
+            existing_grid.insert(bridge_idx, bridge_pos);
+            for host_idx in hosts {
+                if let Some(host) = atoms.get_mut(host_idx) {
+                    host.add_bond(bridge_idx, BondOrder::Single);
+                }
+            }
+            inserted_bridges.push(bridge_idx);
+            stats.concave_bridges_inserted += 1;
+        }
+    } else {
+        for cluster in concave_clusters {
+            // Leave unresolved so Atomic DRC reports the dangling/clashing concave pocket.
+            for &vi in &cluster {
+                if let Some(vs) = virtual_sites.get_mut(vi) {
+                    vs.resolved = true;
                 }
             }
         }
@@ -600,7 +646,7 @@ pub fn passivate_part(
     // surface atoms and newly inserted concave bridges (e.g. inside curved spherical sockets),
     // without touching 2-host surfaces or shrinking cavity walls.
     if let ConcavePolicy::FillWith(bridge_elem) = opts.concave_policy {
-        let mut p_grid = SpatialHash::new(1.0);
+        let mut p_grid = SpatialHash::with_capacity(1.0, virtual_sites.len() / 2 + 1);
         for (vi, vs) in virtual_sites.iter().enumerate() {
             if !vs.resolved {
                 p_grid.insert(vi, vs.v_pos);
@@ -609,6 +655,9 @@ pub fn passivate_part(
         let mut p_visited = vec![false; virtual_sites.len()];
         let mut pinhole_clusters: Vec<Vec<usize>> = Vec::new();
         for vi in 0..virtual_sites.len() {
+            if vi & 4095 == 0 {
+                budget.check_cancelled()?;
+            }
             let Some(seed) = virtual_sites.get(vi) else {
                 continue;
             };
@@ -636,6 +685,10 @@ pub fn passivate_part(
                 pinhole_clusters.push(cluster);
             }
         }
+        let mut pinhole_candidates: Vec<(Vec<usize>, DVec3)> =
+            Vec::with_capacity(pinhole_clusters.len());
+        let mut p_bb_min = DVec3::splat(f64::INFINITY);
+        let mut p_bb_max = DVec3::splat(f64::NEG_INFINITY);
         for cluster in pinhole_clusters {
             let mut sum = DVec3::ZERO;
             let mut count = 0.0;
@@ -649,8 +702,42 @@ pub fn passivate_part(
                 continue;
             }
             let bridge_pos = sum / count;
-            let too_close = atoms.iter().any(|a| {
-                a.part_id == part_id && a.position().distance_squared(bridge_pos) < 1.1 * 1.1
+            p_bb_min = p_bb_min.min(bridge_pos);
+            p_bb_max = p_bb_max.max(bridge_pos);
+            pinhole_candidates.push((cluster, bridge_pos));
+        }
+        let mut pinhole_atom_grid =
+            SpatialHash::with_capacity(1.2, pinhole_candidates.len().max(16));
+        if !pinhole_candidates.is_empty() {
+            let pad = DVec3::splat(1.25);
+            let box_min = p_bb_min - pad;
+            let box_max = p_bb_max + pad;
+            for (idx, a) in atoms.iter().enumerate() {
+                if a.part_id != part_id {
+                    continue;
+                }
+                let p = a.position();
+                if p.x >= box_min.x
+                    && p.x <= box_max.x
+                    && p.y >= box_min.y
+                    && p.y <= box_max.y
+                    && p.z >= box_min.z
+                    && p.z <= box_max.z
+                {
+                    pinhole_atom_grid.insert(idx, p);
+                }
+            }
+        }
+        for (cluster, bridge_pos) in pinhole_candidates {
+            budget.check_cancelled()?;
+            let mut too_close = false;
+            pinhole_atom_grid.for_each_in_radius(bridge_pos, 1.1, |idx| {
+                if !too_close
+                    && let Some(a) = atoms.get(idx)
+                    && a.position().distance_squared(bridge_pos) < 1.1 * 1.1
+                {
+                    too_close = true;
+                }
             });
             if too_close {
                 continue;
@@ -692,6 +779,7 @@ pub fn passivate_part(
                 bridge_atom.add_bond(host_idx, BondOrder::Single);
             }
             atoms.push(bridge_atom);
+            pinhole_atom_grid.insert(bridge_idx, bridge_pos);
             for host_idx in &hosts {
                 if let Some(host) = atoms.get_mut(*host_idx) {
                     host.add_bond(bridge_idx, BondOrder::Single);
@@ -768,27 +856,70 @@ pub fn passivate_part(
     // Step 4: Symmetric spherical-projection canting of passivants (reproduces physical
     // canted-dihydride (100):2H relief while keeping every host–passivant bond length exact).
     if !placed_passivants.is_empty() {
-        relax_passivant_angles(atoms, part_id, &placed_passivants);
+        relax_passivant_angles(atoms, part_id, &placed_passivants, budget)?;
     }
 
     Ok(stats)
 }
 
-fn relax_passivant_angles(atoms: &mut [Atom], part_id: u16, passivants: &[(usize, usize, f64)]) {
-    let mut part_indices: Vec<usize> = Vec::new();
+fn relax_passivant_angles(
+    atoms: &mut [Atom],
+    part_id: u16,
+    passivants: &[(usize, usize, f64)],
+    budget: &BuildBudget,
+) -> Result<(), MaterializeError> {
+    // Only atoms within a padded AABB around the newly placed passivants can ever come within
+    // the 2.55 Å canting radius. Stationary host/bulk atoms are indexed once; only the moving
+    // passivants are re-hashed each iteration.
+    let mut is_moving = vec![false; atoms.len()];
+    let mut bb_min = DVec3::splat(f64::INFINITY);
+    let mut bb_max = DVec3::splat(f64::NEG_INFINITY);
+    let mut max_bond_len = 0.0_f64;
+    for &(p_idx, host_idx, bond_len) in passivants {
+        if let Some(slot) = is_moving.get_mut(p_idx) {
+            *slot = true;
+        }
+        max_bond_len = max_bond_len.max(bond_len);
+        if let Some(pa) = atoms.get(p_idx) {
+            let p = pa.position();
+            bb_min = bb_min.min(p);
+            bb_max = bb_max.max(p);
+        }
+        if let Some(ha) = atoms.get(host_idx) {
+            let h = ha.position();
+            bb_min = bb_min.min(h);
+            bb_max = bb_max.max(h);
+        }
+    }
+    let pad = DVec3::splat(2.6 + max_bond_len);
+    let box_min = bb_min - pad;
+    let box_max = bb_max + pad;
+
+    let mut static_grid = SpatialHash::with_capacity(2.6, passivants.len().max(16));
     for (idx, a) in atoms.iter().enumerate() {
-        if a.part_id == part_id {
-            part_indices.push(idx);
+        if a.part_id != part_id || is_moving.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let p = a.position();
+        if p.x >= box_min.x
+            && p.x <= box_max.x
+            && p.y >= box_min.y
+            && p.y <= box_max.y
+            && p.z >= box_min.z
+            && p.z <= box_max.z
+        {
+            static_grid.insert(idx, p);
         }
     }
 
     let mut deltas = vec![DVec3::ZERO; passivants.len()];
 
     for _iter in 0..10 {
-        let mut grid = SpatialHash::with_capacity(2.6, part_indices.len() / 2 + 1);
-        for &idx in &part_indices {
-            if let Some(a) = atoms.get(idx) {
-                grid.insert(idx, a.position());
+        budget.check_cancelled()?;
+        let mut moving_grid = SpatialHash::with_capacity(2.6, passivants.len() / 2 + 1);
+        for &(p_idx, _, _) in passivants {
+            if let Some(a) = atoms.get(p_idx) {
+                moving_grid.insert(p_idx, a.position());
             }
         }
 
@@ -801,7 +932,7 @@ fn relax_passivant_angles(atoms: &mut [Atom], part_id: u16, passivants: &[(usize
             let r_p = pa.element.vdw_radius_angstrom();
             let mut push = DVec3::ZERO;
 
-            grid.for_each_in_radius(p_pos, 2.55, |other_idx| {
+            let mut accumulate = |other_idx: usize| {
                 if other_idx == p_idx || other_idx == host_idx {
                     return;
                 }
@@ -828,7 +959,10 @@ fn relax_passivant_angles(atoms: &mut [Atom], part_id: u16, passivants: &[(usize
                     };
                     push += (diff / dist) * (overlap * weight);
                 }
-            });
+            };
+
+            static_grid.for_each_in_radius(p_pos, 2.55, &mut accumulate);
+            moving_grid.for_each_in_radius(p_pos, 2.55, &mut accumulate);
 
             max_push = max_push.max(push.length());
             if let Some(d) = deltas.get_mut(slot) {
@@ -865,6 +999,7 @@ fn relax_passivant_angles(atoms: &mut [Atom], part_id: u16, passivants: &[(usize
             }
         }
     }
+    Ok(())
 }
 
 fn resolve_passivant(pos: DVec3, opts: &PassivationOptions) -> Passivant {
@@ -1079,6 +1214,45 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn carved_sphere_cavity_in_large_bonded_diamond_passivates_cleanly() {
+        let frame = CrystalFrame::new(Motif::cubic_diamond(3.567));
+        let outer = VolumeExpr::aabb(DVec3::splat(-22.0), DVec3::splat(22.0));
+        let sphere = VolumeExpr::Sphere {
+            center: DVec3::ZERO,
+            radius: 11.0,
+        };
+        let carved = outer.difference(sphere);
+        let budget = BuildBudget::default();
+
+        let mut atoms = materialize_crystal(&frame, &carved, 0, 1, &budget).unwrap();
+        assert!(atoms.len() > 10_000, "got {} atoms", atoms.len());
+        infer_part_bonds(&mut atoms, 0);
+        let mut next_id = u32::try_from(atoms.len() + 10).unwrap();
+        let stats = passivate_part(
+            &mut atoms,
+            0,
+            &PassivationOptions::default(),
+            &mut next_id,
+            &budget,
+        )
+        .unwrap();
+        assert!(stats.concave_clashes_detected > 50);
+        assert!(stats.concave_bridges_inserted > 0);
+        assert!(stats.passivants_added > 1_000);
+        for a in &atoms {
+            assert_eq!(
+                a.bond_count(),
+                a.target_valence(),
+                "atom {:?} at {:?} had {} bonds vs target {}",
+                a.element,
+                a.pos,
+                a.bond_count(),
+                a.target_valence()
+            );
         }
     }
 }

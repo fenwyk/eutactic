@@ -9,7 +9,7 @@ use eutactic_core::{
 use crate::presets::{PresetKind, PresetParams, build_preset};
 use crate::recipe::{
     AssemblyRecipe, RECIPE_SCHEMA_VERSION, RecipeConcavePolicy, RecipeGeometry, RecipeMate,
-    RecipeMotif, RecipeParam, RecipePart, RecipePassivation, RecipeVolume,
+    RecipeMotif, RecipeParam, RecipePart, RecipePassivantKind, RecipePassivation, RecipeVolume,
 };
 use crate::recipe_expr::ScalarExpr;
 
@@ -536,7 +536,13 @@ pub fn preset_to_editable_recipe_with_assembly(
                         lattice_offset: None,
                         prune_stubs_min_bonds: Some(0),
                     },
-                    passivation: None,
+                    passivation: Some(RecipePassivation {
+                        default: RecipePassivantKind::Bare,
+                        reconstruct_100_dimers: false,
+                        dimer_axis: None,
+                        concave_policy: Some(RecipeConcavePolicy::FlagOnly),
+                        regions: Vec::new(),
+                    }),
                     substitutions: Vec::new(),
                     freeze_elements: Vec::new(),
                     freeze_regions: Vec::new(),

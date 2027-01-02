@@ -814,19 +814,18 @@ fn edit_delete_atoms(assembly: &mut Assembly, atom_indices: &[usize]) -> AtomicE
             new_atoms.push(atom.clone());
         }
     }
-    // Remap all inline covalent bond indices cleanly.
+    // Remap all inline covalent bond indices cleanly without per-atom heap allocations.
     for atom in &mut new_atoms {
-        let remapped: Vec<(usize, crate::element::BondOrder)> = atom
-            .bonds
-            .iter()
-            .filter_map(|b| {
-                old_to_new
-                    .get(b.target())
-                    .copied()
-                    .flatten()
-                    .map(|new_nb| (new_nb, b.order()))
-            })
-            .collect();
+        if atom.bonds.is_empty() {
+            continue;
+        }
+        let mut remapped: smallvec::SmallVec<[(usize, crate::element::BondOrder); 6]> =
+            smallvec::SmallVec::new();
+        for b in &atom.bonds {
+            if let Some(new_nb) = old_to_new.get(b.target()).copied().flatten() {
+                remapped.push((new_nb, b.order()));
+            }
+        }
         atom.bonds.clear();
         for (nb, ord) in remapped {
             let _ = atom.add_bond(nb, ord);
@@ -844,6 +843,28 @@ fn edit_repassivate_part(
     part_id: u16,
     passivant: Passivant,
 ) -> AtomicEditSummary {
+    let mut part_atoms = 0usize;
+    let mut part_has_bonds = false;
+    for a in &assembly.atoms {
+        if a.part_id == part_id {
+            part_atoms += 1;
+            if !a.bonds.is_empty() {
+                part_has_bonds = true;
+            }
+        }
+    }
+    if part_atoms > 1 && !part_has_bonds {
+        if part_atoms <= 200_000 {
+            crate::passivation::infer_part_bonds(&mut assembly.atoms, part_id);
+        } else {
+            return AtomicEditSummary {
+                description: format!(
+                    "Skipped passivation: part has {part_atoms} unbonded atoms (infer covalent bonds first)"
+                ),
+                affected_atoms: 0,
+            };
+        }
+    }
     let mut next_uid = next_stable_uid(assembly);
     let opts = PassivationOptions {
         default_passivant: passivant,

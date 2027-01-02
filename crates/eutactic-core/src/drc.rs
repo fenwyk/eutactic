@@ -189,20 +189,21 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
     let mut advisory_count = 0usize;
-    let mut push_finding = |f: DrcFinding| {
-        match f.severity {
-            DrcSeverity::Error => error_count += 1,
-            DrcSeverity::Warning => warning_count += 1,
-            DrcSeverity::Advisory => advisory_count += 1,
-        }
-        let slot = rule_slot(f.rule);
-        if let Some(c) = rule_counts.get_mut(slot)
-            && *c < config.max_findings_per_rule
-        {
-            *c += 1;
-            findings.push(f);
-        }
-    };
+    let mut push_finding =
+        |rule: DrcRule, severity: DrcSeverity, build: &mut dyn FnMut() -> DrcFinding| {
+            match severity {
+                DrcSeverity::Error => error_count += 1,
+                DrcSeverity::Warning => warning_count += 1,
+                DrcSeverity::Advisory => advisory_count += 1,
+            }
+            let slot = rule_slot(rule);
+            if let Some(c) = rule_counts.get_mut(slot)
+                && *c < config.max_findings_per_rule
+            {
+                *c += 1;
+                findings.push(build());
+            }
+        };
 
     // Build spatial hash at 5.0 Å cell size to serve clash, clearance, and cold-weld queries.
     let mut grid = SpatialHash::with_capacity(5.0, n / 4 + 1);
@@ -223,37 +224,42 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
         let target = atom.target_valence();
         if bc < target && !atom.flags.contains(AtomFlags::ACTIVE_SITE) {
             let missing = target - bc;
-            push_finding(DrcFinding {
-                rule: DrcRule::DanglingValence,
-                severity: DrcSeverity::Error,
-                primary_atom: i,
-                secondary_atom: None,
-                focus_pos: [pi.x, pi.y, pi.z],
-                summary: format!(
-                    "{} atom in {} has {} unsatisfied covalent {}",
-                    atom.element.display_name(),
-                    assembly.part_name(atom.part_id),
-                    missing,
-                    if missing == 1 { "bond" } else { "bonds" }
-                ),
-                remediation: "Enable surface passivation or mark this site as an active site."
-                    .to_string(),
+            push_finding(DrcRule::DanglingValence, DrcSeverity::Error, &mut || {
+                DrcFinding {
+                    rule: DrcRule::DanglingValence,
+                    severity: DrcSeverity::Error,
+                    primary_atom: i,
+                    secondary_atom: None,
+                    focus_pos: [pi.x, pi.y, pi.z],
+                    summary: format!(
+                        "{} atom in {} has {} unsatisfied covalent {}",
+                        atom.element.display_name(),
+                        assembly.part_name(atom.part_id),
+                        missing,
+                        if missing == 1 { "bond" } else { "bonds" }
+                    ),
+                    remediation: "Enable surface passivation or mark this site as an active site."
+                        .to_string(),
+                }
             });
         } else if bc > target {
-            push_finding(DrcFinding {
-                rule: DrcRule::OverCoordinated,
-                severity: DrcSeverity::Error,
-                primary_atom: i,
-                secondary_atom: None,
-                focus_pos: [pi.x, pi.y, pi.z],
-                summary: format!(
-                    "{} atom in {} has {} bonds (maximum {})",
-                    atom.element.display_name(),
-                    assembly.part_name(atom.part_id),
-                    bc,
-                    target
-                ),
-                remediation: "Check overlapping crystal cuts or duplicate motif sites.".to_string(),
+            push_finding(DrcRule::OverCoordinated, DrcSeverity::Error, &mut || {
+                DrcFinding {
+                    rule: DrcRule::OverCoordinated,
+                    severity: DrcSeverity::Error,
+                    primary_atom: i,
+                    secondary_atom: None,
+                    focus_pos: [pi.x, pi.y, pi.z],
+                    summary: format!(
+                        "{} atom in {} has {} bonds (maximum {})",
+                        atom.element.display_name(),
+                        assembly.part_name(atom.part_id),
+                        bc,
+                        target
+                    ),
+                    remediation: "Check overlapping crystal cuts or duplicate motif sites."
+                        .to_string(),
+                }
             });
         }
 
@@ -269,21 +275,24 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                 let rel_err = (dist - eq).abs() / eq;
                 if rel_err > 0.10 {
                     let mid = (pi + pj) * 0.5;
-                    push_finding(DrcFinding {
-                        rule: DrcRule::BondLengthStrain,
-                        severity: DrcSeverity::Warning,
-                        primary_atom: i,
-                        secondary_atom: Some(j),
-                        focus_pos: [mid.x, mid.y, mid.z],
-                        summary: format!(
-                            "{}–{} bond is {:.2} Å ({:.0}% from {:.2} Å equilibrium)",
-                            atom.element.symbol(),
-                            aj.element.symbol(),
-                            dist,
-                            rel_err * 100.0,
-                            eq
-                        ),
-                        remediation: "Adjust lattice alignment or relax the assembly.".to_string(),
+                    push_finding(DrcRule::BondLengthStrain, DrcSeverity::Warning, &mut || {
+                        DrcFinding {
+                            rule: DrcRule::BondLengthStrain,
+                            severity: DrcSeverity::Warning,
+                            primary_atom: i,
+                            secondary_atom: Some(j),
+                            focus_pos: [mid.x, mid.y, mid.z],
+                            summary: format!(
+                                "{}–{} bond is {:.2} Å ({:.0}% from {:.2} Å equilibrium)",
+                                atom.element.symbol(),
+                                aj.element.symbol(),
+                                dist,
+                                rel_err * 100.0,
+                                eq
+                            ),
+                            remediation: "Adjust lattice alignment or relax the assembly."
+                                .to_string(),
+                        }
                     });
                 }
             }
@@ -312,21 +321,23 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                     let vb = (pb - pi).normalize_or(DVec3::Y);
                     let ang_deg = va.dot(vb).clamp(-1.0, 1.0).acos().to_degrees();
                     if (ang_deg - ideal_deg).abs() > 15.0 {
-                        push_finding(DrcFinding {
-                            rule: DrcRule::BondAngleStrain,
-                            severity: DrcSeverity::Warning,
-                            primary_atom: i,
-                            secondary_atom: Some(ba.target()),
-                            focus_pos: [pi.x, pi.y, pi.z],
-                            summary: format!(
-                                "Bond angle {:.1}° deviates from ideal {:.1}° at {} atom",
-                                ang_deg,
-                                ideal_deg,
-                                atom.element.display_name()
-                            ),
-                            remediation:
-                                "Relax geometry or relieve curvature with a topological defect."
-                                    .to_string(),
+                        push_finding(DrcRule::BondAngleStrain, DrcSeverity::Warning, &mut || {
+                            DrcFinding {
+                                rule: DrcRule::BondAngleStrain,
+                                severity: DrcSeverity::Warning,
+                                primary_atom: i,
+                                secondary_atom: Some(ba.target()),
+                                focus_pos: [pi.x, pi.y, pi.z],
+                                summary: format!(
+                                    "Bond angle {:.1}° deviates from ideal {:.1}° at {} atom",
+                                    ang_deg,
+                                    ideal_deg,
+                                    atom.element.display_name()
+                                ),
+                                remediation:
+                                    "Relax geometry or relieve curvature with a topological defect."
+                                        .to_string(),
+                            }
                         });
                         break 'angle_check;
                     }
@@ -364,18 +375,20 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                 }
             }
             if has_small_ring {
-                push_finding(DrcFinding {
-                    rule: DrcRule::SmallRingStrain,
-                    severity: DrcSeverity::Advisory,
-                    primary_atom: i,
-                    secondary_atom: None,
-                    focus_pos: [pi.x, pi.y, pi.z],
-                    summary: format!(
-                        "{} atom participates in a strained 3- or 4-membered ring",
-                        atom.element.display_name()
-                    ),
-                    remediation: "Verify ring stability under thermal MD if unintentional."
-                        .to_string(),
+                push_finding(DrcRule::SmallRingStrain, DrcSeverity::Advisory, &mut || {
+                    DrcFinding {
+                        rule: DrcRule::SmallRingStrain,
+                        severity: DrcSeverity::Advisory,
+                        primary_atom: i,
+                        secondary_atom: None,
+                        focus_pos: [pi.x, pi.y, pi.z],
+                        summary: format!(
+                            "{} atom participates in a strained 3- or 4-membered ring",
+                            atom.element.display_name()
+                        ),
+                        remediation: "Verify ring stability under thermal MD if unintentional."
+                            .to_string(),
+                    }
                 });
             }
         }
@@ -403,23 +416,27 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                     0.55 * (atom.element.vdw_radius_angstrom() + aj.element.vdw_radius_angstrom());
                 if dist < min_allowed {
                     let mid = (pi + pj) * 0.5;
-                    push_finding(DrcFinding {
-                        rule: DrcRule::IntraPartStericClash,
-                        severity: DrcSeverity::Error,
-                        primary_atom: i,
-                        secondary_atom: Some(j),
-                        focus_pos: [mid.x, mid.y, mid.z],
-                        summary: format!(
-                            "Internal steric clash ({:.2} nm) between {} and {} in {}",
-                            dist * 0.1,
-                            atom.element.symbol(),
-                            aj.element.symbol(),
-                            assembly.part_name(atom.part_id)
-                        ),
-                        remediation:
-                            "Enable concave-corner bridging or diamond (100) 2×1 dimer reconstruction."
-                                .to_string(),
-                    });
+                    push_finding(
+                        DrcRule::IntraPartStericClash,
+                        DrcSeverity::Error,
+                        &mut || DrcFinding {
+                            rule: DrcRule::IntraPartStericClash,
+                            severity: DrcSeverity::Error,
+                            primary_atom: i,
+                            secondary_atom: Some(j),
+                            focus_pos: [mid.x, mid.y, mid.z],
+                            summary: format!(
+                                "Internal steric clash ({:.2} nm) between {} and {} in {}",
+                                dist * 0.1,
+                                atom.element.symbol(),
+                                aj.element.symbol(),
+                                assembly.part_name(atom.part_id)
+                            ),
+                            remediation:
+                                "Enable concave-corner bridging or diamond (100) 2×1 dimer reconstruction."
+                                    .to_string(),
+                        },
+                    );
                 }
             } else {
                 // Inter-part clearance tracking
@@ -455,57 +472,64 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                     && aj.flags.contains(AtomFlags::ACTIVE_SITE)
                     && dist < config.cold_weld_angstrom
                 {
-                    push_finding(DrcFinding {
-                        rule: DrcRule::ColdWeldHazard,
-                        severity: DrcSeverity::Error,
-                        primary_atom: i,
-                        secondary_atom: Some(j),
-                        focus_pos: [mid.x, mid.y, mid.z],
-                        summary: format!(
-                            "Bare active sites on {} and {} are within {:.2} nm (cold-weld risk)",
-                            assembly.part_name(atom.part_id),
-                            assembly.part_name(aj.part_id),
-                            dist * 0.1
-                        ),
-                        remediation: "Passivate at least one opposing sliding surface.".to_string(),
+                    push_finding(DrcRule::ColdWeldHazard, DrcSeverity::Error, &mut || {
+                        DrcFinding {
+                            rule: DrcRule::ColdWeldHazard,
+                            severity: DrcSeverity::Error,
+                            primary_atom: i,
+                            secondary_atom: Some(j),
+                            focus_pos: [mid.x, mid.y, mid.z],
+                            summary: format!(
+                                "Bare active sites on {} and {} are within {:.2} nm (cold-weld risk)",
+                                assembly.part_name(atom.part_id),
+                                assembly.part_name(aj.part_id),
+                                dist * 0.1
+                            ),
+                            remediation: "Passivate at least one opposing sliding surface."
+                                .to_string(),
+                        }
                     });
                 } else if dist < pair_hard_clash {
-                    push_finding(DrcFinding {
-                        rule: DrcRule::InterPartHardClash,
-                        severity: DrcSeverity::Error,
-                        primary_atom: i,
-                        secondary_atom: Some(j),
-                        focus_pos: [mid.x, mid.y, mid.z],
-                        summary: format!(
-                            "Inter-part clash ({:.2} nm, {}–{}) between {} and {}",
-                            dist * 0.1,
-                            atom.element.symbol(),
-                            aj.element.symbol(),
-                            assembly.part_name(atom.part_id),
-                            assembly.part_name(aj.part_id)
-                        ),
-                        remediation:
-                            "Increase radial or axial clearance toward the 0.32–0.38 nm sliding band."
-                                .to_string(),
+                    push_finding(DrcRule::InterPartHardClash, DrcSeverity::Error, &mut || {
+                        DrcFinding {
+                            rule: DrcRule::InterPartHardClash,
+                            severity: DrcSeverity::Error,
+                            primary_atom: i,
+                            secondary_atom: Some(j),
+                            focus_pos: [mid.x, mid.y, mid.z],
+                            summary: format!(
+                                "Inter-part clash ({:.2} nm, {}–{}) between {} and {}",
+                                dist * 0.1,
+                                atom.element.symbol(),
+                                aj.element.symbol(),
+                                assembly.part_name(atom.part_id),
+                                assembly.part_name(aj.part_id)
+                            ),
+                            remediation:
+                                "Increase radial or axial clearance toward the 0.32–0.38 nm sliding band."
+                                    .to_string(),
+                        }
                     });
                 } else if dist < pair_high_drag {
-                    push_finding(DrcFinding {
-                        rule: DrcRule::InterPartHighDrag,
-                        severity: DrcSeverity::Warning,
-                        primary_atom: i,
-                        secondary_atom: Some(j),
-                        focus_pos: [mid.x, mid.y, mid.z],
-                        summary: format!(
-                            "Tight sliding clearance ({:.2} nm, {}–{}) between {} and {}",
-                            dist * 0.1,
-                            atom.element.symbol(),
-                            aj.element.symbol(),
-                            assembly.part_name(atom.part_id),
-                            assembly.part_name(aj.part_id)
-                        ),
-                        remediation:
-                            "Widen gap slightly (target 0.32–0.38 nm) to reduce steric drag."
-                                .to_string(),
+                    push_finding(DrcRule::InterPartHighDrag, DrcSeverity::Warning, &mut || {
+                        DrcFinding {
+                            rule: DrcRule::InterPartHighDrag,
+                            severity: DrcSeverity::Warning,
+                            primary_atom: i,
+                            secondary_atom: Some(j),
+                            focus_pos: [mid.x, mid.y, mid.z],
+                            summary: format!(
+                                "Tight sliding clearance ({:.2} nm, {}–{}) between {} and {}",
+                                dist * 0.1,
+                                atom.element.symbol(),
+                                aj.element.symbol(),
+                                assembly.part_name(atom.part_id),
+                                assembly.part_name(aj.part_id)
+                            ),
+                            remediation:
+                                "Widen gap slightly (target 0.32–0.38 nm) to reduce steric drag."
+                                    .to_string(),
+                        }
                     });
                 }
             }
@@ -525,42 +549,50 @@ pub fn run_drc(assembly: &Assembly, config: &DrcConfig) -> DrcReport {
                 .map_or(DVec3::ZERO, |bb| bb.center());
             match min_inter_part {
                 Some(min_gap) if min_gap > config.loose_clearance_angstrom => {
-                    push_finding(DrcFinding {
-                        rule: DrcRule::SlidingClearanceLoose,
-                        severity: DrcSeverity::Advisory,
-                        primary_atom: 0,
-                        secondary_atom: None,
-                        focus_pos: [center.x, center.y, center.z],
-                        summary: format!(
-                            "Minimum inter-part gap is {:.2} nm (above {:.2} nm backlash threshold)",
-                            min_gap * 0.1,
-                            config.loose_clearance_angstrom * 0.1
-                        ),
-                        remediation:
-                            "Tighten clearance toward 0.32–0.38 nm for stiffer radial guidance."
-                                .to_string(),
-                    });
+                    push_finding(
+                        DrcRule::SlidingClearanceLoose,
+                        DrcSeverity::Advisory,
+                        &mut || DrcFinding {
+                            rule: DrcRule::SlidingClearanceLoose,
+                            severity: DrcSeverity::Advisory,
+                            primary_atom: 0,
+                            secondary_atom: None,
+                            focus_pos: [center.x, center.y, center.z],
+                            summary: format!(
+                                "Minimum inter-part gap is {:.2} nm (above {:.2} nm backlash threshold)",
+                                min_gap * 0.1,
+                                config.loose_clearance_angstrom * 0.1
+                            ),
+                            remediation:
+                                "Tighten clearance toward 0.32–0.38 nm for stiffer radial guidance."
+                                    .to_string(),
+                        },
+                    );
                 }
                 None => {
                     let scan_r = config
                         .loose_clearance_angstrom
                         .max(config.cold_weld_angstrom)
                         .max(5.5);
-                    push_finding(DrcFinding {
-                        rule: DrcRule::SlidingClearanceLoose,
-                        severity: DrcSeverity::Advisory,
-                        primary_atom: 0,
-                        secondary_atom: None,
-                        focus_pos: [center.x, center.y, center.z],
-                        summary: format!(
-                            "Minimum inter-part gap exceeds {:.2} nm (above {:.2} nm backlash threshold)",
-                            scan_r * 0.1,
-                            config.loose_clearance_angstrom * 0.1
-                        ),
-                        remediation:
-                            "Tighten clearance toward 0.32–0.38 nm for stiffer radial guidance."
-                                .to_string(),
-                    });
+                    push_finding(
+                        DrcRule::SlidingClearanceLoose,
+                        DrcSeverity::Advisory,
+                        &mut || DrcFinding {
+                            rule: DrcRule::SlidingClearanceLoose,
+                            severity: DrcSeverity::Advisory,
+                            primary_atom: 0,
+                            secondary_atom: None,
+                            focus_pos: [center.x, center.y, center.z],
+                            summary: format!(
+                                "Minimum inter-part gap exceeds {:.2} nm (above {:.2} nm backlash threshold)",
+                                scan_r * 0.1,
+                                config.loose_clearance_angstrom * 0.1
+                            ),
+                            remediation:
+                                "Tighten clearance toward 0.32–0.38 nm for stiffer radial guidance."
+                                    .to_string(),
+                        },
+                    );
                 }
                 _ => {}
             }

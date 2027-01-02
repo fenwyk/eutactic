@@ -1365,14 +1365,31 @@ impl WorkbenchState {
         self.gpu_dirty = true;
     }
 
+    /// Runs Atomic DRC synchronously for assemblies up to `200_000` atoms, and resets to an
+    /// empty report sized to `self.assembly.atoms.len()` for larger assemblies so interactive UI
+    /// edits never freeze the main thread.
+    pub fn refresh_drc_bounded(&mut self) {
+        let n = self.assembly.atoms.len();
+        if n <= 200_000 {
+            self.drc = run_drc(&self.assembly, &DrcConfig::default());
+        } else {
+            self.drc = DrcReport {
+                findings: Vec::new(),
+                error_count: 0,
+                warning_count: 0,
+                advisory_count: 0,
+                min_inter_part_clearance_angstrom: None,
+                per_atom_clearance_angstrom: vec![f32::INFINITY; n],
+            };
+        }
+    }
+
     /// Re-runs Atomic DRC and force evaluation at the current kinematic mate pose.
     pub fn refresh_pose_and_drc(&mut self) {
         self.pending_pose_eval_at = None;
         self.machine_part_transforms.clear();
         self.machine_transforms_dirty = false;
-        if self.assembly.atoms.len() <= 200_000 {
-            self.drc = run_drc(&self.assembly, &DrcConfig::default());
-        }
+        self.refresh_drc_bounded();
         if self.assembly.atoms.len() <= 50_000 {
             let topo = ForceFieldTopology::from_assembly(&self.assembly, &[]);
             let posed = self.assembly.posed_positions();
